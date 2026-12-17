@@ -232,10 +232,7 @@ pub fn rate() -> Result<Json, RpcError> {
 
 **It speaks plain `http://` only.** An `https://` address is an error, as there is no TLS in this version:
 `HTTPS outbound requires a verified TLS transport (zero-dep build refuses silent plaintext downgrade)`. Reach such services through a proxy on the same machine that
-speaks HTTPS to them, or run a command like `curl` with `std::process::Command`. Redirects aren't followed, and an answer can be 16 MB.
-
-An answer with `Transfer-Encoding: chunked`, as many servers send, isn't put together: its body has the lengths of the chunks in it, and `Json::parse` fails. Check
-`res.header("transfer-encoding")` when a service that works elsewhere doesn't here. A proxy that sends `Content-Length` helps.
+speaks HTTPS to them, or run a command like `curl` with `std::process::Command`. Redirects aren't followed, and an answer can be 16 MB. One that ends early is an error.
 
 ## Working with Json
 

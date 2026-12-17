@@ -195,8 +195,7 @@ let data = s3.get_object("a/1.txt", &amz_now()).unwrap_or(None);
 println!("{data:?}");
 ```
 
-It has `put_object` and `get_object` only, and isn't a `Disk`. An object that the server sends in chunks arrives with the lengths of the chunks in it
-([see](endpoints.md#calling-other-services)), so try it with your server first.
+It has `put_object` and `get_object` only, and isn't a `Disk`.
 
 ## Common mistakes
 
