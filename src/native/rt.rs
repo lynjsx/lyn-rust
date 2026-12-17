@@ -256,6 +256,55 @@ impl<V: FromJson> FromJson for HashMap<String, V> {
     }
 }
 
+/// The parts of a value that browser code reads. `what`: `*` for all of it, or its fields: `name*,tags()` is all of
+/// `name`, and that `tags` is there (of a list: how many). A list's items are like the list.
+pub fn pick(v: Json, what: &str) -> Json {
+    fn fields(what: &str) -> Vec<(&str, &str)> {
+        let b = what.as_bytes();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < b.len() {
+            let start = i;
+            while b[i] != b'*' && b[i] != b'(' {
+                i += 1;
+            }
+            let name = &what[start..i];
+            if b[i] == b'*' {
+                out.push((name, "*"));
+                i += 1;
+            } else {
+                let (from, mut depth) = (i + 1, 0);
+                loop {
+                    match b[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                out.push((name, &what[from..i - 1]));
+            }
+            i += 1; // ,
+        }
+        out
+    }
+    if what == "*" {
+        return v;
+    }
+    match v {
+        Json::Array(a) => Json::Array(a.into_iter().map(|x| pick(x, what)).collect()),
+        Json::Object(o) => {
+            let want = fields(what);
+            Json::Object(o.into_iter().filter_map(|(n, x)| want.iter().find(|w| w.0 == n).map(|w| (n, pick(x, w.1)))).collect())
+        }
+        Json::Null => Json::Null,
+        // Something that is there, and not read
+        _ => Json::Bool(true),
+    }
+}
+
 pub fn object(fields: Vec<(&str, Json)>) -> Json {
     Json::from_pairs(fields)
 }
@@ -962,4 +1011,18 @@ pub fn respond_empty(_: ()) -> Response {
 }
 pub fn respond_json<T: ToJson>(v: T) -> Response {
     Response::json(200, &v.to_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_what_is_read() {
+        let v = Json::parse(r#"[{"id":1,"hash":"x","tags":[{"n":"a","k":2},{"n":"b","k":3}],"boss":null}]"#).unwrap();
+        assert_eq!(pick(v.clone(), "id*,tags(n*),boss(id*)").to_json_string(), r#"[{"id":1,"tags":[{"n":"a"},{"n":"b"}],"boss":null}]"#);
+        assert_eq!(pick(v.clone(), "tags()").to_json_string(), r#"[{"tags":[{},{}]}]"#);
+        assert_eq!(pick(v.clone(), "").to_json_string(), "[{}]");
+        assert_eq!(pick(v.clone(), "*"), v);
+    }
 }

@@ -30,6 +30,9 @@ export const cases = [
     ['hidden', /Internal Server Error|No such file/], ['who', 'nobody'], ['rare', 'rare 1'], ['rare', 'rare 1']),
   T('/v/choice', ['bn', 'sn', 'cart', 'count'], [null, '0', '0', 'Cart: 0', '0 in cart'], ['binc', '10', '0', 'Cart: 0', '0 in cart'],
     ['sinc', '10', '1', 'Cart: 0', '0 in cart'], ['cart', '10', '1', 'Cart: 1', '1 in cart']),
+  T('/p/list', ['label', 'pairs', 'found', 'long'], [null, 'P1(1)P2<B2(2)P3<B3(3)', '012', 'none', '3 of 3'], ['p2', 'P1(1)P2<B2(2)P3<B3(3)', '012', 'P2 n0', '3 of 3'],
+    ['inc', 'P2<B2(2)', '0P11P22P3', 'P2 n0', '3 of 3']),
+  T('/console', ['count'], [null, 'You have 1 items, 1 of them new.'], ['more', 'You have 2 items, 2 of them new.'], ['more', 'You have 3 items, 3 of them new.']),
   T('/v/hoist', ['label', 'empty'], [null, 'closed', '3'], ['inc', 'day 3', '3'], ['inc', 'closed', '3']),
 ];
 

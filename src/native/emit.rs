@@ -103,6 +103,35 @@ struct Wrap {
 struct Value {
     /// Evaluating it may panic where the component wouldn't have come to it
     risky: bool,
+    need: Need,
+}
+
+/// How much of a server value browser code reads: a page that shows the names of its users has no need of the rest of
+/// them.
+#[derive(Debug, Clone, Default)]
+struct Need {
+    all: bool,
+    fields: BTreeMap<String, Need>,
+}
+
+impl Need {
+    /// `name*,tags()`: all of `name`, and that `tags` is there. See `lyn::rt::pick`.
+    fn write(&self) -> String {
+        if self.all {
+            return "*".into();
+        }
+        let l: Vec<String> = self.fields.iter().map(|(n, x)| if x.all { format!("{}*", n) } else { format!("{}({})", n, x.write()) }).collect();
+        l.join(",")
+    }
+}
+
+/// Which part of a server value something is: the items of a list are parts like the list itself.
+#[derive(Debug, Clone)]
+struct Origin {
+    value: usize,
+    path: Vec<String>,
+    /// `(index, item)`, of `enumerate()`
+    pair: bool,
 }
 
 struct Op {
@@ -141,6 +170,11 @@ pub struct Emitter<'a> {
     body_decls: HashSet<usize>,
     wraps: Vec<Wrap>,
     values: Vec<Value>,
+    /// The locals that are parts of a server value
+    origins: HashMap<usize, Origin>,
+    /// The next value is taken apart by who asks for it, so it isn't needed whole; `from` says what it is a part of
+    apart: bool,
+    from: Option<Origin>,
     value_keys: HashMap<String, usize>,
     ops: Vec<Op>,
     async_closures: HashSet<usize>,
@@ -282,6 +316,9 @@ pub fn compile<'a>(src: &'a str, func: &'a Func, known: &'a Known) -> Output {
         body_decls: HashSet::new(),
         wraps: vec![],
         values: vec![],
+        origins: HashMap::new(),
+        apart: false,
+        from: None,
         value_keys: HashMap::new(),
         ops: vec![],
         async_closures: HashSet::new(),
@@ -434,7 +471,9 @@ impl<'a> Emitter<'a> {
             let when = self.facts.bdd.project(op.when);
             let what = if op.cond { format!("__isl.cond({}, || ({}));", op.k, op.text) } else {
                 let f = if self.values[op.k].risky { "try_value" } else { "value" };
-                format!("__isl.{}({}, || {});", f, op.k, op.text)
+                let need = &self.values[op.k].need;
+                let (a, b) = if need.all { (String::new(), String::new()) } else { ("lyn::rt::pick(".into(), format!(", {:?})", need.write())) };
+                format!("__isl.{}({}, || {});", f, op.k, op.text.replace('\u{2}', &a).replace('\u{3}', &b))
             };
             let text = if when == TRUE { what } else { format!("if {} {{ {} }}", self.facts.bdd.write(when, &ite), what) };
             self.out.plan.inserts.entry(op.point).or_default().push(text);
@@ -689,7 +728,11 @@ impl<'a> Emitter<'a> {
             let (js, sym) = if let Some(c) = self.sc.decls[d].closure {
                 (self.closure_let(d, c), Sym::State)
             } else {
+                self.apart = self.sc.decls[d].writes.len() == 1;
                 let (js, sym) = self.value(e);
+                if let Some(o) = self.from.take() {
+                    self.origins.insert(d, o);
+                }
                 (js, (*sym).clone())
             };
             self.owners = was;
@@ -978,7 +1021,18 @@ impl<'a> Emitter<'a> {
         let (pc, certain, env) = (self.pc, self.certain, self.env.clone());
         let mut rest = pc;
         let mut ends: Vec<(F, F, HashMap<usize, (usize, Rc<Sym>)>, bool)> = Vec::new();
-        let subject_js = if dynamic || self.rust_of(subject).is_none() { Some(self.matched(subject)) } else { None };
+        let subject_js = if dynamic || self.rust_of(subject).is_none() {
+            self.apart = true;
+            let s = self.matched(subject);
+            self.apart = false;
+            let from = self.from.take();
+            for a in arms {
+                self.bind_origin(&a.pat, from.clone());
+            }
+            Some(s)
+        } else {
+            None
+        };
         for (i, a) in arms.iter().enumerate() {
             self.pc = rest;
             self.env = env.clone();
@@ -1418,7 +1472,11 @@ impl<'a> Emitter<'a> {
             let cond_owners = self.owners.clone();
             let code = match &e.kind {
                 Kind::For(p, it, b) => {
+                    self.apart = true;
                     let list = self.iterable(it);
+                    self.apart = false;
+                    let from = self.from.take();
+                    self.bind_origin(p, from);
                     let list = self.if_wanted(list, "[]");
                     self.pc = self.facts.bdd.and(pc, turn);
                     self.certain = false;
@@ -2278,6 +2336,9 @@ impl<'a> Emitter<'a> {
         let mut e = e.bare();
         let t = self.sc.ty(e);
         let mut tail = "";
+        if matches!(&t, Ty::Iter(i) if matches!(**i, Ty::Tuple(_))) && matches!(e.kind, Kind::Method(..)) {
+            return None; // (of `enumerate()`: the list is sent, so only what is read of its items)
+        }
         if matches!(t, Ty::Iter(_)) {
             while let Kind::Method(x, n, _, a) = &e.kind {
                 if a.is_empty() && matches!(n.as_str(), "iter" | "into_iter" | "iter_mut") && matches!(self.sc.ty(x), Ty::List(_)) {
@@ -2298,15 +2359,16 @@ impl<'a> Emitter<'a> {
                 *k
             }
             None => {
-                self.values.push(Value { risky });
+                self.values.push(Value { risky, need: Need::default() });
                 self.value_keys.insert(key, self.values.len() - 1);
                 self.values.len() - 1
             }
         };
-        let text = format!("lyn::rt::to_json(&({}{}))", if tail.is_empty() { text.clone() } else { format!("({})", text) }, tail);
+        let text = format!("\u{2}lyn::rt::to_json(&({}{}))\u{3}", if tail.is_empty() { text.clone() } else { format!("({})", text) }, tail);
         let text = self.wrapped(text, &wraps);
         self.op(false, k, text);
         self.read(What::Value(k), e.span.start);
+        self.from = Some(Origin { value: k, path: vec![], pair: false });
         if risky {
             let h = self.helper("rs_sent");
             return Some(format!("{}(__p.v{})", h, k));
@@ -2394,7 +2456,16 @@ impl<'a> Emitter<'a> {
         one_line(&out).split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// A condition: its JavaScript, and when it holds.
     fn cond(&mut self, e: &'a Expr) -> (String, F) {
+        self.apart = false;
+        self.from = None;
+        let r = self.cond_in(e);
+        self.whole();
+        r
+    }
+
+    fn cond_in(&mut self, e: &'a Expr) -> (String, F) {
         match &e.kind {
             Kind::Paren(x) => return self.cond(x),
             Kind::Bool(b) => return (b.to_string(), if *b { TRUE } else { FALSE }),
@@ -2485,7 +2556,7 @@ impl<'a> Emitter<'a> {
         }
         if let Kind::Method(x, m, _, a) = &e.kind {
             if a.is_empty() && matches!(m.as_str(), "is_some" | "is_none") {
-                let js = self.js(x);
+                let js = self.js_apart(x).0;
                 let f = self.some_cond(x);
                 return if m == "is_some" { (format!("({} != null)", js), f) } else { (format!("({} == null)", js), self.facts.bdd.not(f)) };
             }
@@ -2546,7 +2617,11 @@ impl<'a> Emitter<'a> {
             return self.server_let(p, v, at);
         }
         let ty = self.sc.ty(v);
+        self.apart = true;
         let js = self.matched(v);
+        self.apart = false;
+        let from = self.from.take();
+        self.bind_origin(p, from);
         let tmp = self.temp();
         let (test, binds) = self.pat_js(p, &tmp, &ty);
         let f = if irrefutable(p) { TRUE } else { self.pattern_atom(p, v) };
@@ -2714,6 +2789,7 @@ impl<'a> Emitter<'a> {
                 format!("__s.{}", self.sc.decls[d].name)
             }
             _ => {
+                self.from = self.origins.get(&d).cloned();
                 if self.body_decls.contains(&d) {
                     self.read(What::Local(d), pos);
                     if !self.in_body {
@@ -2734,17 +2810,102 @@ impl<'a> Emitter<'a> {
         self.value(e).0
     }
 
+    /// All of a part is needed.
+    fn need_all(&mut self, o: &Origin) {
+        self.need_at(o).all = true;
+    }
+
+    fn need_at(&mut self, o: &Origin) -> &mut Need {
+        let mut n = &mut self.values[o.value].need;
+        for p in &o.path {
+            n = n.fields.entry(p.clone()).or_default();
+        }
+        n
+    }
+
+    /// What was read last is needed whole.
+    fn whole(&mut self) {
+        if let Some(o) = self.from.take() {
+            self.need_all(&o);
+        }
+    }
+
+    /// The JavaScript of something that is taken apart, and the server value it is a part of.
+    fn js_apart(&mut self, e: &'a Expr) -> (String, Option<Origin>) {
+        self.apart = true;
+        let js = self.js(e);
+        self.apart = false;
+        (js, self.from.take())
+    }
+
+    /// Gives the names of a pattern the parts they are of `from`.
+    fn bind_origin(&mut self, p: &Pat, from: Option<Origin>) {
+        let Some(o) = from else {
+            let mut names = Vec::new();
+            p.names(&mut names);
+            for (n, _) in names {
+                if let Some(d) = self.decl_of(&n, p.span) {
+                    self.origins.remove(&d);
+                }
+            }
+            return;
+        };
+        match &p.kind {
+            PatKind::Wild | PatKind::Rest => {}
+            PatKind::Bind(n, _, None) => {
+                if let Some(d) = self.decl_of(n, p.span) {
+                    self.origins.insert(d, o);
+                }
+            }
+            PatKind::Ref(x) => self.bind_origin(x, Some(o)),
+            PatKind::Path(path) if path.last().is_some_and(|n| n == "None") => {}
+            PatKind::TupleStruct(path, ps) if path.last().is_some_and(|n| n == "Some") && ps.len() == 1 => self.bind_origin(&ps[0], Some(o)),
+            PatKind::Tuple(ps) if o.pair && ps.len() == 2 => {
+                self.bind_origin(&ps[0], None);
+                self.bind_origin(&ps[1], Some(Origin { pair: false, ..o }));
+            }
+            PatKind::Struct(_, fs) if !o.pair => {
+                for (n, x) in fs {
+                    let mut f = o.clone();
+                    f.path.push(n.clone());
+                    self.need_at(&f);
+                    self.bind_origin(x, Some(f));
+                }
+            }
+            _ => {
+                self.need_all(&o);
+                self.bind_origin(p, None);
+            }
+        }
+    }
+
     /// The JavaScript of a value, and what is known of it.
     fn value(&mut self, e: &'a Expr) -> (String, Rc<Sym>) {
+        let apart = std::mem::take(&mut self.apart);
+        self.from = None;
+        let r = self.value_in(e);
+        if !apart {
+            self.whole();
+        }
+        r
+    }
+
+    /// The same value as `x`.
+    fn through(&mut self, x: &'a Expr) -> (String, Rc<Sym>) {
+        self.apart = true;
+        self.value(x)
+    }
+
+    fn value_in(&mut self, e: &'a Expr) -> (String, Rc<Sym>) {
         if self.sc.ty(e) == Ty::Bool && !e.has_markup() {
             let (js, f) = self.cond(e);
             return (js, Rc::new(Sym::Bool(f)));
         }
         match &e.kind {
-            Kind::Paren(x) => return self.value(x),
-            Kind::Ref(_, x) => return self.value(x),
-            Kind::Unary("*", x) => return self.value(x),
-            Kind::Block(b) if b.only().is_some() => return self.value(b.only().unwrap()),
+            Kind::Paren(x) => return self.through(x),
+            Kind::Ref(_, x) => return self.through(x),
+            Kind::Unary("*", x) => return self.through(x),
+            Kind::Block(b) if b.only().is_some() => return self.through(b.only().unwrap()),
             Kind::Int(t) => {
                 let n = t.parse::<i64>().ok();
                 if n.is_none_or(|n| n.unsigned_abs() > 1 << 53) && !t.starts_with("0") {
@@ -2757,7 +2918,7 @@ impl<'a> Emitter<'a> {
             Kind::Char(c) => return (js_str(&c.to_string()), self.sym(e)),
             Kind::Path(p) if p.len() == 1 && p[0] == "None" => return ("null".into(), Rc::new(Sym::None)),
             Kind::Call(f, args) if args.len() == 1 && matches!(&f.kind, Kind::Path(p) if p.last().is_some_and(|n| n == "Some")) => {
-                let (js, s) = self.value(&args[0]);
+                let (js, s) = self.through(&args[0]);
                 return (js, Rc::new(Sym::Some(s)));
             }
             // `x.to_string()` of a string literal
@@ -2809,9 +2970,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             Kind::Method(x, m, _, a) if a.is_empty() && matches!(m.as_str(), "clone" | "as_ref" | "as_deref" | "to_owned") => {
-                let s = self.value(x).1;
-                let js = self.plain_js(e);
-                return (js, s);
+                return self.through(x);
             }
             _ => {}
         }
@@ -2849,7 +3008,13 @@ impl<'a> Emitter<'a> {
         let server = !self.sc.dynamic(subject) && self.rust_of(subject).is_some();
         let pc = self.pc;
         let tmp = if server { None } else {
+            self.apart = true;
             let s = self.matched(subject);
+            self.apart = false;
+            let from = self.from.take();
+            for a in arms {
+                self.bind_origin(&a.pat, from.clone());
+            }
             let t = self.temp();
             Some((t, s))
         };
@@ -2919,9 +3084,20 @@ impl<'a> Emitter<'a> {
             Kind::Cast(x, t) => self.cast(x, t, e.span.start),
             Kind::Field(x, n) => {
                 let t = self.sc.ty(x);
-                let x = self.js(x);
+                let (x, from) = self.js_apart(x);
                 if n.starts_with(|c: char| c.is_ascii_digit()) {
+                    self.from = from;
+                    match &mut self.from {
+                        Some(o) if o.pair && n == "1" => o.pair = false,
+                        Some(o) if o.pair => self.from = None,
+                        _ => self.whole(),
+                    }
                     return format!("{}[{}]", x, n);
+                }
+                if let Some(mut o) = from {
+                    o.path.push(n.clone());
+                    self.need_at(&o);
+                    self.from = Some(o);
                 }
                 if t == Ty::Json {
                     return self.err(e.span.start, "LYNRS012", format!("a Json has no fields in Rust: write [\"{}\"]", n));
@@ -2934,12 +3110,18 @@ impl<'a> Emitter<'a> {
                     if !matches!(t, Ty::List(_)) {
                         return self.err(e.span.start, "LYNRS012", "the browser can't take bytes of a string: use .chars().skip(a).take(n).collect::<String>()");
                     }
-                    let x = self.js(x);
+                    let (x, from) = self.js_apart(x);
                     let a = a.as_ref().map_or("0".into(), |a| self.js(a));
                     let b = b.as_ref().map_or(String::new(), |b| format!(", {}{}", self.js(b), if *incl { " + 1" } else { "" }));
+                    self.from = from;
                     return format!("{}.slice({}{})", x, a, b);
                 }
-                let (x, i) = (self.js(x), self.js(i));
+                let (x, from) = self.js_apart(x);
+                let i = self.js(i);
+                self.from = from;
+                if !matches!(t, Ty::List(_)) {
+                    self.whole();
+                }
                 let opt = if t == Ty::Json { ", 1" } else { "" };
                 format!("{}({}, {}{})", self.helper("rs_at"), x, i, opt)
             }
@@ -3231,6 +3413,22 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Says what the parameter of a closure is part of.
+    fn give(&mut self, args: &'a [Expr], param: usize, from: &Option<Origin>) {
+        for a in args {
+            if let Kind::Closure(ps, _) = &a.bare().kind {
+                if let Some(p) = ps.get(param) {
+                    self.bind_origin(p, from.clone());
+                }
+            } else if matches!(a.bare().kind, Kind::Path(_)) {
+                // (a function given by its name gets all of it)
+                if let Some(o) = from {
+                    self.need_all(o);
+                }
+            }
+        }
+    }
+
     fn len(&mut self, js: &str, t: &Ty) -> String {
         match t {
             Ty::List(_) | Ty::Iter(_) => format!("{}.length", js),
@@ -3242,6 +3440,7 @@ impl<'a> Emitter<'a> {
         match self.sc.ty(e) {
             Ty::Map(_) => {
                 let js = self.js(e);
+                self.whole();
                 format!("Object.entries({})", js)
             }
             Ty::List(_) | Ty::Iter(_) => self.js(e),
@@ -3278,19 +3477,29 @@ impl<'a> Emitter<'a> {
         let iter = matches!(t, Ty::Iter(_));
         if iter || matches!(t, Ty::List(_)) {
             if let Some(js) = self.list_method(x, &t, name, types, args, e) {
-                return js;
+                return js; // (which leaves what its items are part of)
             }
             return self.err(at, "LYNRS012", format!("the browser can't run .{}() on a list", name));
         }
         if name == "clone" || name == "to_owned" || name == "as_ref" || name == "as_deref" || name == "as_str" && t == Ty::Str || name == "borrow" {
-            return self.js(x);
+            return self.through(x).0;
         }
         let ret = self.sc.ty(e);
-        let o = match &t {
-            Ty::Result(_) => self.matched(x),
-            _ => self.js(x),
+        let (o, from) = match &t {
+            Ty::Result(_) => (self.matched(x), None),
+            Ty::Opt(_) => self.js_apart(x),
+            _ => (self.js(x), None),
         };
+        self.give(args, 0, &from);
         let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
+        match name {
+            "unwrap" | "expect" | "filter" | "cloned" | "copied" => self.from = from,
+            "map" | "and_then" | "is_some_and" => {}
+            _ => {
+                self.from = from;
+                self.whole();
+            }
+        }
         let a = |i: usize| l.get(i).cloned().unwrap_or_else(|| "null".into());
         let at0 = args.first().map_or(Ty::Unknown, |a| self.sc.ty(a));
         let h = |em: &mut Self, n: &str, rest: &[&str]| {
@@ -3396,8 +3605,25 @@ impl<'a> Emitter<'a> {
     fn list_method(&mut self, x: &'a Expr, t: &Ty, name: &str, types: Option<&str>, args: &'a [Expr], e: &'a Expr) -> Option<String> {
         let at = e.span.start;
         let item = t.item();
-        let o = self.js(x);
+        let (o, from) = self.js_apart(x);
+        self.give(args, if name == "fold" { 1 } else { 0 }, &from);
         let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
+        self.from = from;
+        match name {
+            "iter" | "into_iter" | "iter_mut" | "cloned" | "copied" | "by_ref" | "peekable" | "clone" | "to_vec" | "as_slice" | "as_ref" | "filter"
+            | "rev" | "take" | "skip" | "step_by" | "find" | "first" | "next" | "last" | "get" | "nth" | "collect" => {}
+            "enumerate" => {
+                if let Some(o) = &mut self.from {
+                    if o.pair {
+                        self.whole();
+                    } else {
+                        o.pair = true;
+                    }
+                }
+            }
+            "map" | "filter_map" | "flat_map" | "any" | "all" | "position" | "fold" | "count" | "len" | "is_empty" => self.from = None,
+            _ => self.whole(),
+        }
         let a = |i: usize| l.get(i).cloned().unwrap_or_else(|| "null".into());
         let float = item == Ty::Float;
         Some(match (name, l.len()) {
@@ -3505,7 +3731,11 @@ impl<'a> Emitter<'a> {
                         (self.js(e), self.sc.ty(e))
                     } else {
                         match self.sc.resolve(what, span.start) {
-                            Some(d) if self.sc.decls[d].dynamic || self.sc.resolve(what, self.point) != Some(d) => (self.name_js(d, span.start), self.sc.decls[d].ty.clone()),
+                            Some(d) if self.sc.decls[d].dynamic || self.sc.resolve(what, self.point) != Some(d) => {
+                                let js = self.name_js(d, span.start);
+                                self.whole();
+                                (js, self.sc.decls[d].ty.clone())
+                            }
                             Some(d) => {
                                 let ty = self.sc.decls[d].ty.clone();
                                 (self.named_value(what, d, span.start), ty)
@@ -3536,10 +3766,11 @@ impl<'a> Emitter<'a> {
         let writes = self.sc.decls[d].writes.iter().filter(|w| **w < pos).count();
         let key = format!("{}${}.{}", name, d, writes);
         let k = *self.value_keys.entry(key).or_insert_with(|| {
-            self.values.push(Value { risky: false });
+            self.values.push(Value { risky: false, need: Need::default() });
             self.values.len() - 1
         });
-        self.op(false, k, format!("lyn::rt::to_json(&({}))", name));
+        self.values[k].need.all = true;
+        self.op(false, k, format!("\u{2}lyn::rt::to_json(&({}))\u{3}", name));
         self.read(What::Value(k), pos);
         format!("__p.v{}", k)
     }

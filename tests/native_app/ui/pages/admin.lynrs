@@ -1,0 +1,28 @@
+// What is made for the Admin Console, also called by a page and at an address: only for who the Console lets in.
+
+#[admin(group = "People", kind = "action", title = "Forget everyone")]
+pub fn forget_all() -> String { format!("F0RG{}", "OT") }
+
+#[admin(group = "People", kind = "table", title = "Everyone")]
+#[route("GET", "/api/everyone")]
+pub fn everyone() -> Vec<String> { vec![format!("F0RG{}", "OT")] }
+
+#[admin(group = "People", kind = "stats", title = "For readers")]
+#[permission("notes.read")]
+pub fn for_readers() -> i64 { 41 }
+
+#[route("GET", "/console")]
+pub fn Console() -> Node {
+    let mut msg = state(String::new());
+    let mut count = state(1);
+    return (
+        <main>
+            <button id="inc" onClick={|| msg = forget_all()}>forget</button>
+            <button id="read" onClick={|| msg = format!("{}", for_readers())}>read</button>
+            <button id="more" onClick={|| count += 1}>more</button>
+            <p id="label">{msg}</p>
+            <p id="count">You have {count} items, {count} of them new.</p>
+            <a id="link" href="/v/match">to another page</a>
+        </main>
+    );
+}

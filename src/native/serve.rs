@@ -139,6 +139,7 @@ struct Shared {
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
     limits: RateLimiter,
+    proxies: Vec<String>,
     /// Where `lynrs serve` says how the last build went
     status: Option<PathBuf>,
 }
@@ -156,7 +157,7 @@ impl Shared {
 
     fn check(&self, g: &Guard, name: &str, req: &Request) -> Result<(), Refused> {
         if let Some((max, secs)) = g.rate {
-            let r = self.limits.check(&format!("{}:{}", name, req.remote_addr), max, secs);
+            let r = self.limits.check(&format!("{}:{}", name, req.client_ip(&self.proxies)), max, secs);
             if !r.allowed {
                 return Err(Refused { status: 429, message: "Too Many Requests", retry: r.retry_after });
             }
@@ -424,6 +425,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         user,
         ability,
         limits: RateLimiter::new(),
+        proxies: app.trusted_proxies.clone(),
         status,
     });
 
