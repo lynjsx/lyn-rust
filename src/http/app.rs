@@ -22,7 +22,7 @@ use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
 use crate::http::security::{is_dev_request_allowed, path_within_root, sanitize_static_rel_path};
 use crate::json::Json;
-use crate::runtime::{etag_for, module_script};
+use crate::runtime::{etag_for, module_script, script_cache_control};
 
 #[derive(Debug, Clone)]
 pub struct RequestProfile {
@@ -224,14 +224,16 @@ impl App {
             if matches!(script_name, "lyn.js" | "nav.js" | "hmr.js") {
                 if let Some(code) = module_script(script_name) {
                     let etag = etag_for(code);
+                    let cache = script_cache_control(req.query_param("v"));
                     if req.header("if-none-match") == Some(etag.as_str()) {
                         let mut r = Response::new(304, Vec::new());
                         let _ = r.set_header("ETag", &etag);
+                        let _ = r.set_header("Cache-Control", cache);
                         return self.finalize(req, r, started, true);
                     }
                     let mut r = Response::bytes(200, "application/javascript; charset=utf-8", code.as_bytes().to_vec());
                     let _ = r.set_header("ETag", &etag);
-                    let _ = r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+                    let _ = r.set_header("Cache-Control", cache);
                     return self.finalize(req, r, started, true);
                 }
             }

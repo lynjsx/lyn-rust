@@ -21,7 +21,7 @@ use crate::json::Json;
 use crate::live::LiveHub;
 use crate::lsp::LspServer;
 use crate::queue::Queue;
-use crate::runtime::{build_inline_extensions, FeatureFlags};
+use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
 use crate::service::SplitPlan;
 use crate::ui::{UiKit, BUILTIN_COMPONENTS};
 
@@ -781,7 +781,7 @@ fn render_full_page_response(
     let any_js = !layout_js.is_empty() || !page_and_comp_js.is_empty();
     let mut scripts = String::new();
     if any_js {
-        scripts.push_str("<script src=\"/_lyn/lyn.js\" data-lyn-runtime></script>\n");
+        scripts.push_str(&format!("<script src=\"{}\" data-lyn-runtime></script>\n", script_url("lyn.js")));
         let helpers_vec: Vec<String> = helper_set.into_iter().collect();
         merged_flags.nav = spa_nav;
         let inline_ext = build_inline_extensions(&merged_flags, &helpers_vec);
@@ -806,11 +806,11 @@ fn render_full_page_response(
             scripts.push_str("</script>\n");
         }
         if spa_nav {
-            scripts.push_str("<script src=\"/_lyn/nav.js\"></script>\n");
+            scripts.push_str(&format!("<script src=\"{}\"></script>\n", script_url("nav.js")));
         }
     }
     if hot {
-        scripts.push_str("<script src=\"/_lyn/hmr.js\"></script>\n");
+        scripts.push_str(&format!("<script src=\"{}\"></script>\n", script_url("hmr.js")));
     }
 
     let mut escaped_perms = String::new();
@@ -819,7 +819,8 @@ fn render_full_page_response(
     let mut head_extra = String::new();
     if spa_nav {
         head_extra.push_str("<meta name=\"lyn-navigation\" content=\"spa\">\n");
-        head_extra.push_str("<meta name=\"lyn-version\" content=\"1\">\n");
+        // (navigation in place reloads the page when the server has another version of the runtime)
+        head_extra.push_str(&format!("<meta name=\"lyn-version\" content=\"{}\">\n", runtime_version()));
         if has_layout {
             head_extra.push_str("<meta name=\"lyn-layouts\" content=\"Layout\">\n");
         }

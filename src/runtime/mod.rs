@@ -3,6 +3,7 @@
 //! extension scripts + tree-shaken Rust browser helpers (`__pe.rust.*`).
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::OnceLock;
 
 use crate::crypto::sha256_hex;
 use crate::json::Json;
@@ -64,6 +65,36 @@ pub fn module_script(name: &str) -> Option<&'static str> {
 pub fn etag_for(content: &str) -> String {
     let h = sha256_hex(content.as_bytes());
     format!("\"{}\"", &h[..16])
+}
+
+/// The version of the embedded browser runtime: a hash of all its files. Pages link the scripts with it (`script_url`),
+/// so a page never runs with a script another version of Lyn left in a browser's or a proxy's cache.
+pub fn runtime_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let mut all = String::new();
+        for part in [
+            LYN_JS, NAV_JS, HMR_JS, BLOCKS_JS, COMPONENTS_JS, CONTEXT_JS, SERVER_JS, CALL_JS, LIVE_JS, RUST_JSON,
+        ] {
+            all.push_str(&sha256_hex(part.as_bytes()));
+        }
+        sha256_hex(all.as_bytes())[..16].to_string()
+    })
+}
+
+/// The address pages link a runtime script at: `/_lyn/lyn.js?v=<runtime version>`.
+pub fn script_url(name: &str) -> String {
+    format!("/_lyn/{}?v={}", name, runtime_version())
+}
+
+/// What a runtime script asked for with `?v=version` may be cached as: for good when that is the version this server
+/// has, never without asking otherwise.
+pub fn script_cache_control(version: Option<&str>) -> &'static str {
+    if version == Some(runtime_version()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
 }
 
 /// Tree-shakes `runtime/dist/rust.json` to emit only the `__pe.rust.*` helpers actually referenced

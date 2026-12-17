@@ -158,6 +158,38 @@ fn e2e_taskboard_over_real_tcp_http() {
     handle.stop();
 }
 
+/// A cached runtime script of another version breaks the page that links it: pages link it with its version, and only
+/// that address is cached without asking.
+#[test]
+fn runtime_scripts_are_cached_only_at_their_version() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/taskboard");
+    let (app, _, _) = build_project_app(&root, true, Some(false)).unwrap();
+    let mut t = lyn::testing::AppTester::new(&app);
+    let v = lyn::runtime::runtime_version();
+    assert_eq!(v.len(), 16);
+
+    let page = t.get("/").text();
+    assert!(page.contains(&format!("<meta name=\"lyn-version\" content=\"{v}\">")), "{page}");
+    for name in ["lyn.js", "nav.js", "hmr.js"] {
+        assert!(page.contains(&format!("src=\"/_lyn/{name}?v={v}\"")), "{name} is linked without its version");
+        assert!(!page.contains(&format!("/_lyn/{name}\"")), "{name} is linked without its version");
+
+        let right = t.get(&format!("/_lyn/{name}?v={v}"));
+        assert_eq!(right.status(), 200);
+        assert_eq!(right.inner.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+        for other in [format!("/_lyn/{name}?v=0123456789abcdef"), format!("/_lyn/{name}?v="), format!("/_lyn/{name}")] {
+            let r = t.get(&other);
+            assert_eq!(r.status(), 200, "{other}");
+            assert_eq!(r.inner.header("Cache-Control"), Some("no-cache"), "{other}");
+        }
+    }
+    // Asking again answers the same about caching
+    let etag = t.get("/_lyn/lyn.js").inner.header("ETag").unwrap().to_string();
+    let mut again = lyn::testing::AppTester::new(&app).with_header("If-None-Match", &etag);
+    let r = again.get("/_lyn/lyn.js");
+    assert_eq!((r.status(), r.inner.header("Cache-Control")), (304, Some("no-cache")));
+}
+
 #[test]
 fn e2e_site_tea_shop_parity() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/site");
