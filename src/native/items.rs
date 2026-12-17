@@ -23,6 +23,8 @@ pub struct Func {
     pub at: usize,
     pub body: Span,
     pub directives: FunctionDirectives,
+    /// `#[rate_limit(..., by = "email")]`
+    pub rate_by: bool,
     /// Of a function that returns markup
     pub code: Option<Block>,
 }
@@ -65,6 +67,13 @@ impl Func {
 /// `lyn::core::Node` as `Node`
 pub fn strip_path(t: &str) -> &str {
     if t.contains('<') { t } else { t.rsplit("::").next().unwrap_or(t).trim() }
+}
+
+/// Whether an attribute asks for a rate limit that counts by something.
+fn by_other_than_address(attr: &str) -> bool {
+    let Some(args) = attr.trim().strip_prefix("#[").map(|a| a.trim_start().trim_start_matches("lyn::")).and_then(|a| a.strip_prefix("rate_limit").or_else(|| a.strip_prefix("ratelimit"))) else { return false };
+    let args = args.trim().trim_start_matches('(').trim_end_matches(']').trim_end().trim_end_matches(')');
+    split_commas(args).iter().any(|a| a.split_once('=').is_some_and(|(n, v)| n.trim() == "by" && v.trim().trim_matches('"') != "ip"))
 }
 
 fn has_word(s: &str, w: &str) -> bool {
@@ -174,6 +183,7 @@ pub fn scan(path: &str, source: &str) -> FileItems {
                     at,
                     body: Span { start: e, end: e },
                     directives: parse_leading_block(&leading),
+                    rate_by: leading.iter().any(|a| by_other_than_address(a)),
                     code: None,
                 };
                 if b.get(e) == Some(&b'{') {

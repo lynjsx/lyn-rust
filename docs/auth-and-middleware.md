@@ -263,11 +263,11 @@ visitor's permissions are in the page's source.
 ## Rate limits
 
 `#[rate_limit(max = 10, decay = 60)]` counts requests for this function by the visitor's address, before anything else is asked. Too many give a 429, `Too Many Requests`, with
-`Retry-After`. It always counts by address: `key` has no effect. Counters are in memory.
+`Retry-After`. Functions with the same `key = "search"` count together. Counters are in memory.
 
 Behind a proxy, name it in [`LYN_TRUSTED_PROXIES`](building-and-deploying.md#https-and-the-proxy), or all visitors count as one.
 
-For another key, such as the user or an email address, count yourself:
+To count by something else, such as the user or an email address, do it in the function (`by = "email"` is an error):
 
 ```rust
 // ui/api/reset.lynrs

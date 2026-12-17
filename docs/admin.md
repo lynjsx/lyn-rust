@@ -63,6 +63,7 @@ An admin function is a Rust function with parameters and a result that [JSON can
 | `danger` | `false` | Shown in red |
 | `submit_label` | none | The text on the button |
 | `auto_load` | `true` | Load when the console opens it |
+| `hidden` | `false` | Not in the console. For a function with a `#[route]`, which then answers only who the console lets in |
 | `ability` | none | Closes the item, unless you attach an `AuthManager`: [see below](#who-may-use-it) |
 
 | `kind` | Result |
@@ -74,7 +75,7 @@ An admin function is a Rust function with parameters and a result that [JSON can
 | `import` | A message. The text of the CSV file is a parameter |
 | `custom` | Anything, shown as JSON |
 
-`hidden = true` is accepted, and has no effect yet. `parse_csv_rfc4180` reads CSV with quotes and line breaks in fields; its result starts with the header line.
+`parse_csv_rfc4180` reads CSV with quotes and line breaks in fields; its result starts with the header line.
 
 ## Who may use it
 

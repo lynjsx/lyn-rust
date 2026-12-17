@@ -33,7 +33,8 @@ pub struct Guard {
     pub ability: Option<&'static str>,
     pub redirect: Option<&'static str>,
     pub permissions: &'static [&'static str],
-    pub rate: Option<(u32, u64)>,
+    /// At most so many, in so many seconds; functions with the same name for it (not "") count together
+    pub rate: Option<(u32, u64, &'static str)>,
 }
 
 pub struct Page {
@@ -205,8 +206,10 @@ impl Shared {
     }
 
     fn check(&self, g: &Guard, name: &str, req: &Request) -> Result<(), Refused> {
-        if let Some((max, secs)) = g.rate {
-            let r = self.limits.check(&format!("{}:{}", name, req.visitor()), max, secs);
+        if let Some((max, secs, key)) = g.rate {
+            // (a function can't have a space in its name)
+            let of = if key.is_empty() { name.to_string() } else { format!("shared {}", key) };
+            let r = self.limits.check(&format!("{}:{}", of, req.visitor()), max, secs);
             if !r.allowed {
                 return Err(Refused { status: 429, message: "Too Many Requests", retry: r.retry_after });
             }

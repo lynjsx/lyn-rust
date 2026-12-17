@@ -700,7 +700,7 @@ fn wrap_params(f: &Func, req: &str, read: &dyn Fn(&str, &str) -> String, problem
 fn guard_text(d: &FunctionDirectives, file: &str) -> String {
     let opt = |s: &Option<String>| s.as_ref().map_or("None".to_string(), |s| format!("Some({:?})", s));
     let perms: Vec<String> = d.permissions.iter().map(|p| format!("{:?}", p.key)).collect();
-    let rate = d.rate_limit.as_ref().map_or("None".into(), |r| format!("Some(({}, {}))", r.max, r.decay_seconds));
+    let rate = d.rate_limit.as_ref().map_or("None".into(), |r| format!("Some(({}, {}, {:?}))", r.max, r.decay_seconds, r.key.as_deref().unwrap_or("")));
     let _ = file;
     format!(
         "lyn::rt::serve::Guard {{ admin: {}, auth: {}, ability: {}, redirect: {}, permissions: &[{}], rate: {} }}",
@@ -725,6 +725,12 @@ fn idle_guards(f: &Func, exposed: bool, used: bool) -> Vec<Problem> {
     }
     if d.admin.is_some() && f.code.is_some() {
         say(format!("#[admin] is for functions that return data: {} returns markup", f.name));
+    }
+    if f.rate_by {
+        say("#[rate_limit] counts by the visitor's address: it has no `by`. Count by something else with lyn::http::RateLimiter in the function".into());
+    }
+    if d.admin.as_ref().is_some_and(|a| a.hidden) && d.route.is_none() {
+        say(format!("{} is hidden from the Admin Console and has no #[route], so nobody can call it: remove `hidden`, or the attribute", f.name));
     }
     let component = f.code.is_some();
     let guard = if d.auth.is_some() {
@@ -1128,7 +1134,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 spec.rpcs.push(format!("lyn::rt::serve::Rpc {{ name: {:?}, params: &[{}], call: file{}::__rpc_{}, service: {:?}, guard: {} }}", func.name, names.join(", "), i, func.name, d.service.clone().unwrap_or_default(), guard_text(d, &f.path)));
                 app.rpcs.push((func.name.clone(), i));
             }
-            if let Some(a) = d.admin.as_ref().filter(|_| func.code.is_none()) {
+            if let Some(a) = d.admin.as_ref().filter(|a| func.code.is_none() && !a.hidden) {
                 let (lets, call) = wrap_params(func, "__req", &|n, t| format!("lyn::rt::admin_arg::<{}>(__args, {:?})?", t, n), &mut probs, "a form");
                 extras[i].push((line, format!("pub(crate) fn __admin_{}(__req: &lyn::Request, __args: &lyn::Json) -> ::std::result::Result<lyn::Json, lyn::RpcError> {{ {}{} }}", func.name, lets, reply(&func.ret, &call))));
                 let cols: Vec<String> = a.columns.iter().flat_map(|c| c.split(',')).map(|c| format!("{:?}", c.trim())).collect();

@@ -65,3 +65,30 @@ fn a_rule_for_a_channel_counts() {
     let follow = |who: &[&str]| s.ask("GET", "/_lyn/live?channels=payroll&since=0", who, "").0;
     assert_eq!((follow(&["Cookie: who=ann"]), follow(&["Cookie: who=bob"]), follow(&[])), (200, 403, 403));
 }
+
+fn problems(src: &str) -> String {
+    let app = lyn::native::codegen::translate(vec![("ui/pages/a.lynrs".into(), src.into())], "ui/pages");
+    app.problems.iter().map(|p| format!("{}:{} {} {}\n", p.file, p.line, p.code, p.message)).collect()
+}
+
+/// Functions with one `key` count together; what an attribute asks for works, or is an error.
+#[test]
+fn rate_limits_with_a_key() {
+    let s = Server::start(APP, &[]);
+    let ask = |p: &str| s.get(p).0;
+    assert_eq!((ask("/api/one"), ask("/api/two"), ask("/api/one"), ask("/api/two"), ask("/api/three")), (200, 200, 200, 429, 200));
+    let by = problems("#[route(\"GET\", \"/\")]\n#[rate_limit(max = 3, decay = 60, by = \"email\")]\npub fn a(email: String) -> String { email }");
+    assert!(by.starts_with("ui/pages/a.lynrs:3 LYNRS011 #[rate_limit] counts by the visitor's address"), "{by}");
+    assert_eq!(problems("#[route(\"GET\", \"/\")]\n#[rate_limit(max = 3, decay = 60, by = \"ip\")]\npub fn a() -> i64 { 1 }"), "");
+}
+
+#[test]
+fn hidden_functions_are_not_in_the_console() {
+    let s = Server::start(APP, &[]);
+    let (_, _, schema) = s.ask("GET", "/_lyn/admin/api/schema", &["X-Lyn-Admin: 1"], "");
+    assert!(schema.contains("\"seen\"") && !schema.contains("unseen"), "{schema}");
+    let invoke = s.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", JSON], r#"{"id":"unseen","args":{}}"#);
+    assert_eq!(invoke.0, 404, "{}", invoke.2);
+    assert_eq!(s.get("/api/hidden"), (200, "4".into()));
+    assert!(problems("#[admin(hidden = true)]\npub fn a() -> i64 { 1 }").contains("LYNRS011 a is hidden from the Admin Console and has no #[route]"));
+}
