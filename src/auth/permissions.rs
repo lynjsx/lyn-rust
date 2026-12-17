@@ -239,9 +239,54 @@ impl Permissions {
         );
     }
 
+    /// Forgets a permission that was defined by `source`.
+    pub fn undefine(&self, key: &str, source: &str) -> Result<(), String> {
+        let mut g = self.inner.write().unwrap();
+        match g.objects.get(key) {
+            None => return Err(format!("There is no permission {:?}", key)),
+            Some(o) if o.source_file != source => return Err(format!("{:?} comes from the app's code ({})", key, o.source_file)),
+            Some(_) => {}
+        }
+        if let Some(db) = &g.db {
+            db.execute("DELETE FROM lyn_permission_objects WHERE perm_key = ?", &[SqlValue::from(key)])?;
+        }
+        g.objects.remove(key);
+        Ok(())
+    }
+
+    /// Whether roles and groups are kept in a database.
+    pub fn is_persistent(&self) -> bool {
+        self.inner.read().unwrap().db.is_some()
+    }
+
+    pub fn role_by_slug(&self, slug: &str) -> Option<Role> {
+        self.inner.read().unwrap().roles.values().find(|r| r.slug == slug).cloned()
+    }
+
+    /// A role that has just this permission, such as `*`.
+    pub fn role_with(&self, key: &str) -> Option<Role> {
+        self.inner.read().unwrap().roles.values().find(|r| r.permissions.iter().any(|p| p == key)).cloned()
+    }
+
+    /// The roles a user has directly, not through a group.
+    pub fn roles_of(&self, user_id: &str) -> Vec<i64> {
+        self.inner.read().unwrap().user_roles.get(user_id).map_or(Vec::new(), |r| r.iter().copied().collect())
+    }
+
+    /// Every user who has a role or is in a group.
+    pub fn known_users(&self) -> Vec<String> {
+        let g = self.inner.read().unwrap();
+        let mut all: BTreeSet<String> = g.user_roles.iter().filter(|(_, r)| !r.is_empty()).map(|(u, _)| u.clone()).collect();
+        all.extend(g.groups.values().flat_map(|g| g.members.iter().cloned()));
+        all.into_iter().collect()
+    }
+
     pub fn create_role(&self, name: &str, slug: &str, description: &str) -> Result<Role, String> {
         let mut g = self.inner.write().unwrap();
         let clean_slug = if slug.is_empty() { slugify(name) } else { slug.to_string() };
+        if g.roles.values().any(|r| r.slug == clean_slug) {
+            return Err(format!("There is a role {:?} already", clean_slug));
+        }
         let id = if let Some(db) = &g.db {
             let (_, rowid) = db.execute(
                 "INSERT INTO lyn_roles (name, slug, description) VALUES (?, ?, ?)",
@@ -262,6 +307,35 @@ impl Permissions {
         };
         g.roles.insert(id, role.clone());
         Ok(role)
+    }
+
+    /// Changes what is given of a role.
+    pub fn update_role(&self, role_id: i64, name: Option<&str>, slug: Option<&str>, description: Option<&str>) -> Result<(), String> {
+        let mut g = self.inner.write().unwrap();
+        let mut role = g.roles.get(&role_id).cloned().ok_or_else(|| format!("Role #{} not found", role_id))?;
+        if let Some(n) = name {
+            if n.trim().is_empty() {
+                return Err("A role needs a name".into());
+            }
+            role.name = n.to_string();
+        }
+        if let Some(s) = slug.filter(|s| !s.is_empty()) {
+            role.slug = s.to_string();
+        }
+        if let Some(d) = description {
+            role.description = d.to_string();
+        }
+        if g.roles.values().any(|r| r.id != role_id && r.slug == role.slug) {
+            return Err(format!("There is a role {:?} already", role.slug));
+        }
+        if let Some(db) = &g.db {
+            db.execute(
+                "UPDATE lyn_roles SET name = ?, slug = ?, description = ? WHERE id = ?",
+                &[SqlValue::from(role.name.as_str()), SqlValue::from(role.slug.as_str()), SqlValue::from(role.description.as_str()), SqlValue::Int(role_id)],
+            )?;
+        }
+        g.roles.insert(role_id, role);
+        Ok(())
     }
 
     pub fn delete_role(&self, role_id: i64) -> Result<(), String> {
@@ -326,6 +400,50 @@ impl Permissions {
         };
         g.groups.insert(id, grp.clone());
         Ok(grp)
+    }
+
+    /// Changes what is given of a group.
+    pub fn update_user_group(&self, group_id: i64, name: Option<&str>, description: Option<&str>) -> Result<(), String> {
+        let mut g = self.inner.write().unwrap();
+        let mut grp = g.groups.get(&group_id).cloned().ok_or_else(|| format!("User group #{} not found", group_id))?;
+        if let Some(n) = name {
+            if n.trim().is_empty() {
+                return Err("A group needs a name".into());
+            }
+            grp.name = n.to_string();
+        }
+        if let Some(d) = description {
+            grp.description = d.to_string();
+        }
+        if let Some(db) = &g.db {
+            db.execute("UPDATE lyn_user_groups SET name = ?, description = ? WHERE id = ?", &[SqlValue::from(grp.name.as_str()), SqlValue::from(grp.description.as_str()), SqlValue::Int(group_id)])?;
+        }
+        g.groups.insert(group_id, grp);
+        Ok(())
+    }
+
+    /// The roles of a group, instead of those it has.
+    pub fn set_group_roles(&self, group_id: i64, role_ids: &[i64]) -> Result<(), String> {
+        {
+            let mut g = self.inner.write().unwrap();
+            if let Some(no) = role_ids.iter().find(|r| !g.roles.contains_key(r)) {
+                return Err(format!("Role #{} not found", no));
+            }
+            if let Some(db) = &g.db {
+                db.execute("DELETE FROM lyn_group_roles WHERE group_id = ?", &[SqlValue::Int(group_id)])?;
+            }
+            g.groups.get_mut(&group_id).ok_or_else(|| format!("Group #{} not found", group_id))?.role_ids.clear();
+        }
+        role_ids.iter().try_for_each(|r| self.assign_role_to_group(group_id, *r))
+    }
+
+    /// The members of a group, instead of those it has.
+    pub fn set_group_members(&self, group_id: i64, user_ids: &[String]) -> Result<(), String> {
+        let before = self.inner.read().unwrap().groups.get(&group_id).map(|g| g.members.clone()).ok_or_else(|| format!("User group #{} not found", group_id))?;
+        for u in before.iter().filter(|u| !user_ids.contains(u)) {
+            self.remove_user_from_group(group_id, u)?;
+        }
+        user_ids.iter().try_for_each(|u| self.add_user_to_group(group_id, u))
     }
 
     pub fn delete_user_group(&self, group_id: i64) -> Result<(), String> {

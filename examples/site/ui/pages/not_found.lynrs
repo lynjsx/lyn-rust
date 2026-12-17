@@ -1,4 +1,4 @@
-// Shown with HTTP 404 for unmatched URLs and unknown product SKUs.
+// Shown with HTTP 404 for addresses without a page, and for products there aren't.
 pub fn NotFound() -> Node {
     Page::title("Not found");
     return (

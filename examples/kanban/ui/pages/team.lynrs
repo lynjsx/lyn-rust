@@ -1,23 +1,24 @@
-#[route("GET", "/team")]
-pub fn Team() -> Node {
-    let mut team = live("kanban_board", load_team_workload());
-    let mut user = state(null);
+#[auth(redirect = "/login")]
+pub fn Team(req: &Request) -> Node {
+    Page::title("Team Workload & Email Digest — SprintFlow");
+    let mut team: TeamData = live("kanban_board", load_team_workload());
+    let user = me(req);
+    let is_lead = user.as_ref().is_some_and(|u| u.role == "admin" || u.role == "lead");
     let mut toast = context("toast", "");
-    let mut recipient = state("maya@sprintflow.io");
+    let mut recipient = state(user.map_or(String::new(), |u| u.email));
     let mut sending = state(false);
     let mut mail_err = state("");
-    let is_lead = user != null && (user.role == "admin" || user.role == "lead");
 
-    let send_digest = |e| {
+    let send_digest = |e: Event| {
         e.preventDefault();
         sending = true;
         mail_err = "";
-        try {
-            let res = send_sprint_digest(recipient);
-            team = load_team_workload();
-            toast = "Queued & delivered Sprint Digest email (#" + to_string(res.jobId) + ") to " + res.to + "!";
-        } catch (err) {
-            mail_err = err.message;
+        match send_sprint_digest(recipient) {
+            Ok(res) => {
+                team = load_team_workload();
+                toast = format!("Sent Sprint Digest email (#{}) to {}!", res.job_id, recipient);
+            }
+            Err(err) => { mail_err = err; }
         }
         sending = false;
     };
@@ -28,25 +29,25 @@ pub fn Team() -> Node {
                 <div>
                     <h1>Team Capacity &amp; Digest</h1>
                     <p class="muted">
-                        Live story-point utilization · {team.unassignedCount} unassigned task(s) ({team.unassignedPts} pts)
+                        Live story-point utilization · {team.unassigned_count} unassigned task(s) ({team.unassigned_pts} pts)
                     </p>
                 </div>
             </header>
 
             <section class="team-grid">
-                {map(team.members, |m| (
+                {team.members.iter().map(|m| (
                     <article key={m.id} class="panel">
                         <div class="row-between">
                             <div class="row-gap">
                                 <div class="avatar" style={{ "background": m.avatar_color }}>
-                                    {upper(substr(m.name, 0, 2))}
+                                    {m.name.chars().take(2).collect::<String>().to_uppercase()}
                                 </div>
                                 <div>
                                     <strong>{m.name}</strong>
                                     <div class="small muted">{m.title}</div>
                                 </div>
                             </div>
-                            <span class={cx("pill", "pill-" + m.status)}>{upper(m.status)}</span>
+                            <span class={cx!("pill", format!("pill-{}", m.status))}>{m.status.to_uppercase()}</span>
                         </div>
 
                         <div class="util-bar-wrap">
@@ -56,8 +57,8 @@ pub fn Team() -> Node {
                             </div>
                             <div class="progress-track">
                                 <div
-                                    class={cx("progress-fill", { "fill-danger": m.utilization_pct > 100 })}
-                                    style={{ "width": to_string(min(100, m.utilization_pct)) + "%" }}
+                                    class={cx!("progress-fill", { "fill-danger": m.utilization_pct > 100 })}
+                                    style={{ "width": format!("{}%", min(100, m.utilization_pct)) }}
                                 ></div>
                             </div>
                         </div>
@@ -73,14 +74,14 @@ pub fn Team() -> Node {
             <section class="panel">
                 <div class="row-between">
                     <div>
-                        <h2>Queueable Email Digest (Lyn Mailer + Queue)</h2>
+                        <h2>Email Digest (Lyn Mailer)</h2>
                         <p class="small muted">
-                            Dispatches an HTML + plain-text workload digest via <code>Mailer::queue()</code> ({team.sentDigestsCount} sent to dev mail log)
+                            Mails a workload digest with <code>lyn::mail::Mailer</code> ({team.sent_digests_count} sent, to data/mail.log)
                         </p>
                     </div>
                 </div>
 
-                {is_lead ? (
+                {if is_lead {
                     <form class="inline-form" onSubmit={send_digest}>
                         <input
                             type="email"
@@ -90,18 +91,14 @@ pub fn Team() -> Node {
                             required
                         />
                         <button type="submit" class="btn btn-primary" disabled={sending}>
-                            {sending ? "Sending..." : "✉ Send Digest Email"}
+                            {if sending { "Sending..." } else { "✉ Send Digest Email" }}
                         </button>
                     </form>
-                ) : (
-                    <p class="small muted">Switch to Admin or Lead role in the sidebar to trigger team digest emails.</p>
-                )}
+                } else { <p class="small muted">Switch to Admin or Lead role in the sidebar to trigger team digest emails.</p> }}
 
-                {mail_err != "" ? <div class="alert alert-danger">{mail_err}</div> : null}
+                {if mail_err != "" { <div class="alert alert-danger">{mail_err}</div> }}
 
-                {team.lastDigest != "" ? (
-                    <pre class="mail-preview">{team.lastDigest}</pre>
-                ) : null}
+                {if team.last_digest != "" { <pre class="mail-preview">{team.last_digest}</pre> }}
             </section>
         </div>
     );

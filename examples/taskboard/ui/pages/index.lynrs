@@ -1,92 +1,81 @@
-pub fn create_task(title: &str, priority: &str) -> String {
-    let _ = priority;
-    title.to_string()
-}
-
-pub fn move_task(task_id: i64, col: &str) -> String {
-    let _ = task_id;
-    col.to_string()
-}
-
-pub fn delete_task(task_id: i64) -> i64 {
-    task_id
-}
-
-#[service("analytics")]
-pub fn compute_sprint_velocity(sprint_id: i64) -> i64 {
-    sprint_id * 13
-}
-
-#[route("GET", "/")]
+// The board: cards are dragged to another column, or moved with their buttons.
 #[permission("tasks.view", label = "View TaskBoard", group = "Tasks")]
-#[permission("tasks.create", label = "Create Tasks", group = "Tasks")]
-#[permission("tasks.delete", label = "Delete Tasks", group = "Tasks")]
-pub fn Index() -> Node {
-    let mut draft = state("");
-    let mut priority = state("medium");
-    let mut filter_prio = state("all");
-    let mut status_msg = state("Ready — drag cards or create a task");
+pub fn Index() -> Result<Node, RpcError> {
+    let tasks = tasks()?;
+    return Ok(<Board first={&tasks} />);
+}
+
+pub fn Board(first: &[Task]) -> Node {
+    let mut tasks: Vec<Task> = state(first.to_vec());
+    let mut draft = state(String::new());
+    let mut priority = state("medium".to_string());
+    let mut only = state("all".to_string());
+    let mut status = state("Ready: drag cards or create a task".to_string());
     let mut velocity = state(26);
-    let mut open_count = state(3);
-    let mut done_count = state(2);
+    let mut dragged = state(0);
+    let mut over = state(String::new());
+
+    let done = tasks.iter().filter(|t| t.col == "done").count();
+    let open = tasks.len() - done;
+
+    let add = || match create_task(&draft, &priority) {
+        Ok(all) => { tasks = all; status = format!("Created: {draft}"); draft = String::new(); }
+        Err(e) => status = e,
+    };
+    let move_to = |id: i64, col: &str| match move_task(id, col) {
+        Ok(all) => { tasks = all; status = format!("Moved task #{id} to {col}"); }
+        Err(e) => status = e,
+    };
+    let remove = |id: i64| match delete_task(id) {
+        Ok(all) => { tasks = all; status = format!("Deleted task #{id}"); }
+        Err(e) => status = e,
+    };
 
     return (
-        <section class="page-stack" permission="tasks.view">
+        <section class="page-stack">
             <header class="board-head">
                 <div>
                     <h1>Rust TaskBoard</h1>
-                    <p class="muted">Open tasks: <strong>{open_count}</strong> · Completed: <strong>{done_count}</strong> · Velocity: <strong>{velocity}</strong> pts</p>
+                    <p class="muted">Open tasks: <strong>{open}</strong> · Completed: <strong>{done}</strong> · Velocity: <strong>{velocity}</strong> pts</p>
                 </div>
                 <div class="toolbar">
-                    <input value={draft} onInput={|e| draft = e.target.value} placeholder="Add a new sprint task..." />
+                    <input value={draft} onInput={|e| draft = e.target.value} onKeyDown={|e| { if e.key == "Enter" { add(); } }} placeholder="Add a new sprint task..." />
                     <select value={priority} onChange={|e| priority = e.target.value}>
-                        <option value="high">High</option>
-                        <option value="medium">Medium</option>
-                        <option value="low">Low</option>
+                        {PRIORITIES.iter().map(|p| <option value={p}>{ucfirst(p)}</option>)}
                     </select>
-                    <button class="btn primary" permission="tasks.create" onClick={|| { status_msg = create_task(draft, priority); open_count += 1; draft = ""; }}>Add Task</button>
+                    <button class="btn primary" permission="tasks.create" onClick={add}>Add Task</button>
                     <button class="btn" onClick={|| velocity = compute_sprint_velocity(3)}>Recalc Velocity</button>
                 </div>
             </header>
 
             <div class="filter-bar">
-                <span>Filter: <strong>{filter_prio}</strong></span>
-                <button class="chip" onClick={|| filter_prio = "all"}>All</button>
-                <button class="chip" onClick={|| filter_prio = "high"}>High</button>
-                <button class="chip" onClick={|| filter_prio = "medium"}>Medium</button>
-                <button class="chip" onClick={|| filter_prio = "low"}>Low</button>
-                <span class="status-pill">{status_msg}</span>
+                <span>Filter: <strong>{only}</strong></span>
+                {["all", "high", "medium", "low"].iter().map(|p| <button class="chip" onClick={|| only = p.to_string()}>{ucfirst(p)}</button>)}
+                <span class="status-pill">{status}</span>
             </div>
 
             <div class="board">
-                <div class="column" onDragOver={|e| e.preventDefault()} onDrop={|| { status_msg = move_task(1, "todo"); }}>
-                    <h2>To Do</h2>
-                    <article class="task-card" draggable="true" onDragStart={|| status_msg = "Dragging #1..."}>
-                        <strong>Compile .lynrs JSX to native Rust</strong>
-                        <span class="badge high">high</span>
-                        <div class="card-actions">
-                            <button onClick={|| { status_msg = move_task(1, "doing"); }}>Start</button>
-                            <button permission="tasks.delete" onClick={|| { delete_task(1); open_count = max(0, open_count - 1); status_msg = "Archived task #1"; }}>Delete</button>
-                        </div>
-                    </article>
-                </div>
-                <div class="column" onDragOver={|e| e.preventDefault()} onDrop={|| { status_msg = move_task(1, "doing"); }}>
-                    <h2>In Progress</h2>
-                    <article class="task-card" draggable="true" onDragStart={|| status_msg = "Dragging #3..."}>
-                        <strong>Stream push SSE HMR on save</strong>
-                        <span class="badge high">high</span>
-                        <div class="card-actions">
-                            <button onClick={|| { status_msg = move_task(3, "done"); open_count = max(0, open_count - 1); done_count += 1; }}>Complete</button>
-                        </div>
-                    </article>
-                </div>
-                <div class="column" onDragOver={|e| e.preventDefault()} onDrop={|| { status_msg = move_task(3, "done"); open_count = max(0, open_count - 1); done_count += 1; }}>
-                    <h2>Done</h2>
-                    <article class="task-card">
-                        <strong>Zero-dependency AWS SigV4 S3Disk &amp; Granular RBAC</strong>
-                        <span class="badge low">low</span>
-                    </article>
-                </div>
+                {COLUMNS.iter().map(|(col, title)| (
+                    <div
+                        key={col}
+                        class={cx!("column", { "drop-active": over == *col })}
+                        onDragOver={|e| { e.preventDefault(); over = col.to_string(); }}
+                        onDrop={|e| { e.preventDefault(); over = String::new(); move_to(dragged, col); }}
+                    >
+                        <h2>{title}</h2>
+                        {tasks.iter().filter(|t| t.col == *col && (only == "all" || only == t.priority)).map(|t| (
+                            <article key={t.id} class="task-card" draggable="true" onDragStart={|| dragged = t.id} onDragEnd={|| over = String::new()}>
+                                <strong>{t.title}</strong>
+                                <span class={cx!("badge", t.priority)}>{t.priority}</span>
+                                <div class="card-actions">
+                                    {if t.col == "todo" { <button onClick={|| move_to(t.id, "doing")}>Start</button> }}
+                                    {if t.col == "doing" { <button onClick={|| move_to(t.id, "done")}>Complete</button> }}
+                                    <button permission="tasks.delete" onClick={|| remove(t.id)}>Delete</button>
+                                </div>
+                            </article>
+                        ))}
+                    </div>
+                ))}
             </div>
         </section>
     );

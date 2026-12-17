@@ -159,7 +159,10 @@ pub struct Request {
     pub headers: BTreeMap<String, String>, // lowercased header names
     pub body: Vec<u8>,
     pub remote_addr: String,
+    /// Also when a trusted proxy says so (`App` settles it before anything else sees the request)
     pub is_https: bool,
+    /// The visitor's address: the peer's, or what a trusted proxy says it is. See `visitor()`
+    pub visitor_ip: String,
     pub params: BTreeMap<String, String>,
     pub query: BTreeMap<String, String>,
     pub cookies: BTreeMap<String, String>,
@@ -188,6 +191,7 @@ impl Request {
             body: Vec::new(),
             remote_addr: "127.0.0.1".to_string(),
             is_https: false,
+            visitor_ip: String::new(),
             params: BTreeMap::new(),
             query,
             cookies: BTreeMap::new(),
@@ -243,6 +247,11 @@ impl Request {
 
     pub fn client_ip<'a>(&'a self, trusted_proxies: &[String]) -> &'a str {
         client_ip_from_forwarded(&self.remote_addr, self.header("x-forwarded-for"), trusted_proxies)
+    }
+
+    /// The visitor's address, with the app's trusted proxies in mind.
+    pub fn visitor(&self) -> &str {
+        if self.visitor_ip.is_empty() { &self.remote_addr } else { &self.visitor_ip }
     }
 
     pub fn is_https_effective(&self, trusted_proxies: &[String]) -> bool {

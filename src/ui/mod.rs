@@ -195,13 +195,18 @@ impl UiKit {
             .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 
+    /// Where a component of the kit goes in a project.
+    pub fn place(project_dir: &Path, name: &str) -> std::path::PathBuf {
+        project_dir.join("ui").join("components").join(format!("{}.lynrs", name))
+    }
+
     pub fn add_to_project(project_dir: &Path, name: &str, force: bool) -> Result<String, String> {
         let comp = Self::find(name).ok_or_else(|| format!("Unknown UI Kit component '{}'", name))?;
         let dir = project_dir.join("ui").join("components");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dest = dir.join(format!("{}.lynrs", comp.name));
         if dest.exists() && !force {
-            return Err(format!("{} already exists (pass --force to overwrite)", dest.display()));
+            return Err(format!("{} is already there (--force writes over it)", dest.display()));
         }
         fs::write(&dest, comp.source).map_err(|e| e.to_string())?;
         Ok(dest.to_string_lossy().into_owned())
@@ -246,7 +251,7 @@ impl UiKit {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dest = dir.join(format!("{}.lynrs", name));
         if dest.exists() && !force {
-            return Err(format!("{} already exists (pass --force to overwrite)", dest.display()));
+            return Err(format!("{} is already there (--force writes over it)", dest.display()));
         }
         fs::write(&dest, source).map_err(|e| e.to_string())?;
         Ok(dest.to_string_lossy().into_owned())
@@ -302,7 +307,7 @@ pub fn {comp}Page() -> Node {{
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dest = dir.join(format!("{}.lynrs", lower));
         if dest.exists() && !force {
-            return Err(format!("{} already exists", dest.display()));
+            return Err(format!("{} is already there (--force writes over it)", dest.display()));
         }
         fs::write(&dest, code).map_err(|e| e.to_string())?;
         Ok(dest.to_string_lossy().into_owned())

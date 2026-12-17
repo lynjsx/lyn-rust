@@ -1,0 +1,71 @@
+// call(): a request with what became of it.
+
+pub struct Draft { pub title: String, pub points: i64 }
+
+#[route("GET", "/api/rows")]
+pub fn api_rows(min: Option<i64>) -> Vec<Task> { tasks().into_iter().filter(|t| t.id >= min.unwrap_or(0)).collect() }
+
+#[route("POST", "/api/drafts")]
+pub fn api_draft(title: String, points: i64) -> Result<Response, RpcError> {
+    if title.is_empty() {
+        let errors = Json::from_pairs([("title", Json::Array(vec![Json::from("is missing")]))]);
+        return Err(RpcError::validation(Json::from_pairs([("errors", errors)])));
+    }
+    Ok(Response::json(201, &Json::from(format!("{title}:{points}"))))
+}
+
+#[route("POST", "/api/files")]
+pub fn api_file(file: &UploadedFile) -> String { format!("{} has {} bytes", file.original_name, file.size()) }
+
+#[route("GET", "/c/rows")]
+pub fn CRows() -> Node {
+    let mut min = state(2);
+    let (rows, status, error, loading, reload, ..) = call::<Vec<Task>>(get(format!("/api/rows?min={}", min)).initial(Vec::new()));
+    return (
+        <main>
+            <button id="inc" onClick={|| { min += 1; reload(); }}>more</button>
+            <button id="reload" onClick={reload} disabled={loading}>reload</button>
+            <p id="label">{rows.len()} {status} {if loading { "..." } else { "" }}{error}</p>
+            <ul id="list">{rows.iter().map(|t| <li>{t.title}</li>)}</ul>
+        </main>
+    );
+}
+
+#[route("GET", "/c/save")]
+pub fn CSave() -> Node {
+    let mut title = state(String::new());
+    let (saved, status, error, _, save, _, problems, code) = call::<String>(post("/api/drafts").header("X-Draft", "1"));
+    let (half_of, _, odd, _, halve, _, _, half_code) = call(|n: i64| half(n));
+    return (
+        <main>
+            <button id="inc" onClick={|| { save(Draft { title, points: 3 }); }}>save</button>
+            <button id="name" onClick={|| title = "x".to_string()}>name</button>
+            <button id="half3" onClick={|| { halve(3); }}>half of 3</button>
+            <button id="half4" onClick={|| { if let Some(h) = halve(4) { title = h.to_string(); } }}>half of 4</button>
+            <p id="label">{status} {code} {saved.unwrap_or("-".to_string())} {if error.is_some() { "failed" } else { "" }}</p>
+            <p id="problem">{if let Some(p) = &problems { p["errors"]["title"][0].as_str().unwrap_or("").to_string() } else { "none".to_string() }}</p>
+            <p id="half">{half_of} {odd} {half_code} {title}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/c/upload")]
+pub fn CUpload() -> Node {
+    let (done, _, _, sending, upload, progress, ..) = call::<String>(post("/api/files"));
+    return (
+        <main>
+            <input id="file" type="file" onChange={|e| { if let Some(f) = e.target.files.first() { upload(f); } }} />
+            <p id="label">{if sending { format!("{progress}%") } else { done.unwrap_or("nothing yet".to_string()) }}</p>
+        </main>
+    );
+}
+
+// Only who comes to the call makes it: a guest's browser asks for nothing.
+#[route("GET", "/c/guest/{who}")]
+pub fn CGuest(who: &str) -> Node {
+    let mut n = state(0);
+    if who != "admin" { return (<p id="label" onClick={|| n += 1}>guest {n}</p>); }
+    let path = format!("/api/{}", "rows");
+    let (rows, ..) = call::<Vec<Task>>(get(path).initial(vec![]));
+    return (<p id="label">{rows.len()} rows</p>);
+}

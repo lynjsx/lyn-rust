@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::http::request::Request;
 use crate::http::response::Response;
+use crate::http::security::percent_decode;
 
 pub type RouteHandler = Arc<dyn Fn(&mut Request) -> Response + Send + Sync>;
 
@@ -84,6 +85,8 @@ impl Router {
         }
         let norm_path = normalize_path(path);
         let method_upper = method.to_ascii_uppercase();
+        // Of the patterns that fit, the one with fixed text where the others have a parameter: /blog/new before /blog/{slug}
+        let mut best: Option<(Vec<bool>, &Route, BTreeMap<String, String>)> = None;
         for route in &self.routes {
             let method_ok = route.method == "ANY"
                 || route.method == method_upper
@@ -92,10 +95,13 @@ impl Router {
                 continue;
             }
             if let Some(params) = match_pattern(&route.pattern, &norm_path) {
-                return Some((route, params));
+                let loose: Vec<bool> = route.pattern.split('/').filter(|s| !s.is_empty()).map(is_param).collect();
+                if best.as_ref().is_none_or(|b| loose < b.0) {
+                    best = Some((loose, route, params));
+                }
             }
         }
-        None
+        best.map(|(_, route, params)| (route, params))
     }
 }
 
@@ -111,6 +117,11 @@ pub fn normalize_path(path: &str) -> String {
     }
 }
 
+fn is_param(segment: &str) -> bool {
+    segment.starts_with(':') || (segment.starts_with('{') && segment.ends_with('}') && segment.len() > 2)
+}
+
+/// The parameters of `pattern` in `path`, decoded: `%20` is a space. None when it doesn't fit.
 pub fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, String>> {
     let np = normalize_path(pattern);
     if np == path {
@@ -123,11 +134,11 @@ pub fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, Strin
     }
     let mut params = BTreeMap::new();
     for (ps, actual) in pat_segs.iter().zip(path_segs.iter()) {
-        if ps.starts_with('{') && ps.ends_with('}') && ps.len() > 2 {
-            params.insert(ps[1..ps.len() - 1].to_string(), (*actual).to_string());
-        } else if let Some(name) = ps.strip_prefix(':') {
-            params.insert(name.to_string(), (*actual).to_string());
-        } else if ps != actual {
+        if is_param(ps) {
+            let name = ps.trim_start_matches(['{', ':']).trim_end_matches('}');
+            params.insert(name.to_string(), percent_decode(actual)?);
+        } else if ps != actual && (ps.is_ascii() || percent_decode(actual).as_deref() != Some(*ps)) {
+            // (an encoded /%61dmin isn't /admin: middleware that looks at the path would miss it)
             return None;
         }
     }
@@ -144,7 +155,24 @@ mod tests {
         r.get("/products/{slug}", |_| Response::text(200, "ok"));
         let (_, params) = r.match_route("GET", "/products/uji-matcha").unwrap();
         assert_eq!(params.get("slug").map(String::as_str), Some("uji-matcha"));
+        let (_, params) = r.match_route("GET", "/products/green%20tea%2F2").unwrap();
+        assert_eq!(params.get("slug").map(String::as_str), Some("green tea/2"));
+        assert!(r.match_route("GET", "/products/%zz").is_none() && r.match_route("GET", "/%70roducts/a").is_none());
         assert!(r.match_route("GET", "//evil.test/products/uji-matcha").is_none());
         assert!(r.match_route("GET", "http://evil.test/products/uji-matcha").is_none());
+    }
+
+    #[test]
+    fn fixed_text_comes_before_parameters() {
+        let mut r = Router::new();
+        for p in ["/{page}", "/blog/{slug}", "/blog/new", "/{any}/{thing}", "/café", "/blog/{slug}/edit", "/blog/new/{what}"] {
+            r.get(p, |_| Response::text(200, "ok"));
+        }
+        let on = |path: &str| r.match_route("GET", path).unwrap().0.pattern.clone();
+        assert_eq!(on("/blog/new"), "/blog/new");
+        assert_eq!(on("/blog/other"), "/blog/{slug}");
+        assert_eq!(on("/shop/new"), "/{any}/{thing}");
+        assert_eq!(on("/blog/new/edit"), "/blog/new/{what}");
+        assert_eq!(on("/caf%C3%A9"), "/café");
     }
 }

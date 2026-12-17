@@ -218,14 +218,14 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
     ct_eq(&derived, &expected)
 }
 
-/// Returns true if a stored password hash uses fewer than `DEFAULT_PBKDF2_ROUNDS` (H-15).
-pub fn password_needs_rehash(encoded: &str) -> bool {
+/// Whether a stored password hash has fewer rounds than `rounds` (H-15).
+pub fn password_needs_rehash(encoded: &str, rounds: u32) -> bool {
     let parts: Vec<&str> = encoded.split('$').collect();
     if parts.len() != 5 || parts[1] != "pbkdf2-sha256" {
         return true;
     }
     match parts[2].parse::<u32>() {
-        Ok(r) => r < DEFAULT_PBKDF2_ROUNDS,
+        Ok(r) => r < rounds.clamp(MIN_PBKDF2_ROUNDS, MAX_PBKDF2_ROUNDS),
         Err(_) => true,
     }
 }
@@ -391,7 +391,7 @@ mod tests {
         let h = hash_password("s3cret-pass!", 10_000).unwrap();
         assert!(verify_password("s3cret-pass!", &h));
         assert!(!verify_password("wrong", &h));
-        assert!(password_needs_rehash(&h));
+        assert!(password_needs_rehash(&h, DEFAULT_PBKDF2_ROUNDS) && !password_needs_rehash(&h, 10_000));
     }
 
     #[test]

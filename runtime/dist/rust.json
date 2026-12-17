@@ -98,7 +98,47 @@
   "column": "column:(a,l)=>valuesOf(a).map(a=>a&&\"object\"==typeof a?raw(a)[l]:null)",
   "map_idx": "map_idx:(a,m)=>valuesOf(a).map((a,p)=>m(a,p))",
   "tasks_for_column": "tasks_for_column(r,u){const e=Number(u);return valuesOf(r).filter(r=>r&&Number(r.column_id)===e)}",
-  "holiday_for_date": "holiday_for_date(r,l){if(!r)return null;for(const n of valuesOf(r))if(n&&String(n.date||\"\")===String(l||\"\"))return n.localName||n.name||null;return null}"
+  "holiday_for_date": "holiday_for_date(r,l){if(!r)return null;for(const n of valuesOf(r))if(n&&String(n.date||\"\")===String(l||\"\"))return n.localName||n.name||null;return null}",
+  "rs_disp": "rs_disp(r,e){if(\"number\"!=typeof r)return null==r?\"\":String(r);if(0===r)return e&&Object.is(r,-0)?\"-0\":\"0\";if(Number.isNaN(r))return\"NaN\";if(!Number.isFinite(r))return r>0?\"inf\":\"-inf\";const n=String(r),i=/^(-?)(\\d)(?:\\.(\\d+))?e([+-]\\d+)$/.exec(n);if(!i)return n;const t=i[2]+(i[3]||\"\"),u=1+Number(i[4]);return u<=0?i[1]+\"0.\"+\"0\".repeat(-u)+t:i[1]+t.padEnd(u,\"0\")}",
+  "rs_text": "rs_text:(p,r)=>null==p||\"boolean\"==typeof p?\"\":\"number\"==typeof p?php.rs_disp(p,r):Array.isArray(p)?p.map(p=>php.rs_text(p,r)):isPlainObject(p)?valuesOf(p).map(p=>php.rs_text(p,r)):p",
+  "rs_attr": "rs_attr:r=>\"number\"==typeof r?php.rs_disp(r,1):r",
+  "rs_fixed": "rs_fixed(t,e){if(!Number.isFinite(t))return php.rs_disp(t,1);const i=t<0||Object.is(t,-0),s=Math.abs(t)<1e21?Math.abs(t).toFixed(100):BigInt(Math.abs(t)).toString()+\".\"+\"0\".repeat(100),r=s.indexOf(\".\")+1+e;let n=s.slice(0,0===e?r-1:r);const a=s.slice(r),c=Number(n[n.length-1]);if(a[0]>\"5\"||\"5\"===a[0]&&(/[1-9]/.test(a.slice(1))||c%2==1)){const t=(BigInt(n.replace(\".\",\"\"))+1n).toString().padStart(e+1,\"0\");n=0===e?t:t.slice(0,-e)+\".\"+t.slice(-e)}return(i?\"-\":\"\")+n}",
+  "rs_group": "rs_group(r,e){const p=php.rs_fixed(Number(r),e).replace(/^-(?=[0.]*$)/,\"\"),[d,o]=p.split(\".\");return d.replace(/\\B(?=(\\d{3})+(?!\\d))/g,\",\")+(void 0===o?\"\":\".\"+o)}",
+  "rs_pad": "rs_pad(r,e,t,a,n){const o=String(r),p=e-Array.from(o).length;if(p<=0)return o;if(n)return\"-\"===o[0]?\"-\"+\"0\".repeat(p)+o.slice(1):\"0\".repeat(p)+o;const f=\">\"===t?p:\"^\"===t?Math.floor(p/2):0;return a.repeat(f)+o+a.repeat(p-f)}",
+  "rs_eq": "rs_eq(r,e){const t=raw(r),n=raw(e);if(t===n||null==t&&null==n)return!0;if(null===t||null===n||\"object\"!=typeof t||\"object\"!=typeof n)return!1;if(Array.isArray(t)!==Array.isArray(n))return!1;const l=Object.keys(t);return l.length===Object.keys(n).length&&l.every(r=>php.rs_eq(t[r],n[r]))}",
+  "rs_idiv": "rs_idiv(r,t){if(0===t)throw new RangeError(\"attempt to divide by zero\");return Math.trunc(r/t)+0}",
+  "rs_irem": "rs_irem(r,e){if(0===e)throw new RangeError(\"attempt to calculate the remainder with a divisor of zero\");return r%e+0}",
+  "rs_mod": "rs_mod(r,s){const a=php.rs_irem(r,s);return a<0?a+Math.abs(s):a}",
+  "rs_usub": "rs_usub(r,t){if(t>r)throw new RangeError(\"attempt to subtract with overflow\");return r-t}",
+  "rs_cast": "rs_cast(t,r,a,n){if(n){const n=a?2**r-1:2**(r-1)-1,s=a?0:-(2**(r-1));return Number.isNaN(t)?0:Math.min(n,Math.max(s,Math.trunc(t)))+0}const s=2**r,c=(t%s+s)%s;return a||c<s/2?c:c-s}",
+  "rs_round": "rs_round(r){const t=Math.trunc(r);return Math.abs(r-t)>=.5?t+Math.sign(r):t}",
+  "rs_at": "rs_at(r,o,n){if(n)return php.rs_get(r,o);const t=r[o];if(void 0===t)throw new RangeError(\"index out of bounds: \"+o);return t}",
+  "rs_get": "rs_get:(l,r)=>null===l||\"object\"!=typeof l||Array.isArray(l)&&\"number\"!=typeof r?null:Object.hasOwn(l,r)?l[r]??null:null",
+  "rs_map_set": "rs_map_set(t,r,e){const s=t=>/^-?\\d+$/.test(t);return Object.fromEntries([...Object.entries(t).filter(([t])=>t!==String(r)),[String(r),e]].sort(([t],[r])=>s(t)&&s(r)?t-r:t<r?-1:1))}",
+  "rs_map_del": "rs_map_del:(e,r)=>Object.fromEntries(Object.entries(e).filter(([e])=>e!==String(r)))",
+  "rs_as": "rs_as:(r,a)=>(\"array\"===a?Array.isArray(r):typeof r===a)?r:null",
+  "rs_len": "rs_len:e=>\"string\"==typeof e?utf8Length(e):Array.isArray(e)?e.length:Object.keys(e).length",
+  "rs_range": "rs_range(r,e){const n=[];for(let o=r;o<e;o++)n.push(o);return n}",
+  "rs_lines": "rs_lines(n){const r=n.split(/\\r?\\n/);return\"\"===r[r.length-1]&&r.pop(),r}",
+  "rs_zip": "rs_zip:(a,e)=>a.slice(0,e.length).map((a,i)=>[a,e[i]])",
+  "rs_pick": "rs_pick(l,r){let n=null;for(const o of l)(null===n||(r>0?o>=n:o<n))&&(n=o);return n}",
+  "rs_found": "rs_found:l=>l<0?null:l",
+  "rs_sort": "rs_sort:r=>[...r].sort((r,o)=>r<o?-1:r>o?1:0)",
+  "rs_remove": "rs_remove(e,r){if(!(r in e))throw new RangeError(\"removal index (is \"+r+\") should be < len (is \"+e.length+\")\");return[...e.slice(0,r),...e.slice(r+1)]}",
+  "rs_insert": "rs_insert:(s,e,i)=>[...s.slice(0,e),i,...s.slice(e)]",
+  "rs_opt_list": "rs_opt_list:l=>null==l?[]:[l]",
+  "rs_opt_map": "rs_opt_map:(l,a)=>null==l?null:a(l)",
+  "rs_opt_filter": "rs_opt_filter:(l,r)=>null!=l&&r(l)?l:null",
+  "rs_unwrap": "rs_unwrap(r){if(null==r)throw new TypeError(\"called `Option::unwrap()` on a `None` value\");return r}",
+  "rs_unwrap_ok": "rs_unwrap_ok(r){if(!(\"Ok\"in r))throw new TypeError(\"called `Result::unwrap()` on an `Err` value: \"+r.Err);return r.Ok}",
+  "rs_result": "rs_result:r=>r.then(r=>({Ok:r}),r=>({Err:r.message}))",
+  "rs_sent": "rs_sent(e){if(void 0===e)throw new TypeError(\"the server could not compute a value this needs: see its log\");return e}",
+  "rs_parse_int": "rs_parse_int(r,t,n){if(!/^[+-]?\\d+$/.test(r)||n&&\"-\"===r[0])return{Err:\"\"===r?\"cannot parse integer from empty string\":\"invalid digit found in string\"};const e=Number(r),i=n?2**t:2**(t-1);return e>=i||e<(n?0:-i)?{Err:\"number too \"+(e<0?\"small\":\"large\")+\" to fit in target type\"}:{Ok:e+0}}",
+  "rs_parse_float": "rs_parse_float:r=>/^[+-]?(\\d+\\.?\\d*([eE][+-]?\\d+)?|\\.\\d+([eE][+-]?\\d+)?)$/.test(r)?{Ok:Number(r)}:{Err:\"\"===r?\"cannot parse float from empty string\":\"invalid float literal\"}",
+  "rs_int": "rs_int(r){const n=php.rs_parse_int(String(r).trim(),64,!1);return\"Ok\"in n?n.Ok:0}",
+  "rs_num": "rs_num(r){const n=php.rs_parse_float(String(r).trim());return\"Ok\"in n?n.Ok:0}",
+  "rs_first_up": "rs_first_up(r){const e=Array.from(r);return e.length?e[0].toUpperCase()+e.slice(1).join(\"\"):\"\"}",
+  "rs_url": "rs_url:o=>encodeURIComponent(o)"
  },
  "needs": {
   "padStr": [],
@@ -245,6 +285,62 @@
   "column": [],
   "map_idx": [],
   "tasks_for_column": [],
-  "holiday_for_date": []
+  "holiday_for_date": [],
+  "rs_disp": [],
+  "rs_text": [
+   "rs_disp"
+  ],
+  "rs_attr": [
+   "rs_disp"
+  ],
+  "rs_fixed": [
+   "rs_disp"
+  ],
+  "rs_group": [
+   "rs_fixed"
+  ],
+  "rs_pad": [],
+  "rs_eq": [],
+  "rs_idiv": [],
+  "rs_irem": [],
+  "rs_mod": [
+   "rs_irem"
+  ],
+  "rs_usub": [],
+  "rs_cast": [],
+  "rs_round": [],
+  "rs_at": [
+   "rs_get"
+  ],
+  "rs_get": [],
+  "rs_map_set": [],
+  "rs_map_del": [],
+  "rs_as": [],
+  "rs_len": [],
+  "rs_range": [],
+  "rs_lines": [],
+  "rs_zip": [],
+  "rs_pick": [],
+  "rs_found": [],
+  "rs_sort": [],
+  "rs_remove": [],
+  "rs_insert": [],
+  "rs_opt_list": [],
+  "rs_opt_map": [],
+  "rs_opt_filter": [],
+  "rs_unwrap": [],
+  "rs_unwrap_ok": [],
+  "rs_result": [],
+  "rs_sent": [],
+  "rs_parse_int": [],
+  "rs_parse_float": [],
+  "rs_int": [
+   "rs_parse_int"
+  ],
+  "rs_num": [
+   "rs_parse_float"
+  ],
+  "rs_first_up": [],
+  "rs_url": []
  }
 }

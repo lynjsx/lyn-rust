@@ -441,6 +441,39 @@ impl Migrator {
         });
     }
 
+    /// The `.sql` files of a folder, in the order of their names. What follows a line `-- down` undoes the migration.
+    pub fn from_dir(dir: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let mut m = Self::new();
+        let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(dir) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sql")).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(m),
+            Err(e) => return Err(format!("{}: {}", dir.display(), e)),
+        };
+        files.sort();
+        for f in files {
+            let sql = std::fs::read_to_string(&f).map_err(|e| format!("{}: {}", f.display(), e))?;
+            let mut up = String::new();
+            let mut down = String::new();
+            let mut undo = false;
+            for line in sql.lines() {
+                if line.trim().eq_ignore_ascii_case("-- down") {
+                    undo = true;
+                    continue;
+                }
+                let to = if undo { &mut down } else { &mut up };
+                to.push_str(line);
+                to.push('\n');
+            }
+            m.add(f.file_stem().unwrap_or_default().to_string_lossy(), up, down);
+        }
+        Ok(m)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.migrations.is_empty()
+    }
+
     pub fn ensure_table(db: &Connection) -> Result<(), String> {
         db.exec(
             "CREATE TABLE IF NOT EXISTS _lyn_migrations (name TEXT PRIMARY KEY, batch INTEGER NOT NULL, ran_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));",
@@ -484,7 +517,7 @@ impl Migrator {
                 continue;
             }
             db.transaction(true, |c| {
-                c.exec(&m.up_sql)?;
+                c.exec(&m.up_sql).map_err(|e| format!("{}: {}", m.name, e))?;
                 c.execute(
                     "INSERT INTO _lyn_migrations (name, batch) VALUES (?, ?)",
                     &[SqlValue::from(m.name.as_str()), SqlValue::Int(next_batch)],
@@ -509,11 +542,15 @@ impl Migrator {
         let mut rolled = Vec::new();
         for r in rows {
             if let Some(SqlValue::Text(name)) = r.get("name") {
-                if let Some(m) = self.migrations.iter().find(|x| &x.name == name) {
+                let Some(m) = self.migrations.iter().find(|x| &x.name == name) else {
+                    return Err(format!("{}: its file is gone, so it can't be rolled back", name));
+                };
+                {
+                    if m.down_sql.trim().is_empty() {
+                        return Err(format!("{}: it says nothing after a line `-- down`, so it can't be rolled back", name));
+                    }
                     db.transaction(true, |c| {
-                        if !m.down_sql.trim().is_empty() {
-                            c.exec(&m.down_sql)?;
-                        }
+                        c.exec(&m.down_sql).map_err(|e| format!("{}: {}", m.name, e))?;
                         c.execute("DELETE FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(name.as_str())])?;
                         Ok(())
                     })?;
@@ -608,7 +645,7 @@ impl ModelRepo {
         match self.find(db, id) {
             Ok(Some(row)) => Ok(row),
             Ok(None) => Err(RpcError::not_found(format!("{} #{} not found", self.table, id))),
-            Err(e) => Err(RpcError::new(500, e)),
+            Err(e) => Err(RpcError::internal(e)),
         }
     }
 
@@ -717,6 +754,10 @@ mod tests {
         let pub_json = repo.to_public_json(&row);
         assert!(pub_json.get("password_hash").is_none());
         assert_eq!(pub_json.get("name").and_then(Json::as_str), Some("Ada"));
+
+        // What the database says is for the log
+        let broken = ModelRepo::new("nowhere").find_or_fail(&db, 1).unwrap_err();
+        assert!(broken.status == 500 && !broken.user_facing, "{broken:?}");
 
         repo.delete_by_id(&db, 1).unwrap();
         assert_eq!(repo.find_or_fail(&db, 1).unwrap_err().status, 404);

@@ -5,16 +5,15 @@ pub fn Login() -> Node {
     let mut error = state("");
     let mut busy = state(false);
 
-    let submit = |e| {
+    let submit = |e: Event| {
         e.preventDefault();
         busy = true;
         error = "";
-        try {
-            let dest = signIn(email, password);
-            navigate(dest, reload: true);
-        } catch (ex) {
-            error = ex.message;
-            busy = false;
+        match sign_in(email, password) {
+            Ok(dest) => {
+                load_page(dest);
+            }
+            Err(ex) => { error = ex; busy = false; }
         }
     };
 
@@ -29,7 +28,7 @@ pub fn Login() -> Node {
                     </div>
                 </div>
 
-                {error != "" ? <div class="alert alert-danger" style={{ "margin-bottom": "14px" }}>{error}</div> : null}
+                {if error != "" { <div class="alert alert-danger" style={{ "margin-bottom": "14px" }}>{error}</div> }}
 
                 <form class="form-grid" onSubmit={submit}>
                     <div class="field full">
@@ -41,7 +40,7 @@ pub fn Login() -> Node {
                         <input id="login-pw" type="password" name="password" value={password} onInput={|e| password = e.target.value} required placeholder="coop1234" />
                     </div>
                     <div class="field full">
-                        <button class="btn btn-primary" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign In"}</button>
+                        <button class="btn btn-primary" type="submit" disabled={busy}>{if busy { "Signing in…" } else { "Sign In" }}</button>
                     </div>
                 </form>
 

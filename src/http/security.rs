@@ -1,5 +1,6 @@
 //! Shared HTTP, dev-tooling, static-file, and redirect security helpers (H-01..H-31).
 
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::http::request::Request;
@@ -73,7 +74,7 @@ pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
     if !is_loopback_ip(&req.remote_addr) {
         return Some(DevRefusal::NotLoopbackPeer);
     }
-    for h in ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host"] {
+    for h in ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-server", "via", "cf-connecting-ip", "true-client-ip"] {
         if req.header(h).is_some() {
             return Some(DevRefusal::Proxied);
         }
@@ -161,8 +162,50 @@ pub fn is_trusted_proxy(ip: &str, trusted: &[String]) -> bool {
         if (t.ends_with('.') || t.ends_with(':')) && ip.starts_with(t.as_str()) {
             return true;
         }
+        if in_range(ip, t) {
+            return true;
+        }
     }
     false
+}
+
+fn address(s: &str) -> Option<IpAddr> {
+    let a: IpAddr = s.trim().trim_matches(['[', ']']).parse().ok()?;
+    Some(a.to_canonical()) // (::ffff:10.0.0.1 is 10.0.0.1)
+}
+
+/// Whether `ip` is in a range like `10.0.0.0/8` or `fd00::/8`.
+fn in_range(ip: &str, range: &str) -> bool {
+    let Some((net, bits)) = range.split_once('/') else {
+        return match (address(ip), address(range)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    };
+    let (Some(a), Some(n), Ok(bits)) = (address(ip), address(net), bits.parse::<u32>()) else { return false };
+    match (a, n) {
+        (IpAddr::V4(a), IpAddr::V4(n)) if bits <= 32 => bits == 0 || (u32::from(a) ^ u32::from(n)) >> (32 - bits) == 0,
+        (IpAddr::V6(a), IpAddr::V6(n)) if bits <= 128 => bits == 0 || (u128::from(a) ^ u128::from(n)) >> (128 - bits) == 0,
+        _ => false,
+    }
+}
+
+/// `LYN_TRUSTED_PROXIES`: addresses and ranges, separated by commas. A list that can't be read is an error, as rate limits
+/// would count all visitors as one.
+pub fn trusted_proxies(list: &str) -> Result<Vec<String>, String> {
+    let list: Vec<String> = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    for p in &list {
+        let (net, bits) = p.split_once('/').map_or((p.as_str(), None), |(n, b)| (n, Some(b)));
+        let most = match address(net) {
+            Some(IpAddr::V4(_)) => 32,
+            Some(IpAddr::V6(_)) => 128,
+            None => return Err(format!("LYN_TRUSTED_PROXIES: {:?} is no address, and no range like 10.0.0.0/8", p)),
+        };
+        if bits.is_some_and(|b| b.parse::<u32>().map_or(true, |b| b > most)) {
+            return Err(format!("LYN_TRUSTED_PROXIES: {:?} is no range: what follows / is a number up to {}", p, most));
+        }
+    }
+    Ok(list)
 }
 
 /// Sanitizes a static URL path against traversal (`..`, `%2e%2e`, double-encoding, `\`, NUL) and dotfiles
@@ -283,6 +326,12 @@ mod tests {
             client_ip_from_forwarded("198.51.100.1", Some("203.0.113.9"), &trusted),
             "198.51.100.1"
         );
+
+        let ranges = trusted_proxies("10.0.0.0/8, ::1,fd00::/8 , 192.0.2.7").unwrap();
+        for (ip, yes) in [("10.9.8.7", true), ("::ffff:10.9.8.7", true), ("11.0.0.1", false), ("::1", true), ("fd12::1", true), ("fe80::1", false), ("192.0.2.7", true), ("192.0.2.70", false), ("", false)] {
+            assert_eq!(is_trusted_proxy(ip, &ranges), yes, "{ip}");
+        }
+        assert!(trusted_proxies("10.0.0.0/33").is_err() && trusted_proxies("localhost").is_err());
 
         assert!(sanitize_static_rel_path("/style.css").is_some());
         assert!(sanitize_static_rel_path("/.well-known/security.txt").is_some());

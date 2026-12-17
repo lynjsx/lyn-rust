@@ -219,7 +219,10 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
     }
 
     let res = app.handle(&mut req);
-    let _ = stream.write_all(&res.to_http1_bytes());
+    let bytes = res.to_http1_bytes();
+    // HEAD: everything about the answer, its length too, but not the answer
+    let end = if req.method == "HEAD" { bytes.len() - res.body.len() } else { bytes.len() };
+    let _ = stream.write_all(&bytes[..end]);
     let _ = stream.flush();
 }
 

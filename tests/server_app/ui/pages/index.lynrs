@@ -1,0 +1,5 @@
+pub fn choose(theme: &str) { lyn::http::set_rpc_cookie("theme", theme, Some(60)); }
+
+pub fn Index() -> Node {
+    return (<main><button onClick={|| choose("dark")}>dark</button></main>);
+}

@@ -5,7 +5,7 @@
 //! - Refuses silent plaintext downgrade on `https://` URLs
 //! - Supports `OutboundClient::with_mock()` for deterministic tests (OAuth, S3, Mailer APIs, Mercure, Mesh).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +70,13 @@ impl OutboundResponse {
 
 pub type MockTransportFn = Arc<dyn Fn(&OutboundRequest) -> Result<OutboundResponse, String> + Send + Sync>;
 
+const NOT_REACHED: &str = "Outbound connect failed";
+
+/// Whether an error of `send` means that nobody got the request, so it can't have done anything.
+pub fn never_arrived(error: &str) -> bool {
+    error.starts_with(NOT_REACHED)
+}
+
 #[derive(Clone, Default)]
 pub struct OutboundClient {
     mock: Option<MockTransportFn>,
@@ -125,13 +132,13 @@ impl OutboundClient {
         let timeout = Duration::from_millis(req.timeout_ms.max(100));
         let mut addrs = addr_str
             .to_socket_addrs()
-            .map_err(|e| format!("DNS resolution failed for '{}': {}", addr_str, e))?;
+            .map_err(|e| format!("{}: no address for '{}': {}", NOT_REACHED, addr_str, e))?;
         let sock_addr = addrs
             .next()
-            .ok_or_else(|| format!("No addresses resolved for '{}'", addr_str))?;
+            .ok_or_else(|| format!("{}: no address for '{}'", NOT_REACHED, addr_str))?;
 
         let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
-            .map_err(|e| format!("Outbound connect failed: {}", e))?;
+            .map_err(|e| format!("{}: {}", NOT_REACHED, e))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
@@ -171,23 +178,8 @@ impl OutboundClient {
         }
         let _ = stream.flush();
 
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if raw.len() + n > self.max_response_bytes {
-                        return Err("Outbound response exceeded max size".to_string());
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                }
-                Err(e) => return Err(format!("Outbound read error: {}", e)),
-            }
-        }
-
-        // Parse HTTP/1.1 response WITHOUT following any 3xx redirect (H-31)
-        parse_http_response(&raw)
+        // The response as it is, WITHOUT following any 3xx redirect (H-31)
+        read_response(&mut BufReader::new(stream), req.method == "HEAD", self.max_response_bytes)
     }
 }
 
@@ -239,31 +231,86 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     })
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<OutboundResponse, String> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Malformed HTTP response (missing header terminator)".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
-    let mut lines = head.lines();
-    let status_line = lines.next().ok_or_else(|| "Empty HTTP status line".to_string())?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("Invalid HTTP status line '{}'", status_line))?;
-
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
+/// A line without its end, of 64 KB at most.
+fn read_line(from: &mut impl BufRead) -> Result<String, String> {
+    let mut line = Vec::new();
+    from.by_ref().take(64 * 1024).read_until(b'\n', &mut line).map_err(|e| format!("Outbound read error: {}", e))?;
+    if line.pop() != Some(b'\n') {
+        return Err("The answer ended early, or a line in it is too long".to_string());
     }
-    Ok(OutboundResponse {
-        status,
-        headers,
-        body: raw[sep + 4..].to_vec(),
-    })
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// Reads as much of the body as the answer says it has: so many bytes, pieces with their lengths, or all until the end.
+fn read_response(from: &mut impl BufRead, head_only: bool, max: usize) -> Result<OutboundResponse, String> {
+    let too_big = || "Outbound response exceeded max size".to_string();
+    let failed = |e: std::io::Error| format!("Outbound read error: {}", e);
+    loop {
+        let status_line = read_line(from)?;
+        let status: u16 = status_line
+            .strip_prefix("HTTP/")
+            .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            .ok_or_else(|| format!("Invalid HTTP status line '{}'", status_line))?;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let mut size = 0;
+        loop {
+            let line = read_line(from)?;
+            if line.is_empty() {
+                break;
+            }
+            size += line.len();
+            if size > 256 * 1024 {
+                return Err(too_big());
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        if (100..200).contains(&status) {
+            continue; // ("100 Continue": the answer is still to come)
+        }
+        let mut res = OutboundResponse { status, headers, body: Vec::new() };
+        if head_only || matches!(status, 204 | 304) {
+            return Ok(res);
+        }
+        if res.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+            loop {
+                let line = read_line(from)?;
+                let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).map_err(|_| format!("Invalid chunk size '{}'", line))?;
+                if n == 0 {
+                    while !read_line(from)?.is_empty() {}
+                    break;
+                }
+                if n > max - res.body.len() {
+                    return Err(too_big());
+                }
+                take(from, n, &mut res.body)?;
+                read_line(from)?;
+            }
+            // (the body is whole now, so these would be wrong about it)
+            res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("transfer-encoding"));
+        } else if let Some(len) = res.header("content-length").map(str::to_string) {
+            let n: usize = len.parse().map_err(|_| format!("Invalid Content-Length '{}'", len))?;
+            if n > max {
+                return Err(too_big());
+            }
+            take(from, n, &mut res.body)?;
+        } else {
+            from.take(max as u64 + 1).read_to_end(&mut res.body).map_err(failed)?;
+            if res.body.len() > max {
+                return Err(too_big());
+            }
+        }
+        return Ok(res);
+    }
+}
+
+fn take(from: &mut impl BufRead, n: usize, into: &mut Vec<u8>) -> Result<(), String> {
+    let got = from.by_ref().take(n as u64).read_to_end(into).map_err(|e| format!("Outbound read error: {}", e))?;
+    if got < n { Err("The answer ended early".to_string()) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -286,5 +333,17 @@ mod tests {
         let res = client.send(&ok).unwrap();
         // Returns 302 directly instead of following redirect!
         assert_eq!(res.status, 302);
+    }
+    #[test]
+    fn reads_bodies_as_they_are_sent() {
+        let read = |raw: &str| read_response(&mut raw.as_bytes(), false, 20).map(|r| r.body_string());
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n7;x=y\r\n, world\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        assert_eq!(read(chunked).unwrap(), "Hello, world");
+        assert!(read(&chunked.replace("0\r\nX-Trailer: 1\r\n\r\n", "")).is_err(), "cut off");
+        assert!(read(&chunked.replace("7;", "FFFFFFFFFFFFFFFF;")).is_err());
+        assert_eq!(read("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokmore").unwrap(), "ok");
+        assert!(read("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok").is_err());
+        assert!(read("HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\nok").is_err());
+        assert_eq!(read("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.0 200 OK\r\n\r\nall of it").unwrap(), "all of it");
     }
 }

@@ -1,17 +1,10 @@
-//! Lyn-Rust project loader (`lyn.json`), `.lynrs` file discovery, file-based routing,
-//! cross-file diagnostics, and `.lyn-cache/` incremental compilation manifest.
+//! `lyn.json`, the `.lynrs` files of a project, the addresses of its pages folder, and what is in a project.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::compiler::compiler::{
-    compile_source_with_externals, scan_server_fn_names, CompiledFile, DiscoveredPermission,
-    FunctionMeta,
-};
-use crate::compiler::directives::AdminDirective;
-use crate::compiler::jsx_parser::Diagnostic;
-use crate::crypto::sha256_hex;
+use crate::compiler::diagnostics::{Diagnostic, DiagnosticSeverity};
 use crate::json::Json;
 
 #[derive(Debug, Clone)]
@@ -23,6 +16,8 @@ pub struct LynConfig {
     pub navigation: String,
     pub rpc_path: String,
     pub bootstrap: Option<String>,
+    /// The folder with the `.sql` files of `lynrs migrate`
+    pub migrations: String,
 }
 
 impl Default for LynConfig {
@@ -37,6 +32,7 @@ impl Default for LynConfig {
             navigation: "spa".to_string(),
             rpc_path: "/_lyn/rpc".to_string(),
             bootstrap: None,
+            migrations: "database/migrations".to_string(),
         }
     }
 }
@@ -81,6 +77,9 @@ impl LynConfig {
         if let Some(boot) = json.get("bootstrap").and_then(Json::as_str) {
             cfg.bootstrap = Some(boot.to_string());
         }
+        if let Some(m) = json.get("migrations").and_then(Json::as_str) {
+            cfg.migrations = m.to_string();
+        }
         cfg
     }
 }
@@ -91,8 +90,7 @@ pub struct PageEntry {
     pub route_path: String,
     pub component: String,
     pub source_file: String,
-    pub is_layout: bool,
-    pub is_not_found: bool,
+    /// It has browser code of its own
     pub is_interactive: bool,
 }
 
@@ -102,261 +100,91 @@ pub struct EndpointEntry {
     pub path: String,
     pub fn_name: String,
     pub source_file: String,
-    pub auth_ability: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredPermission {
+    pub key: String,
+    pub label: Option<String>,
+    pub group: Option<String>,
+    pub source_file: String,
+}
+
+/// A function that browsers can call.
+#[derive(Debug, Clone)]
+pub struct ServerFn {
+    pub name: String,
+    pub source_file: String,
     pub service: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AdminEntry {
-    pub fn_name: String,
-    pub source_file: String,
-    pub directive: AdminDirective,
-    pub route_method: Option<String>,
-    pub route_path: Option<String>,
-}
-
+/// What is in a project, for `lynrs check`, `lynrs list` and Studio.
 #[derive(Debug, Clone)]
 pub struct CompiledProject {
-    pub root: PathBuf,
     pub config: LynConfig,
-    pub files: Vec<CompiledFile>,
+    pub files: Vec<String>,
     pub pages: Vec<PageEntry>,
     pub endpoints: Vec<EndpointEntry>,
-    pub rpcs: Vec<(String, String, Option<String>)>, // (fn_name, file, service)
+    pub rpcs: Vec<ServerFn>,
     pub permissions: Vec<DiscoveredPermission>,
-    pub admin_entries: Vec<AdminEntry>,
     pub services: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl CompiledProject {
-    pub fn scan_and_compile(project_dir: impl AsRef<Path>) -> Self {
-        let root = project_dir.as_ref().to_path_buf();
-        let config = LynConfig::load(&root);
-        let mut lynrs_files = Vec::new();
+    pub fn scan_and_compile(dir: impl AsRef<Path>) -> Self {
+        let dir = dir.as_ref();
+        let config = LynConfig::load(dir);
+        let app = crate::native::codegen::translate(crate::native::run::sources(dir, &config), &crate::native::run::pages_dir(&config));
+        let file = |i: usize| app.files[i].path.clone();
+        let funcs = || app.files.iter().flat_map(|f| f.funcs.iter().map(move |x| (f, x)));
 
-        for src_dir in config.sources.keys() {
-            let full = root.join(src_dir);
-            collect_lynrs_files(&full, &mut lynrs_files);
-        }
-        if lynrs_files.is_empty() {
-            collect_lynrs_files(&root, &mut lynrs_files);
-        }
-        lynrs_files.sort();
-
-        let mut files = Vec::new();
-        let mut pages = Vec::new();
-        let mut endpoints = Vec::new();
-        let mut rpcs = Vec::new();
         let mut permissions: Vec<DiscoveredPermission> = Vec::new();
-        let mut admin_entries = Vec::new();
         let mut services: Vec<String> = Vec::new();
-        let mut diagnostics = Vec::new();
-
-        let pages_prefix = config.pages.clone().unwrap_or_else(|| "ui/pages".to_string());
-
-        // Pre-pass: load all `.lynrs` sources and collect cross-file server RPC names
-        let mut loaded: Vec<(String, String)> = Vec::new();
-        let mut project_server_fns: BTreeSet<String> = BTreeSet::new();
-        for abs_path in &lynrs_files {
-            let rel = abs_path
-                .strip_prefix(&root)
-                .unwrap_or(abs_path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if let Ok(source) = fs::read_to_string(abs_path) {
-                for name in scan_server_fn_names(&source) {
-                    project_server_fns.insert(name);
-                }
-                loaded.push((rel, source));
-            }
-        }
-
-        let mut all_called_rpcs: BTreeSet<String> = BTreeSet::new();
-
-        for (rel, source) in loaded {
-            let cf = compile_source_with_externals(&source, &rel, &project_server_fns);
-            diagnostics.extend(cf.diagnostics.iter().cloned());
-            for rpc in &cf.server_rpcs {
-                all_called_rpcs.insert(rpc.clone());
-            }
-
-            for p in &cf.permissions {
+        for (f, func) in funcs() {
+            for p in &func.directives.permissions {
                 if !permissions.iter().any(|e| e.key == p.key) {
-                    permissions.push(p.clone());
+                    permissions.push(DiscoveredPermission { key: p.key.clone(), label: p.label.clone(), group: p.group.clone(), source_file: f.path.clone() });
                 }
             }
-
-            let in_pages = is_in_pages_dir(&rel, &pages_prefix);
-
-            for func in &cf.functions {
-                if let Some(svc) = &func.directives.service {
-                    if !services.contains(svc) {
-                        services.push(svc.clone());
-                    }
-                }
-                if let Some(adm) = &func.directives.admin {
-                    admin_entries.push(AdminEntry {
-                        fn_name: func.name.clone(),
-                        source_file: rel.clone(),
-                        directive: adm.clone(),
-                        route_method: func.directives.route.as_ref().map(|r| r.method.clone()),
-                        route_path: func.directives.route.as_ref().map(|r| r.path.clone()),
-                    });
-                }
-
-                if func.is_component {
-                    let lower_file = Path::new(&rel)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let is_layout = lower_file == "layout";
-                    let is_not_found = lower_file == "not_found" || lower_file == "notfound";
-
-                    if let Some(rt) = &func.directives.route {
-                        pages.push(PageEntry {
-                            method: rt.method.clone(),
-                            route_path: rt.path.clone(),
-                            component: func.name.clone(),
-                            source_file: rel.clone(),
-                            is_layout,
-                            is_not_found,
-                            is_interactive: func.is_interactive,
-                        });
-                    } else if in_pages {
-                        let inferred = infer_route_from_file(&rel, &pages_prefix);
-                        pages.push(PageEntry {
-                            method: "GET".to_string(),
-                            route_path: inferred,
-                            component: func.name.clone(),
-                            source_file: rel.clone(),
-                            is_layout,
-                            is_not_found,
-                            is_interactive: func.is_interactive,
-                        });
-                    }
-                } else {
-                    if let Some(rt) = &func.directives.route {
-                        endpoints.push(EndpointEntry {
-                            method: rt.method.clone(),
-                            path: rt.path.clone(),
-                            fn_name: func.name.clone(),
-                            source_file: rel.clone(),
-                            auth_ability: func.directives.auth.as_ref().and_then(|a| a.ability.clone()),
-                            service: func.directives.service.clone(),
-                        });
-                    }
-                }
-            }
-
-            files.push(cf);
+            services.extend(func.directives.service.iter().filter(|s| !services.contains(s)).cloned().collect::<Vec<_>>());
         }
-
-        // Collect all discovered RPCs defined in any project file (whether called locally or cross-file)
-        for cf in &files {
-            for func in &cf.functions {
-                if !func.is_component && all_called_rpcs.contains(&func.name) {
-                    if !rpcs.iter().any(|(n, _, _)| n == &func.name) {
-                        rpcs.push((
-                            func.name.clone(),
-                            cf.source_path.clone(),
-                            func.directives.service.clone(),
-                        ));
-                    }
-                }
-            }
-        }
-
         Self {
-            root,
-            config,
-            files,
-            pages,
-            endpoints,
-            rpcs,
+            pages: app
+                .pages
+                .iter()
+                .map(|p| PageEntry {
+                    method: p.method.clone(),
+                    route_path: p.path.clone(),
+                    component: p.name.clone(),
+                    source_file: file(p.file),
+                    is_interactive: app.scripts.iter().any(|s| s.0 == p.name),
+                })
+                .collect(),
+            endpoints: app.endpoints.iter().map(|e| EndpointEntry { method: e.method.clone(), path: e.path.clone(), fn_name: e.name.clone(), source_file: file(e.file) }).collect(),
+            rpcs: app
+                .rpcs
+                .iter()
+                .map(|(name, i)| ServerFn {
+                    name: name.clone(),
+                    source_file: file(*i),
+                    service: app.files[*i].funcs.iter().find(|f| f.name == *name).and_then(|f| f.directives.service.clone()),
+                })
+                .collect(),
+            files: app.files.iter().map(|f| f.path.clone()).collect(),
             permissions,
-            admin_entries,
             services,
-            diagnostics,
+            diagnostics: app.problems,
+            config,
         }
     }
 
     pub fn has_errors(&self) -> bool {
-        self.diagnostics
-            .iter()
-            .any(|d| d.severity == crate::compiler::jsx_parser::DiagnosticSeverity::Error)
-    }
-
-    pub fn components_map(&self) -> BTreeMap<String, FunctionMeta> {
-        let mut map = BTreeMap::new();
-        for cf in &self.files {
-            for f in &cf.functions {
-                if f.is_component {
-                    map.insert(f.name.clone(), f.clone());
-                }
-            }
-        }
-        map
-    }
-
-    /// Writes compiled `.rs`, `.js`, and `manifest.json` into `.lyn-cache/gen/`.
-    pub fn write_cache(&self) -> std::io::Result<PathBuf> {
-        let cache_dir = self.root.join(&self.config.cache);
-        let gen_dir = cache_dir.join("gen");
-        fs::create_dir_all(&gen_dir)?;
-
-        let mut manifest = Json::object();
-        let mut entries = Json::object();
-
-        for cf in &self.files {
-            let safe_base = cf
-                .source_path
-                .replace('/', "_")
-                .replace('\\', "_")
-                .trim_end_matches(".lynrs")
-                .to_string();
-            let hash = &sha256_hex(cf.rs_code.as_bytes())[..10];
-            let rs_file = format!("{}.{}.rs", safe_base, hash);
-            fs::write(gen_dir.join(&rs_file), &cf.rs_code)?;
-
-            let mut rec = Json::object();
-            rec.insert("rs", Json::from(rs_file));
-            if !cf.js_code.is_empty() {
-                let js_file = format!("{}.{}.js", safe_base, hash);
-                fs::write(gen_dir.join(&js_file), &cf.js_code)?;
-                rec.insert("js", Json::from(js_file));
-            }
-            rec.insert("static", Json::Bool(cf.is_static_only()));
-            entries.insert(cf.source_path.clone(), rec);
-        }
-
-        manifest.insert("version", Json::from(env!("CARGO_PKG_VERSION")));
-        manifest.insert("files", entries);
-        fs::write(cache_dir.join("manifest.json"), manifest.to_json_string())?;
-        Ok(cache_dir)
-    }
-
-    pub fn layout_file(&self) -> Option<&CompiledFile> {
-        self.pages
-            .iter()
-            .find(|p| p.is_layout)
-            .and_then(|p| self.files.iter().find(|f| f.source_path == p.source_file))
-    }
-
-    pub fn not_found_file(&self) -> Option<&CompiledFile> {
-        self.pages
-            .iter()
-            .find(|p| p.is_not_found)
-            .and_then(|p| self.files.iter().find(|f| f.source_path == p.source_file))
-    }
-
-    pub fn file_by_path(&self, rel: &str) -> Option<&CompiledFile> {
-        self.files.iter().find(|f| f.source_path == rel)
+        self.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error)
     }
 }
 
-fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let p = entry.path();
@@ -371,12 +199,6 @@ fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
-}
-
-fn is_in_pages_dir(rel: &str, pages_prefix: &str) -> bool {
-    let p_lower = pages_prefix.trim_matches('/').to_ascii_lowercase();
-    let r_lower = rel.to_ascii_lowercase();
-    r_lower.starts_with(&format!("{}/", p_lower))
 }
 
 pub fn infer_route_from_file(rel: &str, pages_prefix: &str) -> String {

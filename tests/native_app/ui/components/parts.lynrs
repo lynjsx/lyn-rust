@@ -1,0 +1,32 @@
+pub fn Card(title: &str, children: Node) -> Node {
+    return (
+        <section class="card">
+            <h2>{title}</h2>
+            {children}
+        </section>
+    );
+}
+
+pub fn Badge(level: Level, note: Option<&str>) -> Node {
+    let text = match level { Level::High => "high", Level::Low => "low" };
+    return (<b class={cx("badge", { "hot": level == Level::High })}>{text}{note.map(|n| <i> {n}</i>)}</b>);
+}
+
+// Only a prop decides which markup this is: each return has its own handler.
+pub fn Choice(big: bool) -> Node {
+    let mut n = state(0);
+    if big {
+        return (<p id="big"><button id="binc" onClick={|| n += 10}>+10</button><i id="bn">{n}</i></p>);
+    }
+    return (<p id="small"><button id="sinc" onClick={|| n += 1}>+1</button><i id="sn">{n}</i></p>);
+}
+
+pub fn Cart() -> Node {
+    let mut items = context("cart", 0);
+    return (<button id="cart" onClick={|| items += 1}>Cart: {items}</button>);
+}
+
+pub fn CartCount() -> Node {
+    let mut items = context("cart", 0);
+    return (<em id="count">{items} in cart</em>);
+}

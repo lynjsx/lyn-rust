@@ -1,12 +1,16 @@
-pub fn Pending() -> Node {
+pub fn Pending(req: &Request) -> Node {
+    let member = me(req);
+    if turned_away(req) != Some("/pending") {
+        Page::redirect(if member.is_some() { "/" } else { "/login" });
+        return Node::empty();
+    }
+    let Some(member) = member else { return Node::empty(); };
     Page::title("Application Pending — BayaniCoop");
-    let mut member = state({});
     let mut busy = state(false);
 
     let do_sign_out = || {
         busy = true;
-        let dest = signOut();
-        navigate(dest, reload: true);
+        load_page(sign_out());
     };
 
     return (
@@ -14,7 +18,7 @@ pub fn Pending() -> Node {
             <div class="auth-card">
                 <h2>Membership Application Pending Approval</h2>
                 <p class="muted">
-                    Welcome, <strong>{coalesce(member.name, "Applicant")}</strong> ({coalesce(member.memberCode, "")}). Your membership application with an initial Share Capital pledge of <strong>₱{fmt_php(coalesce(member.pledgedShareCapital, 0))}</strong> is currently queued for review by Cooperative Staff or the Board of Directors.
+                    Welcome, <strong>{member.name}</strong> ({member.member_code}). Your membership application with an initial Share Capital pledge of <strong>₱{number_format(member.pledged_share_capital, 2)}</strong> is currently queued for review by Cooperative Staff or the Board of Directors.
                 </p>
                 <div class="alert alert-info" style={{ "margin": "16px 0" }}>
                     Tip: You can sign out and log in as <strong>Marco Reyes</strong> (Staff) or <strong>Elena Santos</strong> (Board Chair) to approve this application in the Approvals Queue!

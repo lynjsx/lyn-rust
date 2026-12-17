@@ -8,7 +8,7 @@
 //! - `X-Lyn-Hops` header enforces HTTP `508 Loop Detected` when hop limit is exceeded.
 //! - Visitor client IP propagated strictly inside the verified signed token (H-12).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::crypto::{base64url_decode, base64url_encode, ct_eq, hmac_sha256, random_hex, sha256_hex};
 use crate::http::middleware::now_unix;
-use crate::http::outbound::{OutboundClient, OutboundRequest};
+use crate::http::outbound::{never_arrived, OutboundClient, OutboundRequest};
 use crate::http::request::Request;
 use crate::http::rpc::RpcError;
 use crate::http::security::require_secret;
@@ -237,6 +237,7 @@ pub struct Mesh {
     pub auth: ServiceAuth,
     pub outbound: OutboundClient,
     services: BTreeMap<String, Vec<String>>, // service -> replica base URLs
+    repeatable: BTreeSet<String>,
     rr_counters: Arc<Mutex<BTreeMap<String, Arc<AtomicUsize>>>>,
 }
 
@@ -247,6 +248,7 @@ impl Mesh {
             auth: ServiceAuth::new(secret)?,
             outbound: OutboundClient::new(),
             services: BTreeMap::new(),
+            repeatable: BTreeSet::new(),
             rr_counters: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
@@ -254,6 +256,12 @@ impl Mesh {
     pub fn with_outbound(mut self, outbound: OutboundClient) -> Self {
         self.outbound = outbound;
         self
+    }
+
+    /// Names functions that may run twice, such as those that only read. When a copy of the service fails during such a
+    /// call, or doesn't answer in time, another copy gets it. Other calls are only passed on when the first never got them.
+    pub fn safe_to_repeat(&mut self, functions: &[&str]) {
+        self.repeatable.extend(functions.iter().map(|f| f.to_string()));
     }
 
     pub fn add_service(&mut self, name: impl Into<String>, endpoints: Vec<String>) {
@@ -285,8 +293,9 @@ impl Mesh {
         &self.services
     }
 
-    /// Forwards an RPC call to `target_service` with round-robin balancing, failover, fresh per-attempt
-    /// single-use HMAC tokens (H-18), and `X-Lyn-Hops` loop detection (HTTP 508).
+    /// Forwards an RPC call to `target_service` with round-robin balancing, fresh per-attempt single-use HMAC tokens
+    /// (H-18), and `X-Lyn-Hops` loop detection (HTTP 508). Another copy gets the call when this one didn't: one that may
+    /// have run isn't sent again, unless it is `safe_to_repeat`.
     pub fn forward_rpc(
         &self,
         target_service: &str,
@@ -303,10 +312,12 @@ impl Mesh {
         }
 
         let Some(nodes) = self.services.get(target_service) else {
-            return Err(RpcError::new(502, format!("No nodes registered for service '{}'", target_service)));
+            eprintln!("[lyn] LYN_SPLIT_SERVICES has no addresses for service '{}'", target_service);
+            return Err(RpcError::new(502, "This part of the site doesn't answer right now. Please try again"));
         };
         if nodes.is_empty() {
-            return Err(RpcError::new(502, format!("Service '{}' has no active replicas", target_service)));
+            eprintln!("[lyn] service '{}' has no addresses", target_service);
+            return Err(RpcError::new(502, "This part of the site doesn't answer right now. Please try again"));
         }
 
         let start_idx = {
@@ -323,6 +334,7 @@ impl Mesh {
         let body = payload.to_json_string().into_bytes();
 
         let mut last_err = String::new();
+        let mut may_have_run = false;
         for offset in 0..nodes.len() {
             let base = &nodes[(start_idx + offset) % nodes.len()];
             let rpc_path = "/_lyn/rpc";
@@ -335,7 +347,7 @@ impl Mesh {
                     "POST",
                     rpc_path,
                     &body,
-                    &incoming.remote_addr,
+                    incoming.visitor(),
                     incoming.user_id.as_deref(),
                 )
                 .map_err(|e| RpcError::internal(e))?;
@@ -367,15 +379,27 @@ impl Mesh {
                         .unwrap_or_else(|| format!("Service error (HTTP {})", res.status));
                     return Err(RpcError::new(res.status, msg));
                 }
+                // (503 without an answer of the function: the server had no room for the request)
                 Ok(res) => {
                     last_err = format!("{} returned HTTP {}", base, res.status);
+                    may_have_run |= res.status != 503 || Json::parse(&res.body_string()).is_ok();
                 }
                 Err(e) => {
+                    may_have_run |= !never_arrived(&e);
                     last_err = e;
                 }
             }
+            if may_have_run && !self.repeatable.contains(fn_name) {
+                break;
+            }
         }
-        Err(RpcError::new(502, format!("All replicas for '{}' failed: {}", target_service, last_err)))
+        // (addresses and ports are for the log)
+        eprintln!("[lyn] service '{}' gave no answer to {}(): {}", target_service, fn_name, last_err);
+        Err(RpcError::new(502, if may_have_run {
+            "This part of the site didn't answer. Please check whether it was done before you try again"
+        } else {
+            "This part of the site doesn't answer right now. Please try again"
+        }))
     }
 }
 
@@ -445,6 +469,37 @@ mod tests {
         let mut req = Request::new("POST", "/_lyn/rpc");
         let res = mesh.forward_rpc("billing", "charge", &[Json::Int(10)], &req).unwrap();
         assert_eq!(res, Json::Int(99));
+
+        // A call that may have run isn't sent to another copy, unless that does no harm
+        let calls = Arc::new(Mutex::new(0));
+        for (first, status) in [(Err("Outbound read error: timed out".to_string()), 0), (Ok(()), 500), (Ok(()), 502), (Err("Outbound connect failed: refused".to_string()), 0)] {
+            for safe in [false, true] {
+                *calls.lock().unwrap() = 0;
+                let (n, first) = (calls.clone(), first.clone());
+                let arrived = !matches!(&first, Err(e) if never_arrived(e));
+                let mut m = Mesh::new("gateway", secret).unwrap().with_outbound(OutboundClient::with_mock(move |_| {
+                    *n.lock().unwrap() += 1;
+                    if *n.lock().unwrap() == 1 {
+                        first.clone()?;
+                        return Ok(OutboundResponse { status, headers: vec![], body: br#"{"ok":false,"error":"Internal Server Error"}"#.to_vec() });
+                    }
+                    Ok(OutboundResponse { status: 200, headers: vec![], body: br#"{"ok":true,"result":1}"#.to_vec() })
+                }));
+                m.load_split_env("billing=http://127.0.0.1:8081,http://127.0.0.1:8082");
+                if safe {
+                    m.safe_to_repeat(&["charge"]);
+                }
+                let r = m.forward_rpc("billing", "charge", &[], &req);
+                let again = safe || !arrived;
+                assert_eq!((*calls.lock().unwrap(), r.is_ok()), (1 + again as i32, again), "{status} {safe} {arrived}");
+            }
+        }
+
+        // Where the services are is not for visitors
+        let mut down = Mesh::new("gateway", secret).unwrap().with_outbound(OutboundClient::with_mock(|req| Err(format!("no answer from {}", req.url))));
+        down.load_split_env("billing=http://10.1.2.3:8081");
+        let says = down.forward_rpc("billing", "charge", &[], &req).unwrap_err();
+        assert!(says.status == 502 && !says.message.contains("10.1.2.3") && !says.message.contains("billing"), "{says:?}");
 
         req.set_header(SERVICE_HOPS_HEADER, "8");
         assert_eq!(mesh.forward_rpc("billing", "charge", &[], &req).unwrap_err().status, 508);

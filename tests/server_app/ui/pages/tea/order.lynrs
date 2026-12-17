@@ -1,0 +1,17 @@
+pub fn Order() -> Node {
+    let mut size = state("m");
+    let mut note = state("\nLikes <b>");
+    let mut more = state(false);
+    return (
+        <form>
+            <select value={size} onChange={|e| size = e.target.value}>
+                <option value="s">Small</option>
+                <optgroup label="Others"><option value="m">Medium</option></optgroup>
+            </select>
+            <textarea value={note} onInput={|e| note = e.target.value}></textarea>
+            <p>{size}: {note}</p>
+            <button type="button" onClick={|| more = !more}>More</button>
+            {if more { <i><select value={size}><option>s</option><option>m</option></select><textarea value={note}></textarea></i> } else { <i></i> }}
+        </form>
+    );
+}

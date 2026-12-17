@@ -1,33 +1,20 @@
-pub fn Analytics() -> Node {
-    let mut data = live("roster", get_analytics(""));
-    let mut user = state(null);
+#[auth(redirect = "/login")]
+pub fn Analytics(req: &Request) -> Node {
+    let week = Page::query("week", "");
+    let mut data: AnalyticsData = live("roster", get_analytics(req, &week));
+    let is_manager = me(req).is_some_and(|u| u.role == "manager" || u.role == "lead");
     let mut toast = context("toast", "");
 
-    let is_manager = user != null && in_array(coalesce(user.role, ""), ["manager", "lead"]);
-    let week_iso = coalesce(data.week, "");
-    let week_label = coalesce(data.weekLabel, "");
-    let prev_week = coalesce(data.prevWeek, "");
-    let next_week = coalesce(data.nextWeek, "");
-    let sum = coalesce(data.summary, {});
-    let departments = coalesce(data.departments, []);
-    let overtime_list = coalesce(data.overtimeList, []);
-    let jobs = coalesce(data.jobs, []);
-    let audit = coalesce(data.audit, []);
+    let week_label = &data.week_label;
+    let sum = &data.summary;
 
-    Page::title("Budget & Payroll · " + week_label + " — ShiftGrid");
+    Page::title(format!("Budget & Payroll · {week_label} — ShiftGrid"));
 
-    let (export_job, exp_status, exp_err, exp_loading, run_export) = call(
-        || {
-            let d = dispatch_payroll_export(week_iso);
-            process_queued_jobs(3);
-            return d;
-        },
-        lazy: true,
-    );
+    let (export_job, _, exp_err, exp_loading, run_export, ..) = call(|week: &str| dispatch_payroll_export(week));
 
     let do_export = || {
-        run_export();
-        toast = "Dispatched Payroll CSV export job for " + week_label + "...";
+        run_export(data.week.clone());
+        toast = format!("Dispatched Payroll CSV export job for {week_label}...");
     };
 
     return (
@@ -35,54 +22,54 @@ pub fn Analytics() -> Node {
             <header class="page-head">
                 <div>
                     <div class="week-nav">
-                        <a href={"/analytics?week=" + urlencode(prev_week)} class="btn btn-sm btn-ghost">← Prev</a>
+                        <a href={format!("/analytics?week={}", url_encode(&data.prev_week))} class="btn btn-sm btn-ghost">← Prev</a>
                         <h1 class="week-title">Budget &amp; Payroll · {week_label}</h1>
-                        <a href={"/analytics?week=" + urlencode(next_week)} class="btn btn-sm btn-ghost">Next →</a>
+                        <a href={format!("/analytics?week={}", url_encode(&data.next_week))} class="btn btn-sm btn-ghost">Next →</a>
                     </div>
                     <p class="muted">Real-time labor cost, 1.5× overtime compliance, durable CSV payroll exports &amp; audit trail</p>
                 </div>
 
-                {is_manager ? (
+                {if is_manager {
                     <button type="button" class="btn btn-primary" onClick={do_export} disabled={exp_loading}>
-                        {exp_loading ? "Generating CSV..." : "⤓ Export Payroll CSV (Queue Job)"}
+                        {if exp_loading { "Generating CSV..." } else { "⤓ Export Payroll CSV (Queue Job)" }}
                     </button>
-                ) : null}
+                }}
             </header>
 
-            {exp_status == "success" && export_job != null && get(export_job, "jobId", 0) > 0 ? (
+            {if let Some(job) = &export_job {
                 <div class="alert alert-ok row-between">
-                    <span>Payroll export job <strong>#{get(export_job, "jobId", 0)}</strong> completed!</span>
+                    <span>Payroll export job <strong>#{job.job_id}</strong> completed!</span>
                     <div class="row-gap">
-                        <a href={"/api/payroll/" + to_string(get(export_job, "jobId", 0)) + "/download"} class="btn btn-sm btn-primary" data-reload>
+                        <a href={format!("/api/payroll/{}/download", job.job_id)} class="btn btn-sm btn-primary" data-reload>
                             Download CSV
                         </a>
-                        <a href={"/jobs/" + to_string(get(export_job, "jobId", 0))} class="btn btn-sm btn-ghost">
+                        <a href={format!("/jobs/{}", job.job_id)} class="btn btn-sm btn-ghost">
                             View Job Monitor →
                         </a>
                     </div>
                 </div>
-            ) : null}
-            {exp_err != null && exp_err != "" ? <div class="alert alert-danger">{exp_err}</div> : null}
+            }}
+            {if exp_err.is_some() { <div class="alert alert-danger">{exp_err}</div> }}
 
             <section class="kpi-strip">
                 <div class="kpi-card">
                     <div class="kpi-label">Total Weekly Payroll</div>
-                    <div class="kpi-val">${number_format(coalesce(sum.cost, 0), 2)}</div>
+                    <div class="kpi-val">${number_format(sum.cost, 2)}</div>
                     <div class="kpi-sub">Regular + 1.5× Overtime</div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">Scheduled Hours</div>
-                    <div class="kpi-val">{coalesce(sum.hours, 0)}h</div>
-                    <div class="kpi-sub">{coalesce(sum.assigned, 0)} assigned shifts</div>
+                    <div class="kpi-val">{sum.hours}h</div>
+                    <div class="kpi-sub">{sum.assigned} assigned shifts</div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">Overtime Exposure</div>
-                    <div class={cx("kpi-val", { "text-danger": coalesce(sum.overtime, 0) > 0 })}>{coalesce(sum.overtime, 0)}h</div>
-                    <div class="kpi-sub">{len(overtime_list)} employee(s) over cap</div>
+                    <div class={cx!("kpi-val", { "text-danger": sum.overtime > 0.0 })}>{sum.overtime}h</div>
+                    <div class="kpi-sub">{data.overtime_list.len()} employee(s) over cap</div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">Unfilled Shifts</div>
-                    <div class={cx("kpi-val", { "text-warn": coalesce(sum.open, 0) > 0 })}>{coalesce(sum.open, 0)}</div>
+                    <div class={cx!("kpi-val", { "text-warn": sum.open > 0 })}>{sum.open}</div>
                     <div class="kpi-sub">Open coverage gaps</div>
                 </div>
             </section>
@@ -91,7 +78,7 @@ pub fn Analytics() -> Node {
                 <section class="panel">
                     <h2>Department Budget Utilization</h2>
                     <div class="stack">
-                        {map(departments, |d| (
+                        {data.departments.iter().map(|d| (
                             <div key={d.id} class="budget-row">
                                 <div class="row-between">
                                     <strong><span class="dot" style={{ "background": d.color }}></span>{d.name} ({d.hours}h)</strong>
@@ -99,8 +86,8 @@ pub fn Analytics() -> Node {
                                 </div>
                                 <div class="progress-track">
                                     <div
-                                        class={cx("progress-fill", { "fill-danger": d.pct > 100, "fill-warn": d.pct > 85 && d.pct <= 100 })}
-                                        style={{ "width": to_string(min(100, d.pct)) + "%" }}
+                                        class={cx!("progress-fill", { "fill-danger": d.pct > 100, "fill-warn": d.pct > 85 && d.pct <= 100 })}
+                                        style={{ "width": format!("{}%", min(100, d.pct)) }}
                                     ></div>
                                 </div>
                             </div>
@@ -110,15 +97,13 @@ pub fn Analytics() -> Node {
 
                 <section class="panel">
                     <h2>Overtime Compliance Watchlist</h2>
-                    {len(overtime_list) == 0 ? (
-                        <p class="muted">No employees exceed their weekly hour cap this week ✓</p>
-                    ) : (
+                    {if data.overtime_list.len() == 0 { <p class="muted">No employees exceed their weekly hour cap this week ✓</p> } else {
                         <table class="simple-table">
                             <thead>
                                 <tr><th>Employee</th><th>Dept</th><th>Hours</th><th>Overtime</th><th>Cost</th></tr>
                             </thead>
                             <tbody>
-                                {map(overtime_list, |o| (
+                                {data.overtime_list.iter().map(|o| (
                                     <tr key={o.name}>
                                         <td><strong>{o.name}</strong></td>
                                         <td>{o.dept_code}</td>
@@ -129,37 +114,35 @@ pub fn Analytics() -> Node {
                                 ))}
                             </tbody>
                         </table>
-                    )}
+                    }}
                 </section>
             </div>
 
             <div class="two-col">
                 <section class="panel">
                     <h2>Recent Durable Queue Jobs</h2>
-                    {len(jobs) == 0 ? (
-                        <p class="muted">No background jobs run yet. Click "Export Payroll CSV" above or "Auto-Fill Open Shifts" on the Roster.</p>
-                    ) : (
+                    {if data.jobs.len() == 0 { <p class="muted">No background jobs run yet. Click "Export Payroll CSV" above or "Auto-Fill Open Shifts" on the Roster.</p> } else {
                         <div class="req-list">
-                            {map(jobs, |j| (
-                                <div key={j.jobId} class="req-card row-between">
+                            {data.jobs.iter().map(|j| (
+                                <div key={j.job_id} class="req-card row-between">
                                     <div>
-                                        <strong>#{j.jobId} · {j.name}</strong>
-                                        <div class="small muted">{coalesce(j.message, j.status)}</div>
+                                        <strong>#{j.job_id} · {j.name}</strong>
+                                        <div class="small muted">{j.message}</div>
                                     </div>
                                     <div class="row-gap">
-                                        <span class={cx("pill", "pill-" + j.status)}>{upper(j.status)} {j.progress}%</span>
-                                        <a href={"/jobs/" + to_string(j.jobId)} class="btn btn-sm btn-ghost">Open</a>
+                                        <span class={cx!("pill", format!("pill-{}", j.status))}>{j.status.to_uppercase()} {j.progress}%</span>
+                                        <a href={format!("/jobs/{}", j.job_id)} class="btn btn-sm btn-ghost">Open</a>
                                     </div>
                                 </div>
                             ))}
                         </div>
-                    )}
+                    }}
                 </section>
 
                 <section class="panel">
                     <h2>Live Audit Trail</h2>
                     <div class="audit-list">
-                        {map(audit, |a| (
+                        {data.audit.iter().map(|a| (
                             <div key={a.id} class="audit-row">
                                 <div class="row-between">
                                     <strong>{a.actor}</strong>

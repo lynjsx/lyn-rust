@@ -1,11 +1,11 @@
 //! Built-in LSP 3.17 stdio Language Server (`lynrs lsp`) for `.lynrs` files.
 //! Supports `initialize`, `didOpen`, `didChange`, `didClose` (publishing live compile diagnostics),
-//! `hover`, `completion`, `documentSymbol`, and `definition` across VS Code, Neovim, Zed, Helix, and Sublime.
+//! `completion` and `documentSymbol` across VS Code, Neovim, Zed, Helix, and Sublime.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 
-use crate::compiler::{compile_source, DiagnosticSeverity};
+use crate::compiler::DiagnosticSeverity;
 use crate::json::Json;
 
 pub struct LspServer {
@@ -62,10 +62,8 @@ impl LspServer {
                 );
                 let mut caps = Json::object();
                 caps.insert("textDocumentSync", sync);
-                caps.insert("hoverProvider", Json::Bool(true));
                 caps.insert("completionProvider", comp);
                 caps.insert("documentSymbolProvider", Json::Bool(true));
-                caps.insert("definitionProvider", Json::Bool(true));
 
                 let mut info = Json::object();
                 info.insert("name", Json::from("lynrs-lsp"));
@@ -121,11 +119,11 @@ impl LspServer {
                     .and_then(Json::as_str)
                     .unwrap_or("");
                 let syms = if let Some(text) = self.docs.get(uri) {
-                    let cf = compile_source(text, uri);
-                    cf.functions
+                    crate::native::items::scan(uri, text)
+                        .funcs
                         .into_iter()
                         .map(|f| {
-                            let line0 = f.line.saturating_sub(1) as i64;
+                            let line0 = text[..f.at].matches('\n').count() as i64;
                             let mut pos = Json::object();
                             pos.insert("line", Json::Int(line0));
                             pos.insert("character", Json::Int(0));
@@ -133,8 +131,9 @@ impl LspServer {
                             range.insert("start", pos.clone());
                             range.insert("end", pos);
                             let mut sym = Json::object();
+                            let is_component = f.returns_markup();
                             sym.insert("name", Json::from(f.name));
-                            sym.insert("kind", Json::Int(if f.is_component { 5 } else { 12 })); // Class vs Function
+                            sym.insert("kind", Json::Int(if is_component { 5 } else { 12 })); // Class vs Function
                             sym.insert("range", range.clone());
                             sym.insert("selectionRange", range);
                             sym
@@ -149,10 +148,10 @@ impl LspServer {
                 let items = [
                     ("state", "Reactive state hook: let mut x = state(initial);"),
                     ("context", "Shared island context: let mut theme = context(\"theme\", \"light\");"),
-                    ("live", "Realtime DB subscription: let items = live(list_items());"),
-                    ("call", "Reactive HTTP/Promise/upload wrapper: call(...)"),
+                    ("live", "Loaded again when there is news: let mut items = live(\"items\", list_items());"),
+                    ("call", "A request and what became of it: let (data, status, error, loading, run, ..) = call(get(\"/api/items\"));"),
                     ("is_allowed", "Granular RBAC check: is_allowed(\"tasks.create\")"),
-                    ("#[route(\"/path\")]", "Declare page or JSON endpoint route"),
+                    ("#[route(\"GET\", \"/path\")]", "Declare page or JSON endpoint route"),
                     ("#[auth]", "Require authenticated user (fail-closed)"),
                     ("#[permission(\"key\")]", "Declare RBAC Permission Object"),
                     ("#[admin(group = \"General\", kind = \"table\")]", "Expose handler in /_lyn/admin"),
@@ -171,20 +170,6 @@ impl LspServer {
                     .collect();
                 vec![jsonrpc_result(id.unwrap_or(Json::Null), Json::Array(arr))]
             }
-            "textDocument/hover" => {
-                let mut contents = Json::object();
-                contents.insert("kind", Json::from("markdown"));
-                contents.insert(
-                    "value",
-                    Json::from("**Lyn-Rust (`.lynrs`)**: Typed Rust component / RPC template compiled to native SSR + minimal reactive JS."),
-                );
-                let mut res = Json::object();
-                res.insert("contents", contents);
-                vec![jsonrpc_result(id.unwrap_or(Json::Null), res)]
-            }
-            "textDocument/definition" => {
-                vec![jsonrpc_result(id.unwrap_or(Json::Null), Json::Array(vec![]))]
-            }
             _ => {
                 if let Some(req_id) = id {
                     vec![jsonrpc_result(req_id, Json::Null)]
@@ -197,9 +182,9 @@ impl LspServer {
 }
 
 fn publish_diagnostics(uri: &str, text: &str) -> Json {
-    let cf = compile_source(text, uri);
-    let diags: Vec<Json> = cf
-        .diagnostics
+    let path = crate::http::security::percent_decode(uri.strip_prefix("file://").unwrap_or(uri)).unwrap_or_else(|| uri.to_string());
+    let found = crate::native::run::check_file(std::path::Path::new(&path), text);
+    let diags: Vec<Json> = found
         .into_iter()
         .map(|d| {
             let mut start = Json::object();

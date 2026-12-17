@@ -1,0 +1,16 @@
+pub fn payroll() -> i64 { 3 }
+
+pub fn Payroll() -> Node {
+    let mut n = live("payroll", payroll());
+    return (<p>{n}</p>);
+}
+
+#[route("GET", "/api/me")]
+pub fn me(req: &Request) -> String { req.user_id.clone().unwrap_or("nobody".into()) }
+
+#[route("GET", "/api/notes")]
+pub fn notes() -> i64 { crate::bootstrap::notes() }
+
+#[route("GET", "/api/secret")]
+#[auth]
+pub fn secret() -> i64 { 6 }

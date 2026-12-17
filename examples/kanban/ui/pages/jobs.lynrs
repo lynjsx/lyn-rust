@@ -1,13 +1,24 @@
-#[route("GET", "/jobs/{jobId}")]
-pub fn Jobs(jobId: i64) -> Node {
-    let (work_res, work_status, work_err, working, run_worker) = call(|| process_kanban_jobs(3));
+// One of your background jobs; somebody else's isn't found.
+#[route("GET", "/jobs/{id}")]
+#[auth(redirect = "/login")]
+pub fn JobPage(req: &Request, id: i64) -> Result<Node, RpcError> {
+    if job_progress(req, id).is_none() {
+        return Err(RpcError::not_found("No such job"));
+    }
+    Page::title(format!("Job #{id} — SprintFlow"));
+    return Ok(<JobMonitor req={req} id={id} />);
+}
+
+pub fn JobMonitor(req: &Request, id: i64) -> Node {
+    let (_, work_status, work_err, working, run_worker, ..) = call(|most: i64| process_kanban_jobs(most));
+
 
     return (
         <div class="page">
             <header class="page-head">
                 <div>
                     <h1>Background Job Monitor</h1>
-                    <p class="muted">Real-time progress streamed via <code>live("job:{jobId}", job_progress({jobId}))</code></p>
+                    <p class="muted">Real-time progress streamed via <code>live("job:{id}", job_progress({id}))</code></p>
                 </div>
                 <div class="head-actions">
                     <a href="/" class="btn btn-ghost">← Kanban Board</a>
@@ -15,16 +26,16 @@ pub fn Jobs(jobId: i64) -> Node {
                 </div>
             </header>
 
-            <JobProgressBar jobId={jobId} label="Durable Queue Job" />
+            <JobProgressBar req={req} id={id} label="Durable Queue Job" />
 
             <div class="panel">
                 <div class="row-between">
-                    <span class="small muted">Worker status: {working ? "Processing..." : work_status}</span>
-                    <button type="button" class="btn btn-sm btn-ghost" onClick={run_worker} disabled={working}>
+                    <span class="small muted">Worker status: {if working { "Processing...".to_string() } else { work_status.to_string() }}</span>
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={|| { run_worker(3); }} disabled={working}>
                         ↻ Tick Dev Worker
                     </button>
                 </div>
-                {work_err != null ? <div class="alert alert-danger">{work_err}</div> : null}
+                {if work_err.is_some() { <div class="alert alert-danger">{work_err}</div> }}
             </div>
         </div>
     );

@@ -1,0 +1,93 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust ${{ matrix.rust }} / ${{ matrix.os }} / sqlite=${{ matrix.sqlite }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # The oldest is the rust-version of Cargo.toml, which the README names
+        rust: [stable, '1.85.0']
+        sqlite: [true]
+        include:
+          - { os: ubuntu-latest, rust: stable, sqlite: false }
+          - { os: macos-latest, rust: stable, sqlite: false }
+    env:
+      FEATURES: ${{ !matrix.sqlite && '--no-default-features' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Install Rust
+        env:
+          RUST: ${{ matrix.rust }}
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --no-self-update
+          rustup default "$RUST"
+          rustc --version
+
+      - name: Install SQLite
+        if: runner.os == 'Linux' && matrix.sqlite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      # Builds and runs apps with lynrs too, and their browser code with Node; tests/docs.rs compiles the code of the guides
+      - name: Tests
+        run: cargo test --locked $FEATURES
+
+      - name: Browser runtime with compiled components
+        run: node tests/runtime_test.mjs
+
+      - name: The example apps check and compile
+        if: matrix.sqlite
+        run: |
+          for app in examples/*/; do
+            echo "$app"
+            ./target/debug/lynrs check "$app" --full
+          done
+
+  runtime:
+    name: browser runtime (dist up to date)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm audit --audit-level=high
+
+      - name: runtime/dist matches runtime/*.js
+        run: |
+          node runtime/build.mjs
+          git diff --exit-code -- runtime/dist

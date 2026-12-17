@@ -1,0 +1,9 @@
+pub fn Layout(children: Node) -> Node {
+    let mut open = state(false);
+    return (
+        <div class="shell">
+            <nav><button id="menu" onClick={|| open = !open}>{if open { "Close" } else { "Menu" }}</button></nav>
+            {children}
+        </div>
+    );
+}

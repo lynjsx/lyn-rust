@@ -1,4 +1,5 @@
 pub fn NotFound() -> Node {
+    Page::title("Page Not Found — SprintFlow");
     return (
         <div class="page">
             <div class="panel">

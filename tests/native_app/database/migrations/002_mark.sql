@@ -1,0 +1,4 @@
+ALTER TABLE visits ADD COLUMN marked INTEGER NOT NULL DEFAULT 0;
+
+-- down
+ALTER TABLE visits DROP COLUMN marked;

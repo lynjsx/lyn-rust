@@ -1,0 +1,97 @@
+//! `lyn.json`, read strictly: an app must not start without its setup because of a comma too many.
+
+use std::fs;
+use std::path::Path;
+
+use crate::compiler::diagnostics::loc_at;
+use crate::compiler::{Diagnostic, DiagnosticSeverity};
+use crate::compiler::project::LynConfig;
+use crate::json::{Json, JsonError};
+
+const KEYS: &[&str] = &["sources", "cache", "pages", "public", "navigation", "bootstrap", "migrations", "rpc_path"];
+
+/// The settings of the project in `dir` (the defaults when it has no lyn.json), or what is wrong with them.
+pub fn load(dir: &Path) -> Result<LynConfig, Diagnostic> {
+    match fs::read(dir.join("lyn.json")) {
+        Ok(b) => match String::from_utf8(b) {
+            Ok(text) => check(&text)?,
+            Err(_) => return Err(problem("", 0, "it isn't UTF-8 text".into())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(problem("", 0, e.to_string())),
+    }
+    Ok(LynConfig::load(dir))
+}
+
+/// The same, with the error as a line of text.
+pub fn load_or_say(dir: &Path) -> Result<LynConfig, String> {
+    load(dir).map_err(|d| super::run::show(&d))
+}
+
+fn problem(text: &str, at: usize, message: String) -> Diagnostic {
+    let at = loc_at(text, at);
+    Diagnostic { file: "lyn.json".into(), line: at.line, col: at.col, severity: DiagnosticSeverity::Error, code: "lyn.json".into(), message, hint: None }
+}
+
+fn check(text: &str) -> Result<(), Diagnostic> {
+    let json = Json::parse(text).map_err(|e| {
+        let (at, what) = match e {
+            JsonError::UnexpectedEof => (text.trim_end().len(), "it ends too early: a }, ] or \" is missing".to_string()),
+            JsonError::UnexpectedChar(c @ ('}' | ']'), p) if text[..p].trim_end().ends_with(',') => (text[..p].trim_end().len() - 1, format!("there must be no comma before {}", c)),
+            JsonError::UnexpectedChar('/', p) => (p, "JSON has no comments".into()),
+            JsonError::UnexpectedChar(_, p) => (p, format!("{:?} can't stand here", text[p..].chars().next().unwrap_or(' '))),
+            JsonError::TrailingCharacters(p) => (p, "there is more after its end".into()),
+            JsonError::InvalidNumber(p) | JsonError::InvalidEscape(p) | JsonError::InvalidUnicode(p) => (p, e.to_string()),
+            JsonError::MaxDepthExceeded => (0, e.to_string()),
+        };
+        problem(text, at, format!("this isn't valid JSON: {}", what))
+    })?;
+    let Some(pairs) = json.as_object() else { return Err(problem(text, 0, "it must be an object: { ... }".into())) };
+    for (key, value) in pairs {
+        // (where the key is; one with escapes in it is at the start)
+        let quoted = Json::from(key.as_str()).to_json_string();
+        let at = text.match_indices(&quoted).find(|(i, q)| text[i + q.len()..].trim_start().starts_with(':')).map_or(0, |(i, _)| i);
+        let wants = match (key.as_str(), value) {
+            (k, _) if k.starts_with('$') => continue,
+            ("sources", Json::Object(o)) if !o.is_empty() && o.iter().all(|(_, v)| v.as_str().is_some()) => continue,
+            ("sources", _) => "folders with names, like {\"ui\": \"app\"}",
+            ("pages", Json::Str(_) | Json::Bool(false)) => continue,
+            ("pages", _) => "a folder in quotes, or false",
+            ("navigation", Json::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "spa" | "ssr") => continue,
+            ("navigation", _) => "\"spa\" or \"ssr\"",
+            (k, v) if KEYS.contains(&k) => match v {
+                Json::Str(_) => continue,
+                _ => "a text in quotes",
+            },
+            _ => return Err(problem(text, at, format!("there is no setting {}: they are {}", quoted, KEYS[..KEYS.len() - 1].join(", ")))),
+        };
+        return Err(problem(text, at, format!("{} must be {}", quoted, wants)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_where_lyn_json_is_wrong() {
+        for (text, line, col, says) in [
+            ("{\n  \"bootstrap\": \"setup.rs\",\n}", 2, 26, "no comma before }"),
+            ("{\n  \"bootstrap\": \"setup.rs\"\n  \"pages\": \"ui\"\n}", 3, 3, "'\"' can't stand here"),
+            ("{\n  // mine\n}", 2, 3, "no comments"),
+            ("{ \"public\": \"a\"", 1, 16, "ends too early"),
+            ("{}\n{}", 2, 1, "more after its end"),
+            ("[]", 1, 1, "must be an object"),
+            ("{\n \"bootstap\": \"setup.rs\" }", 2, 2, "no setting \"bootstap\": they are sources, cache"),
+            ("{ \"bootstrap\": true }", 1, 3, "\"bootstrap\" must be a text in quotes"),
+            ("{ \"navigation\": \"Turbo\" }", 1, 3, "must be \"spa\" or \"ssr\""),
+            ("{ \"sources\": [\"ui\"] }", 1, 3, "must be folders with names"),
+            ("", 1, 1, "ends too early"),
+        ] {
+            let d = check(text).expect_err(text);
+            assert!((d.line, d.col) == (line, col) && d.message.contains(says), "{text}\n{d:?}");
+        }
+        check("{ \"$schema\": \"x\", \"sources\": {\"ui\": \"app\"}, \"pages\": false, \"navigation\": \"SSR\", \"bootstrap\": \"setup.rs\" }").unwrap();
+    }
+}

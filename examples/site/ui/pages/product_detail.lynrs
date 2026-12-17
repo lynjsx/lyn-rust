@@ -1,9 +1,23 @@
-// /products/{sku} — Redirects /products/tea -> /products/green-tea; 404 for unknown SKUs.
+// /products/{sku}: /products/tea is the old address of the green tea, and a product there isn't is a 404.
+use std::collections::BTreeMap;
+
 #[route("GET", "/products/{sku}")]
-pub fn Product(sku: &str) -> Node {
+pub fn ProductPage(sku: &str) -> Result<Node, RpcError> {
+    if sku == "tea" {
+        Page::redirect("/products/green-tea");
+        return Ok(Node::empty());
+    }
+    let Some(product) = catalog().into_iter().find(|p| p.sku == sku) else {
+        return Err(RpcError::not_found("No such product"));
+    };
+    Page::title(&product.name);
+    return Ok(<ProductDetails product={&product} />);
+}
+
+pub fn ProductDetails(product: &Product) -> Node {
     let mut qty = state(1);
-    let mut cart = context("cart", {});
-    let in_cart = get(cart, sku, 0);
+    let mut cart: BTreeMap<String, i64> = context("cart", BTreeMap::new());
+    let in_cart = cart.get(&product.sku).copied().unwrap_or(0);
 
     return (
         <article>
@@ -14,9 +28,9 @@ pub fn Product(sku: &str) -> Node {
                 {" "}{qty}{" "}
                 <button type="button" onClick={|| qty += 1}>+</button>
                 {" "}{money(product.price)} each
-                {" "}<button type="button" class="add" onClick={|| cart = set_key(cart, sku, get(cart, sku, 0) + qty)}>Add to cart</button>
+                {" "}<button type="button" class="add" onClick={|| { cart.insert(product.sku.clone(), in_cart + qty); }}>Add to cart</button>
             </p>
-            <p class="in-cart">{in_cart > 0 ? (to_string(in_cart) + " in your cart") : ""}</p>
+            <p class="in-cart">{if in_cart > 0 { format!("{in_cart} in your cart") } else { String::new() }}</p>
             <p><a href="/products">Back to products</a></p>
         </article>
     );

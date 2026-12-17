@@ -1,98 +1,112 @@
-pub fn Approvals() -> Node {
+pub fn Approvals(req: &Request) -> Node {
+    if let Some(to) = turned_away(req) {
+        Page::redirect(to);
+        return Node::empty();
+    }
     Page::title("Approvals Queue — BayaniCoop");
-    let mut data = state({});
+    let mut data: ApprovalsData = live("coop", load_approvals(req));
+    let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut review_note = state("");
     let mut busy = state(false);
     let mut feedback = state("");
     let mut feedback_tone = state("info");
 
-    let actor = coalesce(data.actor, {});
-    let badges = coalesce(data.badges, {});
-    let can_staff = coalesce(actor.isEmployee, false) || coalesce(actor.isDirector, false);
-    let can_board = coalesce(actor.isDirector, false);
+    let actor = &data.actor;
+    let can_staff = actor.is_employee || actor.is_director;
+    let can_board = actor.is_director;
 
-    let pending_members = coalesce(data.pendingMembers, []);
-    let staff_loan_queue = coalesce(data.staffLoanQueue, []);
-    let board_loan_queue = coalesce(data.boardLoanQueue, []);
-    let petty_cash_queue = coalesce(data.pettyCashQueue, []);
-    let awaiting_cm = coalesce(data.awaitingCoMakerLoans, []);
-    let cm_reqs = coalesce(data.coMakerRequests, []);
+    let pending_members = &data.pending_members;
+    let staff_loan_queue = &data.staff_loan_queue;
+    let board_loan_queue = &data.board_loan_queue;
+    let petty_cash_queue = &data.petty_cash_queue;
+    let awaiting_cm = &data.awaiting_co_maker_loans;
+    let cm_reqs = &data.co_maker_requests;
 
-    let do_member = |tid, dec| {
+    let do_member = |tid: i64, dec: &str| {
         busy = true;
-        let res = submitMemberDecision(tid, dec);
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = if dec == "approve" { "Member approved & initial CBU credited!" } else { "Membership application rejected." };
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Action failed.");
+        match submit_member_decision(tid, dec) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = if dec == "approve" { "Member approved & initial CBU credited!" } else { "Membership application rejected." };
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let do_staff_loan = |lid, dec| {
+    let do_staff_loan = |lid: i64, dec: &str| {
         busy = true;
-        let res = submitStaffLoanDecision(lid, dec, review_note);
-        busy = false;
-        if coalesce(res.ok, false) {
-            review_note = "";
-            feedback_tone = "success";
-            feedback = if dec == "approve" { "Loan reviewed and forwarded!" } else { "Loan rejected." };
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Review failed.");
+        match submit_staff_loan_decision(lid, dec, review_note) {
+            Ok(now) => {
+                review_note = "";
+                feedback_tone = "success";
+                feedback = if dec == "approve" { "Loan reviewed and forwarded!" } else { "Loan rejected." };
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let do_disburse = |lid| {
+    let do_disburse = |lid: i64| {
         busy = true;
-        let res = submitDisburseLoan(lid);
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Loan disbursed and amortization schedule generated!";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Disbursement failed.");
+        match submit_disburse_loan(lid) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = "Loan disbursed and amortization schedule generated!";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let do_board_loan = |lid, vote| {
+    let do_board_loan = |lid: i64, vote: &str| {
         busy = true;
-        let res = submitBoardLoanDecision(lid, vote, review_note);
-        busy = false;
-        if coalesce(res.ok, false) {
-            review_note = "";
-            feedback_tone = "success";
-            feedback = "Board vote recorded.";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Board vote failed.");
+        match submit_board_loan_decision(lid, vote, review_note) {
+            Ok(now) => {
+                review_note = "";
+                feedback_tone = "success";
+                feedback = "Board vote recorded.";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let do_pc = |vid, act| {
+    let do_pc = |vid: i64, act: &str| {
         busy = true;
-        let res = submitPettyCashAction(vid, act);
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Petty cash voucher updated (" + act + ").";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Petty cash action failed.");
+        match submit_petty_cash_action(vid, act) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = format!("Petty cash voucher updated ({act}).");
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
     return (
         <div class="layout">
-            <CoopSidebar activePath="/approvals" member={actor} badges={badges} />
+            <CoopSidebar req={req} active="/approvals" />
             <div class="main-col">
                 <header class="topbar">
                     <div>
@@ -100,20 +114,20 @@ pub fn Approvals() -> Node {
                         <div class="topbar-sub">Membership signups, loan reviews, disbursements &amp; petty cash approvals</div>
                     </div>
                     <div class="topbar-actions">
-                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(actor.shareCapital, 0))}</span>
-                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(actor.regularSavings, 0))}</span>
-                        <span class="badge">Pts: {coalesce(actor.rewardPoints, 0)}</span>
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(actor.share_capital)}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(actor.regular_savings)}</span>
+                        <span class="badge">Pts: {actor.reward_points}</span>
                     </div>
                 </header>
 
                 <main class="content">
-                    {!can_staff ? (
+                    {if !can_staff {
                         <div class="alert alert-warning">
                             You are viewing the Approvals Queue in read-only mode. Switch to an Employee (Marco / Sofia / David) or Board Director (Elena / Ramon) to approve items.
                         </div>
-                    ) : null}
+                    }}
 
-                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+                    {if feedback != "" { <div class={format!("alert alert-{feedback_tone}")}>{feedback}</div> }}
 
                     <div class="card">
                         <div class="field" style={{ "max-width": "460px" }}>
@@ -125,13 +139,11 @@ pub fn Approvals() -> Node {
                     <div class="card">
                         <div class="card-header">
                             <div>
-                                <h2 class="card-title">1. Pending Membership Signups ({len(pending_members)})</h2>
+                                <h2 class="card-title">1. Pending Membership Signups ({pending_members.len()})</h2>
                                 <div class="card-sub">New member applications awaiting approval before activation</div>
                             </div>
                         </div>
-                        {len(pending_members) == 0 ? (
-                            <div class="empty-state">No pending membership applications.</div>
-                        ) : (
+                        {if pending_members.len() == 0 { <div class="empty-state">No pending membership applications.</div> } else {
                             <div class="table-wrap">
                                 <table>
                                     <thead>
@@ -144,40 +156,36 @@ pub fn Approvals() -> Node {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {map(pending_members, |pm| (
+                                        {pending_members.iter().map(|pm| (
                                             <tr key={pm.id}>
-                                                <td class="mono">{pm.memberCode}</td>
+                                                <td class="mono">{pm.member_code}</td>
                                                 <td><strong>{pm.name}</strong></td>
                                                 <td>{pm.email} · {pm.department}</td>
-                                                <td class="num">₱{fmt_php(pm.pledgedShareCapital)}</td>
+                                                <td class="num">₱{fmt_php(pm.pledged_share_capital)}</td>
                                                 <td>
-                                                    {can_staff ? (
+                                                    {if can_staff {
                                                         <div class="row-actions">
                                                             <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_member(pm.id, "approve")}>Approve &amp; Activate</button>
                                                             <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_member(pm.id, "reject")}>Reject</button>
                                                         </div>
-                                                    ) : (
-                                                        <span class="badge badge-warning">Pending Staff</span>
-                                                    )}
+                                                    } else { <span class="badge badge-warning">Pending Staff</span> }}
                                                 </td>
                                             </tr>
                                         ))}
                                     </tbody>
                                 </table>
                             </div>
-                        )}
+                        }}
                     </div>
 
                     <div class="card">
                         <div class="card-header">
                             <div>
-                                <h2 class="card-title">2. Staff Loan Review &amp; Disbursement ({len(staff_loan_queue)})</h2>
+                                <h2 class="card-title">2. Staff Loan Review &amp; Disbursement ({staff_loan_queue.len()})</h2>
                                 <div class="card-sub">Loans that passed co-maker consent and await Credit Officer approval or disbursement</div>
                             </div>
                         </div>
-                        {len(staff_loan_queue) == 0 ? (
-                            <div class="empty-state">No loans awaiting staff review or disbursement.</div>
-                        ) : (
+                        {if staff_loan_queue.len() == 0 { <div class="empty-state">No loans awaiting staff review or disbursement.</div> } else {
                             <div class="table-wrap">
                                 <table>
                                     <thead>
@@ -191,45 +199,39 @@ pub fn Approvals() -> Node {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {map(staff_loan_queue, |l| (
+                                        {staff_loan_queue.iter().map(|l| (
                                             <tr key={l.id}>
-                                                <td class="mono">{l.loanNumber}</td>
-                                                <td>{l.memberName}</td>
-                                                <td>{l.configName}</td>
+                                                <td class="mono">{l.loan_number}</td>
+                                                <td>{l.member_name}</td>
+                                                <td>{l.config_name}</td>
                                                 <td class="num">₱{fmt_php(l.principal)}</td>
                                                 <td><span class="badge badge-info">{l.status}</span></td>
                                                 <td>
-                                                    {can_staff && l.status == "pending_staff" ? (
+                                                    {if can_staff && l.status == "pending_staff" {
                                                         <div class="row-actions">
                                                             <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_staff_loan(l.id, "approve")}>Approve</button>
                                                             <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_staff_loan(l.id, "reject")}>Reject</button>
                                                         </div>
-                                                    ) : (can_staff && l.status == "approved" ? (
-                                                        <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_disburse(l.id)}>Disburse Funds / Release</button>
-                                                    ) : (
-                                                        <span class="muted">Staff required</span>
-                                                    ))}
+                                                    } else if can_staff && l.status == "approved" { <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_disburse(l.id)}>Disburse Funds / Release</button> } else { <span class="muted">Staff required</span> }}
                                                 </td>
                                             </tr>
                                         ))}
                                     </tbody>
                                 </table>
                             </div>
-                        )}
+                        }}
                     </div>
 
                     <div class="grid grid-2">
                         <div class="card">
                             <div class="card-header">
                                 <div>
-                                    <h2 class="card-title">3. Board Loan Queue ({len(board_loan_queue)})</h2>
+                                    <h2 class="card-title">3. Board Loan Queue ({board_loan_queue.len()})</h2>
                                     <div class="card-sub">High-value loans requiring Board of Directors quorum</div>
                                 </div>
                                 <a class="btn btn-sm" href="/board">Board Portal</a>
                             </div>
-                            {len(board_loan_queue) == 0 ? (
-                                <div class="empty-state">No loans currently awaiting Board vote.</div>
-                            ) : (
+                            {if board_loan_queue.len() == 0 { <div class="empty-state">No loans currently awaiting Board vote.</div> } else {
                                 <div class="table-wrap">
                                     <table>
                                         <thead>
@@ -242,41 +244,37 @@ pub fn Approvals() -> Node {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {map(board_loan_queue, |l| (
+                                            {board_loan_queue.iter().map(|l| (
                                                 <tr key={l.id}>
-                                                    <td class="mono">{l.loanNumber}</td>
-                                                    <td>{l.memberName}</td>
+                                                    <td class="mono">{l.loan_number}</td>
+                                                    <td>{l.member_name}</td>
                                                     <td class="num">₱{fmt_php(l.principal)}</td>
-                                                    <td><span class="badge">{len(coalesce(l.boardVotes, []))} cast</span></td>
+                                                    <td><span class="badge">{l.board_votes.len()} cast</span></td>
                                                     <td>
-                                                        {can_board ? (
+                                                        {if can_board {
                                                             <div class="row-actions">
                                                                 <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_board_loan(l.id, "approve")}>Vote Approve</button>
                                                                 <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_board_loan(l.id, "reject")}>Vote Reject</button>
                                                             </div>
-                                                        ) : (
-                                                            <span class="muted">Directors only</span>
-                                                        )}
+                                                        } else { <span class="muted">Directors only</span> }}
                                                     </td>
                                                 </tr>
                                             ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            )}
+                            }}
                         </div>
 
                         <div class="card">
                             <div class="card-header">
                                 <div>
-                                    <h2 class="card-title">4. Petty Cash Approvals ({len(petty_cash_queue)})</h2>
+                                    <h2 class="card-title">4. Petty Cash Approvals ({petty_cash_queue.len()})</h2>
                                     <div class="card-sub">Vouchers awaiting approval or cash release</div>
                                 </div>
                                 <a class="btn btn-sm" href="/petty-cash">Petty Cash</a>
                             </div>
-                            {len(petty_cash_queue) == 0 ? (
-                                <div class="empty-state">No pending petty cash vouchers.</div>
-                            ) : (
+                            {if petty_cash_queue.len() == 0 { <div class="empty-state">No pending petty cash vouchers.</div> } else {
                                 <div class="table-wrap">
                                     <table>
                                         <thead>
@@ -289,38 +287,34 @@ pub fn Approvals() -> Node {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {map(petty_cash_queue, |v| (
+                                            {petty_cash_queue.iter().map(|v| (
                                                 <tr key={v.id}>
-                                                    <td class="mono">{v.voucherNo}</td>
+                                                    <td class="mono">{v.voucher_no}</td>
                                                     <td>{v.payee}</td>
                                                     <td class="num">₱{fmt_php(v.amount)}</td>
                                                     <td><span class="badge badge-warning">{v.status}</span></td>
                                                     <td>
-                                                        {can_staff && v.status == "requested" ? (
+                                                        {if can_staff && v.status == "requested" {
                                                             <div class="row-actions">
                                                                 <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_pc(v.id, "approve")}>Approve</button>
                                                                 <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_pc(v.id, "reject")}>Reject</button>
                                                             </div>
-                                                        ) : (can_staff && v.status == "approved" ? (
-                                                            <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_pc(v.id, "disburse")}>Disburse</button>
-                                                        ) : null)}
+                                                        } else if can_staff && v.status == "approved" { <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_pc(v.id, "disburse")}>Disburse</button> }}
                                                     </td>
                                                 </tr>
                                             ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            )}
+                            }}
                         </div>
                     </div>
 
                     <div class="card">
                         <div class="card-header">
-                            <h2 class="card-title">5. Loans Awaiting Co-Maker Acceptance ({len(awaiting_cm)})</h2>
+                            <h2 class="card-title">5. Loans Awaiting Co-Maker Acceptance ({awaiting_cm.len()})</h2>
                         </div>
-                        {len(awaiting_cm) == 0 ? (
-                            <div class="empty-state">No loans blocked on co-makers.</div>
-                        ) : (
+                        {if awaiting_cm.len() == 0 { <div class="empty-state">No loans blocked on co-makers.</div> } else {
                             <div class="table-wrap">
                                 <table>
                                     <thead>
@@ -333,19 +327,19 @@ pub fn Approvals() -> Node {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {map(awaiting_cm, |l| (
+                                        {awaiting_cm.iter().map(|l| (
                                             <tr key={l.id}>
-                                                <td class="mono">{l.loanNumber}</td>
-                                                <td>{l.memberName}</td>
-                                                <td>{l.configName}</td>
+                                                <td class="mono">{l.loan_number}</td>
+                                                <td>{l.member_name}</td>
+                                                <td>{l.config_name}</td>
                                                 <td class="num">₱{fmt_php(l.principal)}</td>
-                                                <td>{join(map(filter(cm_reqs, |c| c.loanId == l.id), |c| c.coMakerName + ": " + c.status), " · ")}</td>
+                                                <td>{cm_reqs.iter().filter(|c| c.loan_id == l.id).map(|c| format!("{}: {}", c.co_maker_name, c.status)).collect::<Vec<_>>().join(" · ")}</td>
                                             </tr>
                                         ))}
                                     </tbody>
                                 </table>
                             </div>
-                        )}
+                        }}
                     </div>
                 </main>
             </div>

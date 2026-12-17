@@ -1,0 +1,224 @@
+// Values and markup that follow state. `#inc` adds 1 to n; `#label` shows what the code says.
+
+#[route("GET", "/v/expr")]
+pub fn VExpr() -> Node {
+    let mut n = state(0);
+    let label = if n > 1 { "many" } else if n > 0 { "some" } else { "zero" };
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{label}</p></main>);
+}
+
+#[route("GET", "/v/assign")]
+pub fn VAssign() -> Node {
+    let mut n = state(0);
+    let mut label = "zero";
+    if n > 0 {
+        label = "some";
+        if n > 1 { label = "many"; }
+    }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{label}</p></main>);
+}
+
+#[route("GET", "/v/declared")]
+pub fn VDeclared() -> Node {
+    let mut n = state(0);
+    let label: &str;
+    if n > 1 { label = "many"; } else if n == 1 { label = "some"; } else { label = "zero"; }
+    let loud = label.to_uppercase();
+    let label = format!("{loud}/{}", n + 1);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{label}</p></main>);
+}
+
+#[route("GET", "/v/match")]
+pub fn VMatch() -> Node {
+    let mut n = state(0);
+    let mut label = String::new();
+    match n {
+        0 => label = "zero".to_string(),
+        x if x > 1 => { label = format!("many {}", x); }
+        _ => label.push_str("some"),
+    }
+    let size = match n { 0 => "none", 1 | 2 => "few", _ => "lots" };
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{label}</p><p id="size">{size}</p></main>);
+}
+
+#[route("GET", "/v/early")]
+pub fn VEarly() -> Node {
+    let mut n = state(0);
+    if n > 1 {
+        return (<main><button id="inc" onClick={|| n = 0}>again</button><p id="label">many</p></main>);
+    }
+    let label = if n == 0 { "zero" } else { "some" };
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{label}</p></main>);
+}
+
+#[route("GET", "/v/both")]
+pub fn VBoth() -> Node {
+    let mut on = state(false);
+    let mut seen = state(0);
+    if on {
+        return (<main><button id="inc" onClick={|| { on = false; seen += 1; }}>off</button><p id="label">on {seen}</p></main>);
+    } else {
+        return (<section><p id="label">off {seen}</p><button id="inc" onClick={|| on = true}>on</button></section>);
+    }
+}
+
+#[route("GET", "/v/tail")]
+pub fn VTail() -> Node {
+    let mut n = state(0);
+    if n % 2 == 0 {
+        <main><button id="inc" onClick={|| n += 1}>+</button><p id="label">even {n}</p></main>
+    } else {
+        <main><p id="label">odd {n}</p><button id="inc" onClick={|| n += 1}>+</button></main>
+    }
+}
+
+#[route("GET", "/v/nothing")]
+pub fn VNothing() -> Node {
+    return (<main><Gone /></main>);
+}
+
+pub fn Gone() -> Node {
+    let mut open = state(true);
+    if !open { return Node::empty(); }
+    return (<p id="label"><button id="inc" onClick={|| open = false}>close</button></p>);
+}
+
+#[route("GET", "/v/markup")]
+pub fn VMarkup() -> Node {
+    let mut n = state(0);
+    let mut panel = <b id="label">zero</b>;
+    if n > 0 { panel = <i id="label">some {n}</i>; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button>{panel}</main>);
+}
+
+#[route("GET", "/v/title")]
+pub fn VTitle() -> Node {
+    let mut n = state(0);
+    Page::title("None");
+    if n == 1 { Page::title(format!("One of {}", LIMIT)); }
+    if n > 1 {
+        Page::title("Many");
+        return (<main><p id="label">many</p></main>);
+    }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{n}</p></main>);
+}
+
+#[route("GET", "/v/handler")]
+pub fn VHandler() -> Node {
+    let mut n = state(0);
+    let mut seen = state("");
+    let label = if n > 0 { "some" } else { "zero" };
+    let add = |by: i64| { n += by; };
+    let reset = || { n = 0; seen = "reset"; };
+    return (
+        <main>
+            <button id="inc" onClick={|| add(1)}>+</button>
+            <button id="look" onClick={|| seen = label}>look</button>
+            <button id="reset" onClick={reset}>reset</button>
+            <p id="label">{seen}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/v/loop")]
+pub fn VLoop() -> Node {
+    let mut min = state(0);
+    let rows = tasks();
+    let mut total = 0.0;
+    let mut names = Vec::new();
+    for t in &rows {
+        if t.id <= min { continue; }
+        total += t.points;
+        names.push(t.title.clone());
+    }
+    return (<main><button id="inc" onClick={|| min += 1}>+</button><p id="label">{total} {names.join(", ")}</p></main>);
+}
+
+#[route("GET", "/v/select")]
+pub fn VSelect() -> Node {
+    let mut open: Option<i64> = state(None);
+    let rows = tasks();
+    if let Some(id) = open {
+        let found = rows.iter().find(|t| t.id == id);
+        return (<article><button id="inc" onClick={|| open = None}>back</button><p id="label">{found.map(|t| t.title.clone()).unwrap_or("?".to_string())} #{id}</p></article>);
+    }
+    return (<ul id="label">{rows.iter().map(|t| <li key={t.id} id={format!("row{}", t.id)} onClick={|| open = Some(t.id)}>{t.title}</li>)}</ul>);
+}
+
+#[route("GET", "/v/lists")]
+pub fn VLists() -> Node {
+    let mut q = state("");
+    let mut picked: Vec<i64> = state(vec![2]);
+    let rows = tasks();
+    let shown: Vec<&Task> = rows.iter().filter(|t| t.title.to_lowercase().contains(&q.to_lowercase())).collect();
+    return (
+        <main>
+            <input id="q" value={q} onInput={|e| q = e.target.value} />
+            <button id="inc" onClick={|| q = "s"}>s</button>
+            <button id="pick" onClick={|| { if picked.contains(&1) { picked.retain(|p| *p != 1); } else { picked.push(1); } }}>pick</button>
+            <p id="label">{shown.len()} of {rows.len()}</p>
+            <ol id="list">{shown.iter().enumerate().map(|(i, t)| <li class={cx("row", { "on": picked.contains(&t.id) })}>{i + 1}. {t.title} {if t.level == Level::High { <b>!</b> }}</li>)}</ol>
+            <p id="sum">{picked.iter().sum::<i64>()} {picked.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("+")}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/v/numbers")]
+pub fn VNumbers() -> Node {
+    let mut n: i64 = state(7);
+    let mut x: f64 = state(0.1);
+    let price = 2.5;
+    return (
+        <main>
+            <button id="inc" onClick={|| { n -= 14; x += 0.2; }}>+</button>
+            <p id="label">{n / 2} {n % 3} {-n} {n.abs().max(3)} {(n as f64) / 2.0}</p>
+            <p id="float">{x} {format!("{:.1}|{:>6}|{:03}|{:.2}", x * price, n, n, price)} {x * 1e21}</p>
+            <p id="cast">{(x * 10.0).round() as i64} {n as u8} {(x * 100.0) as i32} {"é".repeat(2).len() as i64 + n}</p>
+            <div id="bar" style={{ "width": format!("{}px", n * 2), "color": if n > 0 { "red" } else { "blue" } }} hidden={n > 100}></div>
+        </main>
+    );
+}
+
+#[route("GET", "/v/calls")]
+pub fn VCalls() -> Node {
+    let mut msg = state(String::new());
+    let mut t = state(task(1, "old", 1.0, Level::Low));
+    return (
+        <main>
+            <button id="inc" onClick={|| msg = shout("hey")}>call</button>
+            <button id="rename" onClick={|| { t = rename(t, "new"); msg = format!("{} {}", t.title, t.tags.len()); }}>rename</button>
+            <button id="sum" onClick={|| { let total = add_all(&[1, 2, 3], None); msg = total.to_string(); }}>sum</button>
+            <button id="odd" onClick={|| { match half(5) { Ok(n) => msg = n.to_string(), Err(e) => msg = format!("no: {}", e) } }}>odd</button>
+            <button id="even" onClick={|| { if let Ok(n) = half(6) { msg = format!("half {n}"); } }}>even</button>
+            <button id="hidden" onClick={|| { if let Err(e) = broken("/no/such/file") { msg = e; } }}>hidden</button>
+            <button id="who" onClick={|| msg = who()}>who</button>
+            <button id="mine" onClick={|| msg = mine()}>mine</button>
+            <button id="notes" onClick={|| msg = notes()}>notes</button>
+            <button id="rare" onClick={|| msg = format!("rare {}", rare())}>rare</button>
+            <button id="boom" onClick={|| msg = format!("{}", boom(7))}>boom</button>
+            <p id="label">{msg}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/v/choice")]
+pub fn VChoice() -> Node {
+    return (<main><Choice big={true} /><Choice big={false} /><Cart /><CartCount /></main>);
+}
+
+#[route("GET", "/v/hoist")]
+pub fn VHoist() -> Node {
+    let mut open = state(false);
+    let when = 86400 * 3;
+    let none: Vec<i64> = Vec::new();
+    return (
+        <main>
+            <button id="inc" onClick={|| open = !open}>+</button>
+            <p id="label">{if open { day(when) } else { "closed".to_string() }}</p>
+            <p id="empty">{if open && none.len() > 0 { none[0] } else { LIMIT }}</p>
+        </main>
+    );
+}
+
+// Not something a browser could run: the server does, and sends what it gives.
+fn day(secs: i64) -> String { format!("day {}", std::time::Duration::from_secs(secs as u64).as_secs() / 86400) }

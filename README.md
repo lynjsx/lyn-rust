@@ -1,66 +1,146 @@
-# Lyn-Rust (`.lynrs`)
+# Lyn Rust (`.lynrs`)
 
-**Systems-grade Rust safety & speed meets full-stack JSX ergonomics.** A **zero-dependency** full-stack **Rust** framework for interactive web apps — no JavaScript framework, no bundler, and **no Node.js required** at runtime.
+Write a web app in Rust: pages, the parts that react in the browser, and server functions, together in `.lynrs` files. The server renders HTML. Event handlers are translated to JavaScript, and a handler that calls
+a server function makes the HTTP request for you. An app becomes one native program, with no crates besides Lyn and no Node.js.
 
-Full feature & security parity with **Lyn PHP (`phpeir`)**: reactive `.lynrs` components (0 bytes JS on static pages, fine-grained `lyn.js` hydration + tree-shaken `__pe.rust.*` helpers on islands), zero-`async`/`await` direct Server Functions (RPC), realtime `live()` subscriptions (DB write hooks, ETag 304, native SSE `?stream=1`, Redis RESP2, Mercure), durable SQLite job queue with live UI progress & owner-authorized guards, 5-field Cron Scheduler, multipart `UploadedFile` + hardened `LocalDisk` signed URLs + pure-Rust AWS SigV4 `S3Disk`, Mailer (`.lynrs` HTML emails, smuggling-hardened SMTP, Resend/Postmark/Mailgun APIs, `Mailer::fake()`), PBKDF2-HMAC-SHA256 Auth + OAuth 2.0 PKCE S256 + Fail-Closed Validation + **Granular RBAC Permission Objects** (7 `lyn_*` SQL tables), **Microservices `--split` Mode** with single-use replay-protected HMAC tokens, built-in **LSP 3.17 (`lynrs lsp`)**, `AppTester` & `BrowserSession`, **Application Admin Console (`/_lyn/admin`)** with 9 renderers & RFC-4180 CSV Import, and **Lyn Studio (`/_lyn/studio`)**.
+**Version 0.1.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+
+Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
+
+## An example
 
 ```rust
-#[service("billing")]
-pub fn add_to_cart(sku: &str, qty: i64) -> i64 {
-    qty
+// setup.rs
+use std::sync::OnceLock;
+use lyn::db::Connection;
+
+static DB: OnceLock<Connection> = OnceLock::new();
+
+pub fn db() -> &'static Connection {
+    DB.get().expect("setup() opens the database")
 }
 
-#[route("GET", "/")]
-#[permission("shop.view", label = "Browse Catalog", group = "Shop")]
-pub fn ProductCard(sku: &str, name: &str) -> Node {
-    let mut qty = state(1);
-    let mut in_cart = state(0);
+pub fn setup(s: &mut lyn::Setup) -> Result<(), String> {
+    let db = s.open_db()?;
+    db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
+    s.live.watch(&db, "notes", "notes");
+    let _ = DB.set(db);
+    Ok(())
+}
+```
+
+```rust
+// ui/pages/index.lynrs
+use crate::bootstrap::db;
+
+#[derive(Clone)]
+pub struct Note {
+    pub id: i64,
+    pub body: String,
+}
+
+pub fn list_notes() -> Vec<Note> {
+    db().select("SELECT id, body FROM notes ORDER BY id DESC LIMIT 50", &[]).unwrap_or_default()
+}
+
+#[rate_limit(max = 20, decay = 60)]
+pub fn add_note(body: &str) -> Result<Vec<Note>, RpcError> {
+    let body = body.trim();
+    if body.len() < 2 { return Err(RpcError::bad_request("Write a little more")); }
+    db().execute("INSERT INTO notes (body) VALUES (?)", &[body.into()])?;
+    Ok(list_notes())
+}
+
+pub fn Index() -> Node {
+    Page::title("Notes");
+    let mut notes: Vec<Note> = live("notes", list_notes());
+    let mut draft = state("");
+    let mut error = state("");
 
     return (
-        <article class="card" permission="shop.view">
-            <h2>{name}</h2>
-            <p>Quantity: {qty}</p>
-            <button onClick={|| qty = max(1, qty - 1)}>-</button>
-            <button onClick={|| qty += 1}>+</button>
-            <button onClick={|| in_cart = add_to_cart(sku, qty)}>Add to cart</button>
-            <p>{in_cart} in your cart</p>
-        </article>
+        <main>
+            <h1>Notes</h1>
+            <form onSubmit={|e| {
+                e.prevent_default();
+                match add_note(draft) {
+                    Ok(list) => { notes = list; draft = ""; error = ""; }
+                    Err(e) => error = e,
+                }
+            }}>
+                <input value={draft} onInput={|e| draft = e.target.value} />
+                <button disabled={draft.trim().is_empty()}>Add</button>
+            </form>
+            <p class="error">{error}</p>
+            <ul>{notes.iter().map(|n| <li key={n.id}>{n.body}</li>)}</ul>
+        </main>
     );
 }
 ```
 
+```json
+{ "bootstrap": "setup.rs" }
+```
+
+- `list_notes` and `add_note` are plain Rust on the server. The handler calls `add_note` as if it were local.
+- `live(...)` asks again when the table changes, so a note added in one window shows up in the others.
+- The page works as HTML before any script runs, and a page without state or handlers brings no script in production.
+- Code that the browser can't run is an error when you build, at its line of the `.lynrs` file.
+
 ## Quickstart
 
-Requires **Rust 1.85+** (zero external Cargo dependencies; links system `libsqlite3` by default, or pass `--no-default-features` for 100% pure-Rust builds).
+You need Rust 1.85 or newer, and SQLite's library (`libsqlite3-dev` on Debian and Ubuntu).
 
 ```bash
-# Build lynrs CLI & run full test suite
-cargo build --release
-cargo test
+git clone https://github.com/lynjsx/lyn-rust
+cargo install --path lyn-rust      # the command lynrs; keep the clone, apps are compiled with it
 
-# Scaffold a new app (presets: default fullstack, --minimal, --api, --saas)
-cargo run -- new my-app
-cd my-app
-
-# Static-check .lynrs templates & inspect routes/RPCs/permissions
-lynrs check
-lynrs list
-
-# Start live dev server + Studio (/_lyn/studio) + Admin (/_lyn/admin)
-lynrs serve --port 8080
+lynrs new hello && cd hello
+lynrs serve                        # http://127.0.0.1:8080, built again when you save
+lynrs build                        # one optimized program: dist/app
 ```
 
-## Full-Stack Showcase Apps
+[Getting Started](docs/getting-started.md) goes on from here.
+
+## What is in it
+
+| Part | | Guide |
+| --- | --- | --- |
+| Components | `state()`, derived values, `if` and `match` that follow state, `context()`, requests and uploads with `call()` | [Components](docs/components.md) |
+| Pages | Files as URLs, parameters, a layout, titles, 404, navigation in place | [Pages](docs/pages.md) |
+| Server functions | Called from handlers, with checked arguments, `#[auth]`, `#[permission]` and `#[rate_limit]` | [Components](docs/components.md#server-functions) |
+| Endpoints | `#[route]`, uploads, `validate`, CORS | [Endpoints](docs/endpoints.md) |
+| Database | SQLite without a crate: queries, transactions, migrations, models | [Database](docs/database.md) |
+| Auth | Passwords, sessions, tokens, roles, permissions in markup: `<button permission="tasks.delete">`, `is_allowed("...")` | [Auth](docs/auth-and-middleware.md) |
+| Live updates | `live()` and `publish()` | [Live Updates](docs/live.md) |
+| Background work | Jobs with progress and retries, tasks at set times | [Jobs](docs/queue-and-schedule.md) |
+| Storage, mail, cache | Local disk, MinIO, mail through a local server, memory and Redis. No TLS to other services yet | [Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Cache](docs/cache.md) |
+| Admin console | `/_lyn/admin`: functions marked `#[admin]`, roles and Permission Objects | [Admin Console](docs/admin.md) |
+| Tools | Reloading that keeps state, tests beside the code, a language server, Studio, one program for production | [Hot Reloading](docs/hot-reloading.md), [Testing](docs/testing.md), [Editors](docs/editors.md), [Studio](docs/studio.md), [Deploying](docs/building-and-deploying.md) |
+
+## Documentation
+
+- Start: [Getting Started](docs/getting-started.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
+- Pages and components: [Components](docs/components.md), [Pages, Layouts and Navigation](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md),
+  [UI Components](docs/ui-components.md)
+- Server: [JSON Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md),
+  [Auth, Permissions and Middleware](docs/auth-and-middleware.md), [Admin Console](docs/admin.md), [Security](docs/security.md)
+- Live and background: [Live Updates](docs/live.md), [Jobs and Schedules](docs/queue-and-schedule.md), [Microservices](docs/microservices.md)
+- Working with it: [Hot Reloading](docs/hot-reloading.md), [Lyn Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md),
+  [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)
+
+For AI assistants there is [llms.txt](llms.txt).
+
+## Working on Lyn Rust
 
 ```bash
-cargo run -- serve examples/site --port 8080       # Kumo Tea & Craft storefront
-cargo run -- serve examples/taskboard --port 8080  # Rust TaskBoard (DnD, CSV Import, --split)
-cargo run -- serve examples/roster --port 8080     # ShiftGrid Hospital Roster
-cargo run -- serve examples/coop --port 8080       # BayaniCoop Member Portal
+cargo test                   # needs node for the checks of browser code
+cargo test --test docs       # compiles the code in the README, llms.txt and the guides
+npm ci && npm run build      # after a change in runtime/: writes runtime/dist
 ```
 
-## Security & Hardening Baseline (H-01..H-35)
+`lynrs` turns each `.lynrs` file into a `.rs` file with the same line numbers, in `.lyn-cache/app`, and builds them with Cargo as one program. `src/native` has the translation and what it runs on; `tests/native_app` is an
+app that uses all of it.
 
-Lyn-Rust implements all 35 controls from the common Lyn hardening baseline (`feedback/hardening-baseline.md`), verified by `tests/hardening_baseline.rs` and `tests/e2e_server.rs`. Report security issues privately via [`SECURITY.md`](SECURITY.md).
+The apps in `examples/` are apps like yours: a shop (`site`), a task board (`taskboard`), a Kanban board (`kanban`), a shift plan (`roster`) and a cooperative (`coop`). `lynrs serve examples/kanban` runs one.
 
-Lyn-Rust is MIT licensed.
+Report security problems as [SECURITY.md](SECURITY.md) says. Lyn Rust is MIT licensed.

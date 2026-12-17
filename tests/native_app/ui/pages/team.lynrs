@@ -1,0 +1,14 @@
+#[route("GET", "/team")]
+pub fn Team() -> Node { return (<main><h1>Team</h1><Salaries /></main>); }
+
+#[permission("notes.read")]
+pub fn Salaries() -> Node {
+    let mut open = state(false);
+    let pay = format!("PA{}", "Y");
+    return (<p onClick={|| open = !open}>{if open { pay } else { "closed".to_string() }}</p>);
+}
+
+// Another file's browser code calls its own greet(), not this one.
+fn greet() -> String { format!("TE{}", "AM") }
+
+pub fn team_size() -> usize { greet().len() }

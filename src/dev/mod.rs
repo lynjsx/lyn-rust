@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use crate::compiler::CompiledProject;
 use crate::config::Env;
@@ -193,6 +193,23 @@ h1{{margin:0 0 8px;color:#f87171;font-size:22px}}pre{{background:#020617;padding
     Response::html(500, html)
 }
 
+/// A page, endpoint or function of the app, for Studio to show.
+#[derive(Debug, Clone, Default)]
+pub struct Function {
+    /// "page", "endpoint", "rpc" or "admin"
+    pub kind: &'static str,
+    pub method: String,
+    pub path: String,
+    pub name: String,
+    pub params: Vec<String>,
+    pub file: String,
+    pub service: String,
+    /// What guards it, as its attributes say it
+    pub guards: Vec<String>,
+    /// Anyone may ask
+    pub open: bool,
+}
+
 /// Lyn Studio development dashboard served at `/_lyn/studio`.
 #[derive(Clone)]
 pub struct Studio {
@@ -203,30 +220,35 @@ pub struct Studio {
     pub db: Option<Connection>,
     pub queue: Option<Queue>,
     pub live: Option<LiveHub>,
+    pub functions: Vec<Function>,
     pub production: bool,
-    impersonated: Arc<RwLock<Option<(String, String)>>>, // (id, email)
 }
+
+fn ok(pairs: Vec<(&str, Json)>) -> Response {
+    Response::json(200, &Json::from_pairs(pairs))
+}
+
+fn error(status: u16, message: impl Into<String>) -> Response {
+    Response::json(status, &Json::from_pairs([("error", Json::from(message.into()))]))
+}
+
+fn int(n: usize) -> Json {
+    Json::Int(n as i64)
+}
+
+const NO_DB: &str = "The app has no database: its setup opens one with Setup::open_db()";
+const NO_QUEUE: &str = "The app has no job queue: its setup opens one with Setup::open_queue()";
 
 impl Studio {
     pub fn new(app: Arc<App>, profiler: Profiler, project_dir: impl Into<PathBuf>, env: Env) -> Self {
-        let prod = app.production;
-        Self {
-            app,
-            profiler,
-            project_dir: project_dir.into(),
-            env,
-            db: None,
-            queue: None,
-            live: None,
-            production: prod,
-            impersonated: Arc::new(RwLock::new(None)),
-        }
+        let production = app.production;
+        Self { app, profiler, project_dir: project_dir.into(), env, db: None, queue: None, live: None, functions: Vec::new(), production }
     }
 
     pub fn handle_http(&self, req: &Request) -> Response {
         // H-01 & H-02: Never available in production; always require local non-proxied same-site request
         if self.production || self.app.production || !is_dev_request_allowed(req) {
-            return Response::json_raw(403, r#"{"error":"Lyn Studio is restricted to localhost in development mode"}"#);
+            return error(403, "Lyn Studio is restricted to localhost in development mode");
         }
 
         let sub = req.path.strip_prefix("/_lyn/studio").unwrap_or("");
@@ -238,588 +260,273 @@ impl Studio {
             let _ = res.set_header("Referrer-Policy", "no-referrer");
             return res;
         }
-
-        if let Some(action) = sub.strip_prefix("/api/") {
-            if !req.is_safe_method() {
-                if req.header("x-lyn-studio") != Some("1") || !verify_same_origin(req, &[]) {
-                    return Response::json_raw(403, r#"{"error":"Missing X-Lyn-Studio: 1 header or invalid origin"}"#);
-                }
-            }
+        let Some(action) = sub.strip_prefix("/api/") else {
+            return Response::text(404, "Not Found");
+        };
+        const CHANGES: [&str; 8] = ["db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "profiler/clear", "ui/add"];
+        if !CHANGES.contains(&action) {
             return match action {
-                "overview" => self.api_overview(),
-                "routes" => self.api_routes(),
-                "services" => self.api_services(),
-                "middlewares" => self.api_middlewares(),
-                "impersonation" => self.api_impersonation(),
-                "impersonation/start" => self.api_impersonation_start(req),
-                "impersonation/stop" => self.api_impersonation_stop(),
-                "db/tables" => self.api_db_tables(),
-                "db/rows" => self.api_db_rows(req),
-                "db/query" => self.api_db_query(req),
-                "migrations" => self.api_migrations(),
-                "migrations/run" => self.api_migrations_run(),
-                "migrations/rollback" => self.api_migrations_rollback(),
-                "queue" => self.api_queue(),
-                "queue/work" => self.api_queue_work(),
-                "queue/retry" => self.api_queue_retry(req),
-                "queue/forget" => self.api_queue_forget(req),
-                "live" => self.api_live(),
-                "profiler" => self.api_profiler(),
-                "profiler/clear" => {
-                    self.profiler.clear();
-                    Response::json_raw(200, r#"{"ok":true}"#)
-                }
-                "ui/catalog" => self.api_ui_catalog(),
-                "ui/add" => self.api_ui_add(req),
-                "ui/crud" => self.api_ui_crud(req),
-                "ui/export" => self.api_ui_export(req),
-                "ui/install" => self.api_ui_install(req),
-                "ui/remote" => Response::json_raw(
-                    200,
-                    r#"{"items":[],"repo":"lynjsx/rust-components","branch":"main","note":"Use built-in UI Kit or lynrs ui:install"}"#,
-                ),
-                "diagnostics" => self.api_diagnostics(),
-                _ => Response::json_raw(404, r#"{"error":"Unknown studio endpoint"}"#),
+                "overview" => self.overview(),
+                "routes" => self.routes(),
+                "db/tables" => self.db_tables(),
+                "db/rows" => self.db_rows(req),
+                "migrations" => self.migrations(),
+                "queue" => self.jobs(),
+                "live" => self.live.as_ref().map_or_else(|| error(404, "The app has no live hub"), |h| Response::json(200, &h.stats_json())),
+                "profiler" => self.requests(),
+                "ui/catalog" => self.ui_catalog(),
+                "diagnostics" => self.diagnostics(),
+                _ => error(404, "Unknown studio endpoint"),
             };
         }
-
-        Response::text(404, "Not Found")
+        if req.method != "POST" {
+            return error(405, "Use POST");
+        }
+        if req.header("x-lyn-studio") != Some("1") || !verify_same_origin(req, &[]) {
+            return error(403, "Missing X-Lyn-Studio: 1 header or invalid origin");
+        }
+        let body = if req.body.is_empty() { Json::object() } else {
+            match req.json() {
+                Ok(b) => b,
+                Err(_) => return error(400, "Invalid JSON"),
+            }
+        };
+        match action {
+            "db/query" => self.db_query(&body),
+            "migrations/run" => self.migrate(Migrator::migrate),
+            "migrations/rollback" => self.migrate(Migrator::rollback),
+            "profiler/clear" => {
+                self.profiler.clear();
+                ok(vec![("ok", Json::Bool(true))])
+            }
+            "ui/add" => match UiKit::add_to_project(&self.project_dir, body.get("name").and_then(Json::as_str).unwrap_or(""), false) {
+                Ok(path) => ok(vec![("ok", Json::Bool(true)), ("path", Json::from(path))]),
+                Err(e) => error(400, e),
+            },
+            _ => self.queue_do(action, &body),
+        }
     }
 
-    fn api_overview(&self) -> Response {
+    fn overview(&self) -> Response {
         let proj = CompiledProject::scan_and_compile(&self.project_dir);
-        let mut obj = Json::object();
-        obj.insert("framework", Json::from("Lyn-Rust (.lynrs)"));
-        obj.insert("version", Json::from(env!("CARGO_PKG_VERSION")));
-        obj.insert("projectDir", Json::from(self.project_dir.display().to_string()));
-        obj.insert("files", Json::Int(proj.files.len() as i64));
-        obj.insert("pages", Json::Int(proj.pages.len() as i64));
-        obj.insert("endpoints", Json::Int(proj.endpoints.len() as i64));
-        obj.insert("rpcs", Json::Int(self.app.rpc.list_names().len() as i64));
-        obj.insert("permissions", Json::Int(proj.permissions.len() as i64));
-        obj.insert("diagnostics", Json::Int(proj.diagnostics.len() as i64));
-        obj.insert("adminUrl", Json::from("/_lyn/admin"));
-
-        let env_arr: Vec<Json> = self
-            .env
-            .masked()
-            .into_iter()
-            .map(|(k, v)| {
-                let mut e = Json::object();
-                e.insert("key", Json::from(k));
-                e.insert("value", Json::from(v));
-                e
-            })
-            .collect();
-        obj.insert("env", Json::Array(env_arr));
-        Response::json(200, &obj)
+        let count = |k: &str| int(self.functions.iter().filter(|f| f.kind == k).count());
+        let seen = self.profiler.entries();
+        ok(vec![
+            ("framework", Json::from("Lyn-Rust (.lynrs)")),
+            ("version", Json::from(env!("CARGO_PKG_VERSION"))),
+            ("projectDir", Json::from(self.project_dir.display().to_string())),
+            ("navigation", Json::from(proj.config.navigation.as_str())),
+            ("files", int(proj.files.len())),
+            ("problems", int(proj.diagnostics.len())),
+            ("pages", count("page")),
+            ("endpoints", count("endpoint")),
+            ("functions", count("rpc")),
+            ("database", Json::Bool(self.db.is_some())),
+            ("tables", int(self.db.as_ref().and_then(|d| d.list_tables().ok()).map_or(0, |t| t.len()))),
+            ("requests", int(seen.len())),
+            ("failedRequests", int(seen.iter().filter(|r| r.status >= 400).count())),
+            ("env", Json::from_pairs(self.env.masked().into_iter().map(|(k, v)| (k, Json::from(v))))),
+        ])
     }
 
-    fn api_routes(&self) -> Response {
-        let proj = CompiledProject::scan_and_compile(&self.project_dir);
-        let pages: Vec<Json> = proj
-            .pages
-            .iter()
-            .map(|p| {
-                let mut m = Json::object();
-                m.insert("method", Json::from(p.method.as_str()));
-                m.insert("path", Json::from(p.route_path.as_str()));
-                m.insert("component", Json::from(p.component.as_str()));
-                m.insert("file", Json::from(p.source_file.as_str()));
-                m.insert("interactive", Json::Bool(p.is_interactive));
-                m
-            })
-            .collect();
-        let endpoints: Vec<Json> = self
-            .app
-            .router
-            .routes()
-            .iter()
-            .filter(|r| r.kind == "endpoint")
-            .map(|r| {
-                let mut m = Json::object();
-                m.insert("method", Json::from(r.method.as_str()));
-                m.insert("path", Json::from(r.pattern.as_str()));
-                m.insert("name", Json::from(r.name.as_str()));
-                m
-            })
-            .collect();
-        let rpcs: Vec<Json> = self
-            .app
-            .rpc
-            .list_specs()
-            .iter()
-            .map(|s| {
-                let mut m = Json::object();
-                m.insert("name", Json::from(s.name.as_str()));
-                m.insert("auth", Json::Bool(s.require_auth));
-                if let Some(svc) = &s.service {
-                    m.insert("service", Json::from(svc.as_str()));
-                }
-                m
-            })
-            .collect();
-        let mut obj = Json::object();
-        obj.insert("pages", Json::Array(pages));
-        obj.insert("endpoints", Json::Array(endpoints));
-        obj.insert("rpcs", Json::Array(rpcs));
-        Response::json(200, &obj)
-    }
-
-    fn api_services(&self) -> Response {
-        let proj = CompiledProject::scan_and_compile(&self.project_dir);
-        let mut obj = Json::object();
-        obj.insert("self", Json::from(self.env.get_or("LYN_SERVICE", "gateway")));
-        obj.insert(
-            "services",
-            Json::Array(proj.services.into_iter().map(Json::Str).collect()),
-        );
-        Response::json(200, &obj)
-    }
-
-    fn api_middlewares(&self) -> Response {
-        let mut obj = Json::object();
-        let mut global: Vec<Json> = self.app.pipeline.names().into_iter().map(Json::Str).collect();
+    fn routes(&self) -> Response {
+        let list = |v: &[String]| Json::Array(v.iter().map(|s| Json::from(s.as_str())).collect());
+        let functions = self.functions.iter().map(|f| {
+            Json::from_pairs([
+                ("kind", Json::from(f.kind)),
+                ("method", Json::from(f.method.as_str())),
+                ("path", Json::from(f.path.as_str())),
+                ("name", Json::from(f.name.as_str())),
+                ("params", list(&f.params)),
+                ("file", Json::from(f.file.as_str())),
+                ("service", Json::from(f.service.as_str())),
+                ("guards", list(&f.guards)),
+                ("open", Json::Bool(f.open)),
+            ])
+        });
+        let mut middleware = self.app.pipeline.names();
         if self.app.security_headers.is_some() {
-            global.insert(0, Json::from("SecurityHeaders (default)"));
+            middleware.insert(0, "SecurityHeaders".into());
         }
         if self.app.cors.is_some() {
-            global.push(Json::from("Cors"));
+            middleware.push("Cors".into());
         }
-        obj.insert("global", Json::Array(global));
-        let routes: Vec<Json> = self
-            .app
-            .router
-            .routes()
-            .iter()
-            .map(|r| {
-                let mut m = Json::object();
-                m.insert("method", Json::from(r.method.as_str()));
-                m.insert("path", Json::from(r.pattern.as_str()));
-                m.insert("auth", Json::from(r.auth_ability.as_deref().unwrap_or("")));
-                m.insert(
-                    "middlewares",
-                    Json::Array(r.middlewares.iter().map(|s| Json::from(s.as_str())).collect()),
-                );
-                m
-            })
-            .collect();
-        obj.insert("routes", Json::Array(routes));
-        Response::json(200, &obj)
+        ok(vec![("functions", Json::Array(functions.collect())), ("middleware", list(&middleware))])
     }
 
-    fn api_impersonation(&self) -> Response {
-        let cur = self.impersonated.read().unwrap().clone();
-        let mut obj = Json::object();
-        match cur {
-            Some((id, email)) => {
-                obj.insert("active", Json::Bool(true));
-                obj.insert("id", Json::from(id));
-                obj.insert("email", Json::from(email));
-            }
-            None => {
-                obj.insert("active", Json::Bool(false));
-            }
-        }
-        Response::json(200, &obj)
-    }
-
-    fn api_impersonation_start(&self, req: &Request) -> Response {
-        let Ok(json) = req.json() else {
-            return Response::json_raw(400, r#"{"error":"Invalid JSON"}"#);
-        };
-        let id = json.get("id").map(Json::to_string_value).unwrap_or_else(|| "1".into());
-        let email = json.get("email").and_then(Json::as_str).unwrap_or("dev@localhost").to_string();
-        *self.impersonated.write().unwrap() = Some((id.clone(), email.clone()));
-        let mut obj = Json::object();
-        obj.insert("ok", Json::Bool(true));
-        obj.insert("id", Json::from(id));
-        obj.insert("email", Json::from(email));
-        Response::json(200, &obj)
-    }
-
-    fn api_impersonation_stop(&self) -> Response {
-        *self.impersonated.write().unwrap() = None;
-        Response::json_raw(200, r#"{"ok":true,"active":false}"#)
-    }
-
-    fn api_db_tables(&self) -> Response {
+    fn db_tables(&self) -> Response {
         let Some(db) = &self.db else {
-            return Response::json_raw(200, r#"{"connected":false,"tables":[]}"#);
+            return ok(vec![("connected", Json::Bool(false)), ("tables", Json::Array(vec![]))]);
         };
-        let tables = db.list_tables().unwrap_or_default();
-        let mut list = Vec::new();
-        for t in tables {
-            let count = if validate_ident(&t).is_ok() {
-                db.scalar_int(&format!("SELECT COUNT(*) FROM \"{}\"", t), &[]).unwrap_or(0)
-            } else {
-                0
-            };
-            let mut m = Json::object();
-            m.insert("name", Json::from(t));
-            m.insert("rows", Json::Int(count));
-            list.push(m);
-        }
-        let mut obj = Json::object();
-        obj.insert("connected", Json::Bool(true));
-        obj.insert("driver", Json::from("sqlite"));
-        obj.insert("tables", Json::Array(list));
-        Response::json(200, &obj)
+        let tables = db.list_tables().unwrap_or_default().into_iter().map(|t| {
+            let rows = if validate_ident(&t).is_ok() { db.scalar_int(&format!("SELECT COUNT(*) FROM \"{}\"", t), &[]).unwrap_or(0) } else { 0 };
+            let columns = columns_of(db, &t);
+            Json::from_pairs([("name", Json::from(t)), ("rows", Json::Int(rows)), ("columns", Json::from(columns))])
+        });
+        ok(vec![("connected", Json::Bool(true)), ("tables", Json::Array(tables.collect()))])
     }
 
-    fn api_db_rows(&self, req: &Request) -> Response {
-        let Some(db) = &self.db else {
-            return Response::json_raw(400, r#"{"error":"No database connected"}"#);
-        };
+    fn db_rows(&self, req: &Request) -> Response {
+        let Some(db) = &self.db else { return error(400, NO_DB) };
         let table = req.query_param("table").unwrap_or("");
         if validate_ident(table).is_err() {
-            return Response::json_raw(400, r#"{"error":"Invalid table name"}"#);
+            return error(400, "Invalid table name");
         }
-        let limit: usize = req
-            .query_param("limit")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(50)
-            .min(500);
-        let sql = format!("SELECT * FROM \"{}\" LIMIT {}", table, limit);
-        match db.query(&sql, &[]) {
-            Ok(rows) => {
-                let mut obj = Json::object();
-                obj.insert("table", Json::from(table));
-                obj.insert("rows", Json::Array(rows.iter().map(row_to_json).collect()));
-                Response::json(200, &obj)
-            }
-            Err(e) => {
-                let mut err = Json::object();
-                err.insert("error", Json::from(e));
-                Response::json(400, &err)
-            }
+        let limit: usize = req.query_param("limit").and_then(|s| s.parse().ok()).unwrap_or(50).min(500);
+        let rows = db.query(&format!("SELECT * FROM \"{}\" LIMIT {}", table, limit), &[]);
+        let total = db.scalar_int(&format!("SELECT COUNT(*) FROM \"{}\"", table), &[]);
+        match (rows, total) {
+            (Ok(rows), Ok(total)) => ok(vec![
+                ("table", Json::from(table)),
+                ("columns", Json::from(columns_of(db, table))),
+                ("total", Json::Int(total)),
+                ("rows", Json::Array(rows.iter().map(row_to_json).collect())),
+            ]),
+            (Err(e), _) | (_, Err(e)) => error(400, e),
         }
     }
 
-    fn api_db_query(&self, req: &Request) -> Response {
-        let Some(db) = &self.db else {
-            return Response::json_raw(400, r#"{"error":"No database connected"}"#);
-        };
-        let Ok(json) = req.json() else {
-            return Response::json_raw(400, r#"{"error":"Invalid JSON"}"#);
-        };
-        let sql = json.get("sql").and_then(Json::as_str).unwrap_or("").trim();
-        let allow_write = json.get("allowWrite").and_then(Json::as_bool).unwrap_or(false);
+    fn db_query(&self, body: &Json) -> Response {
+        let Some(db) = &self.db else { return error(400, NO_DB) };
+        let sql = body.get("sql").and_then(Json::as_str).unwrap_or("").trim();
         if sql.is_empty() {
-            return Response::json_raw(400, r#"{"error":"SQL query is required"}"#);
+            return error(400, "SQL query is required");
         }
         let upper = sql.to_ascii_uppercase();
-        let is_read = upper.starts_with("SELECT") || upper.starts_with("PRAGMA") || upper.starts_with("EXPLAIN");
-        if !is_read && !allow_write {
-            return Response::json_raw(403, r#"{"error":"Write SQL requires allowWrite=true"}"#);
-        }
-        if is_read {
-            match db.query(sql, &[]) {
-                Ok(rows) => {
-                    let mut obj = Json::object();
-                    obj.insert("ok", Json::Bool(true));
-                    obj.insert("rows", Json::Array(rows.iter().map(row_to_json).collect()));
-                    Response::json(200, &obj)
-                }
-                Err(e) => {
-                    let mut obj = Json::object();
-                    obj.insert("error", Json::from(e));
-                    Response::json(400, &obj)
-                }
-            }
+        let result = if ["SELECT", "PRAGMA", "EXPLAIN"].iter().any(|w| upper.starts_with(w)) {
+            db.query(sql, &[]).map(|rows| ("rows", Json::Array(rows.iter().map(row_to_json).collect())))
+        } else if body.get("allowWrite").and_then(Json::as_bool) != Some(true) {
+            return error(403, "Write SQL requires allowWrite=true");
         } else {
-            match db.execute(sql, &[]) {
-                Ok((affected, _)) => {
-                    let mut obj = Json::object();
-                    obj.insert("ok", Json::Bool(true));
-                    obj.insert("affected", Json::Int(affected as i64));
-                    Response::json(200, &obj)
-                }
-                Err(e) => {
-                    let mut obj = Json::object();
-                    obj.insert("error", Json::from(e));
-                    Response::json(400, &obj)
-                }
-            }
-        }
-    }
-
-    fn api_migrations(&self) -> Response {
-        let Some(db) = &self.db else {
-            return Response::json_raw(200, r#"{"migrations":[]}"#);
+            db.execute(sql, &[]).map(|(affected, _)| ("affected", int(affected)))
         };
-        let _ = Migrator::ensure_table(db);
-        let rows = db
-            .query("SELECT name, batch, ran_at FROM _lyn_migrations ORDER BY batch, name", &[])
-            .unwrap_or_default();
-        let mut obj = Json::object();
-        obj.insert("migrations", Json::Array(rows.iter().map(row_to_json).collect()));
-        Response::json(200, &obj)
-    }
-
-    fn api_migrations_run(&self) -> Response {
-        Response::json_raw(200, r#"{"ok":true,"ran":[]}"#)
-    }
-
-    fn api_migrations_rollback(&self) -> Response {
-        Response::json_raw(200, r#"{"ok":true,"rolledBack":[]}"#)
-    }
-
-    fn api_queue(&self) -> Response {
-        if let Some(q) = &self.queue {
-            let stats = q.stats_json();
-            let failed = q.failed();
-            let mut obj = Json::object();
-            obj.insert("stats", stats);
-            let flist: Vec<Json> = failed
-                .into_iter()
-                .map(|j| {
-                    let mut m = Json::object();
-                    m.insert("id", Json::Int(j.id));
-                    m.insert("name", Json::from(j.name));
-                    m.insert("queue", Json::from(j.queue));
-                    m.insert("error", Json::from(j.last_error.unwrap_or_default()));
-                    m
-                })
-                .collect();
-            obj.insert("failed", Json::Array(flist));
-            return Response::json(200, &obj);
+        match result {
+            Ok(r) => ok(vec![("ok", Json::Bool(true)), r]),
+            Err(e) => error(400, e),
         }
-        Response::json_raw(200, r#"{"stats":{"pending":0,"delayed":0,"reserved":0,"completed":0,"failed":0},"failed":[]}"#)
     }
 
-    fn api_queue_work(&self) -> Response {
-        let processed = self.queue.as_ref().map(|q| q.work("default", 50)).unwrap_or(0);
-        let mut obj = Json::object();
-        obj.insert("ok", Json::Bool(true));
-        obj.insert("processed", Json::Int(processed as i64));
-        Response::json(200, &obj)
+    fn migrator(&self) -> (PathBuf, Result<Migrator, String>) {
+        let dir = self.project_dir.join(crate::compiler::LynConfig::load(&self.project_dir).migrations);
+        // (no folder: no migrations yet)
+        let m = if dir.is_dir() { Migrator::from_dir(&dir) } else { Ok(Migrator::new()) };
+        (dir, m)
     }
 
-    fn api_queue_retry(&self, req: &Request) -> Response {
+    fn migrations(&self) -> Response {
+        let (dir, found) = self.migrator();
+        let status = match &self.db {
+            None => Ok(Vec::new()),
+            Some(db) => found.and_then(|m| m.status(db)),
+        };
+        let list = status.clone().unwrap_or_default().into_iter().map(|(name, _, batch)| Json::from_pairs([("name", Json::from(name)), ("batch", Json::Int(batch))]));
+        let mut out = vec![("directory", Json::from(dir.display().to_string())), ("migrations", Json::Array(list.collect()))];
+        if let Err(e) = status {
+            out.push(("error", Json::from(e)));
+        }
+        ok(out)
+    }
+
+    fn migrate(&self, f: impl Fn(&Migrator, &Connection) -> Result<Vec<String>, String>) -> Response {
+        let Some(db) = &self.db else { return error(400, NO_DB) };
+        match self.migrator().1.and_then(|m| f(&m, db)) {
+            Ok(done) => ok(vec![("ok", Json::Bool(true)), ("done", Json::from(done))]),
+            Err(e) => error(400, e),
+        }
+    }
+
+    fn jobs(&self) -> Response {
         let Some(q) = &self.queue else {
-            return Response::json_raw(200, r#"{"ok":true,"retried":0}"#);
+            return ok(vec![("connected", Json::Bool(false))]);
         };
-        let json = req.json().unwrap_or(Json::Null);
-        let mut count = 0usize;
-        if json.get("all").and_then(Json::as_bool) == Some(true) {
-            for j in q.failed() {
-                if q.retry(j.id) {
-                    count += 1;
-                }
-            }
-        } else if let Some(id) = json
-            .get("id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        {
-            if q.retry(id) {
-                count = 1;
-            }
-        }
-        let mut obj = Json::object();
-        obj.insert("ok", Json::Bool(true));
-        obj.insert("retried", Json::Int(count as i64));
-        Response::json(200, &obj)
+        let now = crate::http::middleware::now_unix();
+        let jobs = q.recent(200).into_iter().map(|j| {
+            Json::from_pairs([
+                ("id", Json::Int(j.id)),
+                ("name", Json::from(j.name)),
+                ("queue", Json::from(j.queue)),
+                ("status", Json::from(j.status)),
+                ("waitSeconds", Json::Int(j.available_at.saturating_sub(now) as i64)),
+                ("progress", Json::Int(j.progress_pct as i64)),
+                ("message", Json::from(j.progress_msg)),
+                ("attempts", Json::Int(j.attempts as i64)),
+                ("maxAttempts", Json::Int(j.max_attempts as i64)),
+                ("payload", j.payload),
+                ("error", Json::from(j.last_error.unwrap_or_default())),
+            ])
+        });
+        ok(vec![("connected", Json::Bool(true)), ("stats", q.stats_json()), ("jobs", Json::Array(jobs.collect()))])
     }
 
-    fn api_queue_forget(&self, req: &Request) -> Response {
-        let Some(q) = &self.queue else {
-            return Response::json_raw(200, r#"{"ok":true,"removed":0}"#);
+    fn queue_do(&self, action: &str, body: &Json) -> Response {
+        let Some(q) = &self.queue else { return error(400, NO_QUEUE) };
+        let ids: Vec<i64> = if body.get("all").and_then(Json::as_bool) == Some(true) {
+            q.failed().iter().map(|j| j.id).collect()
+        } else {
+            body.get("id").and_then(Json::as_i64).into_iter().collect()
         };
-        let json = req.json().unwrap_or(Json::Null);
-        let mut count = 0usize;
-        if json.get("all").and_then(Json::as_bool) == Some(true) {
-            for j in q.failed() {
-                if q.forget(j.id) {
-                    count += 1;
-                }
-            }
-        } else if let Some(id) = json
-            .get("id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        {
-            if q.forget(id) {
-                count = 1;
-            }
-        }
-        let mut obj = Json::object();
-        obj.insert("ok", Json::Bool(true));
-        obj.insert("removed", Json::Int(count as i64));
-        Response::json(200, &obj)
-    }
-
-    fn api_live(&self) -> Response {
-        if let Some(hub) = &self.live {
-            return Response::json(200, &hub.stats_json());
-        }
-        Response::json_raw(200, r#"{"cursor":0,"bufferedEvents":0,"channels":0}"#)
-    }
-
-    fn api_profiler(&self) -> Response {
-        let reqs: Vec<Json> = self
-            .profiler
-            .entries()
-            .into_iter()
-            .rev()
-            .map(|r| {
-                let mut m = Json::object();
-                m.insert("id", Json::Int(r.id as i64));
-                m.insert("method", Json::from(r.method));
-                m.insert("path", Json::from(r.path));
-                m.insert("status", Json::Int(r.status as i64));
-                m.insert("durationMs", Json::Float(r.duration_ms));
-                m.insert("ip", Json::from(r.remote_ip));
-                m
-            })
-            .collect();
-        let queries: Vec<Json> = self
-            .db
-            .as_ref()
-            .map(|d| {
-                d.query_log()
-                    .into_iter()
-                    .rev()
-                    .take(100)
-                    .map(|q| {
-                        let mut m = Json::object();
-                        m.insert("sql", Json::from(q.sql));
-                        m.insert("durationMs", Json::Float(q.duration_ms));
-                        m.insert("rows", Json::Int(q.row_count as i64));
-                        m
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut obj = Json::object();
-        obj.insert("entries", Json::Array(reqs));
-        obj.insert("queries", Json::Array(queries));
-        Response::json(200, &obj)
-    }
-
-    fn api_ui_catalog(&self) -> Response {
-        let items: Vec<Json> = UiKit::list()
-            .iter()
-            .map(|c| {
-                let mut m = Json::object();
-                m.insert("name", Json::from(c.name));
-                m.insert("category", Json::from(c.category));
-                m.insert("description", Json::from(c.description));
-                m
-            })
-            .collect();
-        let mut obj = Json::object();
-        obj.insert("components", Json::Array(items));
-        Response::json(200, &obj)
-    }
-
-    fn api_ui_add(&self, req: &Request) -> Response {
-        let Ok(json) = req.json() else {
-            return Response::json_raw(400, r#"{"error":"Invalid JSON"}"#);
+        let count = match action {
+            "queue/work" => q.queues().iter().map(|name| q.work(name, 50)).sum(),
+            "queue/retry" => ids.into_iter().filter(|id| q.retry(*id)).count(),
+            _ => ids.into_iter().filter(|id| q.forget(*id)).count(),
         };
-        let name = json.get("name").and_then(Json::as_str).unwrap_or("");
-        let force = json.get("force").and_then(Json::as_bool).unwrap_or(false);
-        match UiKit::add_to_project(&self.project_dir, name, force) {
-            Ok(path) => {
-                let mut obj = Json::object();
-                obj.insert("ok", Json::Bool(true));
-                obj.insert("path", Json::from(path));
-                Response::json(200, &obj)
-            }
-            Err(e) => {
-                let mut obj = Json::object();
-                obj.insert("error", Json::from(e));
-                Response::json(400, &obj)
-            }
-        }
+        ok(vec![("ok", Json::Bool(true)), ("count", int(count))])
     }
 
-    fn api_ui_crud(&self, req: &Request) -> Response {
-        let Ok(json) = req.json() else {
-            return Response::json_raw(400, r#"{"error":"Invalid JSON"}"#);
-        };
-        let resource = json
-            .get("resource")
-            .or_else(|| json.get("name"))
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        let force = json.get("force").and_then(Json::as_bool).unwrap_or(false);
-        match UiKit::generate_crud(&self.project_dir, resource, force) {
-            Ok(path) => {
-                let mut obj = Json::object();
-                obj.insert("ok", Json::Bool(true));
-                obj.insert("path", Json::from(path));
-                Response::json(200, &obj)
-            }
-            Err(e) => {
-                let mut obj = Json::object();
-                obj.insert("error", Json::from(e));
-                Response::json(400, &obj)
-            }
-        }
+    fn requests(&self) -> Response {
+        let list = self.profiler.entries().into_iter().rev().map(|r| {
+            let queries = r.queries.into_iter().map(|q| {
+                Json::from_pairs([("sql", Json::from(q.sql)), ("rows", int(q.row_count)), ("durationMs", Json::Float(q.duration_ms))])
+            });
+            Json::from_pairs([
+                ("id", Json::Int(r.id as i64)),
+                ("at", Json::Int(r.at as i64)),
+                ("method", Json::from(r.method)),
+                ("path", Json::from(r.path)),
+                ("query", Json::from(r.query)),
+                ("function", Json::from(r.function)),
+                ("status", Json::Int(r.status as i64)),
+                ("durationMs", Json::Float(r.duration_ms)),
+                ("ip", Json::from(r.remote_ip)),
+                ("user", Json::from(r.user)),
+                ("queries", Json::Array(queries.collect())),
+            ])
+        });
+        ok(vec![("requests", Json::Array(list.collect()))])
     }
 
-    fn api_ui_export(&self, req: &Request) -> Response {
-        let Ok(json) = req.json() else {
-            return Response::json_raw(400, r#"{"error":"Invalid JSON"}"#);
-        };
-        let name = json.get("name").and_then(Json::as_str).unwrap_or("");
-        let out = self.project_dir.join(format!("{}.lyn-ui.json", name));
-        match UiKit::export_bundle(&self.project_dir, name, &out) {
-            Ok(p) => {
-                let mut obj = Json::object();
-                obj.insert("ok", Json::Bool(true));
-                obj.insert("path", Json::from(p));
-                Response::json(200, &obj)
-            }
-            Err(e) => {
-                let mut obj = Json::object();
-                obj.insert("error", Json::from(e));
-                Response::json(400, &obj)
-            }
-        }
+    fn ui_catalog(&self) -> Response {
+        let items = UiKit::list().iter().map(|c| {
+            Json::from_pairs([
+                ("name", Json::from(c.name)),
+                ("category", Json::from(c.category)),
+                ("description", Json::from(c.description)),
+                ("installed", Json::Bool(UiKit::place(&self.project_dir, c.name).exists())),
+            ])
+        });
+        ok(vec![("components", Json::Array(items.collect()))])
     }
 
-    fn api_ui_install(&self, req: &Request) -> Response {
-        let Ok(json) = req.json() else {
-            return Response::json_raw(400, r#"{"error":"Invalid JSON"}"#);
-        };
-        let file = json.get("file").and_then(Json::as_str).unwrap_or("");
-        let force = json.get("force").and_then(Json::as_bool).unwrap_or(false);
-        let p = self.project_dir.join(file);
-        match UiKit::install_bundle(&self.project_dir, &p, force) {
-            Ok(dest) => {
-                let mut obj = Json::object();
-                obj.insert("ok", Json::Bool(true));
-                obj.insert("path", Json::from(dest));
-                Response::json(200, &obj)
-            }
-            Err(e) => {
-                let mut obj = Json::object();
-                obj.insert("error", Json::from(e));
-                Response::json(400, &obj)
-            }
-        }
-    }
-
-    fn api_diagnostics(&self) -> Response {
+    fn diagnostics(&self) -> Response {
         let proj = CompiledProject::scan_and_compile(&self.project_dir);
-        let list: Vec<Json> = proj
-            .diagnostics
-            .into_iter()
-            .map(|d| {
-                let mut m = Json::object();
-                m.insert("file", Json::from(d.file));
-                m.insert("line", Json::Int(d.line as i64));
-                m.insert("col", Json::Int(d.col as i64));
-                m.insert("severity", Json::from(d.severity.as_str()));
-                m.insert("code", Json::from(d.code));
-                m.insert("message", Json::from(d.message));
-                m
-            })
-            .collect();
-        let mut obj = Json::object();
-        obj.insert("files", Json::Int(proj.files.len() as i64));
-        obj.insert("problems", Json::Array(list));
-        Response::json(200, &obj)
+        let list = proj.diagnostics.into_iter().map(|d| {
+            Json::from_pairs([
+                ("file", Json::from(d.file)),
+                ("line", int(d.line)),
+                ("col", int(d.col)),
+                ("severity", Json::from(d.severity.as_str())),
+                ("code", Json::from(d.code)),
+                ("message", Json::from(d.message)),
+            ])
+        });
+        ok(vec![("files", int(proj.files.len())), ("problems", Json::Array(list.collect()))])
     }
+}
+
+fn columns_of(db: &Connection, table: &str) -> Vec<String> {
+    if validate_ident(table).is_err() {
+        return Vec::new();
+    }
+    let rows = db.query(&format!("PRAGMA table_info(\"{}\")", table), &[]).unwrap_or_default();
+    rows.iter().filter_map(|r| r.get("name")?.as_str().map(str::to_string)).collect()
 }

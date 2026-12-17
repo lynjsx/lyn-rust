@@ -1,0 +1,49 @@
+// Rows with a field that no page shows: what browser code reads of a row is sent, not the row.
+
+#[derive(Clone)]
+pub struct Person { pub id: i64, pub name: String, pub password_hash: String, pub boss: Option<Boss>, pub notes: Vec<Note> }
+
+#[derive(Clone)]
+pub struct Boss { pub name: String, pub phone: String }
+
+#[derive(Clone)]
+pub struct Note { pub text: String, pub private: String }
+
+fn hidden() -> String { format!("H1DD{}", "EN") }
+
+pub fn people() -> Vec<Person> {
+    (1..4).map(|id| Person {
+        id,
+        name: format!("P{}", id),
+        password_hash: hidden(),
+        boss: if id > 1 { Some(Boss { name: format!("B{}", id), phone: hidden() }) } else { None },
+        notes: (0..id).map(|n| Note { text: format!("n{}", n), private: hidden() }).collect(),
+    }).collect()
+}
+
+#[route("GET", "/p/list")]
+pub fn PList() -> Node {
+    let mut q = state("");
+    let mut open: Option<i64> = state(None);
+    let rows = people();
+    let found = rows.iter().find(|p| Some(p.id) == open);
+    let mut long = 0;
+    for p in &rows { if p.name.len() > q.len() { long += 1; } }
+    return (
+        <main>
+            <button id="inc" onClick={|| q = "2"}>2</button>
+            <ul id="label">{rows.iter().filter(|p| p.name.contains(q)).map(|p| <li id={format!("p{}", p.id)} onClick={|| open = Some(p.id)}>{p.name}{p.boss.as_ref().map(|b| format!("<{}", b.name))}({p.notes.len()})</li>)}</ul>
+            <ol id="pairs">{rows.iter().enumerate().map(|(i, p)| <li>{i}{if q == "2" { p.name.clone() } else { String::new() }}</li>)}</ol>
+            <p id="found">{if let Some(p) = found { format!("{} {}", p.name, p.notes[0].text) } else { "none".to_string() }}</p>
+            <p id="long">{long} of {rows.len()}</p>
+        </main>
+    );
+}
+
+// The whole row is read here, so the whole row is there.
+#[route("GET", "/p/whole")]
+pub fn PWhole() -> Node {
+    let mut pick: Option<Person> = state(None);
+    let rows = people();
+    return (<ul>{rows.iter().map(|p| <li onClick={|| pick = Some(p.clone())}>{p.id}</li>)}{if pick.is_some() { <b>picked</b> }}</ul>);
+}

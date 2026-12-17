@@ -3,9 +3,8 @@
 //! commit-deferred table write hooks (for `live()` auto-tracking), and SQL profiler query log.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-#[cfg(feature = "sqlite")]
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::json::Json;
 
@@ -91,6 +90,16 @@ impl From<String> for SqlValue {
         SqlValue::Text(v)
     }
 }
+impl From<&String> for SqlValue {
+    fn from(s: &String) -> Self {
+        SqlValue::Text(s.clone())
+    }
+}
+impl<T: Into<SqlValue>> From<Option<T>> for SqlValue {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(SqlValue::Null, Into::into)
+    }
+}
 impl From<bool> for SqlValue {
     fn from(v: bool) -> Self {
         SqlValue::Int(if v { 1 } else { 0 })
@@ -112,6 +121,19 @@ pub struct QueryLogEntry {
     pub sql: String,
     pub duration_ms: f64,
     pub row_count: usize,
+}
+
+thread_local! {
+    /// What the request that this thread answers has asked so far
+    static WATCHED: std::cell::RefCell<Option<Vec<QueryLogEntry>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn watch_queries() {
+    WATCHED.with(|w| *w.borrow_mut() = Some(Vec::new()));
+}
+
+pub(crate) fn take_queries() -> Vec<QueryLogEntry> {
+    WATCHED.with(|w| w.borrow_mut().take()).unwrap_or_default()
 }
 
 pub type WriteHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -199,6 +221,8 @@ struct InnerDb {
     #[cfg(feature = "sqlite")]
     raw: *mut ffi::Sqlite3,
     tx_depth: usize,
+    /// The thread whose transaction is open: nobody else's statements may run until it ends
+    tx_owner: Option<std::thread::ThreadId>,
     pending_write_tables: Vec<String>,
     write_hooks: Vec<WriteHook>,
     query_log: Vec<QueryLogEntry>,
@@ -222,7 +246,31 @@ impl Drop for InnerDb {
 #[derive(Clone)]
 pub struct Connection {
     inner: Arc<Mutex<InnerDb>>,
+    /// Signaled when a transaction ends
+    free: Arc<Condvar>,
     pub path: String,
+}
+
+/// How long a statement waits for another thread's transaction.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A transaction that is rolled back unless it is committed.
+struct OpenTransaction<'a> {
+    db: &'a Connection,
+    depth: usize,
+    done: bool,
+}
+
+impl Drop for OpenTransaction<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let d = self.depth;
+        let sql = if d == 0 { "ROLLBACK".to_string() } else { format!("ROLLBACK TO SAVEPOINT lyn_sp_{0}; RELEASE SAVEPOINT lyn_sp_{0}", d) };
+        let _ = self.db.exec(&sql);
+        self.db.end_transaction(d, false);
+    }
 }
 
 impl Connection {
@@ -257,10 +305,12 @@ impl Connection {
             inner: Arc::new(Mutex::new(InnerDb {
                 raw,
                 tx_depth: 0,
+                tx_owner: None,
                 pending_write_tables: Vec::new(),
                 write_hooks: Vec::new(),
                 query_log: Vec::new(),
             })),
+            free: Arc::new(Condvar::new()),
             path: path.to_string(),
         };
 
@@ -274,6 +324,22 @@ impl Connection {
     #[cfg(not(feature = "sqlite"))]
     pub fn open_sqlite(path: &str, _wal: bool) -> Result<Self, String> {
         Err(format!("SQLite feature is disabled; cannot open '{}'", path))
+    }
+
+    /// The database, for this thread. One connection has one transaction at a time, so while another thread's is open this
+    /// waits for its end: a statement that ran in it would be rolled back with it.
+    fn lock(&self) -> Result<MutexGuard<'_, InnerDb>, String> {
+        let me = std::thread::current().id();
+        let until = Instant::now() + BUSY_TIMEOUT;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while g.tx_owner.is_some_and(|o| o != me) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("The database is busy: another transaction is still open".to_string());
+            }
+            g = self.free.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        Ok(g)
     }
 
     pub fn add_write_hook(&self, hook: WriteHook) {
@@ -297,7 +363,7 @@ impl Connection {
         }
         let csql = CString::new(sql).map_err(|_| "Invalid SQL string")?;
         let start = Instant::now();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock()?;
         let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
         let rc = unsafe { ffi::sqlite3_exec(guard.raw, csql.as_ptr(), None, std::ptr::null_mut(), &mut errmsg) };
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
@@ -328,7 +394,7 @@ impl Connection {
             return Err("SQL contains forbidden NUL byte (H-22)".to_string());
         }
         let start = Instant::now();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock()?;
         let rows = query_locked(guard.raw, sql, params)?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         record_log(&mut guard, sql, elapsed, rows.len());
@@ -344,6 +410,17 @@ impl Connection {
         Ok(self.query(sql, params)?.into_iter().next())
     }
 
+    /// The rows as values of a type: a struct of a `.lynrs` file gets the columns named as its fields.
+    /// `db.select::<Task>("SELECT id, title FROM tasks WHERE done = ?", &[false.into()])?`
+    pub fn select<T: crate::native::rt::FromJson>(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<T>, String> {
+        self.query(sql, params)?.iter().map(|r| T::from_json(&row_to_json(r))).collect()
+    }
+
+    /// The first of the rows `select` gives.
+    pub fn select_one<T: crate::native::rt::FromJson>(&self, sql: &str, params: &[SqlValue]) -> Result<Option<T>, String> {
+        Ok(self.select(sql, params)?.into_iter().next())
+    }
+
     /// Runs a parameterized INSERT/UPDATE/DELETE returning `(changes, last_insert_rowid)`.
     #[cfg(feature = "sqlite")]
     pub fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<(usize, i64), String> {
@@ -351,7 +428,7 @@ impl Connection {
             return Err("SQL contains forbidden NUL byte (H-22)".to_string());
         }
         let start = Instant::now();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock()?;
         let _ = query_locked(guard.raw, sql, params)?;
         let changes = unsafe { ffi::sqlite3_changes(guard.raw) } as usize;
         let last_id = unsafe { ffi::sqlite3_last_insert_rowid(guard.raw) };
@@ -404,11 +481,14 @@ impl Connection {
         F: FnOnce(&Connection) -> Result<T, String>,
     {
         let depth = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock()?;
             let d = g.tx_depth;
             g.tx_depth += 1;
+            g.tx_owner = Some(std::thread::current().id());
             d
         };
+        // (also when `f` panics: the transaction must not stay open for whoever comes next)
+        let mut open = OpenTransaction { db: self, depth, done: false };
 
         let begin_sql = if depth == 0 {
             if immediate { "BEGIN IMMEDIATE" } else { "BEGIN" }.to_string()
@@ -416,61 +496,41 @@ impl Connection {
             format!("SAVEPOINT lyn_sp_{}", depth)
         };
         if let Err(e) = self.exec(&begin_sql) {
-            self.inner.lock().unwrap().tx_depth = depth;
+            open.done = true;
+            self.end_transaction(depth, false);
             return Err(e);
         }
 
-        match f(self) {
-            Ok(val) => {
-                let commit_sql = if depth == 0 {
-                    "COMMIT".to_string()
-                } else {
-                    format!("RELEASE SAVEPOINT lyn_sp_{}", depth)
-                };
-                if let Err(e) = self.exec(&commit_sql) {
-                    let _ = self.rollback_depth(depth);
-                    return Err(e);
-                }
-                let hooks_to_run: Vec<(Vec<WriteHook>, Vec<String>)> = {
-                    let mut g = self.inner.lock().unwrap();
-                    g.tx_depth = depth;
-                    if depth == 0 && !g.pending_write_tables.is_empty() {
-                        let tables = std::mem::take(&mut g.pending_write_tables);
-                        let hooks = g.write_hooks.clone();
-                        vec![(hooks, tables)]
-                    } else {
-                        Vec::new()
-                    }
-                };
-                for (hooks, tables) in hooks_to_run {
-                    for t in &tables {
-                        for h in &hooks {
-                            h(t);
-                        }
-                    }
-                }
-                Ok(val)
-            }
-            Err(err) => {
-                let _ = self.rollback_depth(depth);
-                Err(err)
+        let val = f(self)?; // (an error rolls back)
+        let commit_sql = if depth == 0 {
+            "COMMIT".to_string()
+        } else {
+            format!("RELEASE SAVEPOINT lyn_sp_{}", depth)
+        };
+        self.exec(&commit_sql)?;
+        open.done = true;
+        let (hooks, tables) = self.end_transaction(depth, true);
+        for t in &tables {
+            for h in &hooks {
+                h(t);
             }
         }
+        Ok(val)
     }
 
-    fn rollback_depth(&self, depth: usize) -> Result<(), String> {
-        let sql = if depth == 0 {
-            "ROLLBACK".to_string()
-        } else {
-            format!("ROLLBACK TO SAVEPOINT lyn_sp_{}; RELEASE SAVEPOINT lyn_sp_{}", depth, depth)
-        };
-        let res = self.exec(&sql);
-        let mut g = self.inner.lock().unwrap();
+    /// Leaves a transaction; after the outermost, other threads may go on. The write hooks to run when it was committed.
+    fn end_transaction(&self, depth: usize, committed: bool) -> (Vec<WriteHook>, Vec<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.tx_depth = depth;
-        if depth == 0 {
-            g.pending_write_tables.clear();
+        if depth > 0 {
+            return Default::default();
         }
-        res
+        let tables = std::mem::take(&mut g.pending_write_tables);
+        let hooks = if committed && !tables.is_empty() { g.write_hooks.clone() } else { Vec::new() };
+        g.tx_owner = None;
+        drop(g);
+        self.free.notify_all();
+        (hooks, tables)
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, String> {
@@ -493,11 +553,13 @@ fn record_log(guard: &mut InnerDb, sql: &str, duration_ms: f64, row_count: usize
     if guard.query_log.len() >= 200 {
         guard.query_log.remove(0);
     }
-    guard.query_log.push(QueryLogEntry {
-        sql: sql.to_string(),
-        duration_ms,
-        row_count,
+    let entry = QueryLogEntry { sql: sql.to_string(), duration_ms, row_count };
+    WATCHED.with(|w| {
+        if let Some(list) = w.borrow_mut().as_mut().filter(|l| l.len() < 200) {
+            list.push(entry.clone());
+        }
     });
+    guard.query_log.push(entry);
 }
 
 #[cfg(feature = "sqlite")]
@@ -674,6 +736,48 @@ fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Resul
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
+
+    /// Requests share a connection: one's writes must not become part of another's open transaction.
+    #[test]
+    fn a_write_waits_for_another_threads_transaction() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (who TEXT)").unwrap();
+        let (tell, started) = std::sync::mpsc::channel();
+        let other = db.clone();
+        let first = std::thread::spawn(move || {
+            let r: Result<(), String> = other.transaction(true, |c| {
+                c.execute("INSERT INTO t VALUES ('first')", &[])?;
+                tell.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                c.execute("INSERT INTO t VALUES ('first again')", &[])?;
+                Err("rolled back".into())
+            });
+            assert!(r.is_err());
+        });
+        started.recv().unwrap();
+        db.execute("INSERT INTO t VALUES ('second')", &[]).unwrap();
+        db.transaction(true, |c| c.execute("INSERT INTO t VALUES ('third')", &[])).unwrap();
+        first.join().unwrap();
+        let rows = db.query("SELECT who FROM t ORDER BY rowid", &[]).unwrap();
+        let who: Vec<_> = rows.iter().map(|r| r.get("who").and_then(SqlValue::as_str).unwrap().to_string()).collect();
+        assert_eq!(who, ["second", "third"]);
+    }
+
+    #[test]
+    fn a_panic_rolls_its_transaction_back() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (n INTEGER)").unwrap();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.transaction(true, |c| -> Result<(), String> {
+                c.execute("INSERT INTO t VALUES (1)", &[])?;
+                panic!("in a transaction");
+            })
+        }));
+        assert!(r.is_err());
+        let db2 = db.clone();
+        std::thread::spawn(move || db2.execute("INSERT INTO t VALUES (2)", &[]).unwrap()).join().unwrap();
+        assert_eq!(db.scalar_int("SELECT SUM(n) FROM t", &[]).unwrap(), 2);
+    }
 
     #[test]
     fn sqlite_transactions_savepoints_and_commit_hooks() {

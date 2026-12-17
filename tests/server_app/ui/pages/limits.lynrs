@@ -1,0 +1,18 @@
+#[route("GET", "/api/one")]
+#[rate_limit(max = 3, decay = 60, key = "search")]
+pub fn one() -> i64 { 1 }
+
+#[route("GET", "/api/two")]
+#[rate_limit(max = 3, decay = 60, key = "search")]
+pub fn two() -> i64 { 2 }
+
+#[route("GET", "/api/three")]
+#[rate_limit(max = 3, decay = 60)]
+pub fn three() -> i64 { 3 }
+
+#[admin(title = "Not shown", hidden = true)]
+#[route("GET", "/api/hidden")]
+pub fn unseen() -> i64 { 4 }
+
+#[admin(title = "Shown")]
+pub fn seen() -> i64 { 5 }

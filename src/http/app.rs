@@ -21,8 +21,9 @@ use crate::http::response::Response;
 use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
 use crate::http::security::{is_dev_request_allowed, path_within_root, sanitize_static_rel_path};
+use crate::db::QueryLogEntry;
 use crate::json::Json;
-use crate::runtime::{etag_for, module_script};
+use crate::runtime::{etag_for, module_script, script_cache_control};
 
 #[derive(Debug, Clone)]
 pub struct RequestProfile {
@@ -32,7 +33,18 @@ pub struct RequestProfile {
     pub status: u16,
     pub duration_ms: f64,
     pub remote_ip: String,
+    /// When it was answered, in Unix seconds
+    pub at: u64,
+    pub query: String,
+    /// The function a call is for
+    pub function: String,
+    pub user: String,
+    /// What it asked the database
+    pub queries: Vec<QueryLogEntry>,
 }
+
+/// Who is asking: the id that becomes `Request::user_id`.
+pub type IdentityFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
 
 pub type ProfilerHook = Arc<dyn Fn(RequestProfile) + Send + Sync>;
 
@@ -55,6 +67,7 @@ pub struct App {
     live_handler: Arc<RwLock<Option<RouteHandler>>>,
     events_handler: Arc<RwLock<Option<RouteHandler>>>,
     not_found_handler: Arc<RwLock<Option<RouteHandler>>>,
+    identity: Arc<RwLock<Option<IdentityFn>>>,
     profiler_hook: Arc<RwLock<Option<ProfilerHook>>>,
     req_counter: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -85,6 +98,7 @@ impl App {
             live_handler: Arc::new(RwLock::new(None)),
             events_handler: Arc::new(RwLock::new(None)),
             not_found_handler: Arc::new(RwLock::new(None)),
+            identity: Arc::new(RwLock::new(None)),
             profiler_hook: Arc::new(RwLock::new(None)),
             req_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
@@ -140,6 +154,19 @@ impl App {
         *self.not_found_handler.write().unwrap() = Some(handler);
     }
 
+    /// Asked for each request that isn't for a file, unless a middleware has set `user_id`: guards, live channels and the
+    /// app's own code all see the same user.
+    pub fn set_identity(&self, f: IdentityFn) {
+        *self.identity.write().unwrap() = Some(f);
+    }
+
+    fn identify(&self, req: &mut Request) {
+        if req.user_id.is_none() {
+            let f = self.identity.read().unwrap().clone();
+            req.user_id = f.and_then(|f| f(req));
+        }
+    }
+
     pub fn set_profiler_hook(&self, hook: ProfilerHook) {
         *self.profiler_hook.write().unwrap() = Some(hook);
     }
@@ -159,6 +186,9 @@ impl App {
     pub fn handle(&self, req: &mut Request) -> Response {
         let started = Instant::now();
         let path = req.path.clone();
+        crate::db::watch_queries();
+        req.is_https = req.is_https_effective(&self.trusted_proxies);
+        req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
 
         // H-01: Studio & HMR are answered BEFORE global middleware and CORS, and disabled in production
         if path == "/_lyn/studio" || path.starts_with("/_lyn/studio/") {
@@ -224,14 +254,16 @@ impl App {
             if matches!(script_name, "lyn.js" | "nav.js" | "hmr.js") {
                 if let Some(code) = module_script(script_name) {
                     let etag = etag_for(code);
+                    let cache = script_cache_control(req.query_param("v"));
                     if req.header("if-none-match") == Some(etag.as_str()) {
                         let mut r = Response::new(304, Vec::new());
                         let _ = r.set_header("ETag", &etag);
+                        let _ = r.set_header("Cache-Control", cache);
                         return self.finalize(req, r, started, true);
                     }
                     let mut r = Response::bytes(200, "application/javascript; charset=utf-8", code.as_bytes().to_vec());
                     let _ = r.set_header("ETag", &etag);
-                    let _ = r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+                    let _ = r.set_header("Cache-Control", cache);
                     return self.finalize(req, r, started, true);
                 }
             }
@@ -258,11 +290,13 @@ impl App {
 
         // RPC endpoint
         if req.path == self.rpc_path {
+            self.identify(req);
             return self.rpc.handle(req);
         }
 
         // Live realtime endpoint
         if req.path == "/_lyn/live" {
+            self.identify(req);
             if let Some(h) = self.live_handler.read().unwrap().clone() {
                 return h(req);
             }
@@ -271,6 +305,7 @@ impl App {
 
         // Broadcast SSE endpoint
         if req.path == "/_lyn/events" {
+            self.identify(req);
             if let Some(h) = self.events_handler.read().unwrap().clone() {
                 return h(req);
             }
@@ -292,11 +327,13 @@ impl App {
         // Static files from `public/` (H-10)
         if req.method == "GET" || req.method == "HEAD" {
             if let Some(pub_dir) = &self.public_dir {
-                if let Some(static_res) = serve_static_file(pub_dir, &req.path, req.method == "HEAD") {
+                if let Some(static_res) = serve_static_file(pub_dir, &req.path) {
                     return static_res;
                 }
             }
         }
+
+        self.identify(req);
 
         // Parameterized router match
         if let Some((route, params)) = self.router.match_route(&req.method, &req.path) {
@@ -317,8 +354,9 @@ impl App {
 
     fn finalize(&self, req: &Request, mut res: Response, started: Instant, record_profile: bool) -> Response {
         if let Some(sh) = &self.security_headers {
-            sh.apply(&mut res, req.is_https_effective(&self.trusted_proxies));
+            sh.apply(&mut res, req.is_https);
         }
+        let queries = crate::db::take_queries();
         if record_profile {
             if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
                 let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -328,7 +366,12 @@ impl App {
                     path: req.path.clone(),
                     status: res.status,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    remote_ip: req.client_ip(&self.trusted_proxies).to_string(),
+                    remote_ip: req.visitor().to_string(),
+                    at: crate::http::middleware::now_unix(),
+                    query: req.query_string.clone(),
+                    function: if req.path == self.rpc_path { called(req) } else { String::new() },
+                    user: req.user_id.clone().unwrap_or_default(),
+                    queries,
                 });
             }
         }
@@ -336,10 +379,19 @@ impl App {
     }
 }
 
+/// The function that a call to the RPC address is for, or how many.
+fn called(req: &Request) -> String {
+    let Ok(body) = req.json() else { return String::new() };
+    match body.get("batch").and_then(Json::as_array) {
+        Some(b) => format!("{} calls", b.len()),
+        None => body.get("fn").and_then(Json::as_str).unwrap_or("").to_string(),
+    }
+}
+
 /// Serves a static file safely under `public_dir` (H-10):
 /// blocks traversal (`..`, `%2e%2e`, `\`, NUL), hides dotfiles (except `.well-known`),
 /// and refuses symlinks that resolve outside `public_dir`.
-pub fn serve_static_file(public_dir: &Path, raw_path: &str, head_only: bool) -> Option<Response> {
+pub fn serve_static_file(public_dir: &Path, raw_path: &str) -> Option<Response> {
     if raw_path == "/" {
         return None;
     }
@@ -356,8 +408,7 @@ pub fn serve_static_file(public_dir: &Path, raw_path: &str, head_only: bool) -> 
     }
     let bytes = fs::read(&candidate).ok()?;
     let mime = mime_for_ext(candidate.extension().and_then(|s| s.to_str()).unwrap_or(""));
-    let body = if head_only { Vec::new() } else { bytes };
-    let mut res = Response::bytes(200, mime, body);
+    let mut res = Response::bytes(200, mime, bytes);
     let _ = res.set_header("Cache-Control", "public, max-age=3600");
     Some(res)
 }

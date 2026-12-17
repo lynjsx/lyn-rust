@@ -478,6 +478,208 @@
         if (h && String(h.date || '') === String(date || '')) return h.localName || h.name || null;
       }
       return null;
+    },
+
+    // --- What compiled browser code calls (src/native/emit.rs). Named rs_*, as lyn.js has functions of its own
+    // called eq, push and at, with PHP's meaning
+    rs_disp(v, float) {
+      // A number as Rust's {} writes it: never with an exponent, and -0 only for an f64
+      if (typeof v !== 'number') return v === null || v === undefined ? '' : String(v);
+      if (v === 0) return float && Object.is(v, -0) ? '-0' : '0';
+      if (Number.isNaN(v)) return 'NaN';
+      if (!Number.isFinite(v)) return v > 0 ? 'inf' : '-inf';
+      const s = String(v);
+      const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+      if (!m) return s;
+      const digits = m[2] + (m[3] || '');
+      const at = 1 + Number(m[4]);
+      if (at <= 0) return m[1] + '0.' + '0'.repeat(-at) + digits;
+      return m[1] + digits.padEnd(at, '0');
+    },
+    rs_text(v, float) {
+      if (v === null || v === undefined || typeof v === 'boolean') return '';
+      if (typeof v === 'number') return php.rs_disp(v, float);
+      if (Array.isArray(v)) return v.map((x) => php.rs_text(x, float));
+      if (isPlainObject(v)) return valuesOf(v).map((x) => php.rs_text(x, float));
+      return v;
+    },
+    rs_attr(v) {
+      return typeof v === 'number' ? php.rs_disp(v, 1) : v;
+    },
+    rs_fixed(v, n) {
+      // {:.2}: a tie goes to the even digit, as in Rust (toFixed takes it up)
+      if (!Number.isFinite(v)) return php.rs_disp(v, 1);
+      const neg = v < 0 || Object.is(v, -0);
+      const exact = Math.abs(v) < 1e21 ? Math.abs(v).toFixed(100) : BigInt(Math.abs(v)).toString() + '.' + '0'.repeat(100);
+      const cut = exact.indexOf('.') + 1 + n;
+      let head = exact.slice(0, n === 0 ? cut - 1 : cut);
+      const rest = exact.slice(cut);
+      const last = Number(head[head.length - 1]);
+      if (rest[0] > '5' || (rest[0] === '5' && (/[1-9]/.test(rest.slice(1)) || last % 2 === 1))) {
+        const up = (BigInt(head.replace('.', '')) + 1n).toString().padStart(n + 1, '0');
+        head = n === 0 ? up : up.slice(0, -n) + '.' + up.slice(-n);
+      }
+      return (neg ? '-' : '') + head;
+    },
+    rs_group(v, n) {
+      const s = php.rs_fixed(Number(v), n).replace(/^-(?=[0.]*$)/, '');
+      const [whole, rest] = s.split('.');
+      return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (rest === undefined ? '' : '.' + rest);
+    },
+    rs_pad(v, width, align, fill, zero) {
+      const s = String(v);
+      const missing = width - Array.from(s).length;
+      if (missing <= 0) return s;
+      if (zero) return s[0] === '-' ? '-' + '0'.repeat(missing) + s.slice(1) : '0'.repeat(missing) + s;
+      const left = align === '>' ? missing : align === '^' ? Math.floor(missing / 2) : 0;
+      return fill.repeat(left) + s + fill.repeat(missing - left);
+    },
+    rs_eq(a, b) {
+      const x = raw(a), y = raw(b);
+      if (x === y || ((x === null || x === undefined) && (y === null || y === undefined))) return true;
+      if (x === null || y === null || typeof x !== 'object' || typeof y !== 'object') return false;
+      if (Array.isArray(x) !== Array.isArray(y)) return false;
+      const keys = Object.keys(x);
+      return keys.length === Object.keys(y).length && keys.every((k) => php.rs_eq(x[k], y[k]));
+    },
+    rs_idiv(a, b) {
+      if (b === 0) throw new RangeError('attempt to divide by zero');
+      return Math.trunc(a / b) + 0;
+    },
+    rs_irem(a, b) {
+      if (b === 0) throw new RangeError('attempt to calculate the remainder with a divisor of zero');
+      return (a % b) + 0;
+    },
+    rs_mod(a, b) {
+      const r = php.rs_irem(a, b);
+      return r < 0 ? r + Math.abs(b) : r;
+    },
+    rs_usub(a, b) {
+      if (b > a) throw new RangeError('attempt to subtract with overflow');
+      return a - b;
+    },
+    rs_cast(v, bits, unsigned, float) {
+      if (float) {
+        // From an f64: cut off, and held at the type's ends
+        const max = unsigned ? 2 ** bits - 1 : 2 ** (bits - 1) - 1;
+        const min = unsigned ? 0 : -(2 ** (bits - 1));
+        return Number.isNaN(v) ? 0 : Math.min(max, Math.max(min, Math.trunc(v))) + 0;
+      }
+      const size = 2 ** bits;
+      const r = ((v % size) + size) % size;
+      return unsigned || r < size / 2 ? r : r - size;
+    },
+    rs_round(v) {
+      // Halves away from zero
+      const t = Math.trunc(v);
+      return Math.abs(v - t) >= 0.5 ? t + Math.sign(v) : t;
+    },
+    rs_at(v, i, opt) {
+      if (opt) return php.rs_get(v, i);
+      const r = v[i];
+      if (r === undefined) throw new RangeError('index out of bounds: ' + i);
+      return r;
+    },
+    rs_get(v, k) {
+      if (v === null || typeof v !== 'object' || (Array.isArray(v) && typeof k !== 'number')) return null;
+      return Object.hasOwn(v, k) ? v[k] ?? null : null;
+    },
+    // (in the order of the keys, as a BTreeMap has them)
+    rs_map_set(map, k, v) {
+      const n = (x) => /^-?\d+$/.test(x);
+      const sort = ([a], [b]) => (n(a) && n(b) ? a - b : a < b ? -1 : 1);
+      return Object.fromEntries([...Object.entries(map).filter(([x]) => x !== String(k)), [String(k), v]].sort(sort));
+    },
+    rs_map_del(map, k) {
+      return Object.fromEntries(Object.entries(map).filter(([x]) => x !== String(k)));
+    },
+    rs_as(v, type) {
+      return (type === 'array' ? Array.isArray(v) : typeof v === type) ? v : null;
+    },
+    rs_len(v) {
+      if (typeof v === 'string') return utf8Length(v);
+      return Array.isArray(v) ? v.length : Object.keys(v).length;
+    },
+    rs_range(a, b) {
+      const out = [];
+      for (let i = a; i < b; i++) out.push(i);
+      return out;
+    },
+    rs_lines(s) {
+      const l = s.split(/\r?\n/);
+      if (l[l.length - 1] === '') l.pop();
+      return l;
+    },
+    rs_zip(a, b) {
+      return a.slice(0, b.length).map((x, i) => [x, b[i]]);
+    },
+    rs_pick(list, sign) {
+      let best = null;
+      for (const x of list) if (best === null || (sign > 0 ? x >= best : x < best)) best = x;
+      return best;
+    },
+    rs_found(i) {
+      return i < 0 ? null : i;
+    },
+    rs_sort(list) {
+      return [...list].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    },
+    rs_remove(list, i) {
+      if (!(i in list)) throw new RangeError('removal index (is ' + i + ') should be < len (is ' + list.length + ')');
+      return [...list.slice(0, i), ...list.slice(i + 1)];
+    },
+    rs_insert(list, i, x) {
+      return [...list.slice(0, i), x, ...list.slice(i)];
+    },
+    rs_opt_list(v) {
+      return v === null || v === undefined ? [] : [v];
+    },
+    rs_opt_map(v, f) {
+      return v === null || v === undefined ? null : f(v);
+    },
+    rs_opt_filter(v, f) {
+      return v === null || v === undefined || !f(v) ? null : v;
+    },
+    rs_unwrap(v) {
+      if (v === null || v === undefined) throw new TypeError('called `Option::unwrap()` on a `None` value');
+      return v;
+    },
+    rs_unwrap_ok(r) {
+      if (!('Ok' in r)) throw new TypeError('called `Result::unwrap()` on an `Err` value: ' + r.Err);
+      return r.Ok;
+    },
+    rs_result(p) {
+      return p.then((v) => ({ Ok: v }), (e) => ({ Err: e.message }));
+    },
+    rs_sent(v) {
+      if (v === undefined) throw new TypeError('the server could not compute a value this needs: see its log');
+      return v;
+    },
+    rs_parse_int(s, bits, unsigned) {
+      if (!/^[+-]?\d+$/.test(s) || (unsigned && s[0] === '-')) return { Err: s === '' ? 'cannot parse integer from empty string' : 'invalid digit found in string' };
+      const n = Number(s);
+      const top = unsigned ? 2 ** bits : 2 ** (bits - 1);
+      if (n >= top || n < (unsigned ? 0 : -top)) return { Err: 'number too ' + (n < 0 ? 'small' : 'large') + ' to fit in target type' };
+      return { Ok: n + 0 };
+    },
+    rs_parse_float(s) {
+      if (!/^[+-]?(\d+\.?\d*([eE][+-]?\d+)?|\.\d+([eE][+-]?\d+)?)$/.test(s)) return { Err: s === '' ? 'cannot parse float from empty string' : 'invalid float literal' };
+      return { Ok: Number(s) };
+    },
+    rs_int(s) {
+      const r = php.rs_parse_int(String(s).trim(), 64, false);
+      return 'Ok' in r ? r.Ok : 0;
+    },
+    rs_num(s) {
+      const r = php.rs_parse_float(String(s).trim());
+      return 'Ok' in r ? r.Ok : 0;
+    },
+    rs_first_up(s) {
+      const c = Array.from(s);
+      return c.length ? c[0].toUpperCase() + c.slice(1).join('') : '';
+    },
+    rs_url(s) {
+      return encodeURIComponent(s);
     }
   };
 });
