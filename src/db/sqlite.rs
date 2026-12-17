@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-#[cfg(feature = "sqlite")]
 use std::time::{Duration, Instant};
 
 use crate::json::Json;

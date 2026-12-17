@@ -157,7 +157,7 @@ pub fn ProductCard(sku: &str) -> Node {
   const tNote = pNote.appendChild(new FakeNode(3, ''));
 
   const stateScript = new FakeElement('script');
-  stateScript.textContent = JSON.stringify({ state: { qty: 1, in_cart: 0, note: '' }, props: { sku: 'uji-matcha' } });
+  stateScript.textContent = JSON.stringify({ state: { qty: 1, in_cart: 0, note: '' }, props: { v0: 'uji-matcha' } });
 
   const permMeta = new FakeElement('meta');
   permMeta.setAttribute('content', JSON.stringify(['shop.*']));
@@ -263,10 +263,12 @@ pub fn ProductCard(sku: &str) -> Node {
   writeFileSync(
     blkSrc,
     `
+pub struct Item { pub id: i64, pub name: String, pub active: bool }
+
 pub fn claim_item(id: i64) -> bool { true }
 
 pub fn DynamicList() -> Node {
-    let mut items = state([{"id": 1, "name": "Alpha", "active": true}]);
+    let mut items = state(vec![Item { id: 1, name: "Alpha".to_string(), active: true }]);
     let mut picked = state(0);
     return (
         <div>
@@ -284,10 +286,10 @@ pub fn DynamicList() -> Node {
   execFileSync(bin, ['compile', blkSrc, '--out-js=' + blkOut]);
   const blkJs = readFileSync(blkOut, 'utf8');
   new vm.Script(blkJs, { filename: 'DynamicList.js' });
-  assert.ok(blkJs.includes('__pe.rust.map(__s.items, (s) =>'), 'outer map callback is synchronous and keeps user param `s` unshadowed');
+  assert.ok(blkJs.includes('__s.items.map((s) =>'), 'outer map callback is synchronous and keeps user param `s` unshadowed');
   assert.ok(!blkJs.includes('async (s)'), 'outer map callback must never be marked async');
   assert.ok(blkJs.includes('async (__s, __p, __e) =>'), 'inner onClick calling RPC is async');
-  assert.ok(blkJs.includes('await __lyn.callServer("claim_item",[s.id])'), 'inner onClick reads loop variable `s.id` cleanly');
+  assert.ok(blkJs.includes('await __lyn.callServer("claim_item", [s.id])'), 'inner onClick reads loop variable `s.id` cleanly');
 
   console.log('OK: compiled .lynrs hydrated in lyn.js, updated DOM reactively, called RPC, verified blocks/map/async isolation, RBAC & H-26!');
 } finally {
