@@ -5,35 +5,11 @@
 
 #![cfg(feature = "sqlite")]
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Arc;
 
 use lyn::build_project_app;
 use lyn::cli;
-use lyn::http::{spawn, ListenOptions};
 use lyn::json::Json;
-
-fn http_raw(port: u16, raw_req: &str) -> String {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect tcp");
-    stream.write_all(raw_req.as_bytes()).unwrap();
-    let _ = stream.flush();
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).unwrap();
-    buf
-}
-
-fn split_http(raw: &str) -> (u16, String, String) {
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    (status, head.to_string(), body.to_string())
-}
 
 fn rpc_post(app: &lyn::http::App, fn_name: &str, args: Json) -> Json {
     let body = Json::from_pairs([("fn", Json::from(fn_name)), ("args", args)]);

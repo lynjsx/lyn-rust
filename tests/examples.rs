@@ -1,5 +1,7 @@
 //! The bundled example apps, each built and run as an app of one's own.
 
+#![cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
+
 use std::path::Path;
 
 use lyn::{cli, Json};

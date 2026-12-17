@@ -2,6 +2,8 @@
 //! in Rust, what the browser code does after each click (with Node, when there is one), who gets which data, and what
 //! the compiler refuses.
 
+#![cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
+
 use std::path::Path;
 use std::process::Command;
 
