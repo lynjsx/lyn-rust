@@ -171,7 +171,7 @@ impl Scheduler {
                 }
                 *r = true;
             }
-            let res = (task.action)();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (task.action)())).unwrap_or_else(|_| Err("it panicked".into()));
             if task.no_overlap {
                 *task.running.lock().unwrap() = false;
             }
