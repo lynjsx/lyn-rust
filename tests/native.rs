@@ -387,6 +387,8 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("return (<button onClick={|| n = std::process::id()}>{n}</button>);", 4, "LYNRS012 the browser can't run std::process::id()"),
         ("return (<button onClick={|| n = missing(1)}>{n}</button>);", 4, "LYNRS012 the browser doesn't know missing()"),
         ("return (<button onClick={|| m = 1}>{n}</button>);", 4, "LYNRS012 `m` isn't a state"),
+        ("return (<button onClick={|| { match save(\"a\") { Ok(_) => n = 1, Err(_) => n = 2 } }}>{n}</button>);", 4, "LYNRS012 this is no Result"),
+        ("return (<button onClick={|| { if let Ok(_) = save(\"a\") { n = 1; } }}>{n}</button>);", 4, "LYNRS012 this is no Result"),
         ("return (<button onClick={|| n = \"x\"}>{n}</button>);", 4, "LYNRS012 `n` is a whole number, and this is a string"),
         ("return (<button onClick={|| { save(); }}>{n}</button>);", 4, "LYNRS012 save() takes 1 value, and 0 given"),
         ("return (<p>{format!(\"{:?}\", n)}</p>);", 4, "LYNRS012 the browser can't write a value that way"),

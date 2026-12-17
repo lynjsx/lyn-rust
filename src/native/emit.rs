@@ -1128,6 +1128,15 @@ impl<'a> Emitter<'a> {
         self.js(e)
     }
 
+    /// The type of what `matched` gives.
+    fn matched_ty(&self, e: &'a Expr) -> Ty {
+        let t = self.sc.ty(e);
+        match &e.bare().kind {
+            Kind::Call(f, _) if self.handler && f.name().is_some_and(|n| self.known.results.contains(n) && self.sc.resolve(n, f.span.start).is_none()) => Ty::Result(Box::new(t)),
+            _ => t,
+        }
+    }
+
     fn arm_test(&mut self, a: &'a Arm, subject: &'a Expr, tmp: Option<&String>, last: bool) -> (String, F) {
         let (mut js, mut f);
         match tmp {
@@ -1148,7 +1157,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             Some(t) => {
-                let ty = self.sc.ty(subject);
+                let ty = self.matched_ty(subject);
                 let t = t.clone();
                 let (test, binds) = self.pat_js(&a.pat, &t, &ty);
                 f = if last || matches!(a.pat.kind, PatKind::Wild | PatKind::Bind(_, _, None)) { TRUE } else { self.pattern_atom(&a.pat, subject) };
@@ -2333,6 +2342,10 @@ impl<'a> Emitter<'a> {
 
     /// The same when the names in `but` are given their values.
     fn rust_parts_but(&self, e: &Expr, but: &BTreeSet<usize>) -> Option<(String, BTreeSet<usize>, String, usize)> {
+        // (a function isn't a value that can be sent)
+        if matches!(e.bare().kind, Kind::Closure(..)) {
+            return None;
+        }
         if e.has_markup() || self.sc.reads(e).iter().any(|d| self.sc.decls[*d].dynamic && !but.contains(d) && !self.own_name(*d, e)) {
             return None;
         }
@@ -2741,7 +2754,7 @@ impl<'a> Emitter<'a> {
         if !self.sc.dynamic(v) && self.rust_of(v).is_some() {
             return self.server_let(p, v, at);
         }
-        let ty = self.sc.ty(v);
+        let ty = self.matched_ty(v);
         self.apart = true;
         let js = self.matched(v);
         self.apart = false;
@@ -2843,6 +2856,10 @@ impl<'a> Emitter<'a> {
                     return (format!("{} === {}", v, js_str(n)), vec![]);
                 }
                 (self.err(p.span.start, "LYNRS012", format!("the browser can't compare with `{}` in a pattern: compare with `==`", path.join("::"))), vec![])
+            }
+            PatKind::TupleStruct(path, _) if matches!(path.last().unwrap().as_str(), "Ok" | "Err") && !matches!(t, Ty::Result(_) | Ty::Unknown) => {
+                let message = "this is no Result, so it has no Ok or Err: use the value. (In a handler `let x = save()` keeps the value, and an Err ends the handler there: `match save() { Ok(x) => ..., Err(e) => ... }` looks at both)";
+                (self.err(p.span.start, "LYNRS012", message), vec![])
             }
             PatKind::TupleStruct(path, ps) => match (path.last().unwrap().as_str(), ps.as_slice()) {
                 ("Some", [x]) => {
@@ -3664,7 +3681,7 @@ impl<'a> Emitter<'a> {
         let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
         match name {
             "unwrap" | "expect" | "filter" | "cloned" | "copied" => self.from = from,
-            "map" | "and_then" | "is_some_and" => {}
+            "map" | "and_then" | "is_some_and" | "is_none_or" | "map_or" => {}
             _ => {
                 self.from = from;
                 self.whole();
@@ -3707,7 +3724,10 @@ impl<'a> Emitter<'a> {
             (Ty::Str, "split_whitespace", 0) => format!("{}.split(/\\s+/).filter(Boolean)", o),
             (Ty::Str, "lines", 0) => h(self, "rs_lines", &[]),
             (Ty::Str, "chars", 0) => format!("Array.from({})", o),
-            (Ty::Str, "eq_ignore_ascii_case", 1) => format!("({}.toLowerCase() === {}.toLowerCase())", o, a(0)),
+            (Ty::Str | Ty::Char, "eq_ignore_ascii_case", 1) => {
+                let low = |s: &str| format!("{}.replace(/[A-Z]/g, (c) => c.toLowerCase())", s);
+                format!("({} === {})", low(&o), low(&a(0)))
+            }
             (Ty::Str, "parse", 0) => match types.map(|t| self.known.types.parse(t)) {
                 Some(Ty::Float) => h(self, "rs_parse_float", &[]),
                 Some(Ty::Int(u, b)) => h(self, "rs_parse_int", &[&b.to_string(), &u.to_string()]),
@@ -3729,7 +3749,10 @@ impl<'a> Emitter<'a> {
             }
             (Ty::Opt(_), "map" | "and_then", 1) => h(self, "rs_opt_map", &[&a(0)]),
             (Ty::Opt(_), "filter", 1) => h(self, "rs_opt_filter", &[&a(0)]),
+            (Ty::Opt(_), "or_else", 1) => format!("({} ?? ({})())", o, a(0)),
             (Ty::Opt(_), "or", 1) => format!("({} ?? {})", o, a(0)),
+            (Ty::Opt(_), "is_none_or", 1) => format!("(({}) == null || ({})({}))", o, a(0), o),
+            (Ty::Opt(_), "map_or", 2) => format!("(({}) != null ? ({})({}) : {})", o, a(1), o, a(0)),
             (Ty::Opt(_), "is_some_and", 1) => format!("(({}) != null && ({})({}))", o, a(0), o),
             (Ty::Opt(_), "cloned" | "copied", 0) => o,
             // Results
@@ -3747,6 +3770,7 @@ impl<'a> Emitter<'a> {
             (Ty::Float, "round", 0) => h(self, "rs_round", &[]),
             (Ty::Float, "is_nan", 0) => format!("Number.isNaN({})", o),
             (Ty::Int(..), "signum", 0) => format!("Math.sign({})", o),
+            (Ty::Int(..), "div_ceil", 1) => format!("Math.ceil({} / {})", o, a(0)),
             (Ty::Int(..), "abs_diff", 1) => format!("Math.abs({} - {})", o, a(0)),
             (Ty::Int(true, _), "saturating_sub", 1) => format!("Math.max(0, {} - {})", o, a(0)),
             (Ty::Int(false, _), "saturating_sub", 1) => format!("({} - {})", o, a(0)),

@@ -78,3 +78,28 @@ pub fn MCart(who: &str) -> Node {
         </main>
     );
 }
+
+// Json that changes, defaults that are computed, and letters that only ASCII folds
+pub fn a_doc(n: i64) -> Json { Json::parse(&format!(r#"{{"a":"one{n}","n":{n},"list":[1,2,"x"],"deep":{{"x":"y{n}"}}}}"#)).unwrap() }
+
+#[route("GET", "/m/json")]
+pub fn MJson() -> Node {
+    let mut doc: Json = state(a_doc(1));
+    let mut none: Option<i64> = state(None);
+    let mut got = state(String::new());
+    let mut word = state("A\u{212A}".to_string());
+    let a = doc["a"].as_str().unwrap_or("-").to_string();
+    let n = doc.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
+    let deep = doc.get("deep").and_then(|d| d.get("x")).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+    let many = doc["list"].as_array().map(|l| l.len()).unwrap_or(0);
+    let missing = doc["nowhere"]["else"].as_str().is_none();
+    let k = none.unwrap_or_else(|| 3);
+    let same = word.eq_ignore_ascii_case("ak");
+    return (
+        <main>
+            <button id="inc" onClick={|| { none = Some(7); doc = a_doc(2); word = "aK"; }}>change</button>
+            <button id="take" onClick={|| { let z = none.unwrap_or_else(|| 4); let y = doc["a"].as_str().unwrap_or("?"); got = format!("{z}{y}"); }}>take</button>
+            <p id="label">{a} {n} {deep} {many} {missing.to_string()} {k} {none.unwrap_or_else(|| 9)} {got} {same.to_string()} {none.map_or(0, |v| v + 1)}</p>
+        </main>
+    );
+}
