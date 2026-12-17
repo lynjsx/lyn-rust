@@ -59,7 +59,6 @@ pub fn Cities() -> Node {
         <main>
             <input value={q} onInput={|e| {
                 q = e.target.value;
-                let window = e.target.ownerDocument.defaultView;
                 window.clearTimeout(timer);
                 timer = window.setTimeout(search, 300);
             }} />
@@ -144,7 +143,7 @@ pub fn Saved() -> Node {
     let hide = || note = "";
     return (
         <main>
-            <button onClick={|e| { note = "Saved"; e.view.setTimeout(hide, 2000); }}>Save</button>
+            <button onClick={|| { note = "Saved"; window.setTimeout(hide, 2000); }}>Save</button>
             {if note != "" { <p role="status">{note}</p> }}
         </main>
     );
@@ -182,10 +181,10 @@ pub fn Like() -> Node {
 pub fn Theme() -> Node {
     let mut dark = state(false);
     return (
-        <main class={cx("page", { "dark": dark })} onMount={|el| dark = el.ownerDocument.defaultView.localStorage.getItem("dark") == "1"}>
-            <button onClick={|e| {
+        <main class={cx("page", { "dark": dark })} onMount={|| dark = window.localStorage.getItem("dark") == "1"}>
+            <button onClick={|| {
                 dark = !dark;
-                e.view.localStorage.setItem("dark", if dark { "1" } else { "0" });
+                window.localStorage.setItem("dark", if dark { "1" } else { "0" });
             }}>{if dark { "Light" } else { "Dark" }}</button>
         </main>
     );

@@ -157,9 +157,8 @@ pub fn db() -> &'static Connection {
 }
 
 pub fn setup(s: &mut Setup) -> Result<(), String> {
-    let db = Connection::open_sqlite("data.db", true)?;
+    let db = s.open_db()?; // app.db, or the file that DB_PATH names
     db.exec("CREATE TABLE IF NOT EXISTS visits (id INTEGER PRIMARY KEY, page TEXT NOT NULL)")?;
-    s.db = Some(db.clone()); // for Studio to show
     let _ = DB.set(db);
     Ok(())
 }
@@ -191,7 +190,11 @@ What `s` has:
 | `s.live` | [Live](live.md) channels |
 | `s.env` | Variables of the process and of `.env` |
 | `s.production` | Whether this is [production](building-and-deploying.md#what-production-mode-changes) |
-| `s.db`, `s.queue` | Give Studio the database and the job queue to show |
+| `s.open_db()`, `s.migrate()` | Opens the app's [database](database.md); runs its migrations |
+| `s.open_queue()`, `s.schedule` | [Jobs and tasks](queue-and-schedule.md) |
+| `s.admins(\|req\| ...)`, `s.admin_ability(...)`, `s.admin_login(...)`, `s.users(...)` | Who may use the [admin console](admin.md#signing-in) |
+| `s.dir()` | The app's folder |
+| `s.db`, `s.queue` | Give Studio a database and a job queue that you opened yourself |
 
 ## More Rust files
 
@@ -213,7 +216,7 @@ pub fn Shop() -> Node {
 }
 ```
 
-`lynrs serve` watches the `.lynrs` files, `lyn.json`, `.env` and the setup file, but not these files: save the setup file after changing one.
+`lynrs serve` watches these files too.
 Other crates can't be added (see [Limits](limits.md#crates)).
 
 ## Environment variables
@@ -243,6 +246,7 @@ Lines may start with `export`, values may be quoted, `#` starts a comment, and `
 | `APP_SECRET` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it |
 | `APP_NAME` | The title of pages that don't call `Page::title()`, and of the admin console |
 | `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too |
+| `DB_PATH` | The file of the app's [database](database.md), for `s.open_db()` and `lynrs migrate`. Without it, `app.db` |
 | `LYN_TRUSTED_PROXIES` | Whose word is taken for the [visitor's address](building-and-deploying.md#https-and-the-proxy) |
 | `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH` | [Admin console](admin.md#signing-in) |
 | `LYN_RUST_ROOT` | Where `lynrs` finds the framework's sources. From the process only |
@@ -251,7 +255,7 @@ Lines may start with `export`, values may be quoted, `#` starts a comment, and `
 
 `.lynrs` files have these at hand, besides Rust's own prelude:
 
-- for components: `Node`, `Page`, `state`, `context`, `live`, `cx`, `is_allowed`
+- for components: `Node`, `Page`, `state`, `context`, `live`, `call`, `cx`, `is_allowed`
 - for the server: `Request`, `Response`, `RpcError`, `UploadedFile`, `Json`, `publish`, `ToJson`, `FromJson`
 - helpers that work on the server and in handlers: `map`, `filter`, `max`, `min`, `len`, `parse_int`, `parse_float`, `number_format`, `ucfirst`,
   `url_encode`
@@ -265,8 +269,8 @@ lynrs check
 # OK: checked 2 .lynrs file(s), 0 problems.
 ```
 
-`lynrs check` finds mistakes in markup and code the browser can't run, in a moment. It doesn't run `rustc`: type errors show up in
-`lynrs serve` and `lynrs build`. See [checks for CI](cli.md#checking-in-ci).
+`lynrs check` finds mistakes in markup and code the browser can't run, in a moment. With `--full` it has `rustc` look too, for
+wrong types and the like, as `lynrs serve` and `lynrs build` do. See [checks for CI](cli.md#checking-in-ci).
 
 ## Next
 

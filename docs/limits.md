@@ -1,6 +1,6 @@
 # Limits
 
-What version 0.1.0 doesn't do, or does differently than you may expect. Known errors are marked **bug**.
+What version 0.1.0 doesn't do, or does differently than you may expect.
 
 ## Markup and state
 
@@ -8,15 +8,11 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 | --- | --- |
 | Components are rendered by the server only, so their props don't follow the parent's state | [Props](components.md#props), [`context()`](context.md) |
 | A component with state can't return a `Result` | [When there is nothing to show](pages.md#when-there-is-nothing-to-show) |
-| `match` with `Ok` and `Err` on a server function without a `Result` compiles, and fails in the browser (**bug**) | [Errors](components.md#errors) |
-| No requests to other addresses, no uploads and no timers of its own in a handler | [The event](browser-stdlib.md#the-event) reaches some of it |
+| Handlers have no types for what the browser has beside the event | [The event](browser-stdlib.md#the-event) |
 
 ## Rust in the browser
 
 - Only a [part of Rust](browser-stdlib.md#what-works) is translated. The rest is a compile error.
-- `unwrap_or_else(|| ...)` with a closure that reads nothing, as in `x.unwrap_or_else(|| 3)`, doesn't compile (**bug**): use `unwrap_or(3)`.
-- A `Json` can be looked into in handlers only. Use structs.
-- `eq_ignore_ascii_case` also ignores the case of other letters (**bug**).
 - Numbers are exact up to 2^53.
 
 ## Pages
@@ -40,36 +36,31 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 
 ## Other services
 
-- **No TLS**: `https://` addresses can't be reached. So OAuth with the usual providers, S3 at Amazon or Cloudflare, and the mail services only work through a proxy:
+- **No TLS**: the server can't reach `https://` addresses, as TLS would need a library that Lyn doesn't have yet. The browser can: see [`call()`](components.md#requests-call). So OAuth with the usual providers, S3 at Amazon or Cloudflare, and the mail services only work through a proxy:
   [Calling other services](endpoints.md#calling-other-services).
 
 ## Database
 
 - SQLite only. One connection, so queries run one after another.
 - The builder has no joins, no parentheses and no `GROUP BY`; `Schema` has few column types.
-- No command for migrations: [run them in the setup file](database.md#migrations).
 
 ## Users, jobs, mail
 
-- Users and sessions of `AuthManager` are [in memory](auth-and-middleware.md#sign-in). A restart signs everyone out.
+- Users and sessions of `AuthManager` are [in memory](auth-and-middleware.md#sign-in), so a restart signs everyone out. Keeping them in the database is too big a change for this version.
 - No middleware for single routes. `#[rate_limit]` counts by address only.
-- Jobs run in the app itself; one that takes longer than a minute can be [started twice](queue-and-schedule.md#when-the-app-stops). Schedules are in UTC.
+- Schedules are in UTC. Pages that follow a job with `live()` hear only of jobs that [their own process](queue-and-schedule.md#who-does-the-jobs) does.
 - Mail goes to a server without encryption, so to one on the same machine: [Mail](mail.md).
 
 ## Tools
 
-- `lynrs migrate`, `schedule:*`, `queue:*`, `test`, `make:model`, `make:job` and `make:mail` [don't do what they say](cli.md#commands-that-dont-work-yet) (**bug**).
 - The VS Code extension has no language server client, and the language server doesn't know Rust errors: [Editors](editors.md).
 
 ## Crates
 
-An app can't add dependencies: `lynrs` writes its `Cargo.toml`, with `lyn-rust` alone in it. What the standard library and `lyn` don't have, you write yourself, put in a `.rs` file of your own, or run as a
+An app can't add dependencies: `lynrs` writes its `Cargo.toml`, with `lyn-rust` alone in it. A larger change has to come first, for apps to have a `Cargo.toml` of their own. What the standard library and `lyn` don't have, you write yourself, put in a `.rs` file of your own, or run as a
 command with `std::process::Command`.
 
-## The bundled examples
-
-The apps in `examples/` are older than the way apps are built now. Their server functions are part of `lynrs` itself (`"demo"` in their `lyn.json`), and their markup has shorthands that aren't Rust. They show what an app can look like; don't
-copy their code.
+The setup file and other `.rs` files can't call functions of `.lynrs` files by a name that stays the same: put what both need in a `.rs` file.
 
 ## Platforms
 

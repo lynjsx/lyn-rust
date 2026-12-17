@@ -2352,6 +2352,8 @@ impl<'a> Emitter<'a> {
         let bad = e.any(&mut |x| {
             matches!(x.kind, Kind::Return(_) | Kind::Try(_) | Kind::Break(_) | Kind::Continue | Kind::Ternary(..) | Kind::Object(_) | Kind::Assign(..) | Kind::Let(..))
                 || matches!(&x.kind, Kind::Macro(n, _) if n == "cx")
+                // (the browser's own, which the server doesn't have)
+                || matches!(&x.kind, Kind::Path(p) if p.len() == 1 && matches!(p[0].as_str(), "window" | "document") && self.sc.resolve(&p[0], x.span.start).is_none())
         });
         if bad || (self.handler && self.calls_out(e)) {
             return None;

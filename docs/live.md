@@ -14,7 +14,7 @@ pub fn db() -> &'static Connection {
 }
 
 pub fn setup(s: &mut lyn::Setup) -> Result<(), String> {
-    let db = Connection::open_sqlite("chat.db", true)?;
+    let db = s.open_db()?;
     db.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, room TEXT NOT NULL, body TEXT NOT NULL)")?;
     let _ = DB.set(db);
     Ok(())
@@ -32,12 +32,11 @@ pub struct ChatMessage {
 }
 
 pub fn messages(room: &str) -> Vec<ChatMessage> {
-    let rows = db().query("SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT 50", &[room.into()]).unwrap_or_default();
-    rows.iter().map(|r| ChatMessage { id: r["id"].as_i64().unwrap_or(0), body: r["body"].as_str().unwrap_or("").to_string() }).collect()
+    db().select("SELECT id, body FROM messages WHERE room = ? ORDER BY id DESC LIMIT 50", &[room.into()]).unwrap_or_default()
 }
 
-pub fn say(room: &str, body: &str) -> Result<(), String> {
-    if body.trim().is_empty() { return Err("Say something".into()); }
+pub fn say(room: &str, body: &str) -> Result<(), RpcError> {
+    if body.trim().is_empty() { return Err(RpcError::bad_request("Say something")); }
     db().execute("INSERT INTO messages (room, body) VALUES (?, ?)", &[room.into(), body.trim().into()])?;
     publish(&format!("room:{room}"));
     Ok(())

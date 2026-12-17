@@ -9,13 +9,14 @@
 cargo install --path lyn-rust      # not on crates.io: clone the repository and keep the clone (or set LYN_RUST_ROOT)
 lynrs new my-app && cd my-app
 lynrs serve --port 8080            # builds with cargo, runs, builds again on every change
-lynrs check                        # what can't be translated or followed (LYNRS codes). Not rustc's errors: those come from serve and build
-lynrs list                         # pages, server functions, permissions, services
+lynrs check                        # what can't be translated or followed (LYNRS codes); lynrs check --full: rustc's errors too
+lynrs list                         # pages, endpoints, server functions, permissions, services
+lynrs migrate                      # runs database/migrations/*.sql on the app's database; also migrate:status, migrate:rollback
 lynrs build                        # dist/app; run it in the folder with lyn.json, public/ and .env
 lynrs cache && cargo test --manifest-path .lyn-cache/app/Cargo.toml   # tests in #[cfg(test)] modules of .lynrs files
 ```
 
-`lyn.json`: `{"navigation": "spa", "bootstrap": "setup.rs"}`. `setup.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: database, `s.user(|req| ...)`, roles, middleware (`s.app.pipeline.push`), jobs. Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
+`lyn.json`: `{"navigation": "spa", "bootstrap": "setup.rs"}`. `setup.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: `let db = s.open_db()?` (`DB_PATH`, or app.db), `s.migrate()?`, `s.open_queue()?`, `s.schedule`, `s.user(|req| ...)`, `s.admins(|req| ...)`, roles (`s.permissions`), middleware (`s.app.pipeline.push`). Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
 
 ## A page
 
@@ -55,14 +56,16 @@ pub fn Index() -> Node {
 
 ## Rules
 
-- **Prelude of `.lynrs` files** (no `use`): `Node`, `Page`, `state`, `context`, `live`, `publish`, `cx`, `is_allowed`, `Request`, `Response`, `RpcError`, `UploadedFile`, `Json`, `ToJson`, `FromJson`, `map`, `filter`, `max`, `min`, `len`, `parse_int`, `parse_float`, `number_format`, `ucfirst`, `url_encode`. `pub` items of other `.lynrs` files need no `use`, so their names must be unique in the app.
-- **State**: `state(x)`, `context("name", x)` (shared by the page's components), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`).
+- **Prelude of `.lynrs` files** (no `use`): `Node`, `Page`, `state`, `context`, `live`, `call`, `publish`, `cx`, `is_allowed`, `Request`, `Response`, `RpcError`, `UploadedFile`, `Json`, `ToJson`, `FromJson`, `map`, `filter`, `max`, `min`, `len`, `parse_int`, `parse_float`, `number_format`, `ucfirst`, `url_encode`. `pub` items of other `.lynrs` files need no `use`, so their names must be unique in the app.
+- **State**: `state(x)`, `context("name", x)` (shared by the page's components), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`; `live(format!("job:{id}"), load(id))` is a channel per item).
+- **Requests**: `let (data, status, error, loading, run, progress, error_data, code) = call::<Vec<Row>>(get("/api/rows").initial(vec![]));` (end with `..` for those you don't need). Also `post(url)`, `put`, `patch`, `delete` with `.header(n, v)`, `.body(v)`, `.lazy()`, and `call(|x: i64| save(x))`. `run(value)` in a handler sends JSON or a file.
 - **Conditions on state follow it**: `if`, `if let`, `let else`, `match`, loops, early returns. A component tag can't stand in markup that is rendered again, and can't be given a value that changes or a handler (`LYNRS013`).
-- **Browser code is a subset of Rust**, and the rest is the error `LYNRS012`. Not: `?`, `{:?}`, `.sort_by`, `.split_once`, string slices by byte, `std::time`, `.unwrap_or_else(|| constant)`, `.collect()` without a type, closures that call the server inside `.map`. Move it to the server: a `let` that reads no state, or a server function.
-- **`match f(x) { Ok(..), Err(..) }` in a handler needs a server function that returns a `Result`.** Give one to every function with a guard.
-- **Handlers also know** `navigate("/x")`, `Page::redirect("/x")`, `alert`, `confirm`, `println!`, and the browser through the event: `e.prevent_default()`, `e.target.value`, `e.key`; `onMount={|el| ...}`.
+- **Browser code is a subset of Rust**, and the rest is the error `LYNRS012`. Not: `?`, `{:?}`, `.sort_by`, `.split_once`, string slices by byte, `std::time`, `.collect()` without a type, closures that call the server inside `.map`. Move it to the server: a `let` that reads no state, or a server function.
+- **`match f(x) { Ok(..), Err(..) }` in a handler needs a server function that returns a `Result`** (`LYNRS012` otherwise). Give one to every function with a guard.
+- **Handlers also know** `navigate("/x")`, `load_page("/x")`, `push_url("/x")`, `replace_url("/x")`, `Page::redirect("/x")`, `alert`, `confirm`, `println!`, and the browser through the event: `e.prevent_default()`, `e.target.value`, `e.key`, `window`, `document`; `onMount={|el| ...}`. `<select value={x}>` and `<textarea value={x}>` work like `<input>`.
 - **Endpoints**: `#[route("POST", "/api/x/{id}")]` on a function that doesn't return `Node`. Parameters come by name from the path, query, form or JSON body; `req: &Request` gets the request. Returns a struct, `Vec`, `Json`, text, `Response` or a `Result` of these.
-- **Errors**: `Err(String)` is 422 and `Err(RpcError::not_found("..."))` has its status; the visitor sees the text. `Box<dyn std::error::Error>` is logged, and the visitor sees "Internal Server Error".
+- **Errors**: `Err(String)` is 422 and `Err(RpcError::not_found("..."))` has its status; the visitor sees the text. `Box<dyn std::error::Error>` is logged, and the visitor sees "Internal Server Error"; so is a database's error that `?` turns into an `RpcError`. Database functions therefore return `Result<_, RpcError>`.
+- **Database**: `db().select::<Row>("SELECT ... WHERE id = ?", &[id.into()])?`, `select_one`, `query`, `execute`, `transaction`, `lyn::db::QueryBuilder`. SQLite only.
 - **Page parameters** come from the path only. Others: `Page::query("q", "")`. A page may return `Result<Node, RpcError>` if it has no state of its own. One `ui/pages/layout.lynrs` (`children: Node`) goes around all pages.
 - **Forms with files or a session cookie** post to an endpoint: `<form method="post" action="/login">`.
 
@@ -76,7 +79,7 @@ pub fn Index() -> Node {
 
 ## Not in this version
 
-No TLS for outgoing requests (so no `https://` calls, remote S3, OAuth providers or mail services without a local proxy), no other crates in apps, no streams, no nested layouts. `lynrs migrate`, `schedule:*`, `queue:*` and `test` do nothing useful: use `lyn::db::Migrator`, `lyn::schedule::Scheduler` and `lyn::queue::Queue` in `setup.rs`. The apps in `examples/` use an older syntax: don't copy it.
+No TLS for outgoing requests (so no `https://` calls, remote S3, OAuth providers or mail services without a local proxy), no other crates in apps, no streams, no nested layouts (a second `layout.lynrs` is an error). The apps in `examples/` are written as yours would be.
 
 ## Guides
 

@@ -1,7 +1,7 @@
 # Uploads and Storage
 
 A file comes in through a form that posts to an [endpoint](endpoints.md) with a parameter of type `UploadedFile`. Keep it on a disk: a folder, memory, or a service
-with the S3 interface.
+with the S3 interface. To send a file without leaving the page, and show how far it is, use [`call()`](components.md#requests-call).
 
 ```rust
 // setup.rs
@@ -93,6 +93,31 @@ pub fn attach(req: &Request) -> Vec<String> {
 
 A form can have 1000 parts and 100 files; what comes after is left out, and `req.multipart_truncated` is `true`.
 
+## With progress
+
+[`call()`](components.md#requests-call) sends a file from a handler, as the field `file`, and says how far it is:
+
+```rust
+// ui/pages/send.lynrs
+#[route("POST", "/api/send")]
+pub fn api_send(file: &UploadedFile) -> Result<String, String> {
+    if file.size() > 5_000_000 { return Err("At most 5 MB, please".into()); }
+    Ok(format!("Got {} ({} bytes)", file.original_name, file.size()))
+}
+
+#[route("GET", "/send")]
+pub fn Send() -> Node {
+    let (done, _, error, sending, upload, progress, ..) = call::<String>(post("/api/send"));
+    return (
+        <main>
+            <input type="file" onChange={|e| if let Some(file) = e.target.files.first() { upload(file); }} />
+            {if sending { <progress max="100" value={progress}></progress> }}
+            <p>{done.unwrap_or("".to_string())} {error}</p>
+        </main>
+    );
+}
+```
+
 ## A preview
 
 ```rust
@@ -102,10 +127,7 @@ pub fn AvatarField() -> Node {
     return (
         <label>
             <input type="file" name="avatar" accept="image/*"
-                   onChange={|e| {
-                       let window = e.target.ownerDocument.defaultView;
-                       preview = window.URL.createObjectURL(e.target.files[0]);
-                   }} />
+                   onChange={|e| if let Some(file) = e.target.files.first() { preview = window.URL.createObjectURL(file); }} />
             {if preview != "" { <img src={preview} width="120" alt="Preview" /> }}
         </label>
     );

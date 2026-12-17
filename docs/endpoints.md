@@ -176,8 +176,8 @@ pub fn Contact() -> Node {
 }
 ```
 
-A handler sees only the text of an error, so the fields' messages are part of the result here. In an endpoint, answer with
-`Response::json(422, &...)` to send them.
+A handler that calls a server function sees only the text of an error, so the fields' messages are part of the result here. An endpoint can give them with
+`RpcError::validation(...)`, and [`call()`](components.md#requests-call) on the page has them in its error data.
 
 | Rule | Passes |
 | --- | --- |

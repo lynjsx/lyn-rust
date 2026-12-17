@@ -3,7 +3,7 @@
 Write a web app in Rust: pages, the parts that react in the browser, and server functions, together in `.lynrs` files. The server renders HTML. Event handlers are translated to JavaScript, and a handler that calls
 a server function makes the HTTP request for you. An app becomes one native program, with no crates besides Lyn and no Node.js.
 
-**Version 0.1.0 is a preview.** Some parts don't work yet. Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+**Version 0.1.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
 
 Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
 
@@ -21,7 +21,7 @@ pub fn db() -> &'static Connection {
 }
 
 pub fn setup(s: &mut lyn::Setup) -> Result<(), String> {
-    let db = Connection::open_sqlite("notes.db", true)?;
+    let db = s.open_db()?;
     db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
     s.live.watch(&db, "notes", "notes");
     let _ = DB.set(db);
@@ -40,14 +40,13 @@ pub struct Note {
 }
 
 pub fn list_notes() -> Vec<Note> {
-    let rows = db().query("SELECT id, body FROM notes ORDER BY id DESC LIMIT 50", &[]).unwrap_or_default();
-    rows.iter().map(|r| Note { id: r["id"].as_i64().unwrap_or(0), body: r["body"].as_str().unwrap_or("").into() }).collect()
+    db().select("SELECT id, body FROM notes ORDER BY id DESC LIMIT 50", &[]).unwrap_or_default()
 }
 
 #[rate_limit(max = 20, decay = 60)]
-pub fn add_note(body: &str) -> Result<Vec<Note>, String> {
+pub fn add_note(body: &str) -> Result<Vec<Note>, RpcError> {
     let body = body.trim();
-    if body.len() < 2 { return Err("Write a little more".into()); }
+    if body.len() < 2 { return Err(RpcError::bad_request("Write a little more")); }
     db().execute("INSERT INTO notes (body) VALUES (?)", &[body.into()])?;
     Ok(list_notes())
 }
@@ -106,7 +105,7 @@ lynrs build                        # one optimized program: dist/app
 
 | Part | | Guide |
 | --- | --- | --- |
-| Components | `state()`, derived values, `if` and `match` that follow state, `context()` | [Components](docs/components.md) |
+| Components | `state()`, derived values, `if` and `match` that follow state, `context()`, requests and uploads with `call()` | [Components](docs/components.md) |
 | Pages | Files as URLs, parameters, a layout, titles, 404, navigation in place | [Pages](docs/pages.md) |
 | Server functions | Called from handlers, with checked arguments, `#[auth]`, `#[permission]` and `#[rate_limit]` | [Components](docs/components.md#server-functions) |
 | Endpoints | `#[route]`, uploads, `validate`, CORS | [Endpoints](docs/endpoints.md) |
@@ -140,6 +139,8 @@ npm ci && npm run build      # after a change in runtime/: writes runtime/dist
 ```
 
 `lynrs` turns each `.lynrs` file into a `.rs` file with the same line numbers, in `.lyn-cache/app`, and builds them with Cargo as one program. `src/native` has the translation and what it runs on; `tests/native_app` is an
-app that uses all of it. The apps in `examples/` are [older than that](docs/limits.md#the-bundled-examples).
+app that uses all of it.
+
+The apps in `examples/` are apps like yours: a shop (`site`), a task board (`taskboard`), a Kanban board (`kanban`), a shift plan (`roster`) and a cooperative (`coop`). `lynrs serve examples/kanban` runs one.
 
 Report security problems as [SECURITY.md](SECURITY.md) says. Lyn Rust is MIT licensed.

@@ -14,7 +14,7 @@ What Lyn Rust does by itself, and what you must do.
 
 ## Output
 
-- Text and attributes are escaped. `html={...}`, `Node::raw(...)` and `Page::head(...)` aren't: they are for HTML you trust. `lyn::core::escape_html(text)` escapes a value for `Page::head`.
+- Text and attributes are escaped. `html={...}`, `Node::raw(...)` and a text given to `Page::head(...)` aren't: they are for HTML you trust. Give `Page::head` markup instead, as in `Page::head(<meta name="description" content={about} />)`.
 - URL attributes with a scheme other than `http`, `https`, `mailto`, `tel`, `sms` or `blob` become `about:blank`; images may also use `data:image/...`.
 - `srcdoc={...}` and `onclick={...}` are compile errors, and neither is ever written from data.
 - A value that only another visitor's branch would show isn't in the page. Where the server can't decide that, compiling fails (`LYNRS014`).

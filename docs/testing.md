@@ -7,7 +7,7 @@ lynrs cache
 cargo test --manifest-path .lyn-cache/app/Cargo.toml
 ```
 
-`lynrs cache` writes the package; run it again after each change, or leave `lynrs serve` running, which does the same. (`lynrs test` doesn't run tests yet: it is `lynrs check`.)
+`lynrs cache` writes the package; run it again after each change, or leave `lynrs serve` running, which does the same. (`lynrs test` is `lynrs check --full`; it doesn't run these tests.)
 
 ## Functions
 

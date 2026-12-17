@@ -1,12 +1,12 @@
 # Database
 
-Lyn Rust has a driver for SQLite, a query builder, tables and migrations in Rust, and simple models. It uses the system's SQLite library and no crates.
+Lyn Rust has a driver for SQLite, a query builder, migrations and simple models. It uses the system's SQLite library and no crates.
 Open the database in the [setup file](getting-started.md#the-setup-file) and keep it in a static:
 
 ```rust
 // setup.rs
 use std::sync::OnceLock;
-use lyn::db::{Connection, Migrator};
+use lyn::db::Connection;
 use lyn::Setup;
 
 static DB: OnceLock<Connection> = OnceLock::new();
@@ -15,22 +15,24 @@ pub fn db() -> &'static Connection {
     DB.get().expect("setup() opens the database")
 }
 
-pub fn migrations() -> Migrator {
-    let mut m = Migrator::new();
-    m.add("2026_12_01_notes", "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)", "DROP TABLE notes");
-    m.add("2026_12_09_notes_pinned", "ALTER TABLE notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", "ALTER TABLE notes DROP COLUMN pinned");
-    m
-}
-
 pub fn setup(s: &mut Setup) -> Result<(), String> {
-    let db = Connection::open_sqlite("data.db", true)?;
-    for name in migrations().migrate(&db)? {
+    let db = s.open_db()?;
+    for name in s.migrate()? {
         println!("migrated {name}");
     }
-    s.db = Some(db.clone()); // for Studio to show
     let _ = DB.set(db);
     Ok(())
 }
+```
+
+The tables come from SQL files, which `s.migrate()` runs once each:
+
+```sql
+-- database/migrations/001_notes.sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);
+
+-- down
+DROP TABLE notes;
 ```
 
 ```rust
@@ -44,22 +46,17 @@ pub struct Note {
     pub done: bool,
 }
 
-pub fn notes() -> Result<Vec<Note>, String> {
-    let rows = db().query("SELECT id, body, done FROM notes ORDER BY id DESC LIMIT 50", &[])?;
-    Ok(rows.iter().map(|r| Note {
-        id: r["id"].as_i64().unwrap_or(0),
-        body: r["body"].as_str().unwrap_or("").to_string(),
-        done: r["done"].as_i64() == Some(1),
-    }).collect())
+pub fn notes() -> Result<Vec<Note>, RpcError> {
+    Ok(db().select::<Note>("SELECT id, body, done FROM notes ORDER BY id DESC LIMIT 50", &[])?)
 }
 
-pub fn add_note(body: &str) -> Result<Vec<Note>, String> {
-    if body.trim().is_empty() { return Err("Write something first".into()); }
+pub fn add_note(body: &str) -> Result<Vec<Note>, RpcError> {
+    if body.trim().is_empty() { return Err(RpcError::bad_request("Write something first")); }
     db().execute("INSERT INTO notes (body) VALUES (?)", &[body.trim().into()])?;
     notes()
 }
 
-pub fn set_done(id: i64, done: bool) -> Result<Vec<Note>, String> {
+pub fn set_done(id: i64, done: bool) -> Result<Vec<Note>, RpcError> {
     db().execute("UPDATE notes SET done = ? WHERE id = ?", &[done.into(), id.into()])?;
     notes()
 }
@@ -94,20 +91,21 @@ pub fn Index() -> Node {
 }
 ```
 
-A `String` as an error is shown to the visitor, the text of a SQL error too. That is handy here and not what you want in general: map such errors to
-`Box<dyn std::error::Error>`, as in [Errors](#errors).
+With `Result<_, RpcError>`, an error of the database is for you: `?` logs it, and the visitor sees `Internal Server Error`. What the visitor may read you say yourself, as in `add_note`: see [Errors](#errors).
 
 ## Connection
 
 | | |
 | --- | --- |
-| `Connection::open_sqlite("data.db", true)` | Makes the file if needed. `true` turns on write-ahead logging, which you want for an app |
+| `s.open_db()` | The app's database, in the setup: the file that `DB_PATH` names in the environment or `.env`, or `app.db` in the app's folder. `lynrs migrate` and [Studio](studio.md) use the same one |
+| `Connection::open_sqlite("data.db", true)` | Another file. It is made if needed. `true` turns on write-ahead logging, which you want for an app |
 | `Connection::open_memory()` | A database in memory, for tests |
 
 Foreign keys are checked. A `Connection` can be cloned and used from any thread; the clones are one connection, so queries run one after another.
 
 | Call | Gives |
 | --- | --- |
+| `db.select::<Note>(sql, &[...])`, `db.select_one::<Note>(...)` | `Vec<Note>`, `Option<Note>`: a struct of a `.lynrs` file, from the columns with the names of its fields. 1 and 0 become a `bool` |
 | `db.query(sql, &[...])` | `Vec<Row>`. A `Row` is a map from column name to `SqlValue` |
 | `db.query_one(sql, &[...])` | `Option<Row>` |
 | `db.execute(sql, &[...])` | `(changed rows, id of the last insert)` |
@@ -190,18 +188,15 @@ send mail in one.
 
 ## Migrations
 
-A `Migrator` runs each step once, in the order in which you add them, and writes their names in the table `_lyn_migrations`:
+The `.sql` files in `database/migrations` (or the folder that `"migrations"` in `lyn.json` names) run once each, in the order of their names, each in a transaction. The table `_lyn_migrations` has the names of those that ran.
 
-| | |
-| --- | --- |
-| `m.add(name, up, down)` | SQL, one or more statements. The name must not change later |
-| `m.migrate(&db)` | Runs the new ones, each in a transaction, and gives their names |
-| `m.rollback(&db)` | Undoes those of the last run |
-| `m.status(&db)` | Name, whether it ran, and in which run |
+- What follows a line `-- down` undoes the file. Without it, the file can't be undone.
+- `lynrs make:migration orders` writes one, with the time in its name.
+- `s.migrate()` in the setup runs the new ones when the app starts, so a new version brings its tables along. The built program reads the files too, so [copy the folder](building-and-deploying.md) with it.
+- `lynrs migrate`, `migrate:status` and `migrate:rollback` do it [by hand](cli.md#migrate). `rollback` undoes all that ran together the last time.
+- Don't change a file that ran somewhere: write another one.
 
-Call `migrate` in the setup file, as above, so that a new version of the app brings its tables along. The commands `lynrs migrate` and `lynrs migrate:rollback`
-[don't do anything](cli.md#commands-that-dont-work-yet). For SQL in files, use `include_str!` with a path from the setup file:
-`m.add("1_orders", include_str!("database/migrations/1_orders.sql"), "");`.
+In Rust, `lyn::db::Migrator` does the same with SQL from anywhere: `m.add(name, up, down)`, or `Migrator::from_dir(folder)`, then `m.migrate(&db)`, `m.rollback(&db)` and `m.status(&db)`.
 
 For simple tables there is a builder:
 
@@ -259,17 +254,13 @@ assert!(users.find(&db, id)?.is_none());
 
 ## Errors
 
-An error as text reaches the visitor. `Box<dyn std::error::Error>` doesn't: it is written to the server's output, and the visitor sees `Internal Server Error`.
+What the visitor sees depends on the type of the error that your function returns:
 
-```rust
-// ui/api/stats.lynrs
-use crate::bootstrap::db;
-
-#[route("GET", "/api/stats")]
-pub fn stats() -> Result<i64, Box<dyn std::error::Error>> {
-    Ok(db().scalar_int("SELECT COUNT(*) FROM notes", &[])?)
-}
-```
+| The function returns | After `db.execute(...)?` fails |
+| --- | --- |
+| `Result<_, RpcError>` | The log has the database's message, the visitor sees `Internal Server Error` |
+| `Result<_, Box<dyn std::error::Error>>` | The same. Everything else with `?` is hidden as well |
+| `Result<_, String>` | **The visitor reads the database's message.** Use this for texts of your own only |
 
 ## Pages that follow the database
 
@@ -277,7 +268,7 @@ pub fn stats() -> Result<i64, Box<dyn std::error::Error>> {
 
 ## Looking at the data
 
-With `s.db` set, [Studio](studio.md) has the tables, and the queries of each request with their times. The query log is kept in memory, 200 statements long, in production as well.
+[Studio](studio.md) has the tables, and the queries of each request with their times. The query log is kept in memory, 200 statements long, in production as well.
 
 ## Common mistakes
 

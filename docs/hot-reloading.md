@@ -4,10 +4,9 @@ With `lynrs serve` running, save a file and look at the browser: the open page s
 
 | You change | What happens |
 | --- | --- |
-| A `.lynrs` file, `lyn.json`, `.env`, or the setup file | The app is built again and restarted, and then the page is fetched and swapped in place. What was in `state()`, the scroll position and the fields stay |
+| A `.lynrs` file, `lyn.json`, `.env`, the setup file or another `.rs` file beside it, or a migration | The app is built again and restarted, and then the page is fetched and swapped in place. What was in `state()`, the scroll position and the fields stay |
 | A `.css` file directly in `public/` | The stylesheets load again, within a second, without a build |
 | Another file in `public/` | Nothing. Reload the page |
-| A `.rs` file that the setup file names with `mod` | Nothing. Save the setup file too |
 | The sources of Lyn Rust | Nothing. Stop `lynrs serve` and start it again |
 
 A build takes a second or two for a small app. `lynrs serve` looks for changes three times a second, and the page asks twice a second.
@@ -35,7 +34,7 @@ A page that you open meanwhile shows the errors too. The terminal has the same t
 
 ## Turning it off
 
-`lynrs serve --no-hot` leaves the page as it is. The app is still built again when a file changes. In production there is no reloading, and `/_lyn/hmr` doesn't exist.
+`lynrs serve --no-hot` builds the app once and leaves everything as it is when a file changes. In production there is no reloading, and `/_lyn/hmr` doesn't exist.
 
 ## When the page doesn't update
 

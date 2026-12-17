@@ -50,12 +50,12 @@ pub fn Cart() -> Node {
 | Type | Methods |
 | --- | --- |
 | Strings | `len`, `is_empty`, `trim`, `trim_start`, `trim_end`, `to_uppercase`, `to_lowercase`, `to_ascii_uppercase`, `to_ascii_lowercase`, `contains`, `starts_with`, `ends_with`, `replace`, `repeat`, `split`, `split_whitespace`, `lines`, `chars`, `eq_ignore_ascii_case`, `parse::<i64>()`, `parse::<f64>()` |
-| Numbers | `abs`, `min`, `max`, `clamp`, `pow`, `powi`, `powf`, `signum`, `abs_diff`, `saturating_sub`, `saturating_add`, `rem_euclid`, `is_positive`, `is_negative`; of an `f64` also `floor`, `ceil`, `round`, `trunc`, `sqrt`, `is_nan` |
+| Numbers | `abs`, `min`, `max`, `clamp`, `pow`, `powi`, `powf`, `signum`, `abs_diff`, `saturating_sub`, `saturating_add`, `rem_euclid`, `div_ceil`, `is_positive`, `is_negative`; of an `f64` also `floor`, `ceil`, `round`, `trunc`, `sqrt`, `is_nan` |
 | Lists and iterators | `iter`, `map`, `filter`, `filter_map`, `flat_map`, `flatten`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `step_by`, `any`, `all`, `find`, `position`, `fold`, `count`, `len`, `is_empty`, `sum`, `product`, `min`, `max`, `first`, `last`, `next`, `nth`, `get`, `contains`, `join`, `concat`, `collect` |
-| `Option` | `unwrap`, `expect`, `unwrap_or`, `unwrap_or_default`, `map`, `and_then`, `filter`, `or`, `is_some`, `is_none`, `is_some_and` |
+| `Option` | `unwrap`, `expect`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `map`, `map_or`, `and_then`, `filter`, `or`, `or_else`, `is_some`, `is_none`, `is_some_and`, `is_none_or` |
 | `Result` | `is_ok`, `is_err`, `ok`, `unwrap`, `expect`, `unwrap_or`, `unwrap_or_default` |
 | Maps with `String` keys | `get`, `contains_key`, `len`, `is_empty`, `keys`, `values`, `iter` |
-| `Json`, in handlers only | `["key"]`, `[0]`, then `as_str`, `as_i64`, `as_f64`, `as_bool`, `is_null`. Better: declare a struct with the fields you need |
+| `Json` | `["key"]`, `[0]`, `get`, then `as_str`, `as_i64`, `as_f64`, `as_bool`, `as_array`, `is_null`. Better: declare a struct with the fields you need |
 | All | `clone`, `to_string`, `to_owned` |
 
 These change a value in a handler:
@@ -64,6 +64,7 @@ These change a value in a handler:
 | --- | --- |
 | A list | `push`, `pop`, `insert`, `remove`, `retain`, `clear`, `truncate`, `extend`, `reverse`, `sort`. They are statements: `let last = items.pop();` doesn't work |
 | A string | `push`, `push_str`, `clear` |
+| A map | `insert`, `remove` |
 | Anything | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, also on a field or an item: `rows[0].done = true` |
 
 ## Functions
@@ -86,12 +87,14 @@ Only in handlers:
 | a function of yours | Runs [on the server](components.md#server-functions) |
 | `navigate("/orders")` | Opens a page: [Navigation](pages.md#navigation) |
 | `Page::redirect("/login")` | The same, without a history entry, and only to pages of this site |
+| `load_page("/orders")` | Opens a page as a link with `data-reload` does: the layout is rendered again |
+| `push_url("/orders?tab=open")`, `replace_url(...)` | Changes the address and leaves the page as it is, with or without a history entry |
 | `alert("...")`, `confirm("...")` | The browser's dialogs |
 | `println!("{n}")` | Writes to the browser's console |
 
 ## The event
 
-A handler's parameter is the browser's event. It has the fields and methods that [browsers give it](https://developer.mozilla.org/docs/Web/API/Event), by
+A handler's parameter is the browser's event, `|e|` or `|e: Event|`. It has the fields and methods that [browsers give it](https://developer.mozilla.org/docs/Web/API/Event), by
 their names there. Lyn knows the types of a few; compute with others only after `as i64` or `as f64`:
 
 | | |
@@ -101,8 +104,7 @@ their names there. Lyn knows the types of a few; compute with others only after 
 | `e.key`, `e.shiftKey`, `e.ctrlKey`, `e.metaKey`, `e.altKey` | Of the keyboard |
 | `e.prevent_default()`, `e.stop_propagation()` | Or by their own names, `e.preventDefault()` |
 
-Through the event, or the element that `onMount` gets, a handler reaches the rest of the browser. `e.view` is the window in mouse and keyboard
-events. In others, such as `onInput`, `onChange` and `onSubmit`, take `e.target.ownerDocument.defaultView`:
+The rest of the browser is there as `window` and `document`, by the names it has in JavaScript:
 
 ```rust
 // ui/pages/notes.lynrs
@@ -112,15 +114,14 @@ pub fn Notes() -> Node {
     return (
         <main>
             <textarea value={text}
-                      onMount={|el| {
-                          let window = el.ownerDocument.defaultView;
+                      onMount={|| {
                           let saved = window.localStorage.getItem("draft");
                           if saved != None { text = saved; }
                           window.setInterval(|| seconds += 1, 1000);
                       }}
                       onInput={|e| text = e.target.value}></textarea>
-            <button onClick={|e| { e.view.localStorage.setItem("draft", text); }}>Keep in this browser</button>
-            <button onClick={|e| { e.view.navigator.clipboard.writeText(text); }}>Copy</button>
+            <button onClick={|| { window.localStorage.setItem("draft", text); }}>Keep in this browser</button>
+            <button onClick={|| { window.navigator.clipboard.writeText(text); }}>Copy</button>
             <p>Open for {seconds} seconds</p>
         </main>
     );

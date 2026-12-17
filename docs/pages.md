@@ -66,7 +66,7 @@ one before you make the name of a file from it.
 | Call | Does |
 | --- | --- |
 | `Page::title("Orders")` | Sets `<title>`. Follows state when the text uses it |
-| `Page::head("<link rel=\"icon\" href=\"/icon.png\">")` | Adds HTML to `<head>`, as it is: never put in what someone typed |
+| `Page::head(<link rel="icon" href="/icon.png" />)` | Adds markup to `<head>`. Given a text, it adds that as it is: never put in what someone typed |
 | `Page::redirect("/login")` | Answers with a redirect (302) to a page of this app, whatever the component returns. Another site is an error: give a path |
 | `Page::path()`, `Page::query("q", "")` | The address |
 
@@ -195,7 +195,7 @@ pub fn Checkout() -> Node {
 }
 ```
 
-`navigate` adds an entry to the history; `Page::redirect` replaces the current one, and goes to pages of this site only. Forms (`<form method="post">`)
+`navigate` adds an entry to the history; `Page::redirect` replaces the current one, and goes to pages of this site only. `load_page` loads the page from the start, with the layout, and `push_url` and `replace_url` change only the address. Forms (`<form method="post">`)
 always load the page they lead to.
 
 ## Errors in a page
@@ -217,6 +217,6 @@ Line 12 is line 12 of the `.lynrs` file. Which file `file3` is stands at the top
 | --- | --- |
 | `GET /about is already About in ui/pages/about.lynrs` | Two pages with one URL |
 | `ui/pages/layout.lynrs is the layout of all pages already` | [There is one layout](#the-layout) |
-| The menu still shows the old user after signing in | The layout isn't rendered again after a `navigate`. Sign in with a form, or link with `data-reload` |
+| The menu still shows the old user after signing in | The layout isn't rendered again after a `navigate`. Use `load_page`, a form, or a link with `data-reload` |
 | `` `tab` isn't in the page's address `` | A parameter of a page is a part of its URL only. Use `Page::query` |
 | `Page::redirect("https://...") leaves this site: give a path (/...)` | For another site, use an [endpoint](endpoints.md#responses) with `Response::redirect_external` |

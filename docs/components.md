@@ -131,7 +131,7 @@ A function that returns `Node` and starts with a small letter is a helper for ma
 
 ## Static and interactive
 
-A component without `state()`, `context()`, `live()` and event handlers is **static**: the server renders it, and the browser gets no
+A component without `state()`, `context()`, `live()`, `call()` and event handlers is **static**: the server renders it, and the browser gets no
 code for it. Any other component is an **island**: the page carries its state, the code of its handlers, and the values that code reads.
 What exactly is in the page is in [What the visitor's page has](#what-the-visitors-page-has).
 
@@ -372,17 +372,76 @@ pub fn Subscribe() -> Node {
 | --- | --- |
 | returns `Err(String)` or `Err("...")` | Your text, with status 422 |
 | returns `Err(RpcError::new(409, "Already taken"))` | Your text and status. Also `RpcError::not_found`, `forbidden`, `unauthorized`, `bad_request` |
-| returns another error: `Box<dyn std::error::Error>`, `std::io::Error`, `ParseIntError`, `ParseFloatError` | `Internal Server Error`; the error itself is in the server's output |
+| returns another error: `Box<dyn std::error::Error>`, `std::io::Error`, `ParseIntError`, `ParseFloatError`; or `?` gave it a database's error | `Internal Server Error`; the error itself is in the server's output |
 | panics | The same |
 
 In development the last two show the real message.
 
 In a handler, `match save(x) { Ok(v) => ..., Err(e) => ... }` and `if let Err(e) = save(x)` look at the result; `e` is the text. Without them, `total =
 save(x)` gets the value itself, also when the function returns a `Result`: after an error the handler stops, and the browser's console says why. Use `match` for every
-call whose failure the visitor should see. It works on functions that return a `Result` only, so give one to a function with
+call whose failure the visitor should see. On a function that returns something else it is the error `LYNRS012`, so give a `Result` to a function with
 [a guard](auth-and-middleware.md#protecting-functions-endpoints-and-pages) too. `?` doesn't work in handlers.
 
 A server that can't be reached is an `Err` too: `Could not reach the server to call subscribe()`.
+
+## Requests: `call()`
+
+`call()` makes a request and keeps what became of it in values that the markup follows. It is for your [endpoints](endpoints.md), other addresses, uploads, and calls that need a "loading" of their own:
+
+```rust
+// ui/pages/search.lynrs
+#[derive(Clone)]
+pub struct Hit { pub id: i64, pub name: String }
+
+pub struct NewHit { pub name: String }
+
+#[route("GET", "/api/hits")]
+pub fn api_hits(q: &str) -> Vec<Hit> {
+    let all = [Hit { id: 1, name: "Sencha".into() }, Hit { id: 2, name: "Genmaicha".into() }];
+    all.into_iter().filter(|h| h.name.to_lowercase().contains(&q.to_lowercase())).collect()
+}
+
+#[route("POST", "/api/hits")]
+pub fn api_new_hit(name: String) -> Result<Response, RpcError> {
+    if name.is_empty() { return Err(RpcError::new(422, "A name, please")); }
+    Ok(Response::json(201, &Json::from(name)))
+}
+
+#[route("GET", "/search")]
+pub fn Search() -> Node {
+    let mut q = state("");
+    let (hits, _, error, loading, search, ..) = call::<Vec<Hit>>(get(format!("/api/hits?q={}", url_encode(q))).initial(vec![]));
+    let (added, status, problem, _, add, ..) = call::<String>(post("/api/hits").header("X-From", "search"));
+    return (
+        <main>
+            <input value={q} onInput={|e| { q = e.target.value; search(); }} />
+            <p>{if loading { "Searching" } else { "" }} {error}</p>
+            <ul>{hits.iter().map(|h| <li key={h.id}>{h.name}</li>)}</ul>
+            <button onClick={|| { add(NewHit { name: q }); }}>Add</button>
+            <p id="added">{status}: {added.unwrap_or("".to_string())} {problem}</p>
+        </main>
+    );
+}
+```
+
+It gives eight values. Name those you need, write `_` for one between them, and end with `..`:
+
+| | |
+| --- | --- |
+| data | What came back, of the type in `call::<...>`. An `Option`, or the type itself with `.initial(value)` |
+| status | `"idle"`, `"loading"`, `"success"` or `"error"` |
+| error | `Option` with the message |
+| loading | `bool` |
+| run | Starts the request, in a handler. It gives the data, or `None` after an error |
+| progress | How much of an upload is sent, 0 to 100 |
+| error data | `Option<Json>`: what an `RpcError` had with it, such as the fields of a [validation](endpoints.md#validation) |
+| code | The HTTP status, or 0 |
+
+- What it calls is `get(url)`, `post(url)`, `put(url)`, `patch(url)`, `delete(url)`, or a closure: `call(|n: i64| half(n))` for a server function.
+- A `get` starts when the page is there, and so does a closure without parameters. The others wait for `run`. `.lazy()` has a `get` wait too.
+- `run(value)` sends a value as JSON, or a file: `run(file)` in `onChange={|e| if let Some(file) = e.target.files.first() { run(file); }}` sends it as a form with the field `file`. `.body(value)` gives a body that is always the same.
+- A new `run` drops the request before it, so an old answer never replaces a newer one. So does leaving the page.
+- The URL can read state, and is read when the request starts. Another site must allow requests from yours (CORS).
 
 ## Drag and drop
 
@@ -441,7 +500,7 @@ pub fn Toolbar() -> Node {
 | --- | --- |
 | `LYNRS001` | Markup or Rust that can't be read: a tag that isn't closed |
 | `LYNRS002` | `html={...}` and children in one element |
-| `LYNRS003` | `state()`, `context()` or `live()` in the wrong place |
+| `LYNRS003` | `state()`, `context()`, `live()` or `call()` in the wrong place, or written in another way |
 | `LYNRS004` | `permission={...}`: it takes a key in quotes |
 | `LYNRS005` | `srcdoc` |
 | `LYNRS006` | `onclick`, or a handler that isn't a closure |
@@ -450,7 +509,7 @@ pub fn Toolbar() -> Node {
 | `LYNRS012` | The browser can't run this: [Rust in the Browser](browser-stdlib.md) |
 | `LYNRS013` | A component that doesn't exist, has the wrong attributes, or stands where the browser renders |
 | `LYNRS014` | Something that depends on state and can't be followed, or a condition the server can't decide |
-| `LYNRS015` | `live()` with something else than a function of yours; `call()`, which apps don't have |
+| `LYNRS015` | `live()` with something else than a function of yours, or a channel that depends on state |
 | `LYNRS016` | A parameter that can't come from outside |
 
 ## Common mistakes
@@ -458,7 +517,7 @@ pub fn Toolbar() -> Node {
 | What you see | Cause |
 | --- | --- |
 | `<Counter> is in markup the browser renders again when the state changes` | A component tag inside an `if` or a list that reads state. Keep it outside, and put the condition in the component |
-| `Cannot use 'in' operator to search for 'Ok' in ...` in the console | `match` with `Ok` and `Err` on a server function that doesn't return a `Result` |
+| `is no Result, so there is no Ok(...) to match (LYNRS012)` | `match` with `Ok` and `Err` on a server function that doesn't return a `Result` |
 | `` `label` is computed again each time the component renders `` | A handler changes a local that isn't a state. Make it `state(...)` |
 | `` `n` is a state: it changes in an event handler `` | `n += 1` in the body of the component |
 | Nothing happens after a click, and the console says `notes() failed` or shows your error's text | The server function returned an error that the handler doesn't look at. Use `match` |

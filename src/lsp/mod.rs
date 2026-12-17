@@ -1,6 +1,6 @@
 //! Built-in LSP 3.17 stdio Language Server (`lynrs lsp`) for `.lynrs` files.
 //! Supports `initialize`, `didOpen`, `didChange`, `didClose` (publishing live compile diagnostics),
-//! `hover`, `completion`, `documentSymbol`, and `definition` across VS Code, Neovim, Zed, Helix, and Sublime.
+//! `completion` and `documentSymbol` across VS Code, Neovim, Zed, Helix, and Sublime.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -62,10 +62,8 @@ impl LspServer {
                 );
                 let mut caps = Json::object();
                 caps.insert("textDocumentSync", sync);
-                caps.insert("hoverProvider", Json::Bool(true));
                 caps.insert("completionProvider", comp);
                 caps.insert("documentSymbolProvider", Json::Bool(true));
-                caps.insert("definitionProvider", Json::Bool(true));
 
                 let mut info = Json::object();
                 info.insert("name", Json::from("lynrs-lsp"));
@@ -150,10 +148,10 @@ impl LspServer {
                 let items = [
                     ("state", "Reactive state hook: let mut x = state(initial);"),
                     ("context", "Shared island context: let mut theme = context(\"theme\", \"light\");"),
-                    ("live", "Realtime DB subscription: let items = live(list_items());"),
-                    ("call", "Reactive HTTP/Promise/upload wrapper: call(...)"),
+                    ("live", "Loaded again when there is news: let mut items = live(\"items\", list_items());"),
+                    ("call", "A request and what became of it: let (data, status, error, loading, run, ..) = call(get(\"/api/items\"));"),
                     ("is_allowed", "Granular RBAC check: is_allowed(\"tasks.create\")"),
-                    ("#[route(\"/path\")]", "Declare page or JSON endpoint route"),
+                    ("#[route(\"GET\", \"/path\")]", "Declare page or JSON endpoint route"),
                     ("#[auth]", "Require authenticated user (fail-closed)"),
                     ("#[permission(\"key\")]", "Declare RBAC Permission Object"),
                     ("#[admin(group = \"General\", kind = \"table\")]", "Expose handler in /_lyn/admin"),
@@ -171,20 +169,6 @@ impl LspServer {
                     })
                     .collect();
                 vec![jsonrpc_result(id.unwrap_or(Json::Null), Json::Array(arr))]
-            }
-            "textDocument/hover" => {
-                let mut contents = Json::object();
-                contents.insert("kind", Json::from("markdown"));
-                contents.insert(
-                    "value",
-                    Json::from("**Lyn-Rust (`.lynrs`)**: Typed Rust component / RPC template compiled to native SSR + minimal reactive JS."),
-                );
-                let mut res = Json::object();
-                res.insert("contents", contents);
-                vec![jsonrpc_result(id.unwrap_or(Json::Null), res)]
-            }
-            "textDocument/definition" => {
-                vec![jsonrpc_result(id.unwrap_or(Json::Null), Json::Array(vec![]))]
             }
             _ => {
                 if let Some(req_id) = id {

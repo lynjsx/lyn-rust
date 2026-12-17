@@ -21,6 +21,7 @@ The program looks for a few files in the folder it is started in:
 | `lyn.json` | The names of the folder with static files and the kind of navigation. Without it the defaults count |
 | `public/` | Static files |
 | `.env` | Settings, if you don't set them another way |
+| `database/migrations/` | The SQL files, if your setup runs [migrations](database.md#migrations) |
 | Your database, storage folders, ... | Where your setup file says. Relative paths start at the same folder |
 
 The `.lynrs` files and the setup file are in the program. So:
@@ -29,7 +30,7 @@ The `.lynrs` files and the setup file are in the program. So:
 lynrs build
 rm -rf release && mkdir release
 cp dist/app lyn.json release/
-cp -r public release/
+cp -r public database release/        # database/ has the migrations
 rsync -a release/ shop@shop.example.com:/srv/shop/
 ```
 
@@ -38,8 +39,8 @@ The server needs SQLite's library (`libsqlite3-0` on Debian and Ubuntu), unless 
 ### Build on the same system
 
 `lynrs build` makes a program for the machine it runs on, so build for a Linux server on Linux, for example in [CI](cli.md#checking-in-ci), with a
-glibc no newer than the server's. There is no option for another target. Don't set one for Cargo either (`CARGO_BUILD_TARGET`, or `build.target`
-in a Cargo configuration): `lynrs` then says `Built`, but copies the program of an earlier build, or fails to find one.
+glibc no newer than the server's. There is no option for another target, but `lynrs` follows the one you set for Cargo (`CARGO_BUILD_TARGET`, or
+`build.target` in a Cargo configuration), if you have what it needs to link for it.
 
 ## Running
 
@@ -130,7 +131,7 @@ changes, from the layout:
 ```rust
 // ui/pages/layout.lynrs
 pub fn Layout(children: Node) -> Node {
-    Page::head(r#"<link rel="stylesheet" href="/style.css?v=2">"#);
+    Page::head(<link rel="stylesheet" href="/style.css?v=2" />);
     return (<main>{children}</main>);
 }
 ```
@@ -158,5 +159,4 @@ cargo install --path lyn-rust --no-default-features
 
 ## Serving without building
 
-`LYN_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server, builds again when a
-file changes, and **ends when a build fails**.
+`LYN_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server.

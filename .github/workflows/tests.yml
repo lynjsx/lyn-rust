@@ -54,7 +54,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.sqlite
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
 
-      # Builds and runs apps with lynrs too, and their browser code with Node
+      # Builds and runs apps with lynrs too, and their browser code with Node; tests/docs.rs compiles the code of the guides
       - name: Tests
         run: cargo test --locked $FEATURES
 

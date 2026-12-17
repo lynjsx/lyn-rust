@@ -4,11 +4,9 @@
 
 | Feature | What it does |
 | --- | --- |
-| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. Errors of `rustc` aren't found: see [below](#errors-in-rust-code) |
-| Completion | Lyn's functions and attributes. The same list everywhere; names from your code aren't in it. It offers `call`, which apps don't have |
+| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. Errors of `rustc` aren't found: see [below](#errors-in-rust-code). There is no hover and no go to definition yet |
+| Completion | Lyn's functions and attributes. The same list everywhere; names from your code aren't in it |
 | Outline | Components and functions of the file |
-| Hover | One line, the same for everything |
-| Go to definition | Not yet |
 
 The examples below assume that `lynrs` is on your `PATH`, and an app with a `lyn.json` at its top.
 
@@ -56,7 +54,7 @@ comment-token = "//"
 
 ## Errors in Rust code
 
-rust-analyzer doesn't read `.lynrs` files. Keep `lynrs serve` in a terminal: it shows `rustc`'s errors a second or two after you save, with the line in your file.
+rust-analyzer doesn't read `.lynrs` files. Keep `lynrs serve` in a terminal: it shows `rustc`'s errors a second or two after you save, with the line in your file. `lynrs check --full` shows them once.
 
 The setup file and its modules are plain Rust. For completion in them, open the package that Lyn makes of the app, `.lyn-cache/app`, as a second folder in your editor: it names your setup file by its
 path, so rust-analyzer finds it. `lynrs serve` or `lynrs cache` must have run once. In VS Code, add it to the settings instead:

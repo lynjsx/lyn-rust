@@ -1,7 +1,7 @@
 # Documentation
 
 The guides for Lyn Rust 0.1.0. New here? Read [Getting Started](getting-started.md), then [Components](components.md) and [Pages](pages.md), and keep [Limits](limits.md) at hand: this is a
-preview, and some parts don't work yet.
+preview.
 
 ## Start
 
@@ -51,4 +51,4 @@ preview, and some parts don't work yet.
 | [Editors](editors.md) | The language server, VS Code, Neovim, Helix |
 | [Testing](testing.md) | Tests beside the code, `AppTester` |
 | [Building and Deploying](building-and-deploying.md) | One program, what to copy, production mode |
-| [Limits](limits.md) | What doesn't work yet |
+| [Limits](limits.md) | What this version doesn't do |
