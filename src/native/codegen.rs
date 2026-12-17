@@ -844,7 +844,6 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 continue;
             };
             let Output { plan, js, helpers, rpcs: calls, channels: chans, features, problems: found } = emit::compile(&f.source, func, &known);
-            let broken = !found.is_empty();
             problems.extend(found.into_iter().map(|p| (i, p)));
             rpcs.extend(calls);
             channels.extend(chans);
@@ -860,9 +859,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             debug_assert!(g.src.len() == f.source.len());
             out.text = o.text;
             out.line = o.line;
-            if !broken {
-                problems.extend(g.problems.into_iter().map(|p| (i, p)));
-            }
+            problems.extend(g.problems.into_iter().map(|p| (i, p)));
             if island {
                 let asks: BTreeSet<usize> = js.split("__p.c").skip(1).filter_map(|s| s.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()).collect();
                 let flag = |b: bool, n: u8| if b { n } else { 0 };

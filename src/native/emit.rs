@@ -2297,10 +2297,16 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    /// Whether a handler's expression calls a function of the project: that call is made when the handler runs.
+    /// Whether a handler's expression calls a function: that call is made when the handler runs, not while the page is
+    /// rendered.
     fn calls_out(&self, e: &Expr) -> bool {
+        const PURE: &[&str] = &["Some", "Ok", "Err", "max", "min", "len", "parse_int", "parse_float", "number_format", "ucfirst", "url_encode", "filter", "map", "cx"];
         e.any(&mut |x| match &x.kind {
-            Kind::Call(f, _) => f.name().is_some_and(|n| self.sc.resolve(n, f.span.start).is_some() || self.known.fns.contains_key(n)),
+            Kind::Call(f, _) => match &f.kind {
+                Kind::Path(p) if p.len() == 1 => self.sc.resolve(&p[0], f.span.start).is_some() || self.known.fns.contains_key(&p[0]) || !PURE.contains(&p[0].as_str()),
+                Kind::Path(p) => !matches!(p[p.len() - 2].as_str(), "String" | "Vec" | "cmp"),
+                _ => true,
+            },
             _ => false,
         })
     }
@@ -3297,7 +3303,7 @@ impl<'a> Emitter<'a> {
             for (n, _) in names {
                 if let Some(d) = self.decl_of(&n, p.span) {
                     let from = self.sc.decls[d].deps.clone();
-                    let items = from.iter().any(|x| !self.sc.decls[*x].dynamic || self.env.get(x).is_some_and(|s| self.facts.mixed(&s.1)));
+                    let items = !self.sc.decls[d].dynamic || from.iter().any(|x| !self.sc.decls[*x].dynamic || self.env.get(x).is_some_and(|s| self.facts.mixed(&s.1)));
                     self.version(d, if items { Sym::Item } else { Sym::State });
                 }
             }

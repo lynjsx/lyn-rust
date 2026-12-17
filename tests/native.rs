@@ -1,0 +1,328 @@
+//! An app of one's own (`tests/native_app`), built by `lynrs` and run: its server functions and everything else it does
+//! in Rust, what the browser code does after each click (with Node, when there is one), who gets which data, and what
+//! the compiler refuses.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use lyn::compiler::LynConfig;
+use lyn::native::codegen::translate;
+use lyn::native::run::Builder;
+
+/// The app as a program, built once.
+fn program() -> &'static (PathBuf, PathBuf) {
+    static APP: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    APP.get_or_init(|| {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_app");
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native_app");
+        for part in ["ui", "public"] {
+            let _ = std::fs::remove_dir_all(dir.join(part));
+        }
+        copy(&from, &dir);
+        let exe = Builder::new(&dir, false).and_then(|b| b.build(&LynConfig::load(&dir))).unwrap_or_else(|e| panic!("the app doesn't build:\n{e}"));
+        (dir, exe)
+    })
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let name = e.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if e.path().is_dir() {
+            copy(&e.path(), &to.join(name));
+        } else {
+            std::fs::copy(e.path(), to.join(name)).unwrap();
+        }
+    }
+}
+
+struct Server {
+    port: u16,
+    child: Child,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn start(env: &[(&str, &str)]) -> Self {
+        let (dir, exe) = program();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(dir).args(["--port", &port.to_string()]).stdout(Stdio::null());
+        for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
+            cmd.env_remove(k);
+        }
+        let child = cmd.envs(env.iter().copied()).spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < until, "the app didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Server { port, child }
+    }
+
+    /// The status, the headers and the body.
+    fn ask(&self, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, String, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let host = if headers.iter().any(|h| h.starts_with("Host:")) { String::new() } else { format!("Host: 127.0.0.1:{}\r\n", self.port) };
+        let more: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+        write!(s, "{method} {path} HTTP/1.1\r\n{host}{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        let all = String::from_utf8_lossy(&all).into_owned();
+        let (head, body) = all.split_once("\r\n\r\n").unwrap_or((&all, ""));
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), head.to_string(), body.to_string())
+    }
+
+    fn get(&self, path: &str) -> (u16, String) {
+        let (s, _, b) = self.ask("GET", path, &[], "");
+        (s, b)
+    }
+
+    fn rpc(&self, f: &str, args: &str, headers: &[&str]) -> (u16, String) {
+        let mut h = vec!["Content-Type: application/json", "X-Lyn-Rpc: 1"];
+        h.extend(headers);
+        let (s, _, b) = self.ask("POST", "/_lyn/rpc", &h, &format!(r#"{{"fn":"{f}","args":{args}}}"#));
+        (s, b)
+    }
+}
+
+/// What a proxy on the same machine passes on.
+const PROXIED: &[&str] = &["Host: shop.example.com", "X-Forwarded-For: 203.0.113.9", "X-Forwarded-Proto: https"];
+
+#[test]
+fn runs_the_apps_own_rust() {
+    let s = Server::start(&[]);
+    let (status, home) = s.get("/");
+    assert_eq!(status, 200);
+    assert!(home.contains("<h1>mine 42</h1>"), "{home}");
+    assert!(home.contains("<title>Home</title>"));
+    assert!(home.contains("<h2>3 tasks</h2>"));
+    assert!(home.contains("Ship &lt;it&gt;: 1.5 <b class=\"badge hot\">high<i> first</i></b>"), "{home}");
+    assert!(home.contains("<p>quiet   x</p>"), "{home}");
+
+    // Server functions: their own code, their parameters checked
+    assert_eq!(s.rpc("shout", r#"["hey"]"#, &[]), (200, r#"{"ok":true,"result":"HEARD HEY"}"#.into()));
+    assert_eq!(s.rpc("add_all", "[[1,2],4]", &[]).1, r#"{"ok":true,"result":7}"#);
+    let renamed = s.rpc("rename", r#"[{"id":1,"title":"a","points":2,"level":"Low","tags":[]},"b"]"#, &[]).1;
+    assert_eq!(renamed, r#"{"ok":true,"result":{"id":1,"title":"b","points":2,"level":"Low","tags":[]}}"#);
+    for (f, args, status, says) in [
+        ("shout", "[3]", 422, "text must be a string"),
+        ("shout", r#"["a","b"]"#, 400, "takes 1 values"),
+        ("rename", r#"[{"id":1.5},"b"]"#, 422, "task id must be a whole number"),
+        ("half", "[3]", 422, "3 is odd"),
+        // No browser code calls this one, so no browser can
+        ("vault", "[]", 404, "Unknown server function"),
+    ] {
+        let (got, body) = s.rpc(f, args, &[]);
+        assert_eq!(got, status, "{f}: {body}");
+        assert!(body.contains(says), "{f}: {body}");
+    }
+    assert_eq!(s.rpc("boom", "[7]", &[]).0, 500);
+    assert_eq!(s.rpc("boom", "[1]", &[]).1, r#"{"ok":true,"result":2}"#);
+
+    // Pages and endpoints with parameters
+    assert!(s.get("/item/7?q=x").1.contains("<h1>Item 7</h1><p>x /item/7</p>"), "{}", s.get("/item/7?q=x").1);
+    assert_eq!(s.get("/item/seven").0, 404);
+    assert!(s.get("/nowhere").1.contains("Nothing here"));
+    let (status, head, _) = s.ask("GET", "/go", &[], "");
+    assert_eq!(status, 302);
+    assert!(head.contains("Location: /item/1"));
+    assert_eq!(s.get("/panics").0, 500);
+    assert_eq!(s.get("/api/health"), (200, "ok".into()));
+    assert_eq!(s.get("/api/tasks/2"), (200, "\"Docs\"".into()));
+    assert!(s.get("/api/tasks/2?full=true").1.contains("\"points\":0.25"));
+    assert_eq!(s.get("/api/tasks/9"), (404, r#"{"error":"no such task"}"#.into()));
+    let json = &["Content-Type: application/json"];
+    let (status, _, body) = s.ask("POST", "/api/tasks", json, r#"{"title":"new","tags":["a"]}"#);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(s.ask("POST", "/api/tasks", json, r#"{"title":"new"}"#).0, 400);
+
+    // A page without state brings no JavaScript of its own
+    assert!(!home.contains("register(\"Index\""));
+}
+
+/// `#[auth]`, `#[permission]` and `#[rate_limit]` on pages, endpoints and server functions; the app's users have a cookie.
+#[test]
+fn guards_run() {
+    let s = Server::start(&[]);
+    let (ann, bob) = ("Cookie: who=ann", "Cookie: who=bob");
+    assert_eq!(s.rpc("mine", "[]", &[]).0, 401);
+    assert_eq!(s.rpc("mine", "[]", &[bob]).0, 200);
+    assert_eq!(s.rpc("notes", "[]", &[]).0, 401);
+    assert_eq!(s.rpc("notes", "[]", &[bob]).0, 403);
+    assert_eq!(s.rpc("notes", "[]", &[ann]).0, 200);
+    for path in ["/api/secret", "/reports"] {
+        let with = |h: &[&str]| s.ask("GET", path, h, "").0;
+        assert_eq!(with(&[]), if path == "/reports" { 302 } else { 401 });
+        assert_eq!((with(&[bob]), with(&[ann])), (403, 200));
+    }
+    assert_eq!((s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0), (200, 200, 429));
+}
+
+/// What has `#[admin]` is only for who the Admin Console lets in, wherever it is called.
+#[test]
+fn the_admin_console_and_its_functions_are_closed() {
+    let dev = Server::start(&[]);
+    let everywhere = |s: &Server, who: &[&str]| {
+        let mut h = vec!["X-Lyn-Admin: 1"];
+        h.extend(who);
+        let invoke = {
+            let mut h = h.clone();
+            h.push("Content-Type: application/json");
+            s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#)
+        };
+        [s.rpc("forget_all", "[]", who), { let a = s.ask("GET", "/api/everyone", who, ""); (a.0, a.2) }, { let a = s.ask("GET", "/_lyn/admin/api/schema", &h, ""); (a.0, a.2) }, (invoke.0, invoke.2)]
+    };
+    // In development, this computer is let in
+    for (status, _) in everywhere(&dev, &[]) {
+        assert_eq!(status, 200);
+    }
+    // A request through a proxy isn't this computer's, whoever is signed in
+    let mut ann: Vec<&str> = PROXIED.to_vec();
+    ann.push("Cookie: who=ann");
+    for who in [PROXIED, &["Host: shop.example.com"], &["X-Forwarded-For: 203.0.113.9"], &ann] {
+        for (status, body) in everywhere(&dev, who) {
+            assert!(matches!(status, 401 | 403), "{who:?} {status} {body}");
+            assert!(!body.contains("F0RGOT"), "{body}");
+        }
+        for path in ["/_lyn/studio", "/_lyn/studio/api/overview", "/_lyn/studio/api/env", "/_lyn/hmr"] {
+            assert_eq!(dev.ask("GET", path, who, "").0, 403, "{path} {who:?}");
+        }
+        let mut h = who.to_vec();
+        h.extend(["X-Lyn-Admin: 1", "Content-Type: application/json"]);
+        assert_eq!(dev.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, 403);
+    }
+    // A function with a permission of its own asks for that
+    assert_eq!(dev.rpc("for_readers", "[]", &["Cookie: who=ann"]).0, 200);
+    assert_eq!(dev.rpc("for_readers", "[]", &["Cookie: who=bob"]).0, 403);
+
+    // With a password, nobody is let in without it: not this computer, and not the app's own users
+    for env in [&[("LYN_ADMIN_PASSWORD", "open sesame")][..], &[("LYN_ADMIN_PASSWORD", "open sesame"), ("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]] {
+        let s = Server::start(env);
+        for who in [&[][..], &["Cookie: who=ann"], &["Cookie: who=admin@localhost"]] {
+            for (status, body) in everywhere(&s, who) {
+                assert!(matches!(status, 401 | 403), "{who:?} {status} {body}");
+            }
+        }
+        let login = |password: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"password":"{password}"}}"#));
+        assert_eq!(login("guess").0, 401);
+        let (status, head, _) = login("open sesame");
+        assert_eq!(status, 200);
+        let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_string();
+        for (status, body) in everywhere(&s, &[&format!("Cookie: {cookie}")]) {
+            assert_eq!(status, 200, "{body}");
+        }
+        if env.len() > 1 {
+            assert_eq!(s.ask("GET", "/_lyn/studio", &[], "").0, 404);
+        }
+    }
+}
+
+/// Of a list of rows, the page has the fields that browser code reads.
+#[test]
+fn a_page_has_only_the_fields_it_reads() {
+    let s = Server::start(&[]);
+    let page = s.get("/p/list").1;
+    assert!(page.contains(r#"{"id":2,"name":"P2","boss":{"name":"B2"},"notes":[{"text":"n0"},{"text":"n1"}]}"#), "{page}");
+    assert!(!page.contains("H1DDEN") && !page.contains("password_hash"), "{page}");
+    // (a handler that keeps a whole row needs all of it)
+    assert!(s.get("/p/whole").1.contains("H1DDEN"));
+}
+
+#[test]
+fn browser_code_does_what_the_rust_does() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: there is no node");
+        return;
+    }
+    let s = Server::start(&[]);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_test.mjs");
+    let out = Command::new("node").arg(script).arg(format!("http://127.0.0.1:{}", s.port)).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+fn problems(src: &str) -> Vec<String> {
+    let base = "pub struct Row { pub id: i64, pub name: String, pub vip: bool }\npub fn rows() -> Vec<Row> { vec![] }\npub fn save(x: &str) -> String { x.into() }\npub fn Badge(n: i64) -> Node { return (<b>{n}</b>); }\n";
+    let app = translate(vec![("ui/base.lynrs".into(), base.into()), ("ui/pages/a.lynrs".into(), src.into())], "ui/pages");
+    app.problems.iter().map(|p| format!("{}:{} {} {}", p.file, p.line, p.code, p.message)).collect()
+}
+
+/// What can't be followed is an error at its line, never a page that goes stale or shows something else.
+#[test]
+fn what_cant_be_followed_is_an_error_at_its_line() {
+    let comp = |body: &str| format!("#[route(\"GET\", \"/a\")]\npub fn A() -> Node {{\n    let mut n = state(0);\n    {body}\n}}\n");
+    for (body, line, says) in [
+        // Conditions on state
+        ("let list = rows();\nfor r in &list { if r.id == n { return (<p>found</p>); } }\nreturn (<p>{n}</p>);", 5, "LYNRS014 a return in a loop"),
+        ("if n > 0 { return (<p>a</p>); }\nlet list = save(&n.to_string());\nreturn (<p>{list}</p>);", 5, "LYNRS012 save() runs on the server"),
+        ("let list = rows();\nlet mut first = list[0].name.clone();\nif n > 0 { first.insert(0, 'x'); }\nreturn (<p>{first}</p>);", 6, "LYNRS012 the browser can't run .insert()"),
+        ("let mut x = Row { id: 1, name: String::new(), vip: false };\nif n > 0 { x.id = 2; }\nreturn (<p>{x.id}</p>);", 5, "LYNRS014 `x` depends on state"),
+        ("if n > 0 { return (<p><Badge n={1} /></p>); }\nreturn (<p>{n}</p>);", 4, "LYNRS013 <Badge>"),
+        ("return (<p><Badge n={n} /></p>);", 4, "LYNRS013 <Badge>"),
+        ("return (<p><Badge n={1} onClick={|| n += 1} /></p>);", 4, "LYNRS013"),
+        ("return (<p><Badge /></p>);", 4, "LYNRS013 <Badge> needs `n`"),
+        ("return (<p><Badg n={1} /></p>);", 4, "LYNRS013 there is no component <Badg>"),
+        // What the server can't decide
+        ("let key = save(\"k\");\nreturn (<ul>{rows().iter().map(|r| <li>{n}{if r.vip { key.clone() } else { String::new() }}</li>)}</ul>);", 5, "LYNRS014 the server can't tell"),
+        // What the browser can't run
+        ("return (<p>{save(&n.to_string())}</p>);", 4, "LYNRS012 save() runs on the server"),
+        ("return (<button onClick={|| n = std::process::id()}>{n}</button>);", 4, "LYNRS012 the browser can't run std::process::id()"),
+        ("return (<button onClick={|| n = missing(1)}>{n}</button>);", 4, "LYNRS012 the browser doesn't know missing()"),
+        ("return (<button onClick={|| m = 1}>{n}</button>);", 4, "LYNRS012 `m` isn't a state"),
+        ("return (<button onClick={|| n = \"x\"}>{n}</button>);", 4, "LYNRS012 `n` is a whole number, and this is a string"),
+        ("return (<button onClick={|| { save(); }}>{n}</button>);", 4, "LYNRS012 save() takes 1 value, and 0 given"),
+        ("return (<p>{format!(\"{:?}\", n)}</p>);", 4, "LYNRS012 the browser can't write a value that way"),
+        ("let label = if n > 0 { \"a\" } else { \"b\" };\nreturn (<button onClick={|| label = \"c\"}>{label}</button>);", 5, "LYNRS012 `label` is computed again"),
+        ("n += 1;\nreturn (<p>{n}</p>);", 4, "LYNRS012 `n` is a state"),
+        ("if true { let m = state(1); }\nreturn (<p>{n}</p>);", 4, "LYNRS003 state() must be at the top"),
+        ("let (a, b, c) = call(\"/api\", true);\nreturn (<p>{n}</p>);", 4, "LYNRS015 call()"),
+        // Markup
+        ("return (<p>{n}</b>);", 4, "LYNRS001 expected </p>, found </b>"),
+        ("return (<a onclick={|| n += 1}>{n}</a>);", 4, "LYNRS006"),
+        ("return (<iframe srcdoc={n}></iframe>);", 4, "LYNRS005"),
+        ("return (<p html={\"x\"}>{n}</p>);", 4, "LYNRS002"),
+    ] {
+        let got = problems(&comp(body));
+        let want = format!("ui/pages/a.lynrs:{line} {says}");
+        assert!(got.iter().any(|g| g.starts_with(&want)), "{body}\nwant {want}\ngot  {got:#?}");
+    }
+    // Attributes that would guard nothing
+    for (src, says) in [
+        ("#[auth]\npub fn B() -> Node { return (<p/>); }\n#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<B/>); }", "LYNRS011 #[auth] guards a page"),
+        ("#[permission(\"x.y\")]\npub fn helper() -> i64 { 1 }", "LYNRS011 no browser calls helper()"),
+        ("#[rate_limit(max = 1, decay = 1)]\npub fn helper() -> i64 { 1 }", "LYNRS011 no browser calls helper()"),
+        ("#[route(\"GET\", \"/\")]\n#[middleware(\"Audit\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[middleware(\"Audit\")] doesn't run"),
+        ("#[route(\"GET\", \"/\")]\n#[admin(group = \"x\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[admin] is for functions that return data"),
+        ("#[route(\"GET\", \"/\")]\npub fn A(admin: bool) -> Node { return (<p/>); }", "LYNRS016 `admin` isn't in the page's address"),
+        ("#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<p/>); }\n#[route(\"GET\", \"/\")]\npub fn B() -> Node { return (<p/>); }", "LYNRS010 GET / is already A"),
+        ("pub fn A() -> Node { return (<p/>); }\npub fn C() -> Node { return (<p/>); }", "LYNRS010"),
+    ] {
+        let got = problems(src);
+        assert!(got.iter().any(|g| g.contains(says)), "{src}\nwant {says}\ngot  {got:#?}");
+    }
+}
+
+/// Conditions that aren't on state are the server's, with any Rust in them, and leave no JavaScript in a static page.
+#[test]
+fn what_works_today_compiles() {
+    for src in [
+        "#[route(\"GET\", \"/\")]\npub fn A(req: &Request) -> Node {\n    let mut total = 0;\n    for r in rows() { if r.vip { total += r.id; } else if r.id > 9 { break; } }\n    if total > 3 { return (<p>{total}</p>); }\n    let s: String = rows().into_iter().map(|r| r.name).collect::<Vec<_>>().join(\"/\");\n    return (<p class=\"x\">{s}{req.path}</p>);\n}",
+        "pub fn label(n: i64) -> Node { return (<b>{n}</b>); }\n#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<p>{label(3)}<Badge n={4} /></p>); }",
+        "pub fn load() -> Result<Vec<Row>, String> { Ok(rows()) }\n#[route(\"GET\", \"/\")]\npub fn A() -> Result<Node, String> { let l = load()?; Ok(<p>{l.len()}</p>) }",
+    ] {
+        assert_eq!(problems(src), Vec::<String>::new(), "{src}");
+    }
+}

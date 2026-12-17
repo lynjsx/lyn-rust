@@ -298,11 +298,13 @@ fn document(sh: &Shared, tree: Node, here: Here, outer: Here, grants: &[String],
         scripts.push_str(&format!("<script src=\"{}\" data-lyn-runtime></script>\n", script_url("lyn.js")));
         flags.nav = sh.spa;
         let extensions = build_inline_extensions(&flags, &helpers.into_iter().collect::<Vec<_>>());
+        // (a page that arrives by navigation, or after a hot reload, runs the scripts with data-lyn-components: what its
+        // components need comes with it)
+        let (layout_js, page_js) = if sh.hot { (String::new(), format!("{}{}", layout_js, page_js)) } else { (layout_js, page_js) };
         if !layout_js.is_empty() {
             scripts.push_str(&format!("<script data-lyn-runtime>{}{}</script>\n", extensions, script(&layout_js)));
         }
         if !page_js.is_empty() {
-            // (a page arriving by navigation brings what its components need)
             scripts.push_str(&format!("<script data-lyn-components>{}{}</script>\n", extensions, script(&page_js)));
         }
         if sh.spa || sh.hot {
@@ -351,7 +353,7 @@ fn build_failed(e: &str) -> Response {
     let mut r = Response::html(
         500,
         format!(
-            "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>The app doesn't build</title>\n<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\">\n<style>body{{font-family:system-ui;margin:2rem;background:#0f172a;color:#e2e8f0}}pre{{background:#020617;padding:1rem;border-radius:8px;overflow:auto;white-space:pre-wrap}}</style></head>\n<body><h1>The app doesn't build</h1><pre>{}</pre>\n<script src=\"{}\"></script><script src=\"{}\"></script><script src=\"{}\"></script></body></html>",
+            "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Lyn error</title>\n<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\">\n<style>body{{font-family:system-ui;margin:2rem;background:#0f172a;color:#e2e8f0}}pre{{background:#020617;padding:1rem;border-radius:8px;overflow:auto;white-space:pre-wrap}}</style></head>\n<body><h1>The app doesn't build</h1><pre>{}</pre>\n<script src=\"{}\"></script><script src=\"{}\"></script><script src=\"{}\"></script></body></html>",
             escape_html(e), script_url("lyn.js"), script_url("nav.js"), script_url("hmr.js")
         ),
     );
