@@ -381,7 +381,9 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("let label = if n > 0 { \"a\" } else { \"b\" };\nreturn (<button onClick={|| label = \"c\"}>{label}</button>);", 5, "LYNRS012 `label` is computed again"),
         ("n += 1;\nreturn (<p>{n}</p>);", 4, "LYNRS012 `n` is a state"),
         ("if true { let m = state(1); }\nreturn (<p>{n}</p>);", 4, "LYNRS003 state() must be at the top"),
-        ("let (a, b, c) = call(\"/api\", true);\nreturn (<p>{n}</p>);", 4, "LYNRS015 call()"),
+        ("let (a, b, c) = call(\"/api\", true);\nreturn (<p>{n}</p>);", 4, "LYNRS003 write call(get("),
+        ("let (a, b) = call(get(\"/api\"));\nreturn (<p>{n}{b}</p>);", 4, "LYNRS003 call() gives (data, status"),
+        ("let (a, _, _, _, run, ..) = call(get(\"/api\"));\nreturn (<p>{n}{run(1)}</p>);", 5, "LYNRS012 `run` starts a request"),
         // Markup
         ("return (<p>{n}</b>);", 4, "LYNRS001 expected </p>, found </b>"),
         ("return (<a onclick={|| n += 1}>{n}</a>);", 4, "LYNRS006"),

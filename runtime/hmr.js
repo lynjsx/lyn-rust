@@ -5,8 +5,8 @@
  * scroll position stay. When only stylesheets change, just those reload. Needs the nav module, loaded before it.
  *
  * Push first: the lyn-hmr binary (in front of the dev server) streams each new fingerprint the moment a
- * file is saved (Server-Sent Events). A server without it answers the same URL with plain JSON, which
- * ends the stream at once; the browser then polls that URL twice a second instead.
+ * file is saved (Server-Sent Events). A server without it answers the stream with one "poll" event (an older
+ * one, with plain JSON, which ends the stream at once); the browser then polls that URL twice a second instead.
  */
 __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
   const { nav, emit, fetchPage, mergeHead, setMeta, runScript, markActiveLinks } = modules.nav;
@@ -33,13 +33,24 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
       }
       hmrReceive(fp);
     };
+    const poll = () => {
+      hmr.source = null;
+      hmr.last = null;
+      hmrPoll();
+    };
+    // A server without lyn-hmr in front of it says so with a "poll" event (an older one, with JSON: see onerror)
+    if (typeof source.addEventListener === 'function') {
+      source.addEventListener('poll', () => {
+        if (hmr.source !== source) return;
+        source.close();
+        poll();
+      });
+    }
     source.onerror = () => {
       // CONNECTING: the dev server restarts and the browser reconnects by itself. CLOSED: the URL isn't a
       // stream (no lyn-hmr in front of this server), so poll it.
       if (source.readyState !== 2 || hmr.source !== source) return;
-      hmr.source = null;
-      hmr.last = null;
-      hmrPoll();
+      poll();
     };
   }
 
@@ -226,7 +237,8 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
       body.insertBefore(node, runtimeTag && runtimeTag.parentNode === body ? runtimeTag : null);
     }
     const t3 = clock();
-    for (const script of components) runScript(script.textContent);
+    // Each on its own: one that throws is reported, and the islands after it still get their code
+    for (const script of components) runScript(script.textContent, 'hot reload');
     hydrateAll();
     for (const id of restored) {
       const el = document.querySelector('[data-pe-id="' + id + '"]');

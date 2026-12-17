@@ -29,6 +29,8 @@ pub struct Known {
     pub results: HashSet<String>,
     /// Functions with `#[admin]`: only the Admin Console calls them
     pub admin: HashSet<String>,
+    /// How many parameters of each function are the request
+    pub requests: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +189,7 @@ pub struct Emitter<'a> {
     texts: Vec<String>,
     attrs: Vec<String>,
     blocks: Vec<(usize, String)>,
+    calls: Vec<String>,
     n_el: usize,
     n_text: usize,
     n_block: usize,
@@ -296,7 +299,7 @@ fn named_args(args: &[Expr]) -> (Vec<&Expr>, Vec<(&str, &Expr)>) {
 }
 
 pub fn compile<'a>(src: &'a str, func: &'a Func, known: &'a Known) -> Output {
-    let sc = Scope::new(&known.types, func);
+    let sc = Scope::new(&known.types, func, src);
     let mut em = Emitter {
         src,
         known,
@@ -331,6 +334,7 @@ pub fn compile<'a>(src: &'a str, func: &'a Func, known: &'a Known) -> Output {
         texts: vec![],
         attrs: vec![],
         blocks: vec![],
+        calls: vec![],
         n_el: 0,
         n_text: 0,
         n_block: 0,
@@ -404,6 +408,10 @@ impl<'a> Emitter<'a> {
             e.children(&mut |c| pages(s, c, &on, out));
         }
         code.exprs(&mut |e| pages(&self.sc, e, &BTreeSet::new(), &mut roots));
+        for c in &self.sc.calls {
+            roots.extend(self.sc.reads(c.target));
+            c.options.iter().flat_map(|o| o.1).for_each(|e| roots.extend(self.sc.reads(e)));
+        }
         self.sc.need(roots);
         if !self.out.problems.is_empty() {
             return;
@@ -551,6 +559,7 @@ impl<'a> Emitter<'a> {
                 parts.push(format!("  {}: {}\n{}\n  {}", name, open, of.join(",\n"), close));
             }
         };
+        list("calls", "[", "]", &self.calls);
         list("events", "[", "]", &self.events);
         list("texts", "{", "}", &self.texts);
         list("attrs", "[", "]", &self.attrs);
@@ -568,12 +577,10 @@ impl<'a> Emitter<'a> {
             self.out.plan = Plan { dropped: std::mem::take(&mut self.out.plan.dropped), ..Plan::default() };
             return;
         }
-        let register = format!("window.__lyn && window.__lyn.register({}, {{\n{}\n}});\n", js_str(&func.name), parts.join(",\n"));
-        self.out.js = if has_locals {
-            format!("(() => {{\n  const __derived = {};\n{}}})();\n", derived, register)
-        } else {
-            register
-        };
+        let register = format!("window.__lyn.register({}, {{\n{}\n}});\n", js_str(&func.name), parts.join(",\n"));
+        let derived = if has_locals { format!("  const __derived = {};\n", derived) } else { String::new() };
+        // (an exception in one component's code leaves the others working)
+        self.out.js = format!("window.__lyn && window.__lyn.guard({}, () => {{\n{}{}}});\n", js_str(&func.name), derived, register);
     }
 
     // --- statements ---------------------------------------------------------------------------------------------------
@@ -694,7 +701,15 @@ impl<'a> Emitter<'a> {
         if value.as_ref().is_some_and(|e| hook_of(e).is_some()) {
             return match self.inline {
                 true => self.err(s.span.start, "LYNRS003", "state is declared at the top of the component"),
-                false => String::new(),
+                false => {
+                    let span = s.span;
+                    if self.mode == Mode::Derived {
+                        if let Some(i) = (0..self.sc.calls.len()).find(|i| self.sc.calls[*i].at >= span.start && self.sc.calls[*i].at < span.end) {
+                            self.call_spec(i);
+                        }
+                    }
+                    String::new()
+                }
             };
         }
         let mut names = Vec::new();
@@ -2084,6 +2099,78 @@ impl<'a> Emitter<'a> {
         Some(self.server_cond(text.clone(), text))
     }
 
+    /// What `runtime/call.js` needs of a `call()`.
+    fn call_spec(&mut self, i: usize) {
+        self.out.features.call = true;
+        let (slots, method, target, options) = {
+            let c = &self.sc.calls[i];
+            (c.slots.clone(), c.method, c.target, c.options.clone())
+        };
+        let vars: Vec<String> = slots.iter().filter(|s| s.0 != "run").map(|s| format!("{}: {}", s.0, js_str(&self.sc.decls[s.1].name))).collect();
+        let mut parts = vec![format!("vars: {{ {} }}", vars.join(", "))];
+        let value = |em: &mut Self, e: &'a Expr| {
+            em.in_body = false;
+            let js = em.run_later(|em| em.root_fn(|em| em.js(e)));
+            em.in_body = true;
+            js
+        };
+        let mut lazy = !matches!(method, "" | "get");
+        if method.is_empty() {
+            let Kind::Closure(ps, body) = &target.kind else { return };
+            lazy = !ps.is_empty();
+            let js = self.later_fn("__s, __p", ps, body);
+            parts.push(format!("fn: {}", js));
+        } else {
+            let js = value(self, target);
+            parts.push(format!("url: {}", js));
+            parts.push(format!("method: () => {}", js_str(&method.to_uppercase())));
+            let headers: Vec<String> = options.iter().filter(|o| o.0 == "header").map(|o| {
+                let (n, v) = (value(self, &o.1[0]), value(self, &o.1[1]));
+                format!("[({})(__s, __p)]: ({})(__s, __p)", n, v)
+            }).collect();
+            if !headers.is_empty() {
+                parts.push(format!("headers: (__s, __p) => ({{ {} }})", headers.join(", ")));
+            }
+            for o in options.iter().filter(|o| matches!(o.0, "body" | "credentials")) {
+                let v = value(self, &o.1[0]);
+                parts.push(format!("{}: {}", o.0, v));
+            }
+        }
+        let mut when = match options.iter().find(|o| o.0 == "lazy") {
+            Some((_, [])) => "true".to_string(),
+            Some((_, [e, ..])) => format!("({})(__s, __p)", value(self, e)),
+            None => lazy.to_string(),
+        };
+        let pc = self.pc;
+        let here = self.facts.bdd.project(pc);
+        if here != TRUE {
+            // Only a visitor who comes to the call makes it
+            when = format!("!{} || {}", self.answer_js(here), when);
+        }
+        if when != "false" {
+            parts.push(format!("lazy: (__s, __p) => {}", when));
+        }
+        self.calls.push(format!("    {{ {} }}", parts.join(", ")));
+    }
+
+    /// `async (__s, __p, a) => { ... }`: a closure that runs with the state as it is then.
+    fn later_fn(&mut self, before: &str, ps: &'a [Pat], body: &'a Expr) -> String {
+        let used = std::mem::take(&mut self.used);
+        let in_body = std::mem::replace(&mut self.in_body, false);
+        let temps = std::mem::take(&mut self.temps);
+        let awaits = std::mem::take(&mut self.awaits);
+        let was = std::mem::replace(&mut self.owners, vec![None]);
+        let (params, code) = self.run_later(|em| (ps.iter().map(|p| em.param(p)).collect::<Vec<_>>(), em.body_of(body)));
+        self.owners = was;
+        let temps = std::mem::replace(&mut self.temps, temps);
+        self.awaits = awaits;
+        self.in_body = in_body;
+        let used = std::mem::replace(&mut self.used, used);
+        let locals = self.derived_names(&used);
+        let list: String = params.iter().map(|p| format!(", {}", p)).collect();
+        format!("async ({}{}) => {{ {}{}{}}}", before, list, declare(&temps), locals, code)
+    }
+
     /// An event handler: `(__s, __p, e) => { ... }`
     fn event(&mut self, a: &'a Attr, e: &'a Expr) -> String {
         let used = std::mem::take(&mut self.used);
@@ -2108,6 +2195,7 @@ impl<'a> Emitter<'a> {
                         em.awaits |= !wait.is_empty();
                         ("__e".into(), format!("{}{}(__e); ", wait, js))
                     }
+                    Some(d) if em.sc.decls[d].kind == DeclKind::Runner => ("__e".into(), format!("__s.__call({}); ", em.sc.decls[d].runner)),
                     _ => ("__e".into(), em.err(e.span.start, "LYNRS012", format!("{} needs a closure: {}={{|| ...}}", a.name, a.name))),
                 }
             }
@@ -2799,6 +2887,10 @@ impl<'a> Emitter<'a> {
     // --- expressions --------------------------------------------------------------------------------------------------
 
     fn name_js(&mut self, d: usize, pos: usize) -> String {
+        if self.sc.decls[d].kind == DeclKind::Runner {
+            let n = self.sc.decls[d].name.clone();
+            return self.err(pos, "LYNRS012", format!("`{}` starts a request: write onClick={{{}}} or call it in a handler", n, n));
+        }
         if let Some(c) = self.sc.decls[d].closure.filter(|_| !self.sc.decls[d].needed) {
             let js = self.closure_let(d, c); // (it reads no state: written where it is used)
             return format!("({})", js);
@@ -3230,6 +3322,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn path_js(&mut self, p: &[String], at: usize) -> String {
+        if p.len() == 1 && matches!(p[0].as_str(), "window" | "document") {
+            if !self.handler {
+                return self.err(at, "LYNRS012", format!("`{}` is the browser's: only handlers have it", p[0]));
+            }
+            return p[0].clone();
+        }
         if p.len() == 1 {
             if self.known.fns.contains_key(&p[0]) {
                 return self.err(at, "LYNRS012", format!("`{}` runs on the server: call it in the event handler, {}(...)", p[0], p[0]));
@@ -3370,6 +3468,15 @@ impl<'a> Emitter<'a> {
         let name = p.last().unwrap().as_str();
         if p.len() == 1 {
             if let Some(d) = self.sc.resolve(name, f.span.start) {
+                if self.sc.decls[d].kind == DeclKind::Runner {
+                    if !self.handler {
+                        return self.err(at, "LYNRS012", format!("`{}` starts a request: call it in an event handler", name));
+                    }
+                    let mut list = vec![self.sc.decls[d].runner.to_string()];
+                    list.extend(args.iter().map(|a| self.js(a)));
+                    self.awaits = true;
+                    return format!("(await __s.__call({}))", list.join(", "));
+                }
                 if self.sc.decls[d].closure.is_none() {
                     return self.err(at, "LYNRS012", format!("`{}` isn't a function", name));
                 }
@@ -3501,12 +3608,24 @@ impl<'a> Emitter<'a> {
         if t == Ty::Event {
             let o = self.js(x);
             let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
-            let n = match name {
-                "prevent_default" => "preventDefault",
-                "stop_propagation" => "stopPropagation",
-                n => n,
+            let n = match (name, l.len()) {
+                ("len", 0) => return format!("{}.length", o),
+                ("is_empty", 0) => return format!("({}.length === 0)", o),
+                ("first", 0) => return format!("({}[0] ?? null)", o),
+                ("get", 1) if self.sc.ty(&args[0]).is_num() => return format!("({}[{}] ?? null)", o, l[0]),
+                ("prevent_default", _) => "preventDefault",
+                ("stop_propagation", _) => "stopPropagation",
+                ("set_data", _) => "setData",
+                ("get_data", _) => "getData",
+                (n, _) => n,
             };
-            return format!("{}.{}({})", o, n, l.join(", "));
+            let js = format!("{}.{}({})", o, n, l.join(", "));
+            if self.handler && (o.starts_with("window.") || o.starts_with("document.") || o == "window" || o == "document") {
+                // (the browser's own functions may answer later)
+                self.awaits = true;
+                return format!("(await {})", js);
+            }
+            return js;
         }
         // An iterator over a range or a list, and what is made of it
         let iter = matches!(t, Ty::Iter(_));

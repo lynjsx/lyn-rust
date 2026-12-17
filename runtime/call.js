@@ -1,7 +1,7 @@
 /*
- * Lyn runtime module: call. [$data, $status, $error, $loading, $run] = call(...) wraps external HTTP
- * fetches, browser Promise APIs, and server functions with reactive data, status, error, and loading
- * variables, latest-wins race protection, and AbortController cleanup when the island leaves the page.
+ * Lyn runtime module: call. [$data, $status, $error, $loading, $run, $progress, $errorData, $code] = call(...) wraps
+ * external HTTP fetches, browser Promise APIs, and server functions with reactive data, status, error, loading and
+ * HTTP status code variables, latest-wins race protection, and AbortController cleanup when the island leaves the page.
  * Bundled only on pages that use call() (0 bytes on pages that don't).
  */
 __lyn.extend('call', ({ php, report }) => {
@@ -15,18 +15,27 @@ __lyn.extend('call', ({ php, report }) => {
     const text = await res.text();
     if (!res.ok) {
       let msg = 'HTTP ' + res.status;
+      // What the server said beyond the message: its "data" (a 422's {"errors": {...}} per field), or its "errors"
+      let data = null;
       if (text) {
         if (isJson) {
           try {
             const parsed = php.parseJson(text);
             if (parsed && typeof parsed.error === 'string') msg = parsed.error;
             else if (parsed && typeof parsed.message === 'string') msg = parsed.message;
+            if (parsed && typeof parsed === 'object') {
+              if (parsed.data !== undefined && parsed.data !== null) data = parsed.data;
+              else if (parsed.errors !== undefined && parsed.errors !== null) data = { errors: parsed.errors };
+            }
           } catch (_) { /* keep HTTP status */ }
         } else {
           msg = text.slice(0, 200);
         }
       }
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     if (res.status === 204 || text === '') return null;
     return isJson ? php.parseJson(text) : text;
@@ -103,6 +112,8 @@ __lyn.extend('call', ({ php, report }) => {
         setVar('loading', true);
         setVar('status', 'loading');
         setVar('error', null);
+        setVar('errorData', null);
+        setVar('code', 0);
         setVar('progress', 0);
 
         try {
@@ -140,12 +151,17 @@ __lyn.extend('call', ({ php, report }) => {
               result = await fetch(url, opts);
             }
           }
+          // The HTTP status of the response (a URL's fetch or XHR, or a Response a callback returned); a callback
+          // that resolved to anything else, such as a server function's result, succeeded: 200
+          let code = 200;
           if (isResponse(result)) {
+            code = result.status;
             result = await unwrapResponse(result);
           }
           if (!alive || seq !== seqs[idx] || (rootEl && rootEl.isConnected === false)) return null;
           setVar('data', result);
           setVar('status', 'success');
+          setVar('code', code);
           setVar('error', null);
           setVar('loading', false);
           setVar('progress', 100);
@@ -155,6 +171,10 @@ __lyn.extend('call', ({ php, report }) => {
           const msg = err && typeof err.message === 'string' && err.message !== '' ? err.message : String(err);
           setVar('status', 'error');
           setVar('error', msg);
+          // (a server function's RpcError data, or a URL's response data: what to show per field)
+          setVar('errorData', err && err.data !== undefined ? err.data : null);
+          // A failed response's status (unwrapResponse's, or a server function's RPC response); 0 for a network error
+          setVar('code', err && typeof err.status === 'number' ? err.status : 0);
           setVar('loading', false);
           report(err, compName, 'call()');
           return null;

@@ -561,7 +561,7 @@ pub struct Comp {
     pub name: &'static str,
     pub js: &'static str,
     pub helpers: &'static [&'static str],
-    /// 1: blocks, 2: context, 4: server functions, 8: live
+    /// 1: blocks, 2: context, 4: server functions, 8: live, 16: call
     pub features: u8,
     /// The conditions its JavaScript reads
     pub asks: &'static [usize],
@@ -782,6 +782,21 @@ pub fn live<T>(_channel: &str, first: T) -> T {
     first
 }
 
+/// The first value of `data` in `call()`.
+pub fn typed<T>(v: T) -> T {
+    v
+}
+/// None of the type a function returns (never called).
+pub fn none_of<T>(_: impl FnOnce() -> T) -> Option<T> {
+    None
+}
+pub fn ok_of<T, E>(_: impl FnOnce() -> Result<T, E>) -> Option<T> {
+    None
+}
+pub fn any<T>() -> T {
+    unreachable!("only for its type")
+}
+
 /// `class={cx("card", { "open": open })}`
 #[macro_export]
 macro_rules! cx {
@@ -990,7 +1005,11 @@ pub fn tried<T, E: Failure>(v: Result<T, E>) -> Result<T, Response> {
     v.map_err(|e| {
         let e = e.into_rpc();
         let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
-        Response::json(e.status, &object(vec![("error", Json::from(shown))]))
+        let mut body = object(vec![("error", Json::from(shown))]);
+        if let Some(d) = e.data {
+            body.insert("data", d);
+        }
+        Response::json(e.status, &body)
     })
 }
 pub fn page_result<E: Failure>(v: Result<Node, E>) -> Result<Node, Response> {

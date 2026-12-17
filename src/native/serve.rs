@@ -281,6 +281,7 @@ fn scripts_of(islands: &[&'static Comp], flags: &mut FeatureFlags, helpers: &mut
         flags.context |= c.features & 2 != 0;
         flags.server |= c.features & 4 != 0;
         flags.live |= c.features & 8 != 0;
+        flags.call |= c.features & 16 != 0;
         helpers.extend(c.helpers.iter().map(|h| h.to_string()));
         js.push_str(c.js);
     }

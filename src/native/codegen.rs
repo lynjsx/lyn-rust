@@ -9,7 +9,7 @@ use super::ast::*;
 use super::emit::{self, line_of, Comp, Known, Output, Plan, Problem};
 use super::items::{is_request, scan, FileItems, Func};
 use super::parse::SyntaxError;
-use super::scope::{has_handlers, hook_of, Scope, ITER_MORE, ITER_START};
+use super::scope::{has_handlers, hook_of, turbofish, Call, Scope, ITER_MORE, ITER_START};
 use super::ty::{generic, strip_ref, Ty, Types};
 use crate::compiler::directives::FunctionDirectives;
 use crate::compiler::jsx_parser::{loc_at, Diagnostic, DiagnosticSeverity};
@@ -87,6 +87,7 @@ impl<'a> Out<'a> {
 }
 
 struct Gen<'a> {
+    src: &'a str,
     known: &'a Known,
     plan: Plan,
     sc: Scope<'a>,
@@ -275,6 +276,30 @@ impl<'a> Gen<'a> {
                     out.push("))), ");
                 }
                 out.push("])");
+                out.sync(e.span.end);
+            }
+            Kind::Call(_, args) if hook_of(e).is_some_and(|h| h.0 == "call") => {
+                out.sync(e.span.start);
+                let given = turbofish(self.src, e);
+                out.push("(");
+                match Call::read(args) {
+                    Ok(c) => match (c.option("initial"), given, c.passes_to()) {
+                        (Some(v), t, _) => {
+                            out.push(&t.map_or("(".into(), |t| format!("lyn::rt::typed::<{}>(", t)));
+                            self.expr(&v[0], out);
+                            out.push(")");
+                        }
+                        (None, Some(t), _) => out.push(&format!("None::<{}>", t)),
+                        (None, None, Some((f, a))) if self.known.fns.contains_key(f) => {
+                            let how = if self.known.results.contains(f) { "lyn::rt::ok_of" } else { "lyn::rt::none_of" };
+                            let values = vec!["lyn::rt::any()"; a.len() + self.known.requests.get(f).copied().unwrap_or(0)];
+                            out.push(&format!("{}(|| {}({}))", how, f, values.join(", ")));
+                        }
+                        _ => out.push("None::<lyn::Json>"),
+                    },
+                    Err(_) => out.push("()"),
+                }
+                out.push(", \"idle\", None::<String>, false, (), 0i64, None::<lyn::Json>, 0i64)");
                 out.sync(e.span.end);
             }
             Kind::Call(f, args) if f.name() == Some("cx") => {
@@ -783,6 +808,7 @@ fn learn(k: &mut Known, func: &Func) {
         return;
     }
     k.fns.insert(name.clone(), func.params.iter().filter(|p| !is_request(&p.ty)).map(|p| p.ty.clone()).collect());
+    k.requests.insert(name.clone(), func.params.iter().filter(|p| is_request(&p.ty)).count());
     if func.directives.admin.is_some() {
         k.admin.insert(name.clone());
     }
@@ -968,7 +994,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             for (pos, list) in &plan.inserts {
                 inserts.extend(list.iter().map(|t| (*pos, t.clone())));
             }
-            let mut g = Gen { known, plan, sc: Scope::new(&known.types, func), problems: vec![], name: &func.name, depth: 0, last: false };
+            let mut g = Gen { known, plan, sc: Scope::new(&known.types, func, &f.source), src: &f.source, problems: vec![], name: &func.name, depth: 0, last: false };
             let mut o = Out { src: &f.source, text: std::mem::take(&mut out.text), line: out.line, inserts, next: 0 };
             g.function(func, &mut o);
             // Every place the browser's code writes to must be marked in what the server sends, or it would go stale
@@ -981,7 +1007,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             if island {
                 let asks: BTreeSet<usize> = js.split("__p.c").skip(1).filter_map(|s| s.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()).collect();
                 let flag = |b: bool, n: u8| if b { n } else { 0 };
-                let bits = flag(features.blocks, 1) | flag(features.context, 2) | flag(features.server, 4) | flag(features.live, 8);
+                let bits = flag(features.blocks, 1) | flag(features.context, 2) | flag(features.server, 4) | flag(features.live, 8) | flag(features.call, 16);
                 let line = line_of(&f.source, func.at);
                 extra.push((line, format!(
                     "#[allow(non_upper_case_globals)] pub(crate) static __LYN_{}: lyn::rt::Comp = lyn::rt::Comp {{ name: {:?}, js: {:?}, helpers: &{:?}, features: {}, asks: &{:?}, send: |__isl| {{ {} }} }};",

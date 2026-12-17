@@ -19,6 +19,8 @@ pub enum DeclKind {
     Closure,
     /// Of a pattern, a loop or a closure
     Bound,
+    /// The fifth name of `call()`: starts the request
+    Runner,
 }
 
 #[derive(Debug)]
@@ -43,10 +45,83 @@ pub struct Decl<'a> {
     pub context: Option<String>,
     /// `live("channel", load(...))`: the channel, the function, its arguments
     pub live: Option<(String, String, &'a [Expr])>,
+    /// Of a runner: which of `Scope::calls`
+    pub runner: usize,
+}
+
+/// `let (data, status, ..) = call(get("/api/rows"));`
+pub struct Call<'a> {
+    pub at: usize,
+    /// The name each slot is given, as `runtime/call.js` calls them
+    pub slots: Vec<(&'static str, usize)>,
+    /// `get`, `post`... of a URL; or the closure
+    pub method: &'static str,
+    pub target: &'a Expr,
+    /// `.body(...)`, `.header(name, value)`, `.credentials(...)`, `.lazy(...)`, `.initial(...)`
+    pub options: Vec<(&'a str, &'a [Expr])>,
+}
+
+pub const CALL_SLOTS: [&str; 8] = ["data", "status", "error", "loading", "run", "progress", "errorData", "code"];
+const METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
+
+impl<'a> Call<'a> {
+    pub fn option(&self, name: &str) -> Option<&'a [Expr]> {
+        self.options.iter().find(|o| o.0 == name).map(|o| o.1)
+    }
+
+    pub fn read(args: &'a [Expr]) -> Result<Call<'a>, (usize, String)> {
+        let how = "write call(get(\"/api/rows\")), call(post(\"/api/rows\").body(...)) or call(|x| save(x))";
+        let [e] = args else { return Err((args.first().map_or(0, |a| a.span.start), how.to_string())) };
+        let mut e: &'a Expr = e;
+        let mut options: Vec<(&str, &[Expr])> = Vec::new();
+        while let Kind::Method(x, n, _, a) = &e.kind {
+            let want = match n.as_str() {
+                "body" | "credentials" | "initial" => 1..=1,
+                "header" => 2..=2,
+                "lazy" => 0..=1,
+                _ => break,
+            };
+            if !want.contains(&a.len()) {
+                return Err((e.span.start, format!(".{}() takes {} here", n, if n == "header" { "a name and a value" } else { "one value" })));
+            }
+            options.insert(0, (n, a));
+            e = x;
+        }
+        match &e.kind {
+            Kind::Closure(..) => {
+                if let Some(o) = options.iter().find(|o| !matches!(o.0, "lazy" | "initial")) {
+                    return Err((e.span.start, format!(".{}() is for a URL, not for a function", o.0)));
+                }
+                Ok(Call { at: e.span.start, slots: vec![], method: "", target: e, options })
+            }
+            Kind::Call(f, a) if a.len() == 1 && f.name().is_some_and(|n| METHODS.contains(&n)) => {
+                let method = METHODS.iter().find(|m| f.name() == Some(m)).unwrap();
+                Ok(Call { at: e.span.start, slots: vec![], method, target: &a[0], options })
+            }
+            _ => Err((e.span.start, how.to_string())),
+        }
+    }
+
+    /// The function of the project that a closure only passes its values to.
+    pub fn passes_to(&self) -> Option<(&'a str, &'a [Expr])> {
+        let Kind::Closure(_, body) = &self.target.kind else { return None };
+        match &body.bare().kind {
+            Kind::Call(f, a) => f.name().map(|n| (n, a.as_slice())),
+            _ => None,
+        }
+    }
+}
+
+/// The type in `call::<Vec<Row>>(...)`.
+pub fn turbofish<'s>(src: &'s str, e: &Expr) -> Option<&'s str> {
+    let Kind::Call(f, _) = &e.kind else { return None };
+    src[f.span.start..f.span.end].split_once("::<").and_then(|(_, t)| t.trim_end().strip_suffix('>'))
 }
 
 pub struct Scope<'a> {
+    src: &'a str,
     pub types: &'a Types,
+    pub calls: Vec<Call<'a>>,
     pub decls: Vec<Decl<'a>>,
     pub by_name: BTreeMap<String, Vec<usize>>,
     /// Each `return` (and the expression at the end), with what decides whether it is reached
@@ -166,9 +241,11 @@ const CHANGES: &[&str] = &[
 ];
 
 impl<'a> Scope<'a> {
-    pub fn new(types: &'a Types, func: &'a Func) -> Self {
+    pub fn new(types: &'a Types, func: &'a Func, src: &'a str) -> Self {
         let mut s = Scope {
+            src,
             types,
+            calls: vec![],
             decls: vec![],
             by_name: BTreeMap::new(),
             rets: vec![],
@@ -204,7 +281,7 @@ impl<'a> Scope<'a> {
             scope_end,
             pos,
             deps,
-            dynamic: kind == DeclKind::State,
+            dynamic: matches!(kind, DeclKind::State | DeclKind::Runner),
             needed: false,
             writes: vec![],
             closure: None,
@@ -212,6 +289,7 @@ impl<'a> Scope<'a> {
             js,
             context: None,
             live: None,
+            runner: 0,
         });
         self.by_name.entry(name.into()).or_default().push(id);
         id
@@ -365,7 +443,7 @@ impl<'a> Scope<'a> {
             self.errors.push((at, "LYNRS003", format!("{}() must be at the top of the component, outside if, for and match", hook)));
         }
         if hook == "call" {
-            self.errors.push((e.span.start, "LYNRS015", "call() only works in the bundled example apps: call the server function in the event handler and keep what it returns in a state".into()));
+            self.call_hook(args, p, s, end, e);
             return;
         }
         let PatKind::Bind(name, _, None) = &p.kind else {
@@ -403,6 +481,54 @@ impl<'a> Scope<'a> {
             },
             _ => {}
         }
+    }
+
+    fn call_hook(&mut self, args: &'a [Expr], p: &'a Pat, s: &'a Stmt, end: usize, e: &'a Expr) {
+        let mut call = match Call::read(args) {
+            Ok(c) => c,
+            Err((at, message)) => return self.errors.push((at.max(e.span.start), "LYNRS003", message)),
+        };
+        for a in args {
+            self.expr(a);
+        }
+        let one;
+        let names = match &p.kind {
+            PatKind::Tuple(ps) => ps.as_slice(),
+            PatKind::Bind(..) => {
+                one = std::slice::from_ref(p);
+                one
+            }
+            _ => &[],
+        };
+        let rest = matches!(names.last().map(|p| &p.kind), Some(PatKind::Rest));
+        if !matches!(p.kind, PatKind::Tuple(_)) || (!rest && names.len() != 8) || names.len() > 8 {
+            self.errors.push((p.span.start, "LYNRS003", "call() gives (data, status, error, loading, run, progress, error_data, code): name those you need, `_` for one between them, and end with `..`".into()));
+            return;
+        }
+        // What `data` is: the type given, what the function returns, or that of the first value
+        let given = turbofish(self.src, e).map(|t| self.types.parse(t));
+        let returned = call.passes_to().and_then(|(f, _)| self.types.fns.get(f)).map(|t| self.types.parse(t));
+        let data = match call.option("initial") {
+            Some(v) => given.unwrap_or_else(|| self.ty(&v[0])),
+            None => Ty::Opt(Box::new(given.or(returned).unwrap_or(Ty::Json))),
+        };
+        for (i, p) in names.iter().enumerate() {
+            let PatKind::Bind(n, _, None) = &p.kind else { continue };
+            let ty = match i {
+                0 => data.clone(),
+                1 => Ty::Str,
+                2 => Ty::Opt(Box::new(Ty::Str)),
+                3 => Ty::Bool,
+                4 => Ty::Unknown,
+                6 => Ty::Opt(Box::new(Ty::Json)),
+                _ => INT,
+            };
+            let kind = if i == 4 { DeclKind::Runner } else { DeclKind::State };
+            let id = self.add(n, kind, ty, s.span.start, s.span.end, end);
+            self.decls[id].runner = self.calls.len();
+            call.slots.push((CALL_SLOTS[i], id));
+        }
+        self.calls.push(call);
     }
 
     /// Declares the names of a pattern.
@@ -773,6 +899,7 @@ impl<'a> Scope<'a> {
                 (t @ Ty::List(_), Kind::Range(..)) => t,
                 (Ty::List(t), _) | (Ty::Map(t), _) => *t,
                 (Ty::Json, _) => Ty::Json,
+                (Ty::Event, _) => Ty::Event,
                 _ => Ty::Unknown,
             },
             Kind::Path(p) => {
@@ -791,6 +918,7 @@ impl<'a> Scope<'a> {
                 match self.resolve(&p[0], e.span.start) {
                     Some(d) => self.decls[d].ty.clone(),
                     None if p[0] == "None" => Ty::Opt(Box::new(Ty::Unknown)),
+                    None if matches!(p[0].as_str(), "window" | "document") => Ty::Event,
                     None => self.types.consts.get(&p[0]).map_or(Ty::Unknown, |t| self.types.parse(t)),
                 }
             }
@@ -816,6 +944,14 @@ impl<'a> Scope<'a> {
         let name = p.last().map_or("", String::as_str);
         if p.len() == 1 {
             if let Some(d) = self.resolve(name, f.span.start) {
+                if self.decls[d].kind == DeclKind::Runner {
+                    let data = self.calls.get(self.decls[d].runner).and_then(|c| c.slots.iter().find(|s| s.0 == "data"));
+                    return match data.map(|s| self.decls[s.1].ty.clone()) {
+                        Some(t @ Ty::Opt(_)) => t,
+                        Some(t) => Ty::Opt(Box::new(t)),
+                        None => Ty::Opt(Box::new(Ty::Unknown)),
+                    };
+                }
                 return match self.decls[d].closure.map(|c| &c.kind) {
                     Some(Kind::Closure(_, body)) => self.ty(body),
                     _ => Ty::Unknown,
@@ -857,6 +993,15 @@ impl<'a> Scope<'a> {
         let b = Box::new;
         let item = || t.item();
         let closure = || args.first().map_or(Ty::Unknown, |c| self.closure_ty(c));
+        if t == Ty::Event {
+            return match name {
+                "len" => Ty::Int(true, 64),
+                "is_empty" => Ty::Bool,
+                "first" | "get" => Ty::Opt(b(Ty::Event)),
+                "get_data" | "getData" => Ty::Str,
+                _ => Ty::Event,
+            };
+        }
         match name {
             "clone" | "to_owned" | "as_ref" | "as_deref" | "as_mut" | "by_ref" | "borrow" | "as_slice" | "to_vec" => t,
             "into" => if t == Ty::Str { Ty::Str } else { Ty::Unknown },

@@ -130,7 +130,11 @@ __lyn.extend('components', ({ global, lyn, php, modules, report, reactive, unmou
       if (!this.owner.el.isConnected) return; // gone from the page
       const outer = blocks.swapNewDom(false);
       const mounts = [];
-      this.update(mounts);
+      try {
+        this.update(mounts);
+      } catch (err) {
+        report(err, this.owner.tpl.name, 'updating'); // the component keeps what it showed; the others go on
+      }
       if (mounts.length > 0) runMounts(mounts);
       if (blocks.swapNewDom(outer)) lyn.hydrateAll();
     });
