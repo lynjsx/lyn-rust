@@ -36,8 +36,8 @@ What version 0.1.0 doesn't do, or does differently than you may expect.
 
 ## Other services
 
-- **No TLS**: the server can't reach `https://` addresses, as TLS would need a library that Lyn doesn't have yet. The browser can: see [`call()`](components.md#requests-call). So OAuth with the usual providers, S3 at Amazon or Cloudflare, and the mail services only work through a proxy:
-  [Calling other services](endpoints.md#calling-other-services).
+- **No TLS**: the server can't reach `https://` addresses, as TLS would need a library that Lyn doesn't have yet. So OAuth with the usual providers, S3 at Amazon or Cloudflare, and the mail services only work through a proxy:
+  [Calling other services](endpoints.md#calling-other-services). The browser can reach them, with [`call()`](components.md#requests-call).
 
 ## Database
 
