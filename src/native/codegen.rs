@@ -759,22 +759,93 @@ fn known_of(files: &[FileItems], problems: &mut Vec<(usize, Problem)>) -> Known 
                 }
                 let params = func.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
                 k.comps.insert(func.name.clone(), Comp { params, closed, file: fi });
-            } else if func.code.is_none() && !func.generic {
-                types.fns.insert(func.name.clone(), func.ret.clone());
-                k.fns.insert(func.name.clone(), func.params.iter().filter(|p| !is_request(&p.ty)).map(|p| p.ty.clone()).collect());
-                if let Some(ok) = result_parts(&func.ret) {
-                    k.results.insert(func.name.clone());
-                    // (a handler gets the value: an error ends it, unless it looks at both with match)
-                    types.fns.insert(func.name.clone(), ok);
-                }
-            } else {
-                types.fns.insert(func.name.clone(), func.ret.clone());
             }
         }
     }
     k.types = types;
+    for public in [false, true] {
+        // (a name that two files have is the one others can use)
+        for func in files.iter().flat_map(|f| &f.funcs).filter(|f| f.is_pub == public && !f.is_component()) {
+            learn(&mut k, func);
+        }
+    }
     k
 }
+
+/// What code that calls `func` has to know of it.
+fn learn(k: &mut Known, func: &Func) {
+    let name = func.name.clone();
+    k.results.remove(&name);
+    k.admin.remove(&name);
+    k.fns.remove(&name);
+    k.types.fns.insert(name.clone(), func.ret.clone());
+    if func.code.is_some() || func.generic {
+        return;
+    }
+    k.fns.insert(name.clone(), func.params.iter().filter(|p| !is_request(&p.ty)).map(|p| p.ty.clone()).collect());
+    if func.directives.admin.is_some() {
+        k.admin.insert(name.clone());
+    }
+    if let Some(ok) = result_parts(&func.ret) {
+        // (a handler gets the value: an error ends it, unless it looks at both with match)
+        k.types.fns.insert(name.clone(), ok);
+        k.results.insert(name);
+    }
+}
+
+/// The component of a file of the pages folder that is its page, when none has a #[route].
+fn page_of<'a>(f: &'a FileItems, prefix: &str) -> Result<Option<&'a Func>, Vec<&'a Func>> {
+    if !f.path.starts_with(prefix) || f.funcs.iter().any(|x| x.returns_markup() && x.directives.route.is_some()) {
+        return Ok(None);
+    }
+    let name = stem(&f.path);
+    let comps: Vec<&Func> = f.funcs.iter().filter(|x| x.is_component() && x.is_pub).collect();
+    let wanted = name.replace(['_', '-', '[', ']'], "");
+    match comps.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        many => match many.iter().find(|c| c.name.to_ascii_lowercase() == wanted) {
+            Some(c) => Ok(Some(*c)),
+            None => Err(comps),
+        },
+    }
+}
+
+/// The functions that pages come to: from each page, what its code names, and so on. Browser code of a component that no
+/// page has is in no browser.
+fn reached(files: &[FileItems], prefix: &str) -> BTreeSet<(usize, usize)> {
+    let mut by_name: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut texts: Vec<&str> = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let mut at = 0;
+        for (j, func) in f.funcs.iter().enumerate() {
+            by_name.entry(&func.name).or_default().push((i, j));
+            if func.directives.route.is_some() || page_of(f, prefix).ok().flatten().is_some_and(|p| std::ptr::eq(p, func)) {
+                seen.insert((i, j));
+            }
+            texts.push(&f.source[at.min(func.at)..func.at]); // (constants, methods...)
+            at = func.body.end;
+        }
+        texts.push(&f.source[at..]);
+    }
+    let mut todo: Vec<(usize, usize)> = seen.iter().copied().collect();
+    loop {
+        while let Some((i, j)) = todo.pop() {
+            let b = files[i].funcs[j].body;
+            texts.push(&files[i].source[b.start..b.end]);
+        }
+        let Some(t) = texts.pop() else { return seen };
+        for w in t.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            for f in by_name.get(w).into_iter().flatten() {
+                if seen.insert(*f) {
+                    todo.push(*f);
+                }
+            }
+        }
+    }
+}
+
 
 /// Whether markup has a component in it.
 fn tags(el: &Element) -> bool {
@@ -817,13 +888,26 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     let files = std::mem::take(&mut app.files);
 
     // Components
-    let mut rpcs: BTreeSet<String> = BTreeSet::new();
+    let prefix = format!("{}/", pages_dir.trim_matches('/'));
+    let on_pages = reached(&files, &prefix);
+    // What browser code calls: the file and the function. Nothing else is registered, so nothing else can be called
+    let mut rpcs: BTreeSet<(usize, String)> = BTreeSet::new();
+    // (also from components no page has)
+    let mut named: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut channels: BTreeSet<String> = BTreeSet::new();
     let mut texts: Vec<String> = Vec::new();
     let mut extras: Vec<Vec<(usize, String)>> = Vec::new();
     for (i, f) in files.iter().enumerate() {
         let mut out = Out { src: &f.source, text: String::new(), line: 1, inserts: vec![], next: 0 };
         out.push(&imports(i, &files));
+        // (a function of the file itself comes before one of another file with its name)
+        let mut mine = None;
+        for func in f.funcs.iter().filter(|x| !x.is_component()) {
+            if files.iter().enumerate().any(|(j, g)| j != i && g.funcs.iter().any(|x| x.name == func.name)) {
+                learn(mine.get_or_insert_with(|| known.clone()), func);
+            }
+        }
+        let known = mine.as_ref().unwrap_or(&known);
         let mut at = 0;
         let mut extra: Vec<(usize, String)> = Vec::new();
         let mut spans: Vec<(Span, Option<&Func>)> = f.lyn_attrs.iter().map(|s| (*s, None)).collect();
@@ -858,17 +942,33 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 out.sync(span.end);
                 continue;
             };
-            let Output { plan, js, helpers, rpcs: calls, channels: chans, features, problems: found } = emit::compile(&f.source, func, &known);
+            let Output { plan, js, helpers, rpcs: calls, channels: chans, features, problems: found } = emit::compile(&f.source, func, known);
             problems.extend(found.into_iter().map(|p| (i, p)));
-            rpcs.extend(calls);
-            channels.extend(chans);
+            let here = f.funcs.iter().position(|x| std::ptr::eq(x, func)).is_some_and(|j| on_pages.contains(&(i, j)));
+            for name in calls {
+                let has = |j: usize| files[j].funcs.iter().any(|x| x.name == name && (j == i || x.is_pub));
+                let Some(j) = has(i).then_some(i).or_else(|| (0..files.len()).find(|j| has(*j))) else {
+                    problems.push((i, Problem { at: func.at, code: "LYNRS012", message: format!("{} calls {}(), which is another file's alone: make it `pub`", func.name, name) }));
+                    continue;
+                };
+                if here {
+                    if let Some((other, _)) = rpcs.iter().find(|r| r.1 == name && r.0 != j) {
+                        problems.push((i, Problem { at: func.at, code: "LYNRS010", message: format!("browser code calls {}() of {} and of {}: browsers name functions without their file, so give one another name", name, files[*other].path, files[j].path) }));
+                    }
+                    rpcs.insert((j, name.clone()));
+                }
+                named.insert((j, name));
+            }
+            if here {
+                channels.extend(chans);
+            }
             let send = plan.send.clone();
             let island = plan.island;
             let mut inserts: Vec<(usize, String)> = Vec::new();
             for (pos, list) in &plan.inserts {
                 inserts.extend(list.iter().map(|t| (*pos, t.clone())));
             }
-            let mut g = Gen { known: &known, plan, sc: Scope::new(&known.types, func), problems: vec![], name: &func.name, depth: 0, last: false };
+            let mut g = Gen { known, plan, sc: Scope::new(&known.types, func), problems: vec![], name: &func.name, depth: 0, last: false };
             let mut o = Out { src: &f.source, text: std::mem::take(&mut out.text), line: out.line, inserts, next: 0 };
             g.function(func, &mut o);
             // Every place the browser's code writes to must be marked in what the server sends, or it would go stale
@@ -904,26 +1004,16 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
         }
     }
     let times = |name: &str| words.get(name).copied().unwrap_or(0);
-    let prefix = format!("{}/", pages_dir.trim_matches('/'));
     let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
     for (i, f) in files.iter().enumerate() {
         let in_pages = f.path.starts_with(&prefix);
         let name = stem(&f.path);
         let routed = f.funcs.iter().any(|x| x.returns_markup() && x.directives.route.is_some());
-        let mut page: Option<&Func> = None;
-        if in_pages && !routed {
-            let comps: Vec<&Func> = f.funcs.iter().filter(|x| x.is_component() && x.is_pub).collect();
-            let wanted = name.replace(['_', '-', '[', ']'], "");
-            page = match comps.as_slice() {
-                [] => None,
-                [one] => Some(*one),
-                many => many.iter().find(|c| c.name.to_ascii_lowercase() == wanted || wanted == "index" && c.name == "Index").copied(),
-            };
-            if page.is_none() && comps.len() > 1 {
-                let names: Vec<&str> = comps.iter().map(|c| c.name.as_str()).collect();
-                problems.push((i, Problem { at: comps[0].at, code: "LYNRS010", message: format!("which of {} is the page? Put #[route(\"GET\", \"/...\")] above it, or move the others to ui/components", names.join(", ")) }));
-            }
-        }
+        let page = page_of(f, &prefix).unwrap_or_else(|comps| {
+            let names: Vec<&str> = comps.iter().map(|c| c.name.as_str()).collect();
+            problems.push((i, Problem { at: comps[0].at, code: "LYNRS010", message: format!("which of {} is the page? Put #[route(\"GET\", \"/...\")] above it, or move the others to ui/components", names.join(", ")) }));
+            None
+        });
         if in_pages && !routed && is_special(&f.path) {
             if let Some(p) = page {
                 let mut probs = idle_guards(p, false, true);
@@ -961,7 +1051,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 None => None,
             };
             let mut probs = Vec::new();
-            let exposed = here.is_some() || (func.code.is_none() && (rpcs.contains(&func.name) || d.admin.is_some()));
+            let exposed = here.is_some() || (func.code.is_none() && (named.contains(&(i, func.name.clone())) || d.admin.is_some()));
             probs.extend(idle_guards(func, exposed, times(&func.name) > 1));
             if exposed && (func.is_async || func.generic) {
                 probs.push(Problem { at: func.at, code: "LYNRS016", message: format!("{}() can't be {}: the server calls it with plain values", func.name, if func.is_async { "async" } else { "generic" }) });
@@ -1004,7 +1094,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                     app.endpoints.push(route);
                 }
             }
-            if rpcs.contains(&func.name) && func.code.is_none() {
+            if rpcs.contains(&(i, func.name.clone())) && func.code.is_none() && d.admin.is_none() {
                 let (lets, call) = wrap_params(func, "__req", &|n, t| {
                     let i = func.params.iter().filter(|p| !is_request(&p.ty)).position(|p| p.name == n).unwrap_or(0);
                     format!("lyn::rt::arg::<{}>(__args, {}, {:?})?", t, i, n)

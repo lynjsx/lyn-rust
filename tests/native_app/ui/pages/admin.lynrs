@@ -1,4 +1,4 @@
-// What is made for the Admin Console, also called by a page and at an address: only for who the Console lets in.
+// What is made for the Admin Console is called by the Console alone; at an address, only for who the Console lets in.
 
 #[admin(group = "People", kind = "action", title = "Forget everyone")]
 pub fn forget_all() -> String { format!("F0RG{}", "OT") }
@@ -11,14 +11,23 @@ pub fn everyone() -> Vec<String> { vec![format!("F0RG{}", "OT")] }
 #[permission("notes.read")]
 pub fn for_readers() -> i64 { 41 }
 
+fn greet() -> String { "hello".to_string() }
+
+// No page has this component, so no browser can call what it calls.
+pub fn Unused() -> Node {
+    let mut msg = state(String::new());
+    return (<button onClick={|| msg = only_unused()}>{msg}</button>);
+}
+
+pub fn only_unused() -> String { "nobody asks".to_string() }
+
 #[route("GET", "/console")]
 pub fn Console() -> Node {
     let mut msg = state(String::new());
     let mut count = state(1);
     return (
         <main>
-            <button id="inc" onClick={|| msg = forget_all()}>forget</button>
-            <button id="read" onClick={|| msg = format!("{}", for_readers())}>read</button>
+            <button id="inc" onClick={|| msg = greet()}>greet</button>
             <button id="more" onClick={|| count += 1}>more</button>
             <p id="label">{msg}</p>
             <p id="count">You have {count} items, {count} of them new.</p>

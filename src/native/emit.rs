@@ -27,6 +27,8 @@ pub struct Known {
     pub fns: HashMap<String, Vec<String>>,
     /// Functions that return a `Result`
     pub results: HashSet<String>,
+    /// Functions with `#[admin]`: only the Admin Console calls them
+    pub admin: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -501,6 +503,10 @@ impl<'a> Emitter<'a> {
                     self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.state({}, || lyn::rt::to_json(&{}));", js_str(&name), name));
                     send.push_str(&format!("if {} {{ __isl.send_state({}); }} ", test, js_str(&name)));
                     if let Some((channel, f, args)) = live_of {
+                        if self.known.admin.contains(&f) {
+                            let at = self.sc.decls[d].pos;
+                            self.for_console(&f, at);
+                        }
                         self.out.rpcs.insert(f.clone());
                         self.out.channels.insert(channel.clone());
                         self.out.features.live = true;
@@ -3334,7 +3340,14 @@ impl<'a> Emitter<'a> {
         js
     }
 
+    fn for_console(&mut self, name: &str, at: usize) -> String {
+        self.err(at, "LYNRS011", format!("{}() has #[admin]: only the Admin Console calls it. Write a function for this page that does what its visitors may do", name))
+    }
+
     fn rpc(&mut self, name: &str, args: &'a [Expr], at: usize) -> String {
+        if self.known.admin.contains(name) {
+            return self.for_console(name, at);
+        }
         let want = self.known.fns[name].clone();
         if want.len() != args.len() {
             return self.err(at, "LYNRS012", format!("{}() takes {} value{}, and {} given", name, want.len(), if want.len() == 1 { "" } else { "s" }, args.len()));

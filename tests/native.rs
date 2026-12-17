@@ -214,6 +214,40 @@ fn generated_code_compiles() {
     }
 }
 
+/// Only what browser code calls can be called; anything else is as unknown as a name that doesn't exist.
+#[test]
+fn only_called_functions_are_reachable() {
+    let s = Server::start(&[]);
+    let mut both: Vec<&str> = PROXIED.to_vec();
+    both.push("Cookie: who=ann");
+    for who in [&[][..], &["Cookie: who=ann"], &["Cookie: who=admin@localhost"], PROXIED, &both] {
+        assert_eq!(s.rpc("shout", r#"["hey"]"#, who), (200, r#"{"ok":true,"result":"HEARD HEY"}"#.into()));
+        assert_eq!(s.rpc("ticks", "[1]", who).0, 200); // (of live())
+        assert_eq!(s.rpc("greet", "[]", who).1, r#"{"ok":true,"result":"hello"}"#); // (not the one of team.lynrs)
+        let unknown = s.rpc("no_such_function", "[]", who);
+        assert_eq!(unknown.0, 404);
+        for (f, what) in [
+            ("vault", "a public function that only the server calls"),
+            ("tasks", "another"),
+            ("heard", "another"),
+            ("team_size", "one that nothing calls"),
+            ("only_unused", "one that only a component no page has calls"),
+            ("code_is", "a private function"),
+            ("day", "a private function whose value a page shows"),
+            ("Index", "a page"),
+            ("Card", "a component"),
+            ("health", "an endpoint"),
+            ("forget_all", "an admin function"),
+            ("everyone", "an admin function with an address"),
+            ("for_readers", "an admin function with a permission"),
+            ("__rpc_shout", "what lynrs writes"),
+        ] {
+            let (status, body) = s.rpc(f, "[]", who);
+            assert_eq!((status, body.replace(f, "no_such_function")), unknown, "{f}: {what}, as {who:?}");
+        }
+    }
+}
+
 /// What has `#[admin]` is only for who the Admin Console lets in, wherever it is called.
 #[test]
 fn the_admin_console_and_its_functions_are_closed() {
@@ -226,7 +260,7 @@ fn the_admin_console_and_its_functions_are_closed() {
             h.push("Content-Type: application/json");
             s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#)
         };
-        [s.rpc("forget_all", "[]", who), { let a = s.ask("GET", "/api/everyone", who, ""); (a.0, a.2) }, { let a = s.ask("GET", "/_lyn/admin/api/schema", &h, ""); (a.0, a.2) }, (invoke.0, invoke.2)]
+        [{ let a = s.ask("GET", "/api/everyone", who, ""); (a.0, a.2) }, { let a = s.ask("GET", "/_lyn/admin/api/schema", &h, ""); (a.0, a.2) }, (invoke.0, invoke.2)]
     };
     // In development, this computer is let in
     for (status, _) in everywhere(&dev, &[]) {
@@ -247,9 +281,12 @@ fn the_admin_console_and_its_functions_are_closed() {
         h.extend(["X-Lyn-Admin: 1", "Content-Type: application/json"]);
         assert_eq!(dev.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, 403);
     }
-    // A function with a permission of its own asks for that
-    assert_eq!(dev.rpc("for_readers", "[]", &["Cookie: who=ann"]).0, 200);
-    assert_eq!(dev.rpc("for_readers", "[]", &["Cookie: who=bob"]).0, 403);
+    // One with a permission of its own asks for that too, and the Console is the only way to it
+    let readers = |who: &str| dev.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json", who], r#"{"id":"for_readers","args":{}}"#);
+    assert!(readers("Cookie: who=ann").2.contains("41"));
+    for who in ["Cookie: who=bob", "X-Nobody: 1"] {
+        assert!(!readers(who).2.contains("41"), "{who}");
+    }
 
     // With a password, nobody is let in without it: not this computer, and not the app's own users
     for env in [&[("LYN_ADMIN_PASSWORD", "open sesame")][..], &[("LYN_ADMIN_PASSWORD", "open sesame"), ("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]] {
@@ -362,6 +399,8 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("#[rate_limit(max = 1, decay = 1)]\npub fn helper() -> i64 { 1 }\npub fn A() -> Node { return (<p>{helper()}</p>); }", "LYNRS011 no browser calls helper()"),
         ("#[route(\"GET\", \"/\")]\n#[middleware(\"Audit\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[middleware(\"Audit\")] doesn't run"),
         ("#[route(\"GET\", \"/\")]\n#[admin(group = \"x\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[admin] is for functions that return data"),
+        ("#[admin(group = \"x\")]\npub fn wipe() -> i64 { 1 }\npub fn A() -> Node { let mut n = state(1); return (<p onClick={|| n = wipe()}>{n}</p>); }", "LYNRS011 wipe() has #[admin]"),
+        ("#[admin(group = \"x\")]\npub fn all() -> i64 { 1 }\npub fn A() -> Node { let mut n = live(\"all\", all()); return (<p>{n}</p>); }", "LYNRS011 all() has #[admin]"),
         ("#[route(\"GET\", \"/\")]\npub fn A(admin: bool) -> Node { return (<p/>); }", "LYNRS016 `admin` isn't in the page's address"),
         ("#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<p/>); }\n#[route(\"GET\", \"/\")]\npub fn B() -> Node { return (<p/>); }", "LYNRS010 GET / is already A"),
         ("pub fn B() -> Node { return (<p/>); }\npub fn C() -> Node { return (<p/>); }", "LYNRS010 which of B, C is the page?"),
