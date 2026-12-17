@@ -23,6 +23,8 @@ pub struct LynConfig {
     pub navigation: String,
     pub rpc_path: String,
     pub bootstrap: Option<String>,
+    /// The folder with the `.sql` files of `lynrs migrate`
+    pub migrations: String,
     /// One of the bundled example apps, whose server functions are compiled into `lynrs` (see src/demo)
     pub demo: Option<String>,
 }
@@ -39,6 +41,7 @@ impl Default for LynConfig {
             navigation: "spa".to_string(),
             rpc_path: "/_lyn/rpc".to_string(),
             bootstrap: None,
+            migrations: "database/migrations".to_string(),
             demo: None,
         }
     }
@@ -83,6 +86,9 @@ impl LynConfig {
         }
         if let Some(boot) = json.get("bootstrap").and_then(Json::as_str) {
             cfg.bootstrap = Some(boot.to_string());
+        }
+        if let Some(m) = json.get("migrations").and_then(Json::as_str) {
+            cfg.migrations = m.to_string();
         }
         cfg.demo = json.get("demo").and_then(Json::as_str).map(str::to_string);
         cfg

@@ -103,6 +103,8 @@ struct AdminSession {
 #[derive(Clone)]
 pub struct AdminPanel {
     pub opts: AdminOptions,
+    /// A guard given after the panel was made (`set_guard`)
+    own_guard: Arc<RwLock<Option<AdminGuardFn>>>,
     auth: Arc<RwLock<Option<AuthManager>>>,
     permissions: Arc<RwLock<Permissions>>,
     groups: Arc<RwLock<Vec<AdminGroupMeta>>>,
@@ -115,6 +117,7 @@ impl AdminPanel {
     pub fn new(opts: AdminOptions) -> Self {
         Self {
             opts,
+            own_guard: Arc::new(RwLock::new(None)),
             auth: Arc::new(RwLock::new(None)),
             permissions: Arc::new(RwLock::new(Permissions::new())),
             groups: Arc::new(RwLock::new(Vec::new())),
@@ -122,6 +125,11 @@ impl AdminPanel {
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             login_limiter: RateLimiter::new(),
         }
+    }
+
+    /// Who may use the Console: from then on only those `guard` answers `true` for, and whoever has the password.
+    pub fn set_guard(&self, guard: impl Fn(&Request) -> bool + Send + Sync + 'static) {
+        *self.own_guard.write().unwrap() = Some(Arc::new(guard));
     }
 
     pub fn attach_auth(&self, auth: AuthManager, perms: Permissions) {
@@ -143,6 +151,7 @@ impl AdminPanel {
 
     pub fn is_configured_for_production(&self) -> bool {
         self.opts.guard.is_some()
+            || self.own_guard.read().unwrap().is_some()
             || self.opts.ability.is_some()
             || self.opts.admin_password.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
             || self.opts.admin_password_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
@@ -254,7 +263,8 @@ impl AdminPanel {
 
     fn authenticate_request(&self, req: &Request) -> Option<String> {
         // 1. Custom guard predicate
-        if let Some(guard) = &self.opts.guard {
+        let own = self.own_guard.read().unwrap().clone();
+        for guard in self.opts.guard.iter().chain(&own) {
             if guard(req) {
                 return Some(req.user_email.clone().unwrap_or_else(|| "guard-admin".to_string()));
             }

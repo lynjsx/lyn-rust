@@ -19,8 +19,11 @@ fn program() -> &'static (PathBuf, PathBuf) {
     APP.get_or_init(|| {
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_app");
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native_app");
-        for part in ["ui", "public"] {
+        for part in ["ui", "public", "database"] {
             let _ = std::fs::remove_dir_all(dir.join(part));
+        }
+        for db in ["app.db", "app.db-wal", "app.db-shm"] {
+            let _ = std::fs::remove_file(dir.join(db));
         }
         copy(&from, &dir);
         let exe = Builder::new(&dir, false).and_then(|b| b.build(&LynConfig::load(&dir))).unwrap_or_else(|e| panic!("the app doesn't build:\n{e}"));
@@ -308,6 +311,118 @@ fn the_admin_console_and_its_functions_are_closed() {
             assert_eq!(s.ask("GET", "/_lyn/studio", &[], "").0, 404);
         }
     }
+}
+
+/// An app whose users include its admins: the callback decides, and an ordinary signed-in user is not one of them, nor is
+/// this computer.
+#[test]
+fn the_admin_callback_keeps_ordinary_users_out() {
+    for production in [false, true] {
+        let mut env = vec![("BOSS", "1")];
+        if production {
+            env.extend([("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]);
+        }
+        let s = Server::start(&env);
+        let all = |who: &str| {
+            let h = ["X-Lyn-Admin: 1", "Content-Type: application/json", who];
+            [
+                s.ask("GET", "/_lyn/admin/api/schema", &h, "").0,
+                s.ask("GET", "/_lyn/admin/api/rbac", &h, "").0,
+                s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#).0,
+                s.ask("GET", "/api/everyone", &h, "").0,
+            ]
+        };
+        assert_eq!(all("Cookie: who=boss"), [200; 4]);
+        for who in ["Cookie: who=ann", "Cookie: who=bob", "Cookie: who=admin@localhost", "X-Nobody: 1"] {
+            assert!(all(who).iter().all(|s| matches!(s, 401 | 403)), "{who} {:?} production: {production}", all(who));
+        }
+        // (ann may read notes: she is signed in, just not an admin)
+        assert_eq!(s.rpc("notes", "[]", &["Cookie: who=ann"]).0, 200);
+        let h = ["X-Lyn-Admin: 1", "Content-Type: application/json", "Cookie: who=ann"];
+        assert_eq!(s.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, if production { 403 } else { 200 });
+    }
+}
+
+fn cli(args: &[&str]) -> (u8, String) {
+    let mut out = Vec::new();
+    let all: Vec<String> = std::iter::once("lynrs").chain(args.iter().copied()).map(str::to_string).collect();
+    let code = lyn::cli::run(&all, &mut out);
+    (code, String::from_utf8(out).unwrap())
+}
+
+/// `lynrs migrate` runs the app's migrations, once, and undoes them.
+#[test]
+fn migrations_run() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("migrations");
+    let _ = std::fs::remove_dir_all(&dir);
+    copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_app/database"), &dir.join("database"));
+    std::fs::write(dir.join(".env"), "DB_PATH=data.sqlite\n").unwrap();
+    let d = dir.to_str().unwrap();
+    let count = || lyn::db::Connection::open_sqlite(dir.join("data.sqlite").to_str().unwrap(), false).unwrap().scalar_int("SELECT COUNT(*) FROM visits", &[]);
+
+    assert!(cli(&["migrate:status", d]).1.contains("nothing has run"));
+    assert_eq!(cli(&["migrate", d]), (0, "Ran 001_visits\nRan 002_mark\n".into()));
+    assert_eq!(count(), Ok(1));
+    assert!(cli(&["migrate", d]).1.contains("up to date"));
+    assert_eq!(count(), Ok(1));
+
+    std::fs::write(dir.join("database/migrations/003_more.sql"), "INSERT INTO visits (page) VALUES ('/x');").unwrap();
+    std::fs::write(dir.join("database/migrations/004_bad.sql"), "INSERT INTO visits (page) VALUES ('/y'); INSERT INTO nowhere VALUES (1);").unwrap();
+    let (code, said) = cli(&["migrate", d]);
+    assert_eq!(code, 1);
+    assert!(said.contains("004_bad: no such table"), "{said}");
+    assert_eq!(count(), Ok(2)); // (the bad one left nothing behind)
+    assert_eq!(cli(&["migrate:status", d]).1, "ran (batch 1)  001_visits\nran (batch 1)  002_mark\nran (batch 2)  003_more\npending  004_bad\n");
+    let (code, said) = cli(&["migrate:rollback", d]);
+    assert!(code == 1 && said.contains("003_more: it says nothing after a line `-- down`"), "{said}");
+    std::fs::write(dir.join("database/migrations/003_more.sql"), "INSERT INTO visits (page) VALUES ('/x');\n-- down\nDELETE FROM visits WHERE page = '/x';").unwrap();
+    assert_eq!(cli(&["migrate:rollback", d]).1, "Rolled back 003_more\n");
+    assert_eq!(cli(&["migrate:rollback", d]).1, "Rolled back 002_mark\nRolled back 001_visits\n");
+    assert!(count().is_err());
+    assert!(cli(&["migrate:rollback", d]).1.contains("nothing to roll back"));
+}
+
+/// The app's jobs and scheduled tasks are run by the app, which is where their code is.
+#[test]
+fn jobs_and_tasks_are_the_apps() {
+    let s = Server::start(&[]);
+    let (dir, exe) = program();
+    let app = |args: &[&str]| {
+        let out = Command::new(exe).current_dir(dir).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before: i64 = s.get("/api/visits").1.parse().unwrap();
+    let after = s.ask("POST", "/api/visits", &["Content-Type: application/json"], r#"{"page":"/jobs"}"#).2;
+    assert_eq!(after, (before + 1).to_string());
+    assert!(app(&["schedule:list"]).contains("tidy"));
+    let db = lyn::db::Connection::open_sqlite(dir.join("app.db").to_str().unwrap(), true).unwrap();
+    let queue = lyn::queue::Queue::with_sqlite(db).unwrap();
+    queue.dispatch("mark", lyn::Json::from_pairs([("page", lyn::Json::from("/jobs"))]), Default::default()).unwrap();
+    assert_eq!(app(&["queue:work"]), "1 job(s) done\n");
+    assert_eq!(app(&["schedule:run"]), "tidy: done\n");
+    assert_eq!(s.get("/api/visits").1, before.to_string());
+}
+
+/// `lynrs check --full` has what only rustc knows, at the line of the `.lynrs` file.
+#[test]
+fn check_full_has_the_errors_of_rustc() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("full");
+    let _ = std::fs::remove_dir_all(dir.join("ui"));
+    std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+    std::fs::write(dir.join("lyn.json"), "{}").unwrap();
+    let page = |body: &str| std::fs::write(dir.join("ui/pages/index.lynrs"), format!("pub fn count() -> i64 {{\n    {body}\n}}\n\npub fn Index() -> Node {{ return (<p>{{count()}}</p>); }}\n")).unwrap();
+    let d = dir.to_str().unwrap();
+    page("\"three\"");
+    assert_eq!(cli(&["check", d]).0, 0);
+    let (code, said) = cli(&["check", d, "--full"]);
+    assert_eq!(code, 1);
+    assert!(said.starts_with("ui/pages/index.lynrs:2: error[E0308]: mismatched types\n    \"three\""), "{said}");
+    let (_, json) = cli(&["check", d, "--full", "--format=json"]);
+    let found = lyn::Json::parse(&json).unwrap();
+    assert_eq!(found["diagnostics"][0]["file"].as_str(), Some("ui/pages/index.lynrs"));
+    assert_eq!((found["diagnostics"][0]["line"].as_i64(), found["diagnostics"][0]["code"].as_str()), (Some(2), Some("E0308")));
+    page("3");
+    assert_eq!(cli(&["check", d, "--full"]).0, 0);
 }
 
 /// Of a list of rows, the page has the fields that browser code reads.

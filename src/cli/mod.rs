@@ -57,12 +57,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         "ui:add" => cmd_ui_add(rest, out),
         "ui:export" => cmd_ui_export(rest, out),
         "ui:install" => cmd_ui_install(rest, out),
-        "make" | "make:model" | "make:migration" | "make:crud" | "make:job" | "make:mail" => {
+        "make" | "make:migration" | "make:crud" => {
             cmd_make(cmd, rest, out)
         }
         "migrate" | "migrate:status" | "migrate:rollback" => cmd_migrate(cmd, rest, out),
-        "queue:work" | "queue:status" | "queue:failed" | "queue:retry" => cmd_queue(cmd, rest, out),
-        "schedule:list" | "schedule:run" | "schedule:work" => cmd_schedule(cmd, out),
+        "queue:work" | "queue:status" | "queue:failed" | "queue:retry" | "schedule:list"
+        | "schedule:run" | "schedule:work" => cmd_app(cmd, rest, out),
         "test" => cmd_test(rest, out),
         other => {
             let _ = writeln!(out, "Unknown command: {}\nRun `lynrs help` for usage.", other);
@@ -84,21 +84,23 @@ Commands:
   serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot]
                                                  Build the project's app, run it, and build it again when a file
                                                  changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin)
-  check [target] [--format=text|github|json]     Static-check all .lynrs files & routes
+  check [target] [--full] [--format=text|github|json]
+                                                 Check all .lynrs files & routes; with --full, rustc's errors too
   list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
   compile <file|dir> [--out-rs=...] [--out-js=...]  Compile .lynrs files to Rust + JS
   build [target] [--out dist]                    Build the project's app as one optimized program: dist/app
   cache [target] / clear [target]                Write the app's Rust into .lyn-cache/app, or delete .lyn-cache/
-  test [target]                                  Run static checks and `cargo test`
-  migrate[:status|:rollback] [target]            Run, inspect, or roll back SQLite migrations
-  queue:work|status|failed|retry [target]        Inspect or process durable background job queue
-  schedule:list|run|work [target]                Inspect or execute scheduled 5-field cron tasks
+  test [target]                                  The same as check --full
+  migrate[:status|:rollback] [target]            Run the .sql files of database/migrations on the app's database
+                                                 (DB_PATH, or app.db), list them, or undo the last batch
+  queue:work|status|failed|retry [target]        Run or list the jobs of the app's queue
+  schedule:list|run|work [target]                List the app's scheduled tasks, run those due now, or keep running them
   split:plan [target] [--port 8080] [--replicas 1] [--json]
                                                  Print microservice worker commands & LYN_SPLIT_SERVICES
   service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_SECRET
   lsp                                            Start built-in LSP 3.17 stdio Language Server
   make <Folder/Name> [--island]                  Generate a .lynrs component
-  make:model|migration|crud|job|mail <Name>      Generate backend models, migrations, CRUD pages, jobs, mailers
+  make:migration|crud <Name>                     Write a migration, or a page with its functions
   ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
   version / help                                 Print version or help
 "#
@@ -141,6 +143,7 @@ fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
                         | "--out-rs"
                         | "--out-js"
                         | "--queue"
+                        | "--max"
                 )
             {
                 skip = true;
@@ -259,7 +262,23 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
         (1usize, native_run::check_file(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), &src))
     } else {
         let proj = CompiledProject::scan_and_compile(path);
-        (proj.files.len(), proj.diagnostics)
+        let mut found = proj.diagnostics;
+        if has_flag(args, "--full") && found.is_empty() && proj.config.demo.is_none() {
+            let checked = native_run::Builder::new(path, false).map_err(|e| {
+                let _ = writeln!(out, "[lynrs] {}", e);
+            });
+            let Ok(b) = checked else { return 1 };
+            if let Err(errors) = b.check(&proj.config) {
+                if format == "text" {
+                    for e in &errors {
+                        let _ = writeln!(out, "{}\n", e.text);
+                    }
+                    return 1;
+                }
+                found = errors.iter().map(native_run::RustError::diagnostic).collect();
+            }
+        }
+        (proj.files.len(), found)
     };
 
     if format == "json" {
@@ -1098,7 +1117,7 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
             let _ = fs::write(
                 &path,
                 format!(
-                    "-- Migration: {}\nCREATE TABLE IF NOT EXISTS {} (id INTEGER PRIMARY KEY AUTOINCREMENT);\n",
+                    "-- {0}\nCREATE TABLE {1} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT\n);\n\n-- down\nDROP TABLE {1};\n",
                     name,
                     name.to_ascii_lowercase()
                 ),
@@ -1134,56 +1153,29 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
     }
 }
 
+fn said(r: Result<u8, String>, out: &mut dyn Write) -> u8 {
+    r.unwrap_or_else(|e| {
+        let _ = writeln!(out, "[lynrs] {}", e);
+        1
+    })
+}
+
 fn cmd_migrate(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
-    let target = Path::new(first_positional(args, "."));
-    let _ = writeln!(out, "Executed {} for {}", cmd, target.display());
-    0
+    let r = native_run::migrate(Path::new(first_positional(args, ".")), cmd, out);
+    said(r, out)
 }
 
-fn cmd_queue(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
-    let target = Path::new(first_positional(args, "."));
-    let db_path = target.join(".lyn-demo.db");
-    let q = crate::db::Connection::open_sqlite(&db_path.to_string_lossy(), true)
-        .ok()
-        .and_then(|c| Queue::with_sqlite(c).ok())
-        .unwrap_or_else(Queue::memory);
-    match cmd {
-        "queue:status" => {
-            let _ = writeln!(out, "{}", q.stats_json().to_json_string());
-        }
-        "queue:failed" => {
-            for j in q.failed() {
-                let _ = writeln!(out, "#{} {} — {:?}", j.id, j.name, j.last_error);
-            }
-        }
-        "queue:work" => {
-            let n = q.work(flag_value(args, "--queue").unwrap_or("default"), 50);
-            let _ = writeln!(out, "Processed {} job(s)", n);
-        }
-        "queue:retry" => {
-            let mut count = 0;
-            for j in q.failed() {
-                if q.retry(j.id) {
-                    count += 1;
-                }
-            }
-            let _ = writeln!(out, "Re-queued {} failed job(s)", count);
-        }
-        _ => {}
-    }
-    0
-}
-
-fn cmd_schedule(cmd: &str, out: &mut dyn Write) -> u8 {
-    let _ = writeln!(out, "Schedule command '{}' ready.", cmd);
-    0
+/// The app's own jobs and tasks: `cmd` and its options are passed on to the app.
+fn cmd_app(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
+    let target = first_positional(args, ".");
+    let mut pass = vec![cmd.to_string()];
+    pass.extend(args.iter().filter(|a| a.as_str() != target).cloned());
+    let r = native_run::command(Path::new(target), &pass, out);
+    said(r, out)
 }
 
 fn cmd_test(args: &[String], out: &mut dyn Write) -> u8 {
-    let rc = cmd_check(args, out);
-    if rc != 0 {
-        return rc;
-    }
-    let _ = writeln!(out, "All .lynrs checks passed.");
-    0
+    let mut args = args.to_vec();
+    args.push("--full".into());
+    cmd_check(&args, out)
 }
