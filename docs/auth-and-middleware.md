@@ -47,12 +47,12 @@ pub fn Login() -> Node {
 
 #[route("POST", "/login")]
 #[rate_limit(max = 10, decay = 60)]
-pub fn sign_in(email: String, password: String) -> Result<Response, String> {
+pub fn sign_in(email: String, password: String, req: &Request) -> Result<Response, String> {
     let Some(user) = auth().attempt(&email, &password) else {
         return Response::redirect("/login?failed=1", 303);
     };
     let mut res = Response::redirect("/editor", 303)?;
-    auth().login(&user.id, false, &mut res)?;
+    auth().login(&user.id, req.is_https, &mut res)?;
     Ok(res)
 }
 
@@ -303,8 +303,8 @@ pub fn set_theme(name: String, req: &Request) -> Result<Response, String> {
 
 The defaults are `Path=/`, `HttpOnly` and `SameSite=Lax`, for as long as the browser is open, and not `Secure`.
 
-A server function adds a cookie to its answer with `lyn::http::set_rpc_cookie(name, value, Some(seconds))`, and removes it with `clear_rpc_cookie(name)`. These are never `Secure`, so
-keep them for things like a language or a theme.
+A server function adds a cookie to its answer with `lyn::http::set_rpc_cookie(name, value, Some(seconds))`, and removes it with `clear_rpc_cookie(name)`. They are `Secure` over
+HTTPS, and always in production.
 
 ## Middleware
 

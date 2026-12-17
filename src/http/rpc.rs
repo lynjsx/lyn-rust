@@ -20,7 +20,8 @@ thread_local! {
     static PENDING_RPC_COOKIES: RefCell<Vec<(String, String, CookieOptions)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Queues a `Set-Cookie` header to be attached to the outgoing `/_lyn/rpc` HTTP response.
+/// Queues a `Set-Cookie` header to be attached to the outgoing `/_lyn/rpc` HTTP response. It is `Secure` over HTTPS, and
+/// always in production.
 pub fn set_rpc_cookie(name: impl Into<String>, value: impl Into<String>, max_age: Option<i64>) {
     let opts = CookieOptions {
         path: "/".to_string(),
@@ -36,10 +37,11 @@ pub fn clear_rpc_cookie(name: impl Into<String>) {
     set_rpc_cookie(name, "", Some(0));
 }
 
-fn attach_pending_cookies(resp: &mut Response) {
+fn attach_pending_cookies(resp: &mut Response, secure: bool) {
     PENDING_RPC_COOKIES.with(|c| {
         let cookies: Vec<_> = c.borrow_mut().drain(..).collect();
-        for (name, val, opts) in cookies {
+        for (name, val, mut opts) in cookies {
+            opts.secure = secure;
             let _ = resp.set_cookie(&name, &val, &opts);
         }
     });
@@ -355,7 +357,7 @@ impl ServerRegistry {
             out.insert("ok", Json::Bool(true));
             out.insert("results", Json::Array(results));
             let mut resp = Response::json(200, &out);
-            attach_pending_cookies(&mut resp);
+            attach_pending_cookies(&mut resp, self.production || req.is_https);
             return resp;
         }
 
@@ -366,7 +368,7 @@ impl ServerRegistry {
                 out.insert("ok", Json::Bool(true));
                 out.insert("result", result);
                 let mut resp = Response::json(200, &out);
-                attach_pending_cookies(&mut resp);
+                attach_pending_cookies(&mut resp, self.production || req.is_https);
                 resp
             }
             Err(e) => {
@@ -401,7 +403,7 @@ impl ServerRegistry {
 
         // Rate limit check keyed on trusted client IP (H-12, H-14)
         if let Some((max, decay)) = spec.rate_limit {
-            let ip = req.client_ip(&self.trusted_proxies);
+            let ip = if self.trusted_proxies.is_empty() { req.visitor() } else { req.client_ip(&self.trusted_proxies) };
             let rl_key = format!("rpc:{}:{}", spec.name, ip);
             let res = self.limiter.check(&rl_key, max, decay);
             if !res.allowed {
