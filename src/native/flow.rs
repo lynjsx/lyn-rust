@@ -13,15 +13,15 @@ use super::bdd::{Bdd, F, FALSE, TRUE};
 #[derive(Debug, Clone)]
 pub enum Sym {
     Bool(F),
-    /// An Option: when it is Some
-    Opt(F),
+    None,
+    Some(Rc<Sym>),
     Ite(F, Rc<Sym>, Rc<Sym>),
-    Int(i64),
-    Str(String),
-    /// A value only the server has: the Rust of it
-    Server(String),
-    /// Anything that depends on state alone
+    /// A value the server can compute: its Rust, what it is the value of, and how far in the file its names are known
+    Server(String, String, usize),
+    /// Anything that depends on state
     State,
+    /// Of an item of a list the server has, and not of state
+    Item,
     /// Depends on what the server decided, in a way that isn't followed
     Mixed,
 }
@@ -79,12 +79,13 @@ impl Facts {
         v
     }
 
-    /// Whether a value depends on what the server decided.
+    /// Whether a value depends on what the server decided, or on an item of its lists.
     pub fn mixed(&self, s: &Sym) -> bool {
         match s {
-            Sym::Bool(f) | Sym::Opt(f) => self.asks_server(*f),
+            Sym::Bool(f) => self.asks_server(*f),
+            Sym::Some(x) => self.mixed(x),
             Sym::Ite(f, a, b) => self.asks_server(*f) || self.mixed(a) || self.mixed(b),
-            Sym::Mixed => true,
+            Sym::Mixed | Sym::Item => true,
             _ => false,
         }
     }
@@ -143,17 +144,6 @@ impl Facts {
         (out, vague)
     }
 
-    pub fn truth(&mut self, s: &Sym) -> Option<F> {
-        match s {
-            Sym::Bool(f) => Some(*f),
-            Sym::Ite(c, a, b) => {
-                let (a, b) = (self.truth(&a.clone())?, self.truth(&b.clone())?);
-                Some(self.bdd.ite(*c, a, b))
-            }
-            _ => None,
-        }
-    }
-
     pub fn join(&mut self, c: F, a: &Rc<Sym>, b: &Rc<Sym>) -> Rc<Sym> {
         if Rc::ptr_eq(a, b) || c == TRUE {
             return a.clone();
@@ -163,7 +153,7 @@ impl Facts {
         }
         match (&**a, &**b) {
             (Sym::Bool(x), Sym::Bool(y)) => Rc::new(Sym::Bool(self.bdd.ite(c, *x, *y))),
-            (Sym::Opt(x), Sym::Opt(y)) => Rc::new(Sym::Opt(self.bdd.ite(c, *x, *y))),
+            (Sym::None, Sym::None) => a.clone(),
             (Sym::State, Sym::State) if !self.asks_server(c) => a.clone(),
             _ => Rc::new(Sym::Ite(c, a.clone(), b.clone())),
         }

@@ -670,8 +670,10 @@ impl<'a> Emitter<'a> {
         }
         if !wanted && !leaves {
             for d in ids {
-                let sym = if self.sc.decls[d].dynamic { Sym::Mixed } else { Sym::State };
-                self.version(d, sym);
+                // (nothing the browser reads needs it: only what a condition of the server asks may)
+                if self.sc.decls[d].dynamic {
+                    self.version(d, Sym::Mixed);
+                }
             }
             return String::new();
         }
@@ -1096,32 +1098,285 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn known_of(&mut self, e: &Expr) -> Sym {
-        if self.mixes(e) { Sym::Mixed } else { Sym::State }
+    /// What is known of the names a pattern takes out of `e`.
+    fn known_of(&mut self, e: &'a Expr) -> Sym {
+        let s = self.sym(e);
+        self.inside(&s)
+    }
+
+    fn inside(&mut self, s: &Sym) -> Sym {
+        match s {
+            Sym::Some(x) => (**x).clone(),
+            Sym::None | Sym::State => Sym::State,
+            Sym::Item => Sym::Item,
+            Sym::Ite(c, a, b) => {
+                let (a, b) = (self.inside(a), self.inside(b));
+                (*self.facts.join(*c, &Rc::new(a), &Rc::new(b))).clone()
+            }
+            _ => Sym::Mixed,
+        }
+    }
+
+    /// What is known of a value.
+    fn sym(&mut self, e: &'a Expr) -> Rc<Sym> {
+        match &e.kind {
+            Kind::Paren(x) | Kind::Ref(_, x) | Kind::Unary("*", x) => return self.sym(x),
+            Kind::Block(b) if b.only().is_some() => return self.sym(b.only().unwrap()),
+            Kind::Path(p) if p.len() == 1 && p[0] == "None" => return Rc::new(Sym::None),
+            Kind::Call(f, args) if args.len() == 1 && matches!(&f.kind, Kind::Path(p) if p.last().is_some_and(|n| n == "Some")) => {
+                let x = self.sym(&args[0]);
+                return Rc::new(Sym::Some(x));
+            }
+            Kind::Method(x, m, _, a) if a.is_empty() && matches!(m.as_str(), "clone" | "as_ref" | "as_deref" | "to_owned") && self.sc.dynamic(x) => return self.sym(x),
+            _ => {}
+        }
+        if let Some((name, at)) = e.name().map(|n| (n, e.bare().span.start)) {
+            if let Some(d) = self.sc.resolve(name, at) {
+                if let Some((_, s)) = self.env.get(&d) {
+                    return s.clone();
+                }
+            }
+        }
+        if !self.sc.dynamic(e) {
+            return Rc::new(match self.rust_of(e) {
+                Some((text, key, until)) => Sym::Server(text, key, until),
+                None if self.reads_items(e) => Sym::Item,
+                None => Sym::Mixed,
+            });
+        }
+        if matches!(e.kind, Kind::If(..) | Kind::Match(..) | Kind::Block(_) | Kind::Closure(..) | Kind::Jsx(_)) {
+            let reads: Vec<usize> = self.sc.reads(e).into_iter().collect();
+            let mixed = reads.iter().any(|d| !self.sc.decls[*d].dynamic || self.env.get(d).is_some_and(|s| self.facts.mixed(&s.1)));
+            return Rc::new(if mixed { Sym::Mixed } else { Sym::State });
+        }
+        self.split(e, &mut |_, leaf| Rc::new(leaf), &mut |em, c, a, b| em.facts.join(c, &a, &b))
+    }
+
+    fn reads_items(&self, e: &Expr) -> bool {
+        self.sc.reads(e).iter().any(|d| {
+            let x = &self.sc.decls[*d];
+            x.kind == DeclKind::Bound && x.ty != Ty::Event && (self.sc.resolve(&x.name, self.point) != Some(*d)) || matches!(self.env.get(d).map(|s| &*s.1), Some(Sym::Item))
+        })
+    }
+
+    /// `e` for each of the values its locals may have: what is known of it then, joined under the conditions for it.
+    fn split<R>(&mut self, e: &'a Expr, leaf: &mut dyn FnMut(&mut Self, Sym) -> R, join: &mut dyn FnMut(&mut Self, F, R, R) -> R) -> R {
+        let mut state = false;
+        let mut item = false;
+        let mut locals: Vec<(usize, Rc<Sym>)> = Vec::new();
+        for d in self.sc.reads(e) {
+            let x = &self.sc.decls[d];
+            if x.after >= e.span.start && x.scope_end <= e.span.end {
+                continue; // its own
+            }
+            match x.kind {
+                DeclKind::State => state = true,
+                DeclKind::Bound if x.ty == Ty::Event => state = true,
+                _ => match self.env.get(&d) {
+                    Some((_, s)) => locals.push((d, s.clone())),
+                    None if x.dynamic => state = true,
+                    None => {}
+                },
+            }
+        }
+        item |= self.reads_items(e);
+        self.split_on(e, locals, 0, state, item, &mut 64, leaf, join)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_on<R>(&mut self, e: &'a Expr, locals: Vec<(usize, Rc<Sym>)>, from: usize, state: bool, item: bool, left: &mut usize, leaf: &mut dyn FnMut(&mut Self, Sym) -> R, join: &mut dyn FnMut(&mut Self, F, R, R) -> R) -> R {
+        for i in from..locals.len() {
+            let s = locals[i].1.clone();
+            let (c, a, b) = match &*s {
+                Sym::Ite(c, a, b) => (*c, a.clone(), b.clone()),
+                Sym::Bool(f) if *f > TRUE => (*f, Rc::new(Sym::Bool(TRUE)), Rc::new(Sym::Bool(FALSE))),
+                Sym::Some(x) if matches!(&**x, Sym::Ite(..)) => {
+                    let Sym::Ite(c, a, b) = &**x else { unreachable!() };
+                    (*c, Rc::new(Sym::Some(a.clone())), Rc::new(Sym::Some(b.clone())))
+                }
+                _ => continue,
+            };
+            if *left == 0 {
+                return leaf(self, Sym::Mixed);
+            }
+            *left -= 1;
+            let pc = self.pc;
+            let (mut yes, mut no) = (locals.clone(), locals);
+            yes[i].1 = a;
+            no[i].1 = b;
+            self.pc = self.facts.bdd.and(pc, c);
+            let a = self.split_on(e, yes, i, state, item, left, leaf, join);
+            let nc = self.facts.bdd.not(c);
+            self.pc = self.facts.bdd.and(pc, nc);
+            let b = self.split_on(e, no, i, state, item, left, leaf, join);
+            self.pc = pc;
+            return join(self, c, a, b);
+        }
+        let mut mixed = false;
+        let (mut state, mut item) = (state, item);
+        let mut values: Vec<(usize, String, String)> = Vec::new();
+        let mut until = usize::MAX;
+        for (d, s) in &locals {
+            match self.text_of(s, &self.sc.decls[*d].ty.clone()) {
+                Ok((t, k, u)) => {
+                    until = until.min(u);
+                    values.push((*d, t, k));
+                }
+                Err(Sym::State) => state = true,
+                Err(Sym::Item) => item = true,
+                Err(_) => mixed = true,
+            }
+        }
+        let known = if mixed {
+            Sym::Mixed
+        } else if state {
+            Sym::State
+        } else if item {
+            Sym::Item
+        } else if until <= self.point {
+            Sym::Mixed
+        } else {
+            self.with_values(e, &values, until)
+        };
+        leaf(self, known)
+    }
+
+    /// The Rust of a value that is known, or what it is instead.
+    fn text_of(&self, s: &Sym, t: &Ty) -> Result<(String, String, usize), Sym> {
+        fn rust(t: &Ty) -> Option<String> {
+            Some(match t {
+                Ty::Int(false, 64) => "i64".into(),
+                Ty::Int(u, b) => format!("{}{}", if *u { "u" } else { "i" }, b).replace("u64", "usize"),
+                Ty::Float => "f64".into(),
+                Ty::Bool => "bool".into(),
+                Ty::Char => "char".into(),
+                Ty::Str => "String".into(),
+                _ => return None,
+            })
+        }
+        match s {
+            Sym::Server(t, k, u) => Ok((t.clone(), k.clone(), *u)),
+            Sym::Bool(f) if *f <= TRUE => Ok(((*f == TRUE).to_string(), (*f == TRUE).to_string(), usize::MAX)),
+            Sym::None => match t {
+                Ty::Opt(x) => rust(x).map(|r| (format!("None::<{}>", r), "None".into(), usize::MAX)).ok_or(Sym::Mixed),
+                _ => Err(Sym::Mixed),
+            },
+            Sym::Some(x) => {
+                let inner = match t {
+                    Ty::Opt(t) => (**t).clone(),
+                    _ => Ty::Unknown,
+                };
+                self.text_of(x, &inner).map(|(t, k, u)| (format!("Some({})", t), format!("Some({})", k), u))
+            }
+            Sym::State => Err(Sym::State),
+            Sym::Item => Err(Sym::Item),
+            _ => Err(Sym::Mixed),
+        }
+    }
+
+    /// `e` with its locals' values given, for the server to compute.
+    fn with_values(&self, e: &Expr, values: &[(usize, String, String)], until: usize) -> Sym {
+        let skip: BTreeSet<usize> = values.iter().map(|v| v.0).collect();
+        let Some((text, wraps, key, u)) = self.rust_parts_but(e, &skip) else { return Sym::Mixed };
+        let text = self.wrapped(text, &wraps);
+        if values.is_empty() {
+            return Sym::Server(text, key, until.min(u));
+        }
+        let names: Vec<&str> = values.iter().map(|v| self.sc.decls[v.0].name.as_str()).collect();
+        let given: Vec<String> = values
+            .iter()
+            .map(|(d, t, _)| {
+                // (a name's value is used again after this)
+                let small = matches!(self.sc.decls[*d].ty, Ty::Int(..) | Ty::Float | Ty::Bool | Ty::Char);
+                let name = t.bytes().all(|b| is_ident_byte(b) || b == b'.') && !t.starts_with(|c: char| c.is_ascii_digit());
+                if name && !small && t != "true" && t != "false" { format!("{}.clone()", t) } else { t.clone() }
+            })
+            .collect();
+        let keys: Vec<String> = values.iter().map(|(d, _, k)| format!("{}={}", d, k)).collect();
+        Sym::Server(format!("{{ let ({},) = ({},); {} }}", names.join(", "), given.join(", "), text), format!("{} where {}", key, keys.join(", ")), until.min(u))
+    }
+
+    /// A condition the browser works out, for each of the values its locals may have: `ask` is the Rust that asks it.
+    fn leaf_cond(&mut self, e: &'a Expr, ask: &dyn Fn(&str) -> String, key: String) -> F {
+        let at = e.span.start;
+        let mut n = 0;
+        self.split(
+            e,
+            &mut |em, s| {
+                n += 1;
+                match s {
+                    Sym::Server(text, k, _) => {
+                        let text = ask(&text);
+                        let k = format!("{} ? {}", key, k);
+                        em.server_cond(text, k).1
+                    }
+                    Sym::State => em.state_lit(format!("{} case {}", key, n), None),
+                    _ => em.state_lit(format!("{} case {}", key, n), Some(at)),
+                }
+            },
+            &mut |em, c, a, b| em.facts.bdd.ite(c, a, b),
+        )
+    }
+
+    /// When an Option has a value.
+    fn some_cond(&mut self, e: &'a Expr) -> F {
+        let s = self.sym(e);
+        let key = format!("{} is some", self.canon(e));
+        let f = self.some_of(&s, &key, e.span.start, &mut 0);
+        if self.handler { self.facts.bdd.project(f) } else { f }
+    }
+
+    fn some_of(&mut self, s: &Sym, key: &str, at: usize, n: &mut usize) -> F {
+        *n += 1;
+        match s {
+            Sym::None => FALSE,
+            Sym::Some(_) => TRUE,
+            Sym::Server(text, k, until) if *until > self.point => self.server_cond(format!("({}).is_some()", text), format!("{} is some", k)).1,
+            Sym::Ite(c, a, b) => {
+                let pc = self.pc;
+                self.pc = self.facts.bdd.and(pc, *c);
+                let a = self.some_of(a, key, at, n);
+                let nc = self.facts.bdd.not(*c);
+                self.pc = self.facts.bdd.and(pc, nc);
+                let b = self.some_of(b, key, at, n);
+                self.pc = pc;
+                self.facts.bdd.ite(*c, a, b)
+            }
+            Sym::State => self.state_lit(format!("{} case {}", key, n), None),
+            _ => self.state_lit(format!("{} case {}", key, n), Some(at)),
+        }
+    }
+
+    /// When a bool is true.
+    fn truth_of(&mut self, s: &Sym, key: &str, at: usize, n: &mut usize) -> F {
+        *n += 1;
+        match s {
+            Sym::Bool(f) => *f,
+            Sym::Server(text, k, until) if *until > self.point => self.server_cond(text.clone(), k.clone()).1,
+            Sym::Ite(c, a, b) => {
+                let a = self.truth_of(a, key, at, n);
+                let b = self.truth_of(b, key, at, n);
+                self.facts.bdd.ite(*c, a, b)
+            }
+            Sym::State => self.state_lit(format!("{} case {}", key, n), None),
+            _ => self.state_lit(format!("{} case {}", key, n), Some(at)),
+        }
     }
 
     fn pattern_atom(&mut self, p: &'a Pat, subject: &'a Expr) -> F {
-        // Some(_) and None of a local that is followed
         let some = match &p.kind {
             PatKind::TupleStruct(path, ps) if path.last().is_some_and(|n| n == "Some") && ps.iter().all(irrefutable) => Some(true),
             PatKind::Path(path) if path.last().is_some_and(|n| n == "None") => Some(false),
             _ => None,
         };
-        if let (Some(yes), Some(d)) = (some, self.local_of(subject)) {
-            let s = self.sym_of(d);
-            if let Some(f) = self.some_of(&s) {
-                let f = if self.handler { self.facts.bdd.project(f) } else { f };
-                return if yes { f } else { self.facts.bdd.not(f) };
-            }
-        }
-        let vague = self.mixes(subject).then_some(p.span.start);
-        let key = if let Some(yes) = some {
-            let f = self.state_lit(format!("{} is some", self.canon(subject)), vague);
+        if let Some(yes) = some {
+            let f = self.some_cond(subject);
             return if yes { f } else { self.facts.bdd.not(f) };
-        } else {
-            format!("{} is {}", self.canon(subject), one_line(&self.src[p.span.start..p.span.end]))
-        };
-        self.state_lit(key, vague)
+        }
+        let pat = one_line(&self.src[p.span.start..p.span.end]);
+        let key = format!("{} is {}", self.canon(subject), pat);
+        let f = self.leaf_cond(subject, &|t| format!("matches!({}, {})", t, pat), key);
+        if self.handler { self.facts.bdd.project(f) } else { f }
     }
 
     fn state_lit(&mut self, mut key: String, vague: Option<usize>) -> F {
@@ -1157,8 +1412,8 @@ impl<'a> Emitter<'a> {
                     self.pc = self.facts.bdd.and(pc, turn);
                     self.certain = false;
                     let name = self.param(p);
-                    let sym = self.known_of(it);
-                    self.bound(p, sym);
+                    let s = self.sym(it);
+                    self.bound(p, if matches!(*s, Sym::State) { Sym::State } else { Sym::Item });
                     let inner = std::mem::replace(&mut self.owners, owners.clone());
                     let body = self.stmts(b, false);
                     self.owners = inner;
@@ -1183,7 +1438,13 @@ impl<'a> Emitter<'a> {
                 _ => unreachable!(),
             };
             self.owners = cond_owners;
-            let after = std::mem::replace(&mut self.env, before);
+            let mut after = std::mem::replace(&mut self.env, before);
+            for (d, (_, s)) in after.iter_mut() {
+                // What a loop adds up from a list is the browser's number
+                if self.sc.decls[*d].ty.is_num() {
+                    *s = soften(s);
+                }
+            }
             self.join_env(turn, after, false, false);
             self.pc = pc;
             if round == 0 {
@@ -1330,19 +1591,15 @@ impl<'a> Emitter<'a> {
                 } else if matches!(op, "&=" | "|=") && self.sc.ty(target) == Ty::Bool {
                     // show &= admin
                     let s = self.sym_of(d);
-                    let was_f = self.facts.truth(&s);
+                    let key = format!("{}${}", js, self.env.get(&d).map_or(0, |x| x.0));
+                    let w = self.truth_of(&s, &key, e.span.start, &mut 0);
                     let (b, f) = self.cond(v);
-                    let sym = match was_f {
-                        Some(w) if op == "&=" => Sym::Bool(self.facts.bdd.and(w, f)),
-                        Some(w) => Sym::Bool(self.facts.bdd.or(w, f)),
-                        None => Sym::Mixed,
-                    };
-                    self.version(d, sym);
+                    let f = if op == "&=" { self.facts.bdd.and(w, f) } else { self.facts.bdd.or(w, f) };
+                    self.version(d, Sym::Bool(f));
                     format!("({} {} {})", js, if op == "&=" { "&&" } else { "||" }, b)
                 } else {
                     let value = self.arith(op, &js, target, v);
-                    let s = self.sym_of(d);
-                    let sym = if self.facts.mixed(&s) || self.mixes(v) { Sym::Mixed } else { Sym::State };
+                    let sym = self.changed(d, &[v], &|t, given| format!("{{ let mut __t = {}; __t {} {}; __t }}", t, op, given[0]));
                     self.version(d, sym);
                     value
                 };
@@ -1476,8 +1733,9 @@ impl<'a> Emitter<'a> {
         };
         self.owners = was;
         if !state {
-            let s = self.sym_of(d);
-            let sym = if self.facts.mixed(&s) || args.iter().any(|a| self.mixes(a)) { Sym::Mixed } else { Sym::State };
+            let all: Vec<&'a Expr> = args.iter().collect();
+            let call = format!(".{}", name);
+            let sym = self.changed(d, &all, &|t, given| format!("{{ let mut __t = {}; __t{}({}); __t }}", t, call, given.join(", ")));
             self.version(d, sym);
         }
         let value = if state { value } else { self.guarded(vec![d], value) };
@@ -1893,7 +2151,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn rust_parts(&self, e: &Expr) -> Option<(String, BTreeSet<usize>, String, usize)> {
-        if e.has_markup() || self.sc.dynamic(e) {
+        self.rust_parts_but(e, &BTreeSet::new())
+    }
+
+    /// The same when the names in `but` are given their values.
+    fn rust_parts_but(&self, e: &Expr, but: &BTreeSet<usize>) -> Option<(String, BTreeSet<usize>, String, usize)> {
+        if e.has_markup() || self.sc.reads(e).iter().any(|d| self.sc.decls[*d].dynamic && !but.contains(d) && !self.own_name(*d, e)) {
             return None;
         }
         let bad = e.any(&mut |x| {
@@ -1910,7 +2173,7 @@ impl<'a> Emitter<'a> {
         each_name(e, &mut |n, pos| {
             let Some(d) = self.sc.resolve(n, pos) else { return };
             let x = &self.sc.decls[d];
-            if x.after >= e.span.start && x.scope_end <= e.span.end {
+            if x.after >= e.span.start && x.scope_end <= e.span.end || but.contains(&d) {
                 return; // its own
             }
             let writes = x.writes.iter().filter(|w| **w < pos).count();
@@ -1929,7 +2192,8 @@ impl<'a> Emitter<'a> {
         if !ok {
             return None;
         }
-        let text = one_line(&self.src[e.span.start..e.span.end]);
+        // (the server uses the value again after this)
+        let text = one_line(&self.src[e.span.start..e.span.end]).replace(".into_iter()", ".clone().into_iter()");
         // (the same source with each name replaced by which one it is)
         let mut key = String::new();
         let mut at = e.span.start;
@@ -1947,6 +2211,10 @@ impl<'a> Emitter<'a> {
         key.push_str(&self.src[at..e.span.end]);
         let key: String = one_line(&key).split_whitespace().collect::<Vec<_>>().join(" ");
         Some((text, wraps, key, until))
+    }
+
+    fn own_name(&self, d: usize, e: &Expr) -> bool {
+        self.sc.decls[d].after >= e.span.start && self.sc.decls[d].scope_end <= e.span.end
     }
 
     /// Server code inside the patterns whose names it reads.
@@ -2034,20 +2302,59 @@ impl<'a> Emitter<'a> {
         Some(format!("__p.v{}", k))
     }
 
-    // --- conditions ---------------------------------------------------------------------------------------------------
-
-    /// Whether a value in `e` depends on what the server decided, or is an item of a list it has.
-    fn mixes(&self, e: &Expr) -> bool {
-        self.sc.reads(e).iter().any(|d| {
-            let x = &self.sc.decls[*d];
-            match x.kind {
-                DeclKind::Bound if x.ty == Ty::Event => false,
-                DeclKind::Bound => x.deps.iter().any(|d| !self.sc.decls[*d].dynamic || self.env.get(d).is_some_and(|s| self.facts.mixed(&s.1))) || self.env.get(d).is_some_and(|s| self.facts.mixed(&s.1)),
-                DeclKind::Local if x.dynamic => self.env.get(d).is_some_and(|s| self.facts.mixed(&s.1)),
-                _ => false,
-            }
-        })
+    /// What a local is after `x op= v` or `x.push(v)`.
+    fn changed(&mut self, d: usize, by: &[&'a Expr], how: &dyn Fn(&str, &[String]) -> String) -> Sym {
+        let mut all = vec![self.sym_of(d)];
+        for e in by {
+            let s = self.sym(e);
+            all.push(s);
+        }
+        let ty = self.sc.decls[d].ty.clone();
+        self.combine(all, &ty, how, &mut 64)
     }
+
+    fn combine(&mut self, all: Vec<Rc<Sym>>, ty: &Ty, how: &dyn Fn(&str, &[String]) -> String, left: &mut usize) -> Sym {
+        for i in 0..all.len() {
+            let s = all[i].clone();
+            let Sym::Ite(c, a, b) = &*s else { continue };
+            if *left == 0 {
+                return Sym::Mixed;
+            }
+            *left -= 1;
+            let (mut yes, mut no) = (all.clone(), all);
+            yes[i] = a.clone();
+            no[i] = b.clone();
+            let a = self.combine(yes, ty, how, left);
+            let b = self.combine(no, ty, how, left);
+            return (*self.facts.join(*c, &Rc::new(a), &Rc::new(b))).clone();
+        }
+        let mut texts = Vec::new();
+        let mut until = usize::MAX;
+        let mut found = [false; 3];
+        for (i, s) in all.iter().enumerate() {
+            match self.text_of(s, if i == 0 { ty } else { &Ty::Unknown }) {
+                Ok((t, k, u)) => {
+                    until = until.min(u);
+                    texts.push((if i == 0 && !matches!(ty, Ty::Int(..) | Ty::Float | Ty::Bool) { format!("({}).clone()", t) } else { t }, k));
+                }
+                Err(Sym::State) => found[0] = true,
+                Err(Sym::Item) => found[1] = true,
+                Err(_) => found[2] = true,
+            }
+        }
+        match found {
+            [_, _, true] => Sym::Mixed,
+            [true, _, _] => Sym::State,
+            [_, true, _] => Sym::Item,
+            _ => {
+                let given: Vec<String> = texts[1..].iter().map(|t| t.0.clone()).collect();
+                let keys: Vec<String> = texts[1..].iter().map(|t| t.1.clone()).collect();
+                Sym::Server(how(&texts[0].0, &given), how(&texts[0].1, &keys), until)
+            }
+        }
+    }
+
+    // --- conditions ---------------------------------------------------------------------------------------------------
 
     /// The text of `e` with each name replaced by the value it has here.
     fn canon(&self, e: &Expr) -> String {
@@ -2156,102 +2463,51 @@ impl<'a> Emitter<'a> {
             }
         }
         // A local that holds a condition
-        if let Some(d) = self.local_of(e).filter(|_| e.name().is_some()) {
+        if let Some(d) = self.local_of(e).filter(|_| e.name().is_some()).or_else(|| self.env_local(e)) {
             let js = self.name_js(d, e.span.start);
             let s = self.sym_of(d);
-            let f = match self.facts.truth(&s) {
-                Some(f) => f,
-                None => {
-                    let vague = self.facts.mixed(&s).then_some(e.span.start);
-                    let key = self.canon(e);
-                    self.state_lit(key, vague)
-                }
-            };
+            let key = self.canon(e);
+            let f = self.truth_of(&s, &key, e.span.start, &mut 0);
             let f = if self.handler { self.facts.bdd.project(f) } else { f };
             return (js, f);
         }
         if let Kind::Method(x, m, _, a) = &e.kind {
             if a.is_empty() && matches!(m.as_str(), "is_some" | "is_none") {
                 let js = self.js(x);
-                let d = self.local_of(x);
-                let s = d.map(|d| self.sym_of(d));
-                let f = match s.and_then(|s| self.some_of(&s)) {
-                    Some(f) if self.handler => self.facts.bdd.project(f),
-                    Some(f) => f,
-                    None => {
-                        let vague = self.mixes(x).then_some(e.span.start);
-                        let key = format!("{} is some", self.canon(x));
-                        self.state_lit(key, vague)
-                    }
-                };
+                let f = self.some_cond(x);
                 return if m == "is_some" { (format!("({} != null)", js), f) } else { (format!("({} == null)", js), self.facts.bdd.not(f)) };
             }
         }
+        let js = self.plain_js(e);
+        let mut not = false;
+        let mut key = self.canon(e);
         if let Kind::Binary(op @ ("==" | "!=" | "<" | ">" | "<=" | ">="), a, b) = &e.kind {
-            let js = self.plain_js(e);
-            // None
             for (x, y) in [(a, b), (b, a)] {
                 if matches!(y.bare().kind, Kind::Path(ref p) if p.len() == 1 && p[0] == "None") && matches!(*op, "==" | "!=") {
-                    let s = self.local_of(x).map(|d| self.sym_of(d));
-                    let f = match s.and_then(|s| self.some_of(&s)) {
-                        Some(f) if self.handler => self.facts.bdd.project(f),
-                        Some(f) => f,
-                        None => {
-                            let vague = self.mixes(x).then_some(e.span.start);
-                            let key = format!("{} is some", self.canon(x));
-                            self.state_lit(key, vague)
-                        }
-                    };
+                    let f = self.some_cond(x);
                     return (js, if *op == "!=" { f } else { self.facts.bdd.not(f) });
                 }
             }
-            // A local whose value is one of several
-            for (x, y, flip) in [(a, b, false), (b, a, true)] {
-                let Some(d) = self.local_of(x).filter(|_| x.name().is_some()) else { continue };
-                let s = self.sym_of(d);
-                if !self.facts.mixed(&s) {
-                    continue;
-                }
-                let f = self.compare(&s, op, y, flip, e);
-                let f = if self.handler { self.facts.bdd.project(f) } else { f };
-                return (js, f);
-            }
-            let vague = self.mixes(e).then_some(e.span.start);
+            // (the same comparison, written another way)
             let int = matches!((self.sc.ty(a), self.sc.ty(b)), (Ty::Int(..), Ty::Int(..)));
             let (ka, kb) = (self.canon(a), self.canon(b));
-            let (key, not) = match *op {
+            (key, not) = match *op {
                 "!=" => (format!("{} == {}", ka, kb), true),
                 ">" => (format!("{} < {}", kb, ka), false),
                 ">=" if int => (format!("{} < {}", ka, kb), true),
                 "<=" if int => (format!("{} < {}", kb, ka), true),
                 op => (format!("{} {} {}", ka, op, kb), false),
             };
-            let f = self.state_lit(key, vague);
-            return (js, if not { self.facts.bdd.not(f) } else { f });
         }
-        let js = self.plain_js(e);
-        let vague = self.mixes(e).then_some(e.span.start);
-        let key = self.canon(e);
-        (js, self.state_lit(key, vague))
+        let f = self.leaf_cond(e, &|t| if not { format!("!({})", t) } else { t.to_string() }, key);
+        let f = if self.handler { self.facts.bdd.project(f) } else { f };
+        (js, if not { self.facts.bdd.not(f) } else { f })
     }
 
-    /// When an Option has a value.
-    fn some_of(&mut self, s: &Sym) -> Option<F> {
-        match s {
-            Sym::Opt(f) => Some(*f),
-            Sym::Server(text) => Some(self.server_cond(format!("({}).is_some()", text), format!("{} is some", text)).1),
-            Sym::Ite(c, a, b) => {
-                let pc = self.pc;
-                self.pc = self.facts.bdd.and(pc, *c);
-                let a = self.some_of(a);
-                let nc = self.facts.bdd.not(*c);
-                self.pc = self.facts.bdd.and(pc, nc);
-                let b = self.some_of(b);
-                self.pc = pc;
-                Some(self.facts.bdd.ite(*c, a?, b?))
-            }
-            _ => None,
-        }
+    /// A name of a pattern or a closure that holds a condition.
+    fn env_local(&self, e: &Expr) -> Option<usize> {
+        let d = self.sc.resolve(e.name()?, e.bare().span.start)?;
+        (self.env.contains_key(&d) && self.sc.decls[d].kind != DeclKind::State).then_some(d)
     }
 
     fn said_wrapped(&self, e: &Expr) -> bool {
@@ -2264,63 +2520,11 @@ impl<'a> Emitter<'a> {
         w
     }
 
-    /// `mode == "full"` for a local that was given one of several values.
-    fn compare(&mut self, s: &Sym, op: &str, y: &'a Expr, flip: bool, e: &'a Expr) -> F {
-        let lit = match &y.bare().kind {
-            Kind::Int(t) => t.parse::<i64>().ok().map(Sym::Int),
-            Kind::Str(t) => Some(Sym::Str(t.clone())),
-            _ => None,
-        };
-        let hold = |o: std::cmp::Ordering| {
-            let o = if flip { o.reverse() } else { o };
-            match op {
-                "==" => o.is_eq(),
-                "!=" => o.is_ne(),
-                "<" => o.is_lt(),
-                ">" => o.is_gt(),
-                "<=" => o.is_le(),
-                _ => o.is_ge(),
-            }
-        };
-        match (s, &lit) {
-            (Sym::Ite(c, a, b), _) => {
-                let pc = self.pc;
-                self.pc = self.facts.bdd.and(pc, *c);
-                let fa = self.compare(a, op, y, flip, e);
-                let nc = self.facts.bdd.not(*c);
-                self.pc = self.facts.bdd.and(pc, nc);
-                let fb = self.compare(b, op, y, flip, e);
-                self.pc = pc;
-                self.facts.bdd.ite(*c, fa, fb)
-            }
-            (Sym::Int(x), Some(Sym::Int(z))) => if hold(x.cmp(z)) { TRUE } else { FALSE },
-            (Sym::Str(x), Some(Sym::Str(z))) => if hold(x.cmp(z)) { TRUE } else { FALSE },
-            (Sym::Server(x), _) => match self.rust_of(y) {
-                Some((z, key, _)) => {
-                    let text = if flip { format!("({}) {} ({})", z, op, x) } else { format!("({}) {} ({})", x, op, z) };
-                    let key = format!("{} {} {}", x, op, key);
-                    self.server_cond(text, key).1
-                }
-                None => self.state_lit(format!("{} {} {}", x, op, self.canon(y)), None),
-            },
-            (Sym::Int(x), _) => self.state_lit(format!("{} {} {}", x, op, self.canon(y)), None),
-            (Sym::Str(x), _) => self.state_lit(format!("{:?} {} {}", x, op, self.canon(y)), None),
-            (Sym::State, _) => self.state_lit(format!("{} where {}", self.canon(e), self.facts_id(s)), None),
-            _ => {
-                let key = format!("{} mixed", self.canon(e));
-                self.state_lit(key, Some(e.span.start))
-            }
-        }
-    }
-
-    fn facts_id(&self, s: &Sym) -> usize {
-        s as *const Sym as usize
-    }
-
     /// When a `match` of conditions holds.
     fn fold_match_truth(&mut self, e: &'a Expr) -> F {
-        let vague = self.mixes(e).then_some(e.span.start);
         let key = self.canon(e);
+        let s = self.sym(e);
+        let vague = matches!(*s, Sym::Mixed).then_some(e.span.start);
         self.state_lit(key, vague)
     }
 
@@ -2534,27 +2738,27 @@ impl<'a> Emitter<'a> {
                 if n.is_none_or(|n| n.unsigned_abs() > 1 << 53) && !t.starts_with("0") {
                     return (self.err(e.span.start, "LYNRS012", "a browser's numbers are exact up to 2^53: this one isn't"), Rc::new(Sym::State));
                 }
-                return (t.clone(), Rc::new(n.map_or(Sym::State, Sym::Int)));
+                return (t.clone(), Rc::new(Sym::Server(t.clone(), t.clone(), usize::MAX)));
             }
-            Kind::Float(t) => return (t.clone(), Rc::new(Sym::State)),
-            Kind::Str(s) => return (js_str(s), Rc::new(Sym::Str(s.clone()))),
-            Kind::Char(c) => return (js_str(&c.to_string()), Rc::new(Sym::Str(c.to_string()))),
-            Kind::Path(p) if p.len() == 1 && p[0] == "None" => return ("null".into(), Rc::new(Sym::Opt(FALSE))),
+            Kind::Float(t) => return (t.clone(), Rc::new(Sym::Server(t.clone(), t.clone(), usize::MAX))),
+            Kind::Str(s) => return (js_str(s), self.sym(e)),
+            Kind::Char(c) => return (js_str(&c.to_string()), self.sym(e)),
+            Kind::Path(p) if p.len() == 1 && p[0] == "None" => return ("null".into(), Rc::new(Sym::None)),
             Kind::Call(f, args) if args.len() == 1 && matches!(&f.kind, Kind::Path(p) if p.last().is_some_and(|n| n == "Some")) => {
-                return (self.js(&args[0]), Rc::new(Sym::Opt(TRUE)));
+                let (js, s) = self.value(&args[0]);
+                return (js, Rc::new(Sym::Some(s)));
             }
             // `x.to_string()` of a string literal
-            Kind::Method(x, m, _, a) if a.is_empty() && matches!(x.kind, Kind::Str(_)) && matches!(m.as_str(), "to_string" | "to_owned" | "into") => return self.value(x),
+            Kind::Method(x, m, _, a) if a.is_empty() && matches!(x.kind, Kind::Str(_)) && matches!(m.as_str(), "to_string" | "to_owned" | "into") => return (self.js(x), self.sym(e)),
             Kind::Call(f, args) if args.len() == 1 && matches!(args[0].kind, Kind::Str(_)) && matches!(&f.kind, Kind::Path(p) if p.len() == 2 && p[0] == "String" && p[1] == "from") => {
-                return self.value(&args[0]);
+                return (self.js(&args[0]), self.sym(e));
             }
             _ => {}
         }
         if !self.sc.dynamic(e) && !constant(e) && !is_markup(&self.sc.ty(e)) {
-            if let Some((text, _, until)) = self.rust_of(e) {
+            if let Some((text, key, until)) = self.rust_of(e) {
                 if let Some(js) = self.server_value(e) {
-                    let sym = if until == usize::MAX || until > self.point { Sym::Server(text) } else { Sym::Mixed };
-                    return (js, Rc::new(sym));
+                    return (js, Rc::new(Sym::Server(text, key, until)));
                 }
             }
         }
@@ -2568,7 +2772,7 @@ impl<'a> Emitter<'a> {
                 self.wraps.truncate(wraps);
                 let nf = self.facts.bdd.not(f);
                 self.pc = self.facts.bdd.and(pc, nf);
-                let (jo, so) = o.as_ref().map_or(("null".into(), Rc::new(Sym::State)), |o| self.value(o));
+                let (jo, so) = o.as_ref().map_or(("null".into(), Rc::new(Sym::None)), |o| self.value(o));
                 self.pc = pc;
                 return (format!("({} ? {} : {})", jc, ja, jo), self.facts.join(f, &sa, &so));
             }
@@ -2600,8 +2804,7 @@ impl<'a> Emitter<'a> {
             _ => {}
         }
         let js = self.plain_js(e);
-        let sym = if self.mixes(e) { Sym::Mixed } else { Sym::State };
-        (js, Rc::new(sym))
+        (js, self.sym(e))
     }
 
     fn block_js(&mut self, b: &'a Block) -> (String, Rc<Sym>) {
@@ -2617,7 +2820,7 @@ impl<'a> Emitter<'a> {
         let env = self.env.clone();
         let code = self.block_value(b);
         let mixed = b.stmts.iter().any(|s| match &s.kind {
-            StmtKind::Expr(e, _) | StmtKind::Let(_, _, Some(e), _) => self.mixes(e),
+            StmtKind::Expr(e, _) | StmtKind::Let(_, _, Some(e), _) => self.sc.reads(e).iter().any(|d| !self.sc.decls[*d].dynamic || self.env.get(d).is_some_and(|s| self.facts.mixed(&s.1))),
             _ => false,
         });
         self.env = env;
@@ -2651,7 +2854,7 @@ impl<'a> Emitter<'a> {
                 Kind::Block(b) if b.only().is_none() => self.block_js(b).0,
                 _ => each(self, &a.body),
             };
-            let s = self.sym_lit(&a.body);
+            let s = self.sym(&a.body);
             self.wraps.truncate(wraps);
             syms.push((f, s));
             let nf = self.facts.bdd.not(f);
@@ -2675,21 +2878,6 @@ impl<'a> Emitter<'a> {
             None => format!("({})", out),
         };
         (js, sym)
-    }
-
-    /// What is known of an arm's value without writing it again.
-    fn sym_lit(&mut self, e: &Expr) -> Rc<Sym> {
-        Rc::new(match &e.bare().kind {
-            Kind::Int(t) => t.parse().map_or(Sym::State, Sym::Int),
-            Kind::Str(t) => Sym::Str(t.clone()),
-            Kind::Bool(b) => Sym::Bool(if *b { TRUE } else { FALSE }),
-            Kind::Path(p) if p.len() == 1 && p[0] == "None" => Sym::Opt(FALSE),
-            _ => match self.rust_of(e) {
-                Some((t, _, _)) => Sym::Server(t),
-                None if self.mixes(e) => Sym::Mixed,
-                None => Sym::State,
-            },
-        })
     }
 
     /// The JavaScript of an expression by its kind, its parts translated each.
@@ -2900,8 +3088,8 @@ impl<'a> Emitter<'a> {
             for (n, _) in names {
                 if let Some(d) = self.decl_of(&n, p.span) {
                     let from = self.sc.decls[d].deps.clone();
-                    let mixed = from.iter().any(|x| !self.sc.decls[*x].dynamic || self.env.get(x).is_some_and(|s| self.facts.mixed(&s.1)));
-                    self.version(d, if mixed { Sym::Mixed } else { Sym::State });
+                    let items = from.iter().any(|x| !self.sc.decls[*x].dynamic || self.env.get(x).is_some_and(|s| self.facts.mixed(&s.1)));
+                    self.version(d, if items { Sym::Item } else { Sym::State });
                 }
             }
         }
@@ -3374,6 +3562,14 @@ impl<'a> Emitter<'a> {
             js = format!("{}({}, {}, \"{}\", {}, {})", self.helper("rs_pad"), js, w, a, js_str(&fill.to_string()), zero && ty.is_num());
         }
         js
+    }
+}
+
+fn soften(s: &Rc<Sym>) -> Rc<Sym> {
+    match &**s {
+        Sym::Item => Rc::new(Sym::State),
+        Sym::Ite(c, a, b) => Rc::new(Sym::Ite(*c, soften(a), soften(b))),
+        _ => s.clone(),
     }
 }
 
