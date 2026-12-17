@@ -645,7 +645,7 @@ impl ModelRepo {
         match self.find(db, id) {
             Ok(Some(row)) => Ok(row),
             Ok(None) => Err(RpcError::not_found(format!("{} #{} not found", self.table, id))),
-            Err(e) => Err(RpcError::new(500, e)),
+            Err(e) => Err(RpcError::internal(e)),
         }
     }
 
@@ -754,6 +754,10 @@ mod tests {
         let pub_json = repo.to_public_json(&row);
         assert!(pub_json.get("password_hash").is_none());
         assert_eq!(pub_json.get("name").and_then(Json::as_str), Some("Ada"));
+
+        // What the database says is for the log
+        let broken = ModelRepo::new("nowhere").find_or_fail(&db, 1).unwrap_err();
+        assert!(broken.status == 500 && !broken.user_facing, "{broken:?}");
 
         repo.delete_by_id(&db, 1).unwrap();
         assert_eq!(repo.find_or_fail(&db, 1).unwrap_err().status, 404);

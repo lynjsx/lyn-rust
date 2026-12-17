@@ -303,10 +303,12 @@ impl Mesh {
         }
 
         let Some(nodes) = self.services.get(target_service) else {
-            return Err(RpcError::new(502, format!("No nodes registered for service '{}'", target_service)));
+            eprintln!("[lyn] LYN_SPLIT_SERVICES has no addresses for service '{}'", target_service);
+            return Err(RpcError::new(502, "This part of the site doesn't answer right now. Please try again"));
         };
         if nodes.is_empty() {
-            return Err(RpcError::new(502, format!("Service '{}' has no active replicas", target_service)));
+            eprintln!("[lyn] service '{}' has no addresses", target_service);
+            return Err(RpcError::new(502, "This part of the site doesn't answer right now. Please try again"));
         }
 
         let start_idx = {
@@ -375,7 +377,9 @@ impl Mesh {
                 }
             }
         }
-        Err(RpcError::new(502, format!("All replicas for '{}' failed: {}", target_service, last_err)))
+        // (addresses and ports are for the log)
+        eprintln!("[lyn] no replica of service '{}' answered {}(): {}", target_service, fn_name, last_err);
+        Err(RpcError::new(502, "This part of the site doesn't answer right now. Please try again"))
     }
 }
 
@@ -445,6 +449,12 @@ mod tests {
         let mut req = Request::new("POST", "/_lyn/rpc");
         let res = mesh.forward_rpc("billing", "charge", &[Json::Int(10)], &req).unwrap();
         assert_eq!(res, Json::Int(99));
+
+        // Where the services are is not for visitors
+        let mut down = Mesh::new("gateway", secret).unwrap().with_outbound(OutboundClient::with_mock(|req| Err(format!("no answer from {}", req.url))));
+        down.load_split_env("billing=http://10.1.2.3:8081");
+        let says = down.forward_rpc("billing", "charge", &[], &req).unwrap_err();
+        assert!(says.status == 502 && !says.message.contains("10.1.2.3") && !says.message.contains("billing"), "{says:?}");
 
         req.set_header(SERVICE_HOPS_HEADER, "8");
         assert_eq!(mesh.forward_rpc("billing", "charge", &[], &req).unwrap_err().status, 508);

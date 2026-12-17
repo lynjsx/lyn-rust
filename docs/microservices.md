@@ -127,7 +127,8 @@ Only the setup code above reads these variables. Visitors reach the gateway only
 - The call carries a token for this one request: for this service, path and body, valid for a minute, and once only. A copy of it is refused: `Replayed service token rejected (H-18)`.
 - The guards (`#[auth]`, `#[permission]`, `#[rate_limit]`) run in the service. It gets the user's id and the visitor's address, and no cookies or headers. Roles must be known there too: give them in
   the same setup file, or keep them in a shared database.
-- An error of the function reaches the visitor as usual. When no copy answers, it is `All replicas for 'reports' failed: ...`, with status 502.
+- An error of the function reaches the visitor as usual. When no copy answers, it is `This part of the site doesn't answer right now. Please try again`, with status 502; the
+  addresses and the reason are in the gateway's output.
 - A call that goes around in a circle ends after 8 steps with a 508.
 
 **A function can run twice.** When a copy fails with an internal error, or doesn't answer within ten seconds, the gateway gives the same call to the next one. Functions in a service with several copies must
@@ -139,7 +140,7 @@ Only calls from a browser are passed on. Where your Rust calls the function, as 
 
 | What you see | Cause |
 | --- | --- |
-| `No nodes registered for service 'reports'` | The name isn't in `LYN_SPLIT_SERVICES` |
+| `LYN_SPLIT_SERVICES has no addresses for service 'reports'` in the output | The name isn't in the variable |
 | `Weak secret: expected at least 32 bytes, got 8` | `INTERNAL_SERVICE_KEY` is too short |
 | `Please sign in`, though the visitor is | The gateway didn't set `req.user_id` |
 | `Malformed service token` | Someone asked the service itself, without the gateway |

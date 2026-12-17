@@ -254,7 +254,8 @@ assert!(users.find(&db, id)?.is_none());
 - There is no update by id: use the query builder.
 - `eager_load_has_many` gives the parents as `Json`, with all their columns, the hidden ones too, and a list of children under the table's name. It is for the server's use:
   pick the fields before you send them.
-- `find_or_fail` gives an `RpcError` with status 404 for a missing row. When the query itself fails, its error text goes to the visitor, so check that the table exists.
+- `find_or_fail` gives an `RpcError` with status 404 for a missing row. When the query itself fails, the error is logged and the visitor sees
+  `Internal Server Error`.
 
 ## Errors
 
