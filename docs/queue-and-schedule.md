@@ -149,7 +149,7 @@ A job that was running when the app stopped runs again, a minute after it starte
 
 ### Looking at jobs
 
-With `s.queue` set, [Studio](studio.md) shows the numbers and the failed jobs, and can run and retry them. The commands `lynrs queue:work` and the like
+With `s.queue` set, [Studio](studio.md) shows the jobs with their progress and errors, and can run and retry them. The commands `lynrs queue:work` and the like
 [don't know your app's jobs](cli.md#commands-that-dont-work-yet).
 
 Jobs that are done stay in the table, and in memory. Remove old ones now and then, as below. `recent_for_owner("", n)` gives those without an owner; ask for each user's

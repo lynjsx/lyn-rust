@@ -418,6 +418,17 @@ impl Queue {
         }
     }
 
+    /// The latest jobs, the newest first.
+    pub fn recent(&self, limit: usize) -> Vec<JobRecord> {
+        self.inner.read().unwrap().jobs.values().rev().take(limit).cloned().collect()
+    }
+
+    /// The names of the queues that have jobs.
+    pub fn queues(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = self.inner.read().unwrap().jobs.values().map(|j| j.queue.clone()).collect();
+        names.into_iter().collect()
+    }
+
     pub fn failed(&self) -> Vec<JobRecord> {
         self.inner
             .read()

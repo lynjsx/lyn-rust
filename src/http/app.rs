@@ -21,6 +21,7 @@ use crate::http::response::Response;
 use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
 use crate::http::security::{is_dev_request_allowed, path_within_root, sanitize_static_rel_path};
+use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
 
@@ -32,6 +33,14 @@ pub struct RequestProfile {
     pub status: u16,
     pub duration_ms: f64,
     pub remote_ip: String,
+    /// When it was answered, in Unix seconds
+    pub at: u64,
+    pub query: String,
+    /// The function a call is for
+    pub function: String,
+    pub user: String,
+    /// What it asked the database
+    pub queries: Vec<QueryLogEntry>,
 }
 
 /// Who is asking: the id that becomes `Request::user_id`.
@@ -177,6 +186,7 @@ impl App {
     pub fn handle(&self, req: &mut Request) -> Response {
         let started = Instant::now();
         let path = req.path.clone();
+        crate::db::watch_queries();
         req.is_https = req.is_https_effective(&self.trusted_proxies);
         req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
 
@@ -346,6 +356,7 @@ impl App {
         if let Some(sh) = &self.security_headers {
             sh.apply(&mut res, req.is_https);
         }
+        let queries = crate::db::take_queries();
         if record_profile {
             if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
                 let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -356,10 +367,24 @@ impl App {
                     status: res.status,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                     remote_ip: req.visitor().to_string(),
+                    at: crate::http::middleware::now_unix(),
+                    query: req.query_string.clone(),
+                    function: if req.path == self.rpc_path { called(req) } else { String::new() },
+                    user: req.user_id.clone().unwrap_or_default(),
+                    queries,
                 });
             }
         }
         res
+    }
+}
+
+/// The function that a call to the RPC address is for, or how many.
+fn called(req: &Request) -> String {
+    let Ok(body) = req.json() else { return String::new() };
+    match body.get("batch").and_then(Json::as_array) {
+        Some(b) => format!("{} calls", b.len()),
+        None => body.get("fn").and_then(Json::as_str).unwrap_or("").to_string(),
     }
 }
 

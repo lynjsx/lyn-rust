@@ -1180,7 +1180,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 }, &mut probs, "a browser");
                 extras[i].push((line, format!("pub(crate) fn __rpc_{}(__req: &lyn::Request, __args: &[lyn::Json]) -> ::std::result::Result<lyn::Json, lyn::RpcError> {{ {}{} }}", func.name, lets, reply(&func.ret, &call))));
                 let names: Vec<String> = func.params.iter().filter(|p| !is_request(&p.ty)).map(|p| format!("{:?}", p.name)).collect();
-                spec.rpcs.push(format!("lyn::rt::serve::Rpc {{ name: {:?}, params: &[{}], call: file{}::__rpc_{}, service: {:?}, guard: {} }}", func.name, names.join(", "), i, func.name, d.service.clone().unwrap_or_default(), guard_text(d, &f.path)));
+                spec.rpcs.push(format!("lyn::rt::serve::Rpc {{ name: {:?}, file: {:?}, params: &[{}], call: file{}::__rpc_{}, service: {:?}, guard: {} }}", func.name, f.path, names.join(", "), i, func.name, d.service.clone().unwrap_or_default(), guard_text(d, &f.path)));
                 app.rpcs.push((func.name.clone(), i));
             }
             if let Some(a) = d.admin.as_ref().filter(|a| func.code.is_none() && !a.hidden) {

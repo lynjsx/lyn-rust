@@ -195,6 +195,11 @@ impl UiKit {
             .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 
+    /// Where a component of the kit goes in a project.
+    pub fn place(project_dir: &Path, name: &str) -> std::path::PathBuf {
+        project_dir.join("ui").join("components").join(format!("{}.lynrs", name))
+    }
+
     pub fn add_to_project(project_dir: &Path, name: &str, force: bool) -> Result<String, String> {
         let comp = Self::find(name).ok_or_else(|| format!("Unknown UI Kit component '{}'", name))?;
         let dir = project_dir.join("ui").join("components");

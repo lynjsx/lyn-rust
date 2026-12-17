@@ -123,6 +123,19 @@ pub struct QueryLogEntry {
     pub row_count: usize,
 }
 
+thread_local! {
+    /// What the request that this thread answers has asked so far
+    static WATCHED: std::cell::RefCell<Option<Vec<QueryLogEntry>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn watch_queries() {
+    WATCHED.with(|w| *w.borrow_mut() = Some(Vec::new()));
+}
+
+pub(crate) fn take_queries() -> Vec<QueryLogEntry> {
+    WATCHED.with(|w| w.borrow_mut().take()).unwrap_or_default()
+}
+
 pub type WriteHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(feature = "sqlite")]
@@ -540,11 +553,13 @@ fn record_log(guard: &mut InnerDb, sql: &str, duration_ms: f64, row_count: usize
     if guard.query_log.len() >= 200 {
         guard.query_log.remove(0);
     }
-    guard.query_log.push(QueryLogEntry {
-        sql: sql.to_string(),
-        duration_ms,
-        row_count,
+    let entry = QueryLogEntry { sql: sql.to_string(), duration_ms, row_count };
+    WATCHED.with(|w| {
+        if let Some(list) = w.borrow_mut().as_mut().filter(|l| l.len() < 200) {
+            list.push(entry.clone());
+        }
     });
+    guard.query_log.push(entry);
 }
 
 #[cfg(feature = "sqlite")]

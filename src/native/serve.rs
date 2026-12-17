@@ -14,7 +14,7 @@ use crate::compiler::AdminPanelType;
 use crate::config::Env;
 use crate::core::{escape_html, Node};
 use crate::db::{Connection, Migrator};
-use crate::dev::{render_error_page, Profiler, Studio};
+use crate::dev::{render_error_page, Function, Profiler, Studio};
 use crate::http::security::{is_dev_request_allowed, is_local_redirect, trusted_proxies};
 use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
@@ -59,6 +59,7 @@ pub struct Endpoint {
 
 pub struct Rpc {
     pub name: &'static str,
+    pub file: &'static str,
     pub params: &'static [&'static str],
     pub call: fn(&Request, &[Json]) -> Result<Json, RpcError>,
     pub service: &'static str,
@@ -469,8 +470,10 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         app.set_public_dir(public.clone());
     }
     let profiler = Profiler::new();
-    let p = profiler.clone();
-    app.set_profiler_hook(Arc::new(move |r| p.record(r)));
+    if !production {
+        let p = profiler.clone();
+        app.set_profiler_hook(Arc::new(move |r| p.record(r)));
+    }
 
     let admin = AdminPanel::new(AdminOptions {
         title: env.get("APP_NAME").unwrap_or_else(|| "Admin".into()),
@@ -649,6 +652,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio.live = Some(live);
         studio.db = db;
         studio.queue = queue.clone();
+        studio.functions = functions(spec);
         app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
         if hot {
             let (s, id) = (sh, build_id.to_string());
@@ -656,6 +660,33 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         }
     }
     Ok((app, Tools { queue, schedule }))
+}
+
+/// The app's pages and functions, for Studio.
+fn functions(spec: &'static Spec) -> Vec<Function> {
+    let of = |kind: &'static str, method: &str, path: &str, name: &str, file: &str, g: &Guard| {
+        let mut guards = Vec::new();
+        if g.auth || g.ability.is_some() {
+            guards.push(g.ability.map_or("auth".into(), |a| format!("auth({:?})", a)));
+        }
+        guards.extend(g.permissions.iter().map(|p| format!("permission({:?})", p)));
+        let open = guards.is_empty() && !g.admin && kind != "admin";
+        if let Some((max, secs, _)) = g.rate {
+            guards.push(format!("rate_limit({} in {} s)", max, secs));
+        }
+        Function { kind, method: method.into(), path: path.into(), name: name.into(), file: file.into(), guards, open, ..Default::default() }
+    };
+    let names = |list: &[&str]| list.iter().map(|p| p.to_string()).collect();
+    let mut out: Vec<Function> = spec.pages.iter().map(|p| of("page", p.method, p.path, p.name, p.file, &p.guard)).collect();
+    out.extend(spec.endpoints.iter().map(|e| of("endpoint", e.method, e.path, e.name, e.file, &e.guard)));
+    out.extend(spec.rpcs.iter().map(|r| Function { params: names(r.params), service: r.service.into(), ..of("rpc", "", "", r.name, r.file, &r.guard) }));
+    out.extend(spec.admin.iter().map(|a| {
+        let mut f = of("admin", "", "", a.name, a.file, &a.guard);
+        f.params = a.params.iter().map(|p| p.name.to_string()).collect();
+        f.guards.extend(a.ability.map(|x| format!("ability {:?}", x)));
+        f
+    }));
+    out
 }
 
 /// What the browser's hot reloader asks twice a second: whether the code or only the stylesheets changed.

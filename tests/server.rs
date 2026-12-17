@@ -243,3 +243,53 @@ fn the_consoles_page_gets_what_it_reads() {
     send("POST", "permissions", r#"{"key":"reports.view","category":"Reports"}"#);
     assert_eq!((send("DELETE", "permissions", r#"{"key":"reports.view"}"#).0, send("DELETE", "permissions", r#"{"key":"orders.see"}"#).0), (200, 400));
 }
+
+/// Studio's page gets every value it reads, and shows what guards a function.
+#[test]
+#[cfg(feature = "sqlite")]
+fn studios_page_gets_what_it_reads() {
+    let s = Server::start(APP, &[]);
+    let send = |method: &str, p: &str, body: &str| {
+        let (status, _, b) = s.ask(method, &format!("/_lyn/studio/api/{p}"), &["X-Lyn-Studio: 1", JSON], body);
+        (status, lyn::Json::parse(&b).unwrap())
+    };
+    let get = |p: &str| send("GET", p, "").1;
+    let (_, page) = s.get("/_lyn/studio");
+    let has = |v: &lyn::Json, name: &str, but: &[&str]| {
+        let read = reads(&page, name);
+        assert!(!read.is_empty(), "the page has no {name}");
+        for field in read.iter().filter(|f| !but.contains(&f.as_str())) {
+            assert!(v.get(field).is_some(), "the page reads {name}.{field}, and gets {}", v.to_json_string());
+        }
+    };
+    assert_eq!(s.get("/api/notes").1, "2");
+    send("POST", "queue/work", "{}");
+
+    has(&get("overview"), "ov", &[]);
+    let routes = get("routes");
+    let all = routes["functions"].as_array().unwrap();
+    all.iter().for_each(|f| has(f, "fn", &[]));
+    let is = |name: &str| { let f = all.iter().find(|f| f["name"].as_str() == Some(name)).unwrap(); (f["open"].as_bool().unwrap(), f["guards"].to_json_string()) };
+    assert_eq!(is("secret"), (false, r#"["auth"]"#.into()));
+    assert_eq!(is("one"), (true, r#"["rate_limit(3 in 60 s)"]"#.into()));
+    assert_eq!(is("admin_orders"), (false, r#"["ability \"orders.see\""]"#.into()));
+    let tables = get("db/tables");
+    assert_eq!(tables["tables"].to_json_string(), r#"[{"name":"notes","rows":2,"columns":["id","text"]}]"#);
+    has(&tables["tables"][0], "tb", &[]);
+    assert_eq!(get("db/rows?table=notes&limit=1").to_json_string(), r#"{"table":"notes","columns":["id","text"],"total":2,"rows":[{"id":1,"text":"tea"}]}"#);
+    has(&get("migrations"), "m", &["error"]);
+    let jobs = get("queue");
+    has(&jobs, "q", &["sql", "rows", "durationMs"]);
+    has(&jobs["stats"], "st", &[]);
+    has(&jobs["jobs"][0], "j", &[]);
+    assert_eq!((jobs["jobs"][0]["status"].as_str(), jobs["jobs"][0]["error"].as_str()), (Some("failed"), Some("No such printer")), "of every queue");
+    assert_eq!(send("POST", "queue/retry", r#"{"all":true}"#).1["count"].as_i64(), Some(1));
+    let requests = get("profiler");
+    let notes = requests["requests"].as_array().unwrap().iter().find(|r| r["path"].as_str() == Some("/api/notes")).unwrap();
+    has(notes, "e", &["message"]);
+    has(&notes["queries"][0], "q", &["jobs", "stats", "connected"]);
+    assert_eq!(notes["queries"].as_array().unwrap().len(), 1);
+    has(&get("ui/catalog")["components"][0], "c", &[]);
+    assert_eq!(get("diagnostics").to_json_string(), r#"{"files":4,"problems":[]}"#);
+    assert_eq!((send("GET", "queue/work", "").0, s.ask("POST", "/_lyn/studio/api/queue/work", &[JSON], "{}").0), (405, 403));
+}

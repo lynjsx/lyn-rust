@@ -277,7 +277,7 @@ pub fn stats() -> Result<i64, Box<dyn std::error::Error>> {
 
 ## Looking at the data
 
-With `s.db` set, [Studio](studio.md) has the tables and the last queries with their times. The query log is kept in memory, 200 statements long, in production as well.
+With `s.db` set, [Studio](studio.md) has the tables, and the queries of each request with their times. The query log is kept in memory, 200 statements long, in production as well.
 
 ## Common mistakes
 

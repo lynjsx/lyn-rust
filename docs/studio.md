@@ -1,46 +1,35 @@
 # Lyn Studio
 
-Studio is a page with development tools at `/_lyn/studio`: SQL, jobs, requests, middleware. `lynrs serve` turns it on outside production. It only answers this computer.
+Studio is a page with development tools at `/_lyn/studio`. `lynrs serve` turns it on outside production. It only answers this computer.
 
-Give it the database and the job queue in the [setup file](getting-started.md#the-setup-file), with `s.db = Some(db.clone());` and `s.queue = Some(queue.clone());`.
+It shows the database and the job queue that the [setup file](getting-started.md#the-setup-file) opens with `s.open_db()` and `s.open_queue()`. For ones that you open yourself, set `s.db = Some(db.clone());` and
+`s.queue = Some(queue.clone());`.
 
 ## The page
 
-In 0.1.0 several screens expect other data than the app sends:
-
-| Screen | State |
+| Screen | What it is for |
 | --- | --- |
-| Database: SQL Runner | Works. "Allow write queries" is needed for anything but `SELECT`, `PRAGMA` and `EXPLAIN` |
-| Database: Queue & Jobs | The numbers are right, and jobs can be run, retried and removed. The lists of waiting jobs stay empty |
-| Profiler | Works, without the SQL of each request |
-| Diagnostics | Works: what `lynrs check` says |
-| Auth & Middleware | Shows the global middleware. In the route list, names are missing, and "Public" doesn't mean that a route has no guard |
-| Overview | The counts are `undefined` |
-| Routes & RPC, Database: All Tables, UI & Generator | Don't open, or are empty. Tables look empty too: use the SQL Runner |
+| Overview | How many pages, endpoints, functions and tables there are, requests with an error, problems in the code, and the variables of `.env` with secrets hidden |
+| Routes & Functions | Every page, endpoint, function for the browser and function of the [Admin Console](admin.md): its path, its file, what guards it, and whether it is open to everyone. Also the middleware, and a form that calls a function |
+| Database | Tables with their columns and first rows, an SQL prompt, and [migrations](database.md#migrations): run them, or undo the last batch. "Allow statements that write" is needed for anything but `SELECT`, `PRAGMA` and `EXPLAIN` |
+| Jobs | The latest 200 [jobs](queue-and-schedule.md) with their progress and errors. Run the waiting ones, try failed ones again, or remove them |
+| UI Kit | The [UI components](ui-components.md), to copy into the project |
+| Profiler | The last 200 requests: status, time, user, the function that was called, and the SQL that each one ran. It starts empty after each rebuild |
+| Diagnostics | What `lynrs check` says |
 
-The data behind it is complete. Until the page is fixed, ask for it directly.
+"Open to everyone" means that no attribute guards the function. A function can still look at the user itself.
 
 ## The API
+
+The page gets its data from an API that you can use too:
 
 ```bash
 S=http://127.0.0.1:8080/_lyn/studio/api
 curl $S/db/tables
-# {"connected":true,"driver":"sqlite","tables":[{"name":"notes","rows":1}]}
+# {"connected":true,"tables":[{"name":"notes","rows":1,"columns":["id","text"]}]}
 ```
 
-| `GET` | Gives |
-| --- | --- |
-| `overview` | Version, counts, and the variables in `.env`, with secrets masked |
-| `routes` | Pages, endpoints and server functions |
-| `middlewares` | Global middleware in order. The guards of routes are only there for `#[auth("ability")]` |
-| `db/tables`, `db/rows?table=notes&limit=50` | Tables with their number of rows; rows |
-| `migrations` | What [migrations](database.md#migrations) ran, and when |
-| `queue` | Numbers, and the failed [jobs](queue-and-schedule.md) with their errors |
-| `live` | Numbers about [live updates](live.md) |
-| `profiler` | The last 200 requests, and the last 100 SQL statements, each with its time |
-| `diagnostics` | What `lynrs check` says |
-| `services` | [Services](microservices.md) |
-| `ui/catalog` | The [UI components](ui-components.md) |
+`GET`: `overview`, `routes`, `db/tables`, `db/rows?table=notes&limit=50`, `migrations`, `queue`, `live` (numbers about [live updates](live.md)), `profiler`, `ui/catalog` and `diagnostics`.
 
 Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`:
 
@@ -52,13 +41,11 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `POST` | Body |
 | --- | --- |
 | `db/query` | `{"sql": "..."}`. For a statement that writes, add `"allowWrite": true` |
-| `queue/work` | Runs the jobs that are due, 50 at most |
+| `migrations/run`, `migrations/rollback` | |
+| `queue/work` | Runs the jobs that are due, at most 50 of each queue |
 | `queue/retry`, `queue/forget` | `{"id": 7}`, or `{"all": true}` for all failed ones |
 | `profiler/clear` | |
 | `ui/add` | `{"name": "Pagination"}` |
-
-Two things are there without doing anything: `migrations/run` and `migrations/rollback`, and the impersonation calls, which don't change who the app thinks you are. To try the app as someone else,
-sign in as them, or set the cookie that your `s.user` reads.
 
 ## Who can open it
 
