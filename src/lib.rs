@@ -23,7 +23,6 @@ pub mod core;
 pub mod crypto;
 pub mod dates;
 pub mod db;
-pub mod demo;
 pub mod dev;
 pub mod http;
 pub mod json;
@@ -40,7 +39,6 @@ pub mod testing;
 pub mod ui;
 pub mod validation;
 
-pub use crate::cli::build_project_app;
 pub use crate::core::{Attr, ContextPolicy, ContextStore, Node, Page, RawHtml};
 pub use crate::http::{App, Request, Response, RpcError, ServerRegistry};
 pub use crate::json::Json;

@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::codegen::{translate, App};
-use crate::compiler::jsx_parser::Diagnostic;
+use crate::compiler::Diagnostic;
 use crate::compiler::project::{collect_lynrs_files, LynConfig};
 use crate::config::Env;
 use crate::crypto::sha256_hex;
@@ -50,9 +50,6 @@ pub fn check_file(file: &Path, text: &str) -> Vec<Diagnostic> {
         return translate(vec![(file.to_string_lossy().into_owned(), text.to_string())], "").problems;
     };
     let config = LynConfig::load(&dir);
-    if config.demo.is_some() {
-        return crate::compiler::compile_source(text, &file.to_string_lossy()).diagnostics;
-    }
     let rel = file.strip_prefix(&dir).unwrap_or(file).to_string_lossy().replace('\\', "/");
     let mut all = sources(&dir, &config);
     match all.iter_mut().find(|s| s.0 == rel) {

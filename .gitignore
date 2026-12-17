@@ -13,7 +13,6 @@
 *.db
 *.db-shm
 *.db-wal
-.lyn-demo.db*
 
 # Secrets & environment
 .env

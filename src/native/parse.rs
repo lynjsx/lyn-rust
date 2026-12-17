@@ -772,7 +772,7 @@ impl<'a> Parser<'a> {
                         || matches!(c, b'"' | b'\'' | b'(' | b'[' | b'{' | b'&' | b'!')
                             && !self.src[next..].starts_with("&&")
                             && !self.src[next..].starts_with("!=")
-                        || c == b'<' && crate::compiler::jsx_parser::looks_like_jsx_start(self.src, next);
+                        || c == b'<' && looks_like_jsx_start(self.src, next);
                     if value {
                         return Ok(e);
                     }
@@ -856,7 +856,7 @@ impl<'a> Parser<'a> {
             return self.fail("expected an expression");
         }
         if c == b'<' {
-            if crate::compiler::jsx_parser::looks_like_jsx_start(self.src, self.pos) || self.at("<>") {
+            if looks_like_jsx_start(self.src, self.pos) || self.at("<>") {
                 let el = self.element()?;
                 return Ok(self.mk(start, Kind::Jsx(Box::new(el))));
             }
@@ -1625,4 +1625,82 @@ mod tests {
             assert!(e.message.contains(what), "{}: {}", src, e.message);
         }
     }
+}
+
+/// Heuristic that distinguishes JSX `<tag ...>` / `<>` from Rust generics (`Vec<String>`, `::<i64>`)
+/// and comparison operators (`x < y`).
+fn looks_like_jsx_start(source: &str, lt_pos: usize) -> bool {
+    let bytes = source.as_bytes();
+    if lt_pos >= bytes.len() || bytes[lt_pos] != b'<' {
+        return false;
+    }
+
+    // Check what precedes `<` (skipping whitespace)
+    let mut prev = lt_pos;
+    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+        prev -= 1;
+    }
+    if prev > 0 {
+        let ch = bytes[prev - 1];
+        if ch.is_ascii_alphanumeric() || ch == b'_' {
+            // Only allowed if the preceding identifier is a keyword like `return` or `else`
+            let mut wstart = prev - 1;
+            while wstart > 0 && (bytes[wstart - 1].is_ascii_alphanumeric() || bytes[wstart - 1] == b'_') {
+                wstart -= 1;
+            }
+            let word = &source[wstart..prev];
+            if !matches!(word, "return" | "else" | "in" | "match") {
+                return false;
+            }
+        } else if ch == b')' || ch == b']' || ch == b'"' || ch == b'\'' {
+            return false;
+        } else if ch == b':' && prev >= 2 && bytes[prev - 2] == b':' {
+            // Turbofish `::<T>`
+            return false;
+        } else if !matches!(ch, b'(' | b'{' | b'=' | b',' | b';' | b'?' | b':' | b'>' | b'|' | b'[') {
+            return false;
+        }
+    }
+
+    // Check what follows `<`
+    if lt_pos + 1 >= bytes.len() {
+        return false;
+    }
+    // Fragment `<>`
+    if bytes[lt_pos + 1] == b'>' {
+        return true;
+    }
+    if !bytes[lt_pos + 1].is_ascii_alphabetic() {
+        return false;
+    }
+    // Scan tag name
+    let mut p = lt_pos + 1;
+    while p < bytes.len() && is_tag_name_byte(bytes[p]) {
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return false;
+    }
+    // Must be followed by whitespace, `>`, or `/>`
+    if bytes[p] == b'>' || (bytes[p] == b'/' && p + 1 < bytes.len() && bytes[p + 1] == b'>') {
+        return true;
+    }
+    if bytes[p].is_ascii_whitespace() {
+        // Peek past whitespace: should see `>`, `/>`, or an attribute name (letter/underscore)
+        let mut q = p;
+        while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+            q += 1;
+        }
+        if q < bytes.len() {
+            return bytes[q] == b'>'
+                || (bytes[q] == b'/' && q + 1 < bytes.len() && bytes[q + 1] == b'>')
+                || bytes[q].is_ascii_alphabetic()
+                || bytes[q] == b'_';
+        }
+    }
+    false
+}
+
+fn is_tag_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
 }

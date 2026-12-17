@@ -12,7 +12,7 @@ use super::parse::SyntaxError;
 use super::scope::{has_handlers, hook_of, turbofish, Call, Scope, ITER_MORE, ITER_START};
 use super::ty::{generic, strip_ref, Ty, Types};
 use crate::compiler::directives::FunctionDirectives;
-use crate::compiler::jsx_parser::{loc_at, Diagnostic, DiagnosticSeverity};
+use crate::compiler::diagnostics::{loc_at, Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::infer_route_from_file;
 
 #[derive(Debug, Clone)]

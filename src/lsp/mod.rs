@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 
-use crate::compiler::{compile_source, DiagnosticSeverity};
+use crate::compiler::DiagnosticSeverity;
 use crate::json::Json;
 
 pub struct LspServer {
@@ -121,11 +121,11 @@ impl LspServer {
                     .and_then(Json::as_str)
                     .unwrap_or("");
                 let syms = if let Some(text) = self.docs.get(uri) {
-                    let cf = compile_source(text, uri);
-                    cf.functions
+                    crate::native::items::scan(uri, text)
+                        .funcs
                         .into_iter()
                         .map(|f| {
-                            let line0 = f.line.saturating_sub(1) as i64;
+                            let line0 = text[..f.at].matches('\n').count() as i64;
                             let mut pos = Json::object();
                             pos.insert("line", Json::Int(line0));
                             pos.insert("character", Json::Int(0));
@@ -133,8 +133,9 @@ impl LspServer {
                             range.insert("start", pos.clone());
                             range.insert("end", pos);
                             let mut sym = Json::object();
+                            let is_component = f.returns_markup();
                             sym.insert("name", Json::from(f.name));
-                            sym.insert("kind", Json::Int(if f.is_component { 5 } else { 12 })); // Class vs Function
+                            sym.insert("kind", Json::Int(if is_component { 5 } else { 12 })); // Class vs Function
                             sym.insert("range", range.clone());
                             sym.insert("selectionRange", range);
                             sym

@@ -293,3 +293,14 @@ fn examples_have_no_problems() {
         assert_eq!(code, 0, "{name}: {}", String::from_utf8_lossy(&out));
     }
 }
+
+/// `split:plan` finds the services the functions name.
+#[test]
+fn a_split_plan_has_the_services() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/taskboard");
+    let mut out = Vec::new();
+    let args = ["lynrs", "split:plan", dir.to_str().unwrap(), "--replicas", "2", "--port", "8080"].map(String::from);
+    assert_eq!(cli::run(&args, &mut out), 0);
+    let plan = String::from_utf8(out).unwrap();
+    assert!(plan.contains("analytics=http://127.0.0.1:8081,http://127.0.0.1:8082"), "{plan}");
+}
