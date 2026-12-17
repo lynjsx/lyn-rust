@@ -127,7 +127,8 @@ pub fn Notes() -> Node {
 }
 ```
 
-Nothing checks these names, so a misspelled one fails in the browser. A timer like this goes on after the visitor goes to another page of the app
+Nothing checks these names, so a misspelled one fails in the browser. Fields can follow each other, but a method can't be called on what another one gave:
+`e.target.closest("form").reset()` is an error, and `e.target.form.reset()` works. A timer like this goes on after the visitor goes to another page of the app
 [in place](pages.md#navigation).
 
 ## Differences from Rust

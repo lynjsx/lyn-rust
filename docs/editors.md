@@ -1,0 +1,77 @@
+# Editors
+
+`lynrs lsp` is a language server for `.lynrs` files. Any editor that can start a language server can use it.
+
+| Feature | What it does |
+| --- | --- |
+| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. Errors of `rustc` aren't found: see [below](#errors-in-rust-code) |
+| Completion | Lyn's functions and attributes. The same list everywhere; names from your code aren't in it. It offers `call`, which apps don't have |
+| Outline | Components and functions of the file |
+| Hover | One line, the same for everything |
+| Go to definition | Not yet |
+
+The examples below assume that `lynrs` is on your `PATH`, and an app with a `lyn.json` at its top.
+
+## VS Code
+
+The folder `editors/vscode` of the repository is an extension with syntax highlighting and snippets (`lynpage`, `lynperm`, `lynadmin`). Link it into your extensions and restart VS Code:
+
+```bash
+ln -s "$PWD/lyn-rust/editors/vscode" ~/.vscode/extensions/lyn-rust
+```
+
+It doesn't start the language server. An extension for generic language servers can do that: command `lynrs`, argument `lsp`, language `lynrs`.
+
+## Neovim
+
+Neovim 0.11 or newer, in `init.lua`:
+
+```lua
+vim.filetype.add({ extension = { lynrs = 'lynrs' } })
+vim.lsp.config('lynrs', { cmd = { 'lynrs', 'lsp' }, filetypes = { 'lynrs' }, root_markers = { 'lyn.json' } })
+vim.lsp.enable('lynrs')
+vim.treesitter.language.register('rust', 'lynrs')   -- highlighting as Rust, if you have its parser
+```
+
+## Helix
+
+In `~/.config/helix/languages.toml`:
+
+```toml
+[language-server.lynrs]
+command = "lynrs"
+args = ["lsp"]
+
+[[language]]
+name = "lynrs"
+scope = "source.lynrs"
+file-types = ["lynrs"]
+roots = ["lyn.json"]
+language-servers = ["lynrs"]
+grammar = "rust"
+comment-token = "//"
+```
+
+`hx --health lynrs` says whether the server is found. For highlighting as Rust, copy Helix's `runtime/queries/rust` to `~/.config/helix/runtime/queries/lynrs`.
+
+## Errors in Rust code
+
+rust-analyzer doesn't read `.lynrs` files. Keep `lynrs serve` in a terminal: it shows `rustc`'s errors a second or two after you save, with the line in your file.
+
+The setup file and its modules are plain Rust. For completion in them, open the package that Lyn makes of the app, `.lyn-cache/app`, as a second folder in your editor: it names your setup file by its
+path, so rust-analyzer finds it. `lynrs serve` or `lynrs cache` must have run once. In VS Code, add it to the settings instead:
+
+```json
+{ "rust-analyzer.linkedProjects": [".lyn-cache/app/Cargo.toml"] }
+```
+
+Larger pieces of Rust are easier to write in `.rs` files for this reason.
+
+## Is it running?
+
+```bash
+printf 'Content-Length: 58\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | lynrs lsp
+# Content-Length: 291
+#
+# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.1.0"}}}
+```
