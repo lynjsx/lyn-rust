@@ -744,6 +744,17 @@ fn stem(path: &str) -> String {
 
 /// Reads and translates an app. `sources`: each file's path from the project's folder, and its text.
 pub fn translate(sources: Vec<(String, String)>, pages_dir: &str) -> App {
+    let dir = pages_dir.to_string();
+    // (deeply nested code takes more stack than a thread usually has)
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || translate_here(sources, &dir))
+        .expect("a thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     let mut app = App::default();
     let mut problems: Vec<(usize, Problem)> = Vec::new();
     for (path, text) in &sources {

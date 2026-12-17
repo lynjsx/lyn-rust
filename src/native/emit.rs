@@ -978,7 +978,7 @@ impl<'a> Emitter<'a> {
         let (pc, certain, env) = (self.pc, self.certain, self.env.clone());
         let mut rest = pc;
         let mut ends: Vec<(F, F, HashMap<usize, (usize, Rc<Sym>)>, bool)> = Vec::new();
-        let subject_js = if dynamic || self.inline && self.rust_of(subject).is_none() { Some(self.matched(subject)) } else { None };
+        let subject_js = if dynamic || self.rust_of(subject).is_none() { Some(self.matched(subject)) } else { None };
         for (i, a) in arms.iter().enumerate() {
             self.pc = rest;
             self.env = env.clone();
@@ -1395,6 +1395,16 @@ impl<'a> Emitter<'a> {
         self.sc.resolve(n, e.bare().span.start).filter(|d| self.sc.decls[*d].dynamic && self.sc.decls[*d].kind == DeclKind::Local)
     }
 
+    /// Code read for some locals only: `other` where no visitor needs them.
+    fn if_wanted(&mut self, js: String, other: &str) -> String {
+        if self.inline || self.owners.contains(&None) {
+            return js;
+        }
+        let ids: Vec<usize> = self.owners.iter().flatten().copied().collect();
+        let g = self.guarded(ids, js);
+        format!("(({}) || {})", g, other)
+    }
+
     fn loop_stmt(&mut self, e: &'a Expr) -> String {
         let owners = self.set_owners(e);
         let (pc, certain) = (self.pc, self.certain);
@@ -1409,6 +1419,7 @@ impl<'a> Emitter<'a> {
             let code = match &e.kind {
                 Kind::For(p, it, b) => {
                     let list = self.iterable(it);
+                    let list = self.if_wanted(list, "[]");
                     self.pc = self.facts.bdd.and(pc, turn);
                     self.certain = false;
                     let name = self.param(p);
@@ -1421,6 +1432,7 @@ impl<'a> Emitter<'a> {
                 }
                 Kind::While(c, b) => {
                     let (test, f) = self.cond(c);
+                    let test = self.if_wanted(test, "false");
                     let f = self.facts.bdd.and(f, turn);
                     self.pc = self.facts.bdd.and(pc, f);
                     self.certain = false;
@@ -2433,14 +2445,14 @@ impl<'a> Emitter<'a> {
                 return (format!("({} ? {} : {})", jc, ja, jo), self.facts.bdd.ite(fc, fa, fo));
             }
             Kind::Block(b) if b.only().is_some() => return self.cond(b.only().unwrap()),
-            Kind::Match(..) if self.sc.dynamic(e) => {
+            Kind::Match(..) if self.sc.dynamic(e) || self.rust_of(e).is_none() => {
                 let (js, s) = self.match_js(e, &mut |em, x| em.cond(x).0);
                 let _ = s;
                 let f = self.fold_match_truth(e);
                 return (js, f);
             }
             Kind::Let(p, v) => return self.let_cond(p, v, e.span.start),
-            Kind::Matches(v, p, g) if self.sc.dynamic(e) => {
+            Kind::Matches(v, p, g) if self.sc.dynamic(e) || self.rust_of(e).is_none() => {
                 let (js, f) = self.let_cond(p, v, e.span.start);
                 let Some(g) = g else { return (js, f) };
                 let pc = self.pc;
@@ -2988,7 +3000,22 @@ impl<'a> Emitter<'a> {
             Kind::Return(_) | Kind::Break(_) | Kind::Continue => self.err(e.span.start, "LYNRS014", "this can't be followed inside an expression: write it as a statement"),
             Kind::For(..) | Kind::While(..) | Kind::Loop(_) => self.err(e.span.start, "LYNRS012", "a loop gives no value"),
             Kind::Let(..) => self.err(e.span.start, "LYNRS012", "`let` belongs in the condition of an `if`"),
-            _ => self.cond(e).0,
+            Kind::If(c, a, o) => {
+                let wraps = self.wraps.len();
+                let (jc, f) = self.cond(c);
+                let pc = self.pc;
+                self.pc = self.facts.bdd.and(pc, f);
+                let ja = self.block_js(a).0;
+                self.wraps.truncate(wraps);
+                let nf = self.facts.bdd.not(f);
+                self.pc = self.facts.bdd.and(pc, nf);
+                let jo = o.as_ref().map_or("null".into(), |o| self.js(o));
+                self.pc = pc;
+                format!("({} ? {} : {})", jc, ja, jo)
+            }
+            Kind::Block(b) => self.block_js(b).0,
+            Kind::Match(..) => self.match_js(e, &mut |em, x| em.js(x)).0,
+            _ => self.err(e.span.start, "LYNRS012", "the browser can't run this"),
         }
     }
 
