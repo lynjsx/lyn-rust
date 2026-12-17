@@ -1,0 +1,965 @@
+//! What the Rust that `lynrs` writes for an app calls (`lyn::rt`), and what the app's own code has at hand without a
+//! `use` (`lyn::rt::prelude`).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+
+use crate::core::{Attr, AttrValue, Node};
+use crate::http::{Request, Response, RpcError};
+use crate::json::Json;
+
+#[path = "serve.rs"]
+pub mod serve;
+
+pub mod prelude {
+    pub use super::{
+        context, cx, filter, is_allowed, len, live, map, max, min, number_format, parse_float, parse_int, publish, state,
+        ucfirst, url_encode, FromJson, Page, ToJson,
+    };
+    pub use crate::core::Node;
+    pub use crate::http::request::UploadedFile;
+    pub use crate::http::{Request, Response, RpcError};
+    pub use crate::json::Json;
+}
+
+// --- JSON ---------------------------------------------------------------------------------------------------------------
+
+/// A value that can be sent to the browser. Structs and enums of `.lynrs` files have it when all their fields do.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be sent to the browser",
+    label = "the browser reads this, and it has no JSON form",
+    note = "structs of .lynrs files have one when all their fields do: numbers, bool, String, Option, Vec, maps, Json and other such structs"
+)]
+pub trait ToJson {
+    fn to_json(&self) -> Json;
+}
+
+/// A value that can be read from what a browser sends.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be read from what a browser sends",
+    note = "use numbers, bool, String, Option, Vec, Json, or a struct of a .lynrs file made of these"
+)]
+pub trait FromJson: Sized {
+    fn from_json(v: &Json) -> Result<Self, String>;
+}
+
+pub fn to_json<T: ToJson + ?Sized>(v: &T) -> Json {
+    v.to_json()
+}
+
+macro_rules! whole {
+    ($($t:ty),*) => {$(
+        impl ToJson for $t {
+            fn to_json(&self) -> Json {
+                match i64::try_from(*self) {
+                    Ok(n) => Json::Int(n),
+                    Err(_) => Json::Float(*self as f64),
+                }
+            }
+        }
+        impl FromJson for $t {
+            fn from_json(v: &Json) -> Result<Self, String> {
+                let n = match v {
+                    Json::Int(n) => *n as i128,
+                    Json::Float(f) if f.fract() == 0.0 && f.abs() < 1.7e19 => *f as i128,
+                    _ => return Err("must be a whole number".into()),
+                };
+                <$t>::try_from(n).map_err(|_| "is a number out of range".to_string())
+            }
+        }
+        impl ToNode for $t {
+            fn to_node(&self) -> Node { Node::Text(self.to_string()) }
+        }
+        impl ToAttr for $t {
+            fn to_attr(&self) -> AttrValue { AttrValue::Str(self.to_string()) }
+        }
+    )*};
+}
+whole!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+macro_rules! float {
+    ($($t:ty),*) => {$(
+        impl ToJson for $t {
+            fn to_json(&self) -> Json { if self.is_finite() { Json::Float(*self as f64) } else { Json::Null } }
+        }
+        impl FromJson for $t {
+            fn from_json(v: &Json) -> Result<Self, String> { v.as_f64().map(|f| f as $t).ok_or_else(|| "must be a number".into()) }
+        }
+        impl ToNode for $t {
+            fn to_node(&self) -> Node { Node::Text(self.to_string()) }
+        }
+        impl ToAttr for $t {
+            fn to_attr(&self) -> AttrValue { AttrValue::Str(self.to_string()) }
+        }
+    )*};
+}
+float!(f32, f64);
+
+impl ToJson for bool {
+    fn to_json(&self) -> Json {
+        Json::Bool(*self)
+    }
+}
+impl FromJson for bool {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        v.as_bool().ok_or_else(|| "must be true or false".into())
+    }
+}
+impl ToJson for str {
+    fn to_json(&self) -> Json {
+        Json::from(self)
+    }
+}
+impl ToJson for String {
+    fn to_json(&self) -> Json {
+        Json::from(self.as_str())
+    }
+}
+impl FromJson for String {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        v.as_str().map(str::to_string).ok_or_else(|| "must be a string".into())
+    }
+}
+impl ToJson for char {
+    fn to_json(&self) -> Json {
+        Json::from(self.to_string())
+    }
+}
+impl FromJson for char {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        let mut c = v.as_str().unwrap_or("").chars();
+        match (c.next(), c.next()) {
+            (Some(c), None) => Ok(c),
+            _ => Err("must be one character".into()),
+        }
+    }
+}
+impl ToJson for Json {
+    fn to_json(&self) -> Json {
+        self.clone()
+    }
+}
+impl FromJson for Json {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        Ok(v.clone())
+    }
+}
+impl ToJson for () {
+    fn to_json(&self) -> Json {
+        Json::Null
+    }
+}
+impl<T: ToJson + ?Sized> ToJson for &T {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+impl<T: ToJson + ?Sized> ToJson for &mut T {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+impl<T: ToJson + ?Sized> ToJson for Box<T> {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+impl<T: FromJson> FromJson for Box<T> {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        T::from_json(v).map(Box::new)
+    }
+}
+impl<T: ToJson + ?Sized> ToJson for std::rc::Rc<T> {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+impl<T: ToJson + ?Sized> ToJson for std::sync::Arc<T> {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+impl<T: ToJson + ToOwned + ?Sized> ToJson for std::borrow::Cow<'_, T> {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+impl<T: ToJson> ToJson for Option<T> {
+    fn to_json(&self) -> Json {
+        self.as_ref().map_or(Json::Null, ToJson::to_json)
+    }
+}
+impl<T: FromJson> FromJson for Option<T> {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        if v.is_null() { Ok(None) } else { T::from_json(v).map(Some) }
+    }
+}
+impl<T: ToJson> ToJson for [T] {
+    fn to_json(&self) -> Json {
+        Json::Array(self.iter().map(ToJson::to_json).collect())
+    }
+}
+impl<T: ToJson, const N: usize> ToJson for [T; N] {
+    fn to_json(&self) -> Json {
+        self.as_slice().to_json()
+    }
+}
+impl<T: ToJson> ToJson for Vec<T> {
+    fn to_json(&self) -> Json {
+        self.as_slice().to_json()
+    }
+}
+impl<T: FromJson> FromJson for Vec<T> {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        let list = v.as_array().ok_or("must be a list")?;
+        list.iter().enumerate().map(|(i, x)| T::from_json(x).map_err(|e| format!("item {} {}", i + 1, e))).collect()
+    }
+}
+macro_rules! tuple {
+    ($($t:ident $i:tt),*; $n:expr) => {
+        impl<$($t: ToJson),*> ToJson for ($($t,)*) {
+            fn to_json(&self) -> Json { Json::Array(vec![$(self.$i.to_json()),*]) }
+        }
+        impl<$($t: FromJson),*> FromJson for ($($t,)*) {
+            fn from_json(v: &Json) -> Result<Self, String> {
+                match v.as_array() {
+                    Some(a) if a.len() == $n => Ok(($($t::from_json(&a[$i])?,)*)),
+                    _ => Err(format!("must be a list of {}", $n)),
+                }
+            }
+        }
+    };
+}
+tuple!(A 0, B 1; 2);
+tuple!(A 0, B 1, C 2; 3);
+impl<V: ToJson> ToJson for BTreeMap<String, V> {
+    fn to_json(&self) -> Json {
+        Json::from_pairs(self.iter().map(|(k, v)| (k.clone(), v.to_json())))
+    }
+}
+impl<V: FromJson> FromJson for BTreeMap<String, V> {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        let pairs = v.as_object().ok_or("must be an object")?;
+        pairs.iter().map(|(k, x)| V::from_json(x).map(|x| (k.clone(), x)).map_err(|e| format!("{} {}", k, e))).collect()
+    }
+}
+impl<V: ToJson> ToJson for HashMap<String, V> {
+    fn to_json(&self) -> Json {
+        // (in one order, so the same page is the same text)
+        let sorted: BTreeMap<&String, &V> = self.iter().collect();
+        Json::from_pairs(sorted.into_iter().map(|(k, v)| (k.clone(), v.to_json())))
+    }
+}
+impl<V: FromJson> FromJson for HashMap<String, V> {
+    fn from_json(v: &Json) -> Result<Self, String> {
+        BTreeMap::<String, V>::from_json(v).map(|m| m.into_iter().collect())
+    }
+}
+
+pub fn object(fields: Vec<(&str, Json)>) -> Json {
+    Json::from_pairs(fields)
+}
+
+pub fn expect_object(v: &Json) -> Result<(), String> {
+    if v.as_object().is_some() { Ok(()) } else { Err("must be an object".into()) }
+}
+
+pub fn field<T: FromJson>(v: &Json, name: &str) -> Result<T, String> {
+    T::from_json(v.get(name).unwrap_or(&Json::Null)).map_err(|e| format!("{} {}", name, e))
+}
+
+// --- markup -------------------------------------------------------------------------------------------------------------
+
+/// A value that can stand between tags: `{value}`. Text is escaped; `true`, `false` and `None` show nothing.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be shown in markup",
+    label = "this can't stand between tags",
+    note = "strings, numbers, char, Option and Vec of these, and Node can: use one of its fields, or format!()"
+)]
+pub trait ToNode {
+    fn to_node(&self) -> Node;
+    fn into_node(self) -> Node
+    where
+        Self: Sized,
+    {
+        self.to_node()
+    }
+}
+
+/// A value an attribute can have.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be the value of an attribute",
+    note = "strings, numbers, bool, char and Option of these can"
+)]
+pub trait ToAttr {
+    fn to_attr(&self) -> AttrValue;
+}
+
+impl ToNode for Node {
+    fn to_node(&self) -> Node {
+        self.clone()
+    }
+    fn into_node(self) -> Node {
+        self
+    }
+}
+impl ToNode for str {
+    fn to_node(&self) -> Node {
+        Node::Text(self.to_string())
+    }
+}
+impl ToNode for String {
+    fn to_node(&self) -> Node {
+        Node::Text(self.clone())
+    }
+    fn into_node(self) -> Node {
+        Node::Text(self)
+    }
+}
+impl ToNode for char {
+    fn to_node(&self) -> Node {
+        Node::Text(self.to_string())
+    }
+}
+impl ToNode for bool {
+    fn to_node(&self) -> Node {
+        Node::Empty
+    }
+}
+impl ToNode for () {
+    fn to_node(&self) -> Node {
+        Node::Empty
+    }
+}
+impl<T: ToNode + ?Sized> ToNode for &T {
+    fn to_node(&self) -> Node {
+        (**self).to_node()
+    }
+}
+impl<T: ToNode + ?Sized> ToNode for Box<T> {
+    fn to_node(&self) -> Node {
+        (**self).to_node()
+    }
+}
+impl<T: ToNode + ToOwned + ?Sized> ToNode for std::borrow::Cow<'_, T> {
+    fn to_node(&self) -> Node {
+        (**self).to_node()
+    }
+}
+impl<T: ToNode> ToNode for Option<T> {
+    fn to_node(&self) -> Node {
+        self.as_ref().map_or(Node::Empty, ToNode::to_node)
+    }
+    fn into_node(self) -> Node {
+        self.map_or(Node::Empty, ToNode::into_node)
+    }
+}
+impl<T: ToNode> ToNode for [T] {
+    fn to_node(&self) -> Node {
+        Node::Fragment(self.iter().map(ToNode::to_node).collect())
+    }
+}
+impl<T: ToNode, const N: usize> ToNode for [T; N] {
+    fn to_node(&self) -> Node {
+        self.as_slice().to_node()
+    }
+}
+impl<T: ToNode> ToNode for Vec<T> {
+    fn to_node(&self) -> Node {
+        self.as_slice().to_node()
+    }
+    fn into_node(self) -> Node {
+        Node::Fragment(self.into_iter().map(ToNode::into_node).collect())
+    }
+}
+impl ToNode for Json {
+    fn to_node(&self) -> Node {
+        match self {
+            Json::Int(n) => Node::Text(n.to_string()),
+            Json::Float(f) => Node::Text(f.to_string()),
+            Json::Str(s) => Node::Text(s.clone()),
+            Json::Array(a) => a.to_node(),
+            Json::Object(o) => Node::Fragment(o.iter().map(|(_, v)| v.to_node()).collect()),
+            _ => Node::Empty,
+        }
+    }
+}
+
+impl ToAttr for str {
+    fn to_attr(&self) -> AttrValue {
+        AttrValue::Str(self.to_string())
+    }
+}
+impl ToAttr for String {
+    fn to_attr(&self) -> AttrValue {
+        AttrValue::Str(self.clone())
+    }
+}
+impl ToAttr for char {
+    fn to_attr(&self) -> AttrValue {
+        AttrValue::Str(self.to_string())
+    }
+}
+impl ToAttr for bool {
+    fn to_attr(&self) -> AttrValue {
+        AttrValue::Bool(*self)
+    }
+}
+impl<T: ToAttr + ?Sized> ToAttr for &T {
+    fn to_attr(&self) -> AttrValue {
+        (**self).to_attr()
+    }
+}
+impl<T: ToAttr + ToOwned + ?Sized> ToAttr for std::borrow::Cow<'_, T> {
+    fn to_attr(&self) -> AttrValue {
+        (**self).to_attr()
+    }
+}
+impl<T: ToAttr> ToAttr for Option<T> {
+    fn to_attr(&self) -> AttrValue {
+        self.as_ref().map_or(AttrValue::Null, ToAttr::to_attr)
+    }
+}
+impl ToAttr for Json {
+    fn to_attr(&self) -> AttrValue {
+        match self {
+            Json::Null => AttrValue::Null,
+            Json::Bool(b) => AttrValue::Bool(*b),
+            Json::Int(n) => AttrValue::Str(n.to_string()),
+            Json::Float(f) => AttrValue::Str(f.to_string()),
+            Json::Str(s) => AttrValue::Str(s.clone()),
+            // class={{ "on": open }}: the names whose value is true
+            Json::Object(o) => AttrValue::Str(o.iter().filter(|(_, v)| shown(v)).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")),
+            Json::Array(a) => AttrValue::Str(a.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(" ")),
+        }
+    }
+}
+
+fn shown(v: &Json) -> bool {
+    !matches!(v, Json::Null | Json::Bool(false)) && v.as_str() != Some("") && v.as_i64() != Some(0)
+}
+
+pub fn el(tag: &str, attrs: Vec<Attr>, children: Vec<Node>) -> Node {
+    Node::el(tag, attrs, children)
+}
+pub fn fragment(children: Vec<Node>) -> Node {
+    Node::Fragment(children)
+}
+pub fn text(s: &str) -> Node {
+    Node::Text(s.to_string())
+}
+pub fn nothing() -> Node {
+    Node::Empty
+}
+pub fn node<T: ToNode>(v: T) -> Node {
+    v.into_node()
+}
+pub fn nodes<I: IntoIterator>(list: I) -> Node
+where
+    I::Item: ToNode,
+{
+    Node::Fragment(list.into_iter().map(ToNode::into_node).collect())
+}
+pub fn attr_str(name: &str, v: &str) -> Attr {
+    Attr::str(name, v)
+}
+pub fn attr<T: ToAttr + ?Sized>(name: &str, v: &T) -> Attr {
+    Attr { name: name.to_string(), value: v.to_attr() }
+}
+
+/// `style={{ "width": w }}` as CSS.
+pub fn css(v: Json) -> String {
+    let word = |v: &Json| match v.to_attr() {
+        AttrValue::Str(s) => crate::core::css_escape(&s),
+        AttrValue::Bool(true) => "1".into(),
+        _ => String::new(),
+    };
+    let pairs = v.as_object().unwrap_or(&[]);
+    pairs.iter().filter(|(_, v)| !matches!(v, Json::Null | Json::Bool(false))).map(|(k, v)| format!("{}:{}", crate::core::css_escape(k), word(v))).collect::<Vec<_>>().join(";")
+}
+
+/// A text the browser writes again: its marker, the text, and an end when more text follows (the browser's parser would
+/// make one text of both).
+pub fn text_slot(id: usize, last: bool, v: Node) -> Node {
+    let mut all = vec![Node::Comment(format!("pe:t:{}", id)), v];
+    if !last {
+        all.push(Node::Comment("/".into()));
+    }
+    Node::Fragment(all)
+}
+
+/// Markup the browser renders again.
+pub fn block(id: usize, v: Node) -> Node {
+    Node::Fragment(vec![Node::Comment(format!("pe:b:{}", id)), v, Node::Comment(format!("/pe:b:{}", id))])
+}
+
+/// Markup with `permission="key"`.
+pub fn allowed(key: &str, f: impl FnOnce() -> Node) -> Node {
+    if is_allowed(key) { f() } else { Node::Empty }
+}
+
+pub fn s<T: AsRef<str> + ?Sized>(v: &T) -> &str {
+    v.as_ref()
+}
+pub fn string<T: AsRef<str> + ?Sized>(v: &T) -> String {
+    v.as_ref().to_string()
+}
+
+// --- islands ------------------------------------------------------------------------------------------------------------
+
+/// The browser's side of a component.
+pub struct Comp {
+    pub name: &'static str,
+    pub js: &'static str,
+    pub helpers: &'static [&'static str],
+    /// 1: blocks, 2: context, 4: server functions, 8: live
+    pub features: u8,
+    /// The conditions its JavaScript reads
+    pub asks: &'static [usize],
+    /// Marks what the page needs, from the server's answers
+    pub send: fn(&Island),
+}
+
+#[derive(Default)]
+struct Sent {
+    values: Vec<usize>,
+    states: Vec<&'static str>,
+    lives: Vec<&'static str>,
+}
+
+/// A component while the server renders it: the answers and values the browser may need.
+pub struct Island {
+    comp: &'static Comp,
+    conds: RefCell<BTreeMap<usize, bool>>,
+    values: RefCell<BTreeMap<usize, Option<Json>>>,
+    states: RefCell<Vec<(&'static str, Json)>>,
+    lives: RefCell<BTreeMap<&'static str, Json>>,
+    sent: RefCell<Sent>,
+}
+
+impl Island {
+    pub fn new(comp: &'static Comp) -> Self {
+        Self {
+            comp,
+            conds: RefCell::default(),
+            values: RefCell::default(),
+            states: RefCell::default(),
+            lives: RefCell::default(),
+            sent: RefCell::default(),
+        }
+    }
+
+    /// Asks a condition, once.
+    pub fn cond(&self, k: usize, f: impl FnOnce() -> bool) {
+        if !self.conds.borrow().contains_key(&k) {
+            let v = f();
+            self.conds.borrow_mut().insert(k, v);
+        }
+    }
+
+    /// The answer to a condition where the component asks it.
+    pub fn at(&self, k: usize, f: impl FnOnce() -> bool) -> bool {
+        self.cond(k, f);
+        self.conds.borrow()[&k]
+    }
+
+    pub fn is(&self, k: usize) -> bool {
+        self.ite(k, || true, || false)
+    }
+
+    /// `yes` or `no`, by the answer. One that was never asked can't matter here.
+    pub fn ite(&self, k: usize, yes: impl FnOnce() -> bool, no: impl FnOnce() -> bool) -> bool {
+        let v = self.conds.borrow().get(&k).copied();
+        match v {
+            Some(true) => yes(),
+            Some(false) => no(),
+            None => {
+                let (a, b) = (yes(), no());
+                assert!(a == b, "<{}>: the server didn't ask condition {} before it was needed. Please report this", self.comp.name, k);
+                a
+            }
+        }
+    }
+
+    pub fn value(&self, k: usize, f: impl FnOnce() -> Json) {
+        if !self.values.borrow().contains_key(&k) {
+            let v = f();
+            self.values.borrow_mut().insert(k, Some(v));
+        }
+    }
+
+    /// A value the component may never come to: one that panics is left out, and the browser says so if it needs it.
+    pub fn try_value(&self, k: usize, f: impl FnOnce() -> Json) {
+        if !self.values.borrow().contains_key(&k) {
+            let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+            self.values.borrow_mut().insert(k, v);
+        }
+    }
+
+    pub fn state(&self, name: &'static str, f: impl FnOnce() -> Json) {
+        self.states.borrow_mut().push((name, f()));
+    }
+
+    pub fn live(&self, name: &'static str, channel: &str, f: &str, args: Vec<Json>) {
+        let v = object(vec![("channel", Json::from(channel)), ("rpc", Json::from(f)), ("args", Json::Array(args))]);
+        self.lives.borrow_mut().insert(name, v);
+    }
+
+    pub fn send_value(&self, k: usize) {
+        self.sent.borrow_mut().values.push(k);
+    }
+    pub fn send_state(&self, name: &'static str) {
+        self.sent.borrow_mut().states.push(name);
+    }
+    pub fn send_live(&self, name: &'static str) {
+        self.sent.borrow_mut().lives.push(name);
+    }
+
+    /// The component's markup as an island, with what its browser code needs for this visitor.
+    pub fn finish(&self, child: Node) -> Node {
+        (self.comp.send)(self);
+        let sent = self.sent.borrow();
+        let mut props = Json::object();
+        for k in self.comp.asks {
+            if let Some(v) = self.conds.borrow().get(k) {
+                props.insert(format!("c{}", k), Json::Bool(*v));
+            }
+        }
+        for k in &sent.values {
+            match self.values.borrow().get(k) {
+                Some(Some(v)) => props.insert(format!("v{}", k), v.clone()),
+                Some(None) => {}
+                None => panic!("<{}>: the server didn't compute value {} before it was needed. Please report this", self.comp.name, k),
+            }
+        }
+        let mut state = Json::object();
+        for (name, v) in self.states.borrow().iter() {
+            if sent.states.contains(name) {
+                state.insert(*name, v.clone());
+            }
+        }
+        let mut live = Json::object();
+        for name in &sent.lives {
+            if let Some(v) = self.lives.borrow().get(name) {
+                live.insert(*name, v.clone());
+            }
+        }
+        let id = HERE.with(|h| {
+            let mut h = h.borrow_mut();
+            h.ids += 1;
+            if !h.islands.iter().any(|c| std::ptr::eq(*c, self.comp)) {
+                h.islands.push(self.comp);
+            }
+            format!("{}{}", h.prefix, h.ids)
+        });
+        Node::Island {
+            id,
+            component: self.comp.name.to_string(),
+            state,
+            props,
+            live: (!sent.lives.is_empty()).then_some(live),
+            calls: None,
+            child: Box::new(child),
+        }
+    }
+}
+
+// --- the page being rendered --------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+pub(crate) struct Here {
+    pub prefix: &'static str,
+    ids: usize,
+    pub islands: Vec<&'static Comp>,
+    pub title: Option<String>,
+    pub head: Vec<String>,
+    pub redirect: Option<String>,
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    pub grants: Vec<String>,
+    pub slot: Option<Node>,
+}
+
+thread_local! {
+    pub(crate) static HERE: RefCell<Here> = RefCell::default();
+}
+
+/// The page a component is part of: its title, what goes in its head, its address.
+pub struct Page;
+
+impl Page {
+    pub fn title(t: impl Into<String>) {
+        HERE.with(|h| h.borrow_mut().title = Some(t.into()));
+    }
+    /// HTML for the page's head: trusted, so never put what someone typed in it.
+    pub fn head(html: impl Into<String>) {
+        HERE.with(|h| h.borrow_mut().head.push(html.into()));
+    }
+    /// Sends the visitor to another page of this site.
+    pub fn redirect(to: impl Into<String>) {
+        HERE.with(|h| h.borrow_mut().redirect = Some(to.into()));
+    }
+    pub fn path() -> String {
+        HERE.with(|h| h.borrow().path.clone())
+    }
+    /// `?name=value` of the address, or `other`.
+    pub fn query(name: &str, other: &str) -> String {
+        HERE.with(|h| h.borrow().query.get(name).cloned().unwrap_or_else(|| other.to_string()))
+    }
+}
+
+/// Whether the visitor has a permission ("tasks.edit").
+pub fn is_allowed(key: &str) -> bool {
+    HERE.with(|h| crate::auth::permissions::check_grants(&h.borrow().grants, key))
+}
+
+/// Where the layout has the page.
+pub fn slot() -> Node {
+    HERE.with(|h| h.borrow_mut().slot.take()).unwrap_or(Node::Empty)
+}
+
+// --- at hand in every component -----------------------------------------------------------------------------------------
+
+/// `let mut n = state(0);`: a value that browser code changes, and the markup with it. The server has its first value.
+pub fn state<T>(first: T) -> T {
+    first
+}
+/// `let mut cart = context("cart", 0);`: a state that all islands of the page share.
+pub fn context<T>(_name: &str, first: T) -> T {
+    first
+}
+/// `let rows = live("tasks", load_tasks());`: loaded again in every browser after `publish("tasks")`.
+pub fn live<T>(_channel: &str, first: T) -> T {
+    first
+}
+
+/// `class={cx("card", { "open": open })}`
+#[macro_export]
+macro_rules! cx {
+    ($($x:expr),* $(,)?) => {
+        $crate::rt::class_names(&[$($crate::rt::to_json(&($x))),*])
+    };
+}
+pub use crate::cx;
+
+pub fn class_names(parts: &[Json]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        if let AttrValue::Str(s) = p.to_attr() {
+            if !s.trim().is_empty() {
+                out.push(s.trim().to_string());
+            }
+        }
+    }
+    out.join(" ")
+}
+
+pub fn map<I: IntoIterator, R>(items: I, f: impl FnMut(I::Item) -> R) -> Vec<R> {
+    items.into_iter().map(f).collect()
+}
+pub fn filter<I: IntoIterator>(items: I, f: impl FnMut(&I::Item) -> bool) -> Vec<I::Item> {
+    items.into_iter().filter(f).collect()
+}
+pub fn max<T: PartialOrd>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+pub fn min<T: PartialOrd>(a: T, b: T) -> T {
+    if a < b { a } else { b }
+}
+
+pub trait Len {
+    fn len_of(&self) -> usize;
+}
+impl Len for str {
+    fn len_of(&self) -> usize {
+        self.len()
+    }
+}
+impl Len for String {
+    fn len_of(&self) -> usize {
+        self.len()
+    }
+}
+impl<T> Len for [T] {
+    fn len_of(&self) -> usize {
+        self.len()
+    }
+}
+impl<T> Len for Vec<T> {
+    fn len_of(&self) -> usize {
+        self.len()
+    }
+}
+impl<T: Len + ?Sized> Len for &T {
+    fn len_of(&self) -> usize {
+        (**self).len_of()
+    }
+}
+pub fn len<T: Len>(v: T) -> usize {
+    v.len_of()
+}
+
+/// The whole number in a text, or 0.
+pub fn parse_int(s: impl AsRef<str>) -> i64 {
+    s.as_ref().trim().parse().unwrap_or(0)
+}
+/// The number in a text, or 0.
+pub fn parse_float(s: impl AsRef<str>) -> f64 {
+    s.as_ref().trim().parse().unwrap_or(0.0)
+}
+
+/// A number with commas and a fixed number of decimals: `number_format(1234.5, 2)` is "1,234.50".
+pub fn number_format(n: impl Into<Number>, decimals: usize) -> String {
+    let s = format!("{:.*}", decimals, n.into().0);
+    let (sign, s) = s.strip_prefix('-').map_or(("", s.as_str()), |r| ("-", r));
+    let (whole, rest) = s.split_once('.').map_or((s, String::new()), |(a, b)| (a, format!(".{}", b)));
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{}{}{}", sign, out, rest)
+}
+pub struct Number(f64);
+macro_rules! number {
+    ($($t:ty),*) => {$( impl From<$t> for Number { fn from(n: $t) -> Self { Number(n as f64) } } )*};
+}
+number!(i32, i64, u32, u64, usize, f64);
+
+pub fn ucfirst(s: impl AsRef<str>) -> String {
+    let mut c = s.as_ref().chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+pub fn url_encode(s: impl AsRef<str>) -> String {
+    s.as_ref().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect()
+}
+
+/// Tells every browser with `live(channel, ...)` to load again.
+pub fn publish(channel: &str) {
+    if let Some(hub) = serve::hub() {
+        hub.publish(channel, Json::object());
+    }
+}
+
+// --- what comes in, what goes out ---------------------------------------------------------------------------------------
+
+/// An argument of a server function.
+pub fn arg<T: FromJson>(args: &[Json], i: usize, name: &str) -> Result<T, RpcError> {
+    T::from_json(args.get(i).unwrap_or(&Json::Null)).map_err(|e| RpcError::new(422, format!("{} {}", name, e)))
+}
+pub fn admin_arg<T: FromJson>(args: &Json, name: &str) -> Result<T, RpcError> {
+    let v = args.get(name).cloned().unwrap_or(Json::Null);
+    read_text_or_json(&v).map_err(|e| RpcError::new(422, format!("{} {}", name, e)))
+}
+
+/// What came as text may be a number or a bool.
+fn read_text_or_json<T: FromJson>(v: &Json) -> Result<T, String> {
+    let first = T::from_json(v);
+    match (&first, v) {
+        (Err(_), Json::Str(s)) => match Json::parse(s.trim()) {
+            Ok(j @ (Json::Int(_) | Json::Float(_) | Json::Bool(_))) => T::from_json(&j).or(first),
+            _ => first,
+        },
+        _ => first,
+    }
+}
+
+fn bad_request(name: &str, e: &str) -> Response {
+    Response::json(400, &object(vec![("error", Json::from(format!("{} {}", name, e)))]))
+}
+
+/// A part of the page's address. One that doesn't fit its type is an address with no page.
+pub fn path_param<T: FromJson>(req: &Request, name: &str) -> Result<T, Response> {
+    let v = req.params.get(name).map_or(Json::Null, |s| Json::from(s.as_str()));
+    read_text_or_json(&v).map_err(|_| Response::text(404, "Not Found"))
+}
+
+/// A parameter of an endpoint: from its address, its query, its form or its JSON body.
+pub fn request_value<T: FromJson>(req: &Request, name: &str) -> Result<T, Response> {
+    let text = req.params.get(name).or_else(|| req.query.get(name)).or_else(|| req.form.get(name));
+    let v = match text {
+        Some(s) => Json::from(s.as_str()),
+        None if req.is_json() => match req.json() {
+            Ok(j) => return T::from_json(j.get(name).unwrap_or(&Json::Null)).map_err(|e| bad_request(name, &e)),
+            Err(_) => return Err(Response::json_raw(400, r#"{"error":"The body isn't valid JSON"}"#)),
+        },
+        None => Json::Null,
+    };
+    read_text_or_json(&v).map_err(|e| bad_request(name, &e))
+}
+
+pub fn upload(req: &Request, name: &str) -> Result<crate::http::request::UploadedFile, Response> {
+    req.files.iter().find(|f| f.field_name == name).cloned().ok_or_else(|| bad_request(name, "must be a file"))
+}
+
+pub fn reply<T: ToJson>(v: T) -> Result<Json, RpcError> {
+    Ok(v.to_json())
+}
+pub fn reply_result<T: ToJson, E: Failure>(v: Result<T, E>) -> Result<Json, RpcError> {
+    v.map(|v| v.to_json()).map_err(Failure::into_rpc)
+}
+
+/// The error of a function the browser calls. A text is for the visitor; any other error is logged, and the visitor gets
+/// "Internal Server Error".
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't be the error of a function the browser calls",
+    note = "use String or RpcError (what the visitor sees), or Box<dyn std::error::Error> (logged, not shown)"
+)]
+pub trait Failure {
+    fn into_rpc(self) -> RpcError;
+}
+impl Failure for RpcError {
+    fn into_rpc(self) -> RpcError {
+        self
+    }
+}
+impl Failure for String {
+    fn into_rpc(self) -> RpcError {
+        RpcError::new(422, self)
+    }
+}
+impl Failure for &str {
+    fn into_rpc(self) -> RpcError {
+        RpcError::new(422, self)
+    }
+}
+macro_rules! hidden {
+    ($($t:ty),*) => {$(
+        impl Failure for $t {
+            fn into_rpc(self) -> RpcError {
+                eprintln!("[lyn] a server function failed: {}", self);
+                RpcError::internal(self.to_string())
+            }
+        }
+    )*};
+}
+hidden!(Box<dyn std::error::Error>, Box<dyn std::error::Error + Send + Sync>, std::io::Error, std::num::ParseIntError, std::num::ParseFloatError, std::fmt::Error);
+
+pub fn tried<T, E: Failure>(v: Result<T, E>) -> Result<T, Response> {
+    v.map_err(|e| {
+        let e = e.into_rpc();
+        let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
+        Response::json(e.status, &object(vec![("error", Json::from(shown))]))
+    })
+}
+pub fn page_result<E: Failure>(v: Result<Node, E>) -> Result<Node, Response> {
+    v.map_err(|e| {
+        let e = e.into_rpc();
+        let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
+        Response::html(e.status, format!("<!doctype html><title>Error</title><h1>{}</h1>", crate::core::escape_html(&shown)))
+    })
+}
+pub fn respond(r: Response) -> Response {
+    r
+}
+pub fn respond_text(s: impl AsRef<str>) -> Response {
+    Response::text(200, s.as_ref())
+}
+pub fn respond_empty(_: ()) -> Response {
+    Response::new(204, Vec::new())
+}
+pub fn respond_json<T: ToJson>(v: T) -> Response {
+    Response::json(200, &v.to_json())
+}

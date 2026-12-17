@@ -247,6 +247,11 @@ impl AdminPanel {
         with_admin_headers(Response::text(404, "Not Found"))
     }
 
+    /// Who `req` is to the Admin Console, if it lets them in.
+    pub fn identity(&self, req: &Request) -> Option<String> {
+        self.authenticate_request(req)
+    }
+
     fn authenticate_request(&self, req: &Request) -> Option<String> {
         // 1. Custom guard predicate
         if let Some(guard) = &self.opts.guard {

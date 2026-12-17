@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use crate::admin::{AdminOptions, AdminPanel};
 use crate::auth::Permissions;
-use crate::compiler::{compile_source, render_component_ssr_ext, CompiledProject, SsrRenderOpts};
+use crate::compiler::{compile_source, render_component_ssr_ext, CompiledProject, LynConfig, SsrRenderOpts};
+use crate::native::run as native_run;
 use crate::config::Env;
 use crate::core::escape_attr_into;
 use crate::crypto::random_hex;
@@ -80,13 +81,14 @@ Usage:
 
 Commands:
   new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Rust application
-  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--split] [--replicas N] [--service name]
-                                                 Start live server + Studio (/_lyn/studio) + Admin (/_lyn/admin)
+  serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot]
+                                                 Build the project's app, run it, and build it again when a file
+                                                 changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin)
   check [target] [--format=text|github|json]     Static-check all .lynrs files & routes
   list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
   compile <file|dir> [--out-rs=...] [--out-js=...]  Compile .lynrs files to Rust + JS
-  build [target] [--out dist] [--static]         Compile .lynrs cache and static HTML/JS bundle
-  cache [target] / clear [target]                Precompile or clean .lyn-cache/
+  build [target] [--out dist]                    Build the project's app as one optimized program: dist/app
+  cache [target] / clear [target]                Write the app's Rust into .lyn-cache/app, or delete .lyn-cache/
   test [target]                                  Run static checks and `cargo test`
   migrate[:status|:rollback] [target]            Run, inspect, or roll back SQLite migrations
   queue:work|status|failed|retry [target]        Inspect or process durable background job queue
@@ -255,8 +257,7 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
 
     let (files_checked, diagnostics) = if path.is_file() {
         let src = fs::read_to_string(path).unwrap_or_default();
-        let cf = compile_source(&src, target);
-        (1usize, cf.diagnostics)
+        (1usize, native_run::check_file(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), &src))
     } else {
         let proj = CompiledProject::scan_and_compile(path);
         (proj.files.len(), proj.diagnostics)
@@ -301,13 +302,8 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
         for d in &diagnostics {
             let _ = writeln!(
                 out,
-                "{}:{}:{}: [{}] {} — {}",
-                d.file,
-                d.line,
-                d.col,
-                d.code,
-                d.severity.as_str(),
-                d.message
+                "{}",
+                native_run::show(d)
             );
         }
     }
@@ -404,6 +400,11 @@ fn cmd_compile(args: &[String], out: &mut dyn Write) -> u8 {
             let _ = writeln!(out, "File not found: {}", target);
             return 1;
         };
+        let full = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let dir = native_run::project_of(&full);
+        if dir.as_ref().is_none_or(|d| LynConfig::load(d).demo.is_none()) {
+            return compile_own_file(&full, dir.as_deref(), &src, args, out);
+        }
         let cf = compile_source(&src, target);
         if let Some(rs_out) = flag_value(args, "--out-rs") {
             let _ = fs::write(rs_out, &cf.rs_code);
@@ -426,6 +427,19 @@ fn cmd_compile(args: &[String], out: &mut dyn Write) -> u8 {
         return if cf.has_errors() { 1 } else { 0 };
     }
 
+    let config = LynConfig::load(p);
+    if config.demo.is_none() {
+        return match native_run::Builder::new(p, false).and_then(|b| b.write(&config)) {
+            Ok((app, dir)) => {
+                let _ = writeln!(out, "Compiled {} .lynrs file(s) -> {}", app.files.len(), dir.display());
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(out, "{}", e);
+                1
+            }
+        };
+    }
     let proj = CompiledProject::scan_and_compile(p);
     match proj.write_cache() {
         Ok(dir) => {
@@ -437,6 +451,41 @@ fn cmd_compile(args: &[String], out: &mut dyn Write) -> u8 {
             1
         }
     }
+}
+
+/// `lynrs compile file`: the Rust and the JavaScript of one file of a project.
+fn compile_own_file(file: &Path, dir: Option<&Path>, src: &str, args: &[String], out: &mut dyn Write) -> u8 {
+    let (sources, pages, rel) = match dir {
+        Some(d) => {
+            let config = LynConfig::load(d);
+            let rel = file.strip_prefix(d).unwrap_or(file).to_string_lossy().replace('\\', "/");
+            (native_run::sources(d, &config), native_run::pages_dir(&config), rel)
+        }
+        None => {
+            let rel = file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            (vec![(rel.clone(), src.to_string())], String::new(), rel)
+        }
+    };
+    let app = crate::native::codegen::translate(sources, &pages);
+    let wrong: Vec<_> = app.problems.iter().filter(|p| p.file == rel).collect();
+    for p in &wrong {
+        let _ = writeln!(out, "{}", native_run::show(p));
+    }
+    let Some(i) = app.files.iter().position(|f| f.path == rel) else { return 1 };
+    let names: Vec<&str> = app.files[i].funcs.iter().map(|f| f.name.as_str()).collect();
+    let js: String = app.scripts.iter().filter(|s| names.contains(&s.0.as_str())).map(|s| s.1.as_str()).collect();
+    if let Some(to) = flag_value(args, "--out-rs") {
+        let _ = fs::write(to, &app.rust[i]);
+        let _ = writeln!(out, "Wrote compiled Rust -> {}", to);
+    }
+    if let Some(to) = flag_value(args, "--out-js") {
+        let _ = fs::write(to, &js);
+        let _ = writeln!(out, "Wrote compiled JS   -> {}", to);
+    }
+    if flag_value(args, "--out-rs").is_none() && flag_value(args, "--out-js").is_none() {
+        let _ = writeln!(out, "=== Rust ===\n{}\n=== JavaScript ===\n{}", app.rust[i], if js.is_empty() { "(none: this file is static)" } else { &js });
+    }
+    if wrong.is_empty() { 0 } else { 1 }
 }
 
 fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
@@ -452,6 +501,12 @@ fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
 fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
     let target = Path::new(first_positional(args, "."));
     let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("dist"));
+    if LynConfig::load(target).demo.is_none() {
+        return native_run::build(target, &out_dir, out).unwrap_or_else(|e| {
+            let _ = writeln!(out, "[lynrs] {}", e);
+            1
+        });
+    }
     let proj = CompiledProject::scan_and_compile(target);
     let _ = proj.write_cache();
     let _ = fs::create_dir_all(&out_dir);
@@ -466,12 +521,16 @@ fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
     0
 }
 
-/// Builds a complete runnable `App` for any `.lynrs` project directory (shared by `lynrs serve` and E2E tests!).
+/// The runnable `App` of one of the bundled example apps (`"demo"` in lyn.json), whose server functions are part of
+/// `lynrs` itself. Any other project is a program of its own: see `native::run`.
 pub fn build_project_app(
     project_dir: &Path,
     hot: bool,
     force_production: Option<bool>,
 ) -> Result<(App, DemoRuntime, Permissions), String> {
+    if LynConfig::load(project_dir).demo.is_none() {
+        return Err(format!("{} isn't one of the bundled example apps: `lynrs serve` builds it as a program", project_dir.display()));
+    }
     let env = Env::load_file(project_dir.join(".env"));
     let production = force_production.unwrap_or_else(|| env.is_production());
 
@@ -871,6 +930,13 @@ fn cmd_serve(args: &[String], out: &mut dyn Write) -> u8 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8080);
     let hot = !has_flag(args, "--no-hot");
+    if LynConfig::load(&target).demo.is_none() {
+        let opts = native_run::ServeOptions { host, port: flag_value(args, "--port").map(str::to_string), hot };
+        return native_run::serve(&target, &opts, out).unwrap_or_else(|e| {
+            let _ = writeln!(out, "[lynrs] {}", e);
+            1
+        });
+    }
 
     match build_project_app(&target, hot, None) {
         Ok((app, _, _)) => {

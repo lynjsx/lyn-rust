@@ -197,9 +197,9 @@ impl LspServer {
 }
 
 fn publish_diagnostics(uri: &str, text: &str) -> Json {
-    let cf = compile_source(text, uri);
-    let diags: Vec<Json> = cf
-        .diagnostics
+    let path = crate::http::security::percent_decode(uri.strip_prefix("file://").unwrap_or(uri)).unwrap_or_else(|| uri.to_string());
+    let found = crate::native::run::check_file(std::path::Path::new(&path), text);
+    let diags: Vec<Json> = found
         .into_iter()
         .map(|d| {
             let mut start = Json::object();

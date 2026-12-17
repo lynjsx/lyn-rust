@@ -34,32 +34,15 @@ pub enum DemoAppKind {
 }
 
 impl DemoAppKind {
+    /// The example app that lyn.json names: `"demo": "kanban"`.
     pub fn detect(project_dir: &Path) -> Self {
-        let name = project_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match name.as_str() {
-            "site" => DemoAppKind::Site,
-            "kanban" => DemoAppKind::Kanban,
-            "roster" => DemoAppKind::Roster,
-            "coop" => DemoAppKind::Coop,
-            "taskboard" => DemoAppKind::Taskboard,
-            _ => {
-                // Fallback: inspect public/ or pages/
-                if project_dir.join("public/site.css").is_file() {
-                    DemoAppKind::Site
-                } else if project_dir.join("ui/pages/sprints.lynrs").is_file() {
-                    DemoAppKind::Kanban
-                } else if project_dir.join("ui/pages/analytics.lynrs").is_file() {
-                    DemoAppKind::Roster
-                } else if project_dir.join("ui/pages/petty_cash.lynrs").is_file() {
-                    DemoAppKind::Coop
-                } else {
-                    DemoAppKind::Generic
-                }
-            }
+        match crate::compiler::LynConfig::load(project_dir).demo.as_deref() {
+            Some("site") => DemoAppKind::Site,
+            Some("kanban") => DemoAppKind::Kanban,
+            Some("roster") => DemoAppKind::Roster,
+            Some("coop") => DemoAppKind::Coop,
+            Some("taskboard") => DemoAppKind::Taskboard,
+            _ => DemoAppKind::Generic,
         }
     }
 }

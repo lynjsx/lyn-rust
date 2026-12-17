@@ -23,6 +23,8 @@ pub struct LynConfig {
     pub navigation: String,
     pub rpc_path: String,
     pub bootstrap: Option<String>,
+    /// One of the bundled example apps, whose server functions are compiled into `lynrs` (see src/demo)
+    pub demo: Option<String>,
 }
 
 impl Default for LynConfig {
@@ -37,6 +39,7 @@ impl Default for LynConfig {
             navigation: "spa".to_string(),
             rpc_path: "/_lyn/rpc".to_string(),
             bootstrap: None,
+            demo: None,
         }
     }
 }
@@ -81,6 +84,7 @@ impl LynConfig {
         if let Some(boot) = json.get("bootstrap").and_then(Json::as_str) {
             cfg.bootstrap = Some(boot.to_string());
         }
+        cfg.demo = json.get("demo").and_then(Json::as_str).map(str::to_string);
         cfg
     }
 }
@@ -189,6 +193,16 @@ impl CompiledProject {
 
             let in_pages = is_in_pages_dir(&rel, &pages_prefix);
 
+            // A file of the pages folder has one page: what has a #[route], or the component named after the file
+            let routed = cf.functions.iter().any(|f| f.is_component && f.directives.route.is_some());
+            let comps: Vec<&FunctionMeta> = cf.functions.iter().filter(|f| f.is_component).collect();
+            let stem = Path::new(&rel).file_stem().and_then(|s| s.to_str()).unwrap_or("").replace(['_', '-', '[', ']'], "").to_ascii_lowercase();
+            let the_page = match comps.as_slice() {
+                _ if routed => None,
+                [one] => Some(one.name.clone()),
+                many => many.iter().find(|f| f.name.to_ascii_lowercase() == stem).map(|f| f.name.clone()),
+            };
+
             for func in &cf.functions {
                 if let Some(svc) = &func.directives.service {
                     if !services.contains(svc) {
@@ -224,7 +238,7 @@ impl CompiledProject {
                             is_not_found,
                             is_interactive: func.is_interactive,
                         });
-                    } else if in_pages {
+                    } else if in_pages && the_page.as_deref() == Some(func.name.as_str()) {
                         let inferred = infer_route_from_file(&rel, &pages_prefix);
                         pages.push(PageEntry {
                             method: "GET".to_string(),
@@ -266,6 +280,12 @@ impl CompiledProject {
                     }
                 }
             }
+        }
+
+        // An app of one's own is compiled by `native`: what it can't follow is an error there
+        if config.demo.is_none() {
+            let all = crate::native::run::sources(&root, &config);
+            diagnostics = crate::native::codegen::translate(all, &pages_prefix).problems;
         }
 
         Self {
@@ -356,7 +376,7 @@ impl CompiledProject {
     }
 }
 
-fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let p = entry.path();

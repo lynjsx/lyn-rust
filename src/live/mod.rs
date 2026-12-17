@@ -207,8 +207,10 @@ impl LiveHub {
             }
         }
 
+        // (`since` is what the browser's runtime calls it)
         let cursor: u64 = req
             .query_param("cursor")
+            .or_else(|| req.query_param("since"))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let is_stream = req.query_param("stream").map(|v| v == "1" || v == "true").unwrap_or(false);

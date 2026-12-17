@@ -1,0 +1,604 @@
+//! The server of an app: what the `main.rs` that `lynrs` writes calls with the app's pages, endpoints and functions.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use super::{object, Comp, Here, HERE};
+use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
+use crate::auth::Permissions;
+use crate::compiler::{AdminPanelType, LynConfig};
+use crate::config::Env;
+use crate::core::{escape_html, Node};
+use crate::dev::{render_error_page, Profiler, Studio};
+use crate::http::security::{is_dev_request_allowed, is_local_redirect};
+use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
+use crate::json::Json;
+use crate::live::LiveHub;
+use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
+
+pub type Render = fn(&mut Request) -> Result<Node, Response>;
+
+/// `#[auth]`, `#[permission]` and `#[rate_limit]` of a function.
+#[derive(Debug, Clone, Copy)]
+pub struct Guard {
+    pub auth: bool,
+    pub ability: Option<&'static str>,
+    pub redirect: Option<&'static str>,
+    pub permissions: &'static [&'static str],
+    pub rate: Option<(u32, u64)>,
+}
+
+pub struct Page {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub name: &'static str,
+    pub file: &'static str,
+    pub render: Render,
+    pub guard: Guard,
+}
+
+pub struct Endpoint {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub name: &'static str,
+    pub file: &'static str,
+    pub call: fn(&mut Request) -> Result<Response, Response>,
+    pub guard: Guard,
+}
+
+pub struct Rpc {
+    pub name: &'static str,
+    pub params: &'static [&'static str],
+    pub call: fn(&Request, &[Json]) -> Result<Json, RpcError>,
+    pub service: &'static str,
+    pub guard: Guard,
+}
+
+pub struct Admin {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub group: &'static str,
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub icon: &'static str,
+    pub order: i32,
+    pub columns: &'static [&'static str],
+    pub confirm: Option<&'static str>,
+    pub danger: bool,
+    pub ability: Option<&'static str>,
+    pub submit: &'static str,
+    pub auto_load: bool,
+    pub call: fn(&Request, &Json) -> Result<Json, RpcError>,
+}
+
+pub struct Spec {
+    pub pages: &'static [Page],
+    pub endpoints: &'static [Endpoint],
+    pub rpcs: &'static [Rpc],
+    pub admin: &'static [Admin],
+    /// Key, label, group, description, file
+    pub permissions: &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)],
+    pub channels: &'static [&'static str],
+    pub layout: Option<Render>,
+    pub not_found: Option<Render>,
+    pub setup: Option<fn(&mut Setup) -> Result<(), String>>,
+}
+
+type UserFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
+type AbilityFn = Arc<dyn Fn(&Request, &str) -> bool + Send + Sync>;
+
+/// What the app's setup gets before the server starts: `pub fn setup(s: &mut Setup) -> Result<(), String>` in the Rust
+/// file that `"bootstrap"` in lyn.json names.
+pub struct Setup<'a> {
+    pub app: &'a mut App,
+    pub env: &'a Env,
+    pub live: LiveHub,
+    pub permissions: Permissions,
+    pub admin: AdminPanel,
+    pub production: bool,
+    user: Option<UserFn>,
+    ability: Option<AbilityFn>,
+}
+
+impl Setup<'_> {
+    /// Who is asking: the id that `#[auth]` needs and permissions are given to. Without it, whoever may use the Admin
+    /// Console is the one user there is.
+    pub fn user(&mut self, f: impl Fn(&Request) -> Option<String> + Send + Sync + 'static) {
+        self.user = Some(Arc::new(f));
+    }
+    /// What `#[auth("ability")]` asks. Without it, nobody has an ability.
+    pub fn ability(&mut self, f: impl Fn(&Request, &str) -> bool + Send + Sync + 'static) {
+        self.ability = Some(Arc::new(f));
+    }
+}
+
+static HUB: OnceLock<RwLock<Option<LiveHub>>> = OnceLock::new();
+
+pub(crate) fn hub() -> Option<LiveHub> {
+    HUB.get()?.read().unwrap().clone()
+}
+
+/// Everything a request needs.
+struct Shared {
+    spec: &'static Spec,
+    name: String,
+    production: bool,
+    hot: bool,
+    spa: bool,
+    css: Option<String>,
+    favicon: bool,
+    perms: Permissions,
+    admin: AdminPanel,
+    user: Option<UserFn>,
+    ability: Option<AbilityFn>,
+    limits: RateLimiter,
+    /// Where `lynrs serve` says how the last build went
+    status: Option<PathBuf>,
+}
+
+impl Shared {
+    fn user(&self, req: &Request) -> Option<String> {
+        if req.user_id.is_some() {
+            return req.user_id.clone();
+        }
+        match &self.user {
+            Some(f) => f(req),
+            None => self.admin.identity(req).map(|_| ADMIN_USER.to_string()),
+        }
+    }
+
+    fn check(&self, g: &Guard, name: &str, req: &Request) -> Result<(), Refused> {
+        if let Some((max, secs)) = g.rate {
+            let r = self.limits.check(&format!("{}:{}", name, req.remote_addr), max, secs);
+            if !r.allowed {
+                return Err(Refused { status: 429, message: "Too Many Requests", retry: r.retry_after });
+            }
+        }
+        if !g.auth && g.permissions.is_empty() {
+            return Ok(());
+        }
+        let Some(user) = self.user(req) else {
+            return Err(Refused { status: 401, message: "Please sign in", retry: 0 });
+        };
+        let may = g.permissions.iter().all(|p| self.perms.check(Some(&user), p))
+            && g.ability.is_none_or(|a| self.ability.as_ref().is_some_and(|f| f(req, a)) || (self.ability.is_none() && self.user.is_none()));
+        if may { Ok(()) } else { Err(Refused { status: 403, message: "Forbidden", retry: 0 }) }
+    }
+
+    fn build_error(&self) -> Option<String> {
+        let s = std::fs::read_to_string(self.status.as_ref()?).ok()?;
+        s.strip_prefix("error\n").map(str::to_string)
+    }
+}
+
+struct Refused {
+    status: u16,
+    message: &'static str,
+    retry: u64,
+}
+
+/// The one user of an app without users of its own: whoever the Admin Console lets in.
+const ADMIN_USER: &str = "admin@localhost";
+
+fn refuse(r: Refused, redirect: Option<&str>, page: bool) -> Response {
+    if let (401, Some(to)) = (r.status, redirect) {
+        if let Ok(res) = Response::redirect(to, 302) {
+            return res;
+        }
+    }
+    let mut res = if page {
+        Response::html(r.status, format!("<!doctype html><title>{0}</title><h1>{0}</h1>", r.message))
+    } else {
+        Response::json(r.status, &object(vec![("error", Json::from(r.message))]))
+    };
+    if r.retry > 0 {
+        let _ = res.set_header("Retry-After", &r.retry.to_string());
+    }
+    res
+}
+
+fn failed(production: bool, what: &str, e: Box<dyn std::any::Any + Send>) -> Response {
+    let message = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+    eprintln!("[lyn] {} panicked: {}", what, message);
+    render_error_page(production, &format!("{} panicked", what), &message, None, None)
+}
+
+fn begin(prefix: &'static str, req: &Request, grants: Vec<String>, slot: Option<Node>) {
+    HERE.with(|h| *h.borrow_mut() = Here { prefix, path: req.path.clone(), query: req.query.clone(), grants, slot, ..Default::default() });
+}
+
+fn end() -> Here {
+    HERE.with(|h| std::mem::take(&mut *h.borrow_mut()))
+}
+
+fn page(sh: &Shared, req: &mut Request, render: Render, name: &str, status: u16) -> Response {
+    if let Some(e) = sh.build_error() {
+        return build_failed(&e);
+    }
+    let user = sh.user(req);
+    let grants = user.as_deref().map(|u| sh.perms.effective_permissions(u)).unwrap_or_default();
+    begin("i", req, grants.clone(), None);
+    let body = catch_unwind(AssertUnwindSafe(|| render(req)));
+    let here = end();
+    let body = match body {
+        Ok(Ok(n)) => n,
+        Ok(Err(r)) if r.status == 404 && status != 404 => return not_found(sh, req),
+        Ok(Err(r)) => return r,
+        Err(e) => return failed(sh.production, name, e),
+    };
+    if let Some(to) = &here.redirect {
+        return if is_local_redirect(to) {
+            Response::redirect(to, 302).unwrap_or_else(|e| Response::text(500, e))
+        } else {
+            failed(sh.production, name, Box::new(format!("Page::redirect({:?}) leaves this site: give a path (/...)", to)))
+        };
+    }
+    let has_layout = sh.spec.layout.is_some();
+    let slot = Node::Element { tag: "lyn-slot".into(), attrs: vec![crate::core::Attr::str("data-pe-slot", if has_layout { "Layout" } else { "" })], children: vec![body] };
+    let (tree, outer) = match sh.spec.layout {
+        None => (slot, Here::default()),
+        Some(layout) => {
+            begin("l", req, grants.clone(), Some(slot));
+            let l = catch_unwind(AssertUnwindSafe(|| layout(req)));
+            let outer = end();
+            match l {
+                Ok(Ok(n)) => (n, outer),
+                Ok(Err(r)) => return r,
+                Err(e) => return failed(sh.production, "Layout", e),
+            }
+        }
+    };
+    document(sh, tree, here, outer, &grants, status)
+}
+
+fn not_found(sh: &Shared, req: &mut Request) -> Response {
+    match sh.spec.not_found {
+        Some(r) => page(sh, req, r, "NotFound", 404),
+        None => Response::text(404, "Not Found"),
+    }
+}
+
+fn scripts_of(islands: &[&'static Comp], flags: &mut FeatureFlags, helpers: &mut BTreeSet<String>) -> String {
+    let mut js = String::new();
+    for c in islands {
+        flags.blocks |= c.features & 1 != 0;
+        flags.context |= c.features & 2 != 0;
+        flags.server |= c.features & 4 != 0;
+        flags.live |= c.features & 8 != 0;
+        helpers.extend(c.helpers.iter().map(|h| h.to_string()));
+        js.push_str(c.js);
+    }
+    js
+}
+
+/// JavaScript inside `<script>`: nothing in it can end the element.
+fn script(js: &str) -> String {
+    js.replace("</", "<\\/").replace("<!--", "<\\!--")
+}
+
+fn document(sh: &Shared, tree: Node, here: Here, outer: Here, grants: &[String], status: u16) -> Response {
+    let mut flags = FeatureFlags::default();
+    let mut helpers = BTreeSet::new();
+    let layout_js = scripts_of(&outer.islands, &mut flags, &mut helpers);
+    let page_js = scripts_of(&here.islands, &mut flags, &mut helpers);
+    let body = tree.render();
+    let mut scripts = String::new();
+    if !layout_js.is_empty() || !page_js.is_empty() || sh.hot {
+        scripts.push_str(&format!("<script src=\"{}\" data-lyn-runtime></script>\n", script_url("lyn.js")));
+        flags.nav = sh.spa;
+        let extensions = build_inline_extensions(&flags, &helpers.into_iter().collect::<Vec<_>>());
+        if !layout_js.is_empty() {
+            scripts.push_str(&format!("<script data-lyn-runtime>{}{}</script>\n", extensions, script(&layout_js)));
+        }
+        if !page_js.is_empty() {
+            // (a page arriving by navigation brings what its components need)
+            scripts.push_str(&format!("<script data-lyn-components>{}{}</script>\n", extensions, script(&page_js)));
+        }
+        if sh.spa || sh.hot {
+            scripts.push_str(&format!("<script src=\"{}\"></script>\n", script_url("nav.js")));
+        }
+        if sh.hot {
+            scripts.push_str(&format!("<script src=\"{}\"></script>\n", script_url("hmr.js")));
+        }
+    }
+    let mut head = String::new();
+    let mut meta = |name: &str, content: &str| head.push_str(&format!("<meta name=\"{}\" content=\"{}\">\n", name, escape_html(content)));
+    meta("lyn-rpc", "/_lyn/rpc");
+    meta("lyn-permissions", &Json::Array(grants.iter().map(|g| Json::from(g.as_str())).collect()).to_json_string());
+    if sh.spa {
+        meta("lyn-navigation", "spa");
+        meta("lyn-version", runtime_version());
+        if sh.spec.layout.is_some() {
+            meta("lyn-layouts", "Layout");
+        }
+    }
+    if sh.hot {
+        meta("lyn-hmr", "/_lyn/hmr");
+    }
+    let own: String = outer.head.iter().chain(&here.head).map(|h| format!("{}\n", h)).collect();
+    if sh.favicon && !own.contains("rel=\"icon\"") {
+        head.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n");
+    }
+    if let Some(css) = sh.css.as_ref().filter(|_| !own.contains("stylesheet")) {
+        head.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">\n", css));
+    }
+    head.push_str(&own);
+    let title = here.title.or(outer.title).unwrap_or_else(|| sh.name.clone());
+    let mut r = Response::html(
+        status,
+        format!(
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{}</title>\n{}</head>\n<body>\n{}\n{}</body>\n</html>",
+            escape_html(&title), head, body, scripts
+        ),
+    );
+    // What a page says can depend on who asks
+    let _ = r.set_header("Cache-Control", "private, no-cache");
+    r
+}
+
+fn build_failed(e: &str) -> Response {
+    let mut r = Response::html(
+        500,
+        format!(
+            "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>The app doesn't build</title>\n<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\">\n<style>body{{font-family:system-ui;margin:2rem;background:#0f172a;color:#e2e8f0}}pre{{background:#020617;padding:1rem;border-radius:8px;overflow:auto;white-space:pre-wrap}}</style></head>\n<body><h1>The app doesn't build</h1><pre>{}</pre>\n<script src=\"{}\"></script><script src=\"{}\"></script><script src=\"{}\"></script></body></html>",
+            escape_html(e), script_url("lyn.js"), script_url("nav.js"), script_url("hmr.js")
+        ),
+    );
+    let _ = r.set_header("Cache-Control", "no-store");
+    r
+}
+
+/// The app of `spec` for the project in `dir`.
+pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<App, String> {
+    let env = Env::load_file(dir.join(".env"));
+    let production = env.is_production();
+    Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), production)?;
+    let config = LynConfig::load(dir);
+
+    let live = LiveHub::new();
+    *HUB.get_or_init(Default::default).write().unwrap() = Some(live.clone());
+    for c in spec.channels {
+        live.channel(*c, |_, _| true);
+    }
+    let perms = Permissions::new();
+    for (key, label, group, description, file) in spec.permissions {
+        perms.define(key, label, group, description, file);
+    }
+    if let Ok(r) = perms.create_role("Administrator", "admin", "Full access") {
+        let _ = perms.set_role_permissions(r.id, vec!["*".into()]);
+        let _ = perms.assign_role_to_user(ADMIN_USER, r.id);
+    }
+    let mut app = App::new();
+    app.set_production(production);
+    app.rpc.debug = !production;
+    let public = dir.join(&config.public);
+    if public.is_dir() {
+        app.set_public_dir(public.clone());
+    }
+    let profiler = Profiler::new();
+    let p = profiler.clone();
+    app.set_profiler_hook(Arc::new(move |r| p.record(r)));
+
+    let admin = AdminPanel::new(AdminOptions {
+        title: env.get("APP_NAME").unwrap_or_else(|| "Admin".into()),
+        prefix: "/_lyn/admin".into(),
+        production,
+        allow_loopback_dev: !production,
+        admin_password: env.get("LYN_ADMIN_PASSWORD").or_else(|| env.get("ADMIN_PASSWORD")),
+        admin_password_hash: env.get("LYN_ADMIN_PASSWORD_HASH").or_else(|| env.get("ADMIN_PASSWORD_HASH")),
+        ability: None,
+        guard: None,
+        allowed_hosts: Vec::new(),
+        studio_url: (!production).then(|| "/_lyn/studio".to_string()),
+    });
+    admin.attach_permissions(perms.clone());
+    let mut groups = BTreeSet::new();
+    for a in spec.admin {
+        if groups.insert(a.group) {
+            admin.register_group(AdminGroupMeta { name: a.group.into(), icon: "table".into(), order: 10, description: String::new() });
+        }
+        let (call, name) = (a.call, a.name);
+        admin.register(AdminItem {
+            id: a.name.into(),
+            group: a.group.into(),
+            panel_type: AdminPanelType::from_str(a.kind),
+            title: a.title.into(),
+            description: a.description.into(),
+            icon: a.icon.into(),
+            order: a.order,
+            columns: a.columns.iter().map(|c| c.to_string()).collect(),
+            confirm: a.confirm.map(Into::into),
+            danger: a.danger,
+            ability: a.ability.map(Into::into),
+            submit_label: a.submit.into(),
+            auto_load: a.auto_load,
+            kind: "admin_rpc".into(),
+            method: "POST".into(),
+            path: None,
+            fn_name: a.name.into(),
+            source: a.file.into(),
+            handler: Arc::new(move |req, args| match catch_unwind(AssertUnwindSafe(|| call(req, args))) {
+                Ok(r) => r.map_err(|e| if e.user_facing || !production { e.message } else { "Internal Server Error".into() }),
+                Err(_) => Err(format!("{}() panicked: the server's log says where", name)),
+            }),
+        });
+    }
+
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, user: None, ability: None };
+    if let Some(f) = spec.setup {
+        f(&mut setup)?;
+    }
+    let (user, ability) = (setup.user.take(), setup.ability.take());
+
+    let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
+    let sh = Arc::new(Shared {
+        spec,
+        name: env.get("APP_NAME").unwrap_or_else(|| "Lyn".into()),
+        production,
+        hot: hot && !production,
+        spa: config.navigation.eq_ignore_ascii_case("spa"),
+        css,
+        favicon: public.join("favicon.svg").is_file(),
+        perms: perms.clone(),
+        admin: admin.clone(),
+        user,
+        ability,
+        limits: RateLimiter::new(),
+        status,
+    });
+
+    for p in spec.pages {
+        let s = sh.clone();
+        app.add_route(Route {
+            method: p.method.into(),
+            pattern: p.path.into(),
+            name: p.name.into(),
+            kind: "page".into(),
+            auth_ability: p.guard.ability.map(Into::into),
+            permissions: p.guard.permissions.iter().map(|p| p.to_string()).collect(),
+            middlewares: vec![],
+            handler: Arc::new(move |req| match s.check(&p.guard, p.name, req) {
+                Ok(()) => page(&s, req, p.render, p.name, 200),
+                Err(r) => refuse(r, p.guard.redirect, true),
+            }),
+        });
+    }
+    for e in spec.endpoints {
+        let s = sh.clone();
+        app.add_route(Route {
+            method: e.method.into(),
+            pattern: e.path.into(),
+            name: e.name.into(),
+            kind: "endpoint".into(),
+            auth_ability: e.guard.ability.map(Into::into),
+            permissions: e.guard.permissions.iter().map(|p| p.to_string()).collect(),
+            middlewares: vec![],
+            handler: Arc::new(move |req| {
+                if let Err(r) = s.check(&e.guard, e.name, req) {
+                    return refuse(r, None, false);
+                }
+                match catch_unwind(AssertUnwindSafe(|| (e.call)(req))) {
+                    Ok(Ok(r) | Err(r)) => r,
+                    Err(x) => {
+                        let _ = failed(s.production, e.name, x);
+                        Response::json_raw(500, r#"{"error":"Internal Server Error"}"#)
+                    }
+                }
+            }),
+        });
+    }
+    for r in spec.rpcs {
+        let s = sh.clone();
+        let mut entry = RpcSpec::new(r.name, move |req, args| {
+            s.check(&r.guard, r.name, req).map_err(|x| RpcError::new(x.status, x.message))?;
+            if args.len() > r.params.len() {
+                return Err(RpcError::bad_request(format!("{}() takes {} values", r.name, r.params.len())));
+            }
+            catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| {
+                let m = x.downcast_ref::<String>().cloned().or_else(|| x.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                eprintln!("[lyn] {}() panicked: {}", r.name, m);
+                Err(RpcError::internal(format!("{}() panicked: {}", r.name, m)))
+            })
+        });
+        if !r.service.is_empty() {
+            entry = entry.in_service(r.service);
+        }
+        app.rpc.register(entry);
+    }
+    let s = sh.clone();
+    app.set_not_found(Arc::new(move |req| match s.build_error() {
+        Some(e) => build_failed(&e),
+        None => not_found(&s, req),
+    }));
+    let l = live.clone();
+    app.mount_live(Arc::new(move |req| l.handle_http(req)));
+    let a = admin.clone();
+    app.mount_admin("/_lyn/admin", Arc::new(move |req| a.handle_http(req)));
+    if !production {
+        let mut studio = Studio::new(Arc::new(app.clone()), profiler, dir, env);
+        studio.live = Some(live);
+        app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
+        if hot {
+            let (s, id) = (sh, build_id.to_string());
+            app.mount_hmr(Arc::new(move |req| hot_status(&s, &id, &public, req)));
+        }
+    }
+    Ok(app)
+}
+
+/// What the browser's hot reloader asks twice a second: whether the code or only the stylesheets changed.
+fn hot_status(sh: &Shared, build_id: &str, public: &Path, req: &Request) -> Response {
+    if !is_dev_request_allowed(req) {
+        return Response::json_raw(403, r#"{"error":"Hot reloading only answers this computer"}"#);
+    }
+    let mut css = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(public) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "css") {
+                if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                    css.insert(e.file_name(), t);
+                }
+            }
+        }
+    }
+    let code = match sh.build_error() {
+        Some(e) => crate::crypto::sha256_hex(e.as_bytes()),
+        None => build_id.to_string(),
+    };
+    let css = crate::crypto::sha256_hex(format!("{:?}", css).as_bytes());
+    let mut r = Response::json(200, &object(vec![("code", Json::from(&code[..code.len().min(16)])), ("css", Json::from(&css[..16]))]));
+    let _ = r.set_header("Cache-Control", "no-store");
+    r
+}
+
+fn value(args: &[String], flag: &str) -> Option<String> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        if a == flag { args.get(i + 1).cloned() } else { a.strip_prefix(flag)?.strip_prefix('=').map(str::to_string) }
+    })
+}
+
+pub fn main(spec: &'static Spec) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--supervised") {
+        // `lynrs serve` holds the other end of stdin: when it ends, so does this
+        std::thread::spawn(|| {
+            let mut b = [0u8; 64];
+            while matches!(std::io::Read::read(&mut std::io::stdin(), &mut b), Ok(n) if n > 0) {}
+            std::process::exit(0);
+        });
+    }
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let env = Env::load_file(dir.join(".env"));
+    let host = value(&args, "--host").or_else(|| env.get("APP_HOST")).unwrap_or_else(|| "127.0.0.1".into());
+    let port = match value(&args, "--port").or_else(|| env.get("APP_PORT")).map(|p| p.parse::<u16>()) {
+        None => 8080,
+        Some(Ok(p)) => p,
+        Some(Err(_)) => {
+            eprintln!("--port needs a number");
+            return ExitCode::FAILURE;
+        }
+    };
+    let hot = args.iter().any(|a| a == "--hot");
+    let app = match build(spec, &dir, hot, value(&args, "--status").map(PathBuf::from), &value(&args, "--build").unwrap_or_default()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[lyn] the app doesn't start: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mode = if app.production { "production" } else { "development" };
+    println!("Lyn-Rust ({}) on http://{}:{}", mode, host, port);
+    if !app.production {
+        println!("  Studio: http://{}:{}/_lyn/studio", host, port);
+    }
+    println!("  Admin:  http://{}:{}/_lyn/admin", host, port);
+    if let Err(e) = serve_blocking(Arc::new(app), ListenOptions { host: host.clone(), port, ..Default::default() }) {
+        eprintln!("[lyn] can't listen on {}:{}: {}", host, port, e);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

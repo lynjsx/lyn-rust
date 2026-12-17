@@ -1,0 +1,364 @@
+//! `lynrs serve` and `lynrs build` for an app: writes it as a Cargo package in `.lyn-cache/app`, builds it with the
+//! framework, and runs it. A compiler's message about the generated Rust is about the same line of the `.lynrs` file.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use super::codegen::{translate, App};
+use crate::compiler::jsx_parser::Diagnostic;
+use crate::compiler::project::{collect_lynrs_files, LynConfig};
+use crate::config::Env;
+use crate::crypto::sha256_hex;
+use crate::json::Json;
+
+/// The `.lynrs` files of a project: each with its path from the project's folder.
+pub fn sources(dir: &Path, config: &LynConfig) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    for s in config.sources.keys() {
+        collect_lynrs_files(&dir.join(s), &mut files);
+    }
+    if files.is_empty() {
+        collect_lynrs_files(dir, &mut files);
+    }
+    files.sort();
+    files.dedup();
+    files
+        .iter()
+        .filter_map(|p| {
+            let rel = p.strip_prefix(dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            fs::read_to_string(p).ok().map(|t| (rel, t))
+        })
+        .collect()
+}
+
+pub fn pages_dir(config: &LynConfig) -> String {
+    config.pages.clone().unwrap_or_else(|| "ui/pages".into())
+}
+
+/// The project a file is in: the nearest folder above it with a lyn.json.
+pub fn project_of(file: &Path) -> Option<PathBuf> {
+    file.ancestors().skip(1).find(|d| d.join("lyn.json").is_file()).map(Path::to_path_buf)
+}
+
+/// What is wrong in one file, read with the rest of its project. `text`: the file as an editor has it.
+pub fn check_file(file: &Path, text: &str) -> Vec<Diagnostic> {
+    let Some(dir) = project_of(file) else {
+        return translate(vec![(file.to_string_lossy().into_owned(), text.to_string())], "").problems;
+    };
+    let config = LynConfig::load(&dir);
+    if config.demo.is_some() {
+        return crate::compiler::compile_source(text, &file.to_string_lossy()).diagnostics;
+    }
+    let rel = file.strip_prefix(&dir).unwrap_or(file).to_string_lossy().replace('\\', "/");
+    let mut all = sources(&dir, &config);
+    match all.iter_mut().find(|s| s.0 == rel) {
+        Some(s) => s.1 = text.to_string(),
+        None => all.push((rel.clone(), text.to_string())),
+    }
+    translate(all, &pages_dir(&config)).problems.into_iter().filter(|p| p.file == rel).collect()
+}
+
+pub fn show(d: &Diagnostic) -> String {
+    format!("{}:{}:{}: [{}] {}: {}", d.file, d.line, d.col, d.code, d.severity.as_str(), d.message)
+}
+
+/// The lyn-rust checkout apps are built against.
+fn root() -> Result<PathBuf, String> {
+    let ok = |p: &Path| p.join("src/native/rt.rs").is_file();
+    if let Ok(p) = std::env::var("LYN_RUST_ROOT") {
+        let p = PathBuf::from(p);
+        return if ok(&p) { fs::canonicalize(&p).map_err(|e| e.to_string()) } else { Err(format!("LYN_RUST_ROOT={} isn't a lyn-rust checkout", p.display())) };
+    }
+    let built = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if ok(&built) {
+        return Ok(built);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.ancestors().find(|p| ok(p)) {
+            return Ok(p.to_path_buf());
+        }
+    }
+    Err("lynrs builds an app with the sources of lyn-rust, and could not find them: set LYN_RUST_ROOT to a checkout".into())
+}
+
+pub struct Builder {
+    pub dir: PathBuf,
+    pub release: bool,
+    root: PathBuf,
+}
+
+/// Writes a file unless it already says that, so Cargo only builds what changed.
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    if fs::read_to_string(path).is_ok_and(|t| t == text) {
+        return Ok(());
+    }
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).map_err(|e| format!("{}: {}", d.display(), e))?;
+    }
+    fs::write(path, text).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+impl Builder {
+    pub fn new(dir: &Path, release: bool) -> Result<Self, String> {
+        let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
+        Ok(Self { dir, release, root: root()? })
+    }
+
+    pub fn app_dir(&self, config: &LynConfig) -> PathBuf {
+        self.dir.join(&config.cache).join("app")
+    }
+
+    /// Writes the app's package; what is wrong in its `.lynrs` files as an error.
+    pub fn write(&self, config: &LynConfig) -> Result<(App, PathBuf), String> {
+        let list = sources(&self.dir, config);
+        if list.is_empty() {
+            return Err(format!("there are no .lynrs files in {}", self.dir.display()));
+        }
+        let app = translate(list, &pages_dir(config));
+        if !app.problems.is_empty() {
+            return Err(app.problems.iter().map(show).collect::<Vec<_>>().join("\n"));
+        }
+        let out = self.app_dir(config);
+        let (module, setup) = match &config.bootstrap {
+            None => (String::new(), "None"),
+            Some(b) => {
+                let p = self.dir.join(b);
+                if !p.is_file() {
+                    return Err(format!("lyn.json: \"bootstrap\" names {}, which isn't there", b));
+                }
+                (format!("#[path = {:?}]\nmod bootstrap;", p.to_string_lossy()), "Some(bootstrap::setup)")
+            }
+        };
+        write(&out.join("src/main.rs"), &app.main.replace("/*BOOTSTRAP*/", &module).replace("setup: SETUP", &format!("setup: {}", setup)))?;
+        for (i, text) in app.rust.iter().enumerate() {
+            write(&out.join(format!("src/file{}.rs", i)), text)?;
+        }
+        let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
+        write(
+            &out.join("Cargo.toml"),
+            &format!(
+                "# Written by lynrs\n[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n[workspace]\n",
+                self.root.to_string_lossy(), features
+            ),
+        )?;
+        Ok((app, out))
+    }
+
+    /// Builds the app: its program, or what is wrong with it.
+    pub fn build(&self, config: &LynConfig) -> Result<PathBuf, String> {
+        let (app, out) = self.write(config)?;
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let mut cmd = Command::new(&cargo);
+        cmd.current_dir(&out).args(["build", "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
+        if self.release {
+            cmd.arg("--release");
+        }
+        let done = cmd.stdin(Stdio::null()).output().map_err(|e| format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e))?;
+        if done.status.success() {
+            let exe = out.join("target").join(if self.release { "release" } else { "debug" }).join(format!("app{}", std::env::consts::EXE_SUFFIX));
+            return Ok(exe);
+        }
+        let mut errors: Vec<String> = Vec::new();
+        for line in String::from_utf8_lossy(&done.stdout).lines() {
+            if let Some(e) = self.message(&app, line) {
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
+            }
+        }
+        if errors.is_empty() {
+            errors.push(String::from_utf8_lossy(&done.stderr).trim().to_string());
+        }
+        Err(errors.join("\n\n"))
+    }
+
+    /// One of Cargo's messages, if it is an error, at its place in the `.lynrs` file.
+    fn message(&self, app: &App, line: &str) -> Option<String> {
+        let j = Json::parse_with_depth(line, 256).ok()?;
+        let m = j.get("message")?;
+        if m.get("level")?.as_str()? != "error" {
+            return None;
+        }
+        let what = m.get("message")?.as_str()?;
+        if what.starts_with("aborting due to") {
+            return None;
+        }
+        let code = m.get("code").and_then(|c| c.get("code")).and_then(Json::as_str).map_or(String::new(), |c| format!("[{}]", c));
+        let place = |s: &Json| -> Option<(String, String)> {
+            let file = s.get("file_name")?.as_str()?;
+            let line = s.get("line_start")?.as_i64()? as usize;
+            let n: Option<usize> = file.strip_prefix("src/file").and_then(|f| f.strip_suffix(".rs")).and_then(|f| f.parse().ok());
+            let Some(f) = n.and_then(|n| app.files.get(n).map(|f| (n, f))) else {
+                let rel = Path::new(file).strip_prefix(&self.dir).map_or(file.to_string(), |p| p.to_string_lossy().into_owned());
+                return Some((format!("{}:{}", rel, line), String::new()));
+            };
+            let own = f.1.source.matches('\n').count() + 1;
+            let at = if line <= own { line } else { app.extra_lines[f.0].get(line - own - 1).copied().unwrap_or(own) };
+            Some((format!("{}:{}", f.1.path, at), f.1.source.lines().nth(at - 1).unwrap_or("").to_string()))
+        };
+        let empty = Vec::new();
+        let spans = m.get("spans").and_then(Json::as_array).map_or(empty.as_slice(), |s| s);
+        let main = spans.iter().find(|s| s.get("is_primary").and_then(Json::as_bool) == Some(true));
+        let mut out = String::new();
+        // (a message inside a macro of the standard library is about where the app uses it)
+        let mut at = main.cloned();
+        while let Some(s) = &at {
+            let std = s.get("file_name").and_then(Json::as_str).is_some_and(|f| !f.starts_with("src/") && !Path::new(f).starts_with(&self.dir));
+            match s.get("expansion").and_then(|e| e.get("span")).filter(|_| std) {
+                Some(outer) => at = Some(outer.clone()),
+                None => break,
+            }
+        }
+        match at.as_ref().and_then(place) {
+            Some((p, code_line)) => {
+                out.push_str(&format!("{}: error{}: {}", p, code, what));
+                if !code_line.trim().is_empty() {
+                    out.push_str(&format!("\n    {}", code_line.trim()));
+                }
+            }
+            None => out.push_str(&format!("error{}: {}", code, what)),
+        }
+        for s in spans {
+            if let Some(l) = s.get("label").and_then(Json::as_str).filter(|l| !l.is_empty()) {
+                let primary = s.get("is_primary").and_then(Json::as_bool) == Some(true);
+                match place(s).filter(|_| !primary) {
+                    Some((p, _)) => out.push_str(&format!("\n  {}: {}", p, l)),
+                    None => out.push_str(&format!("\n  {}", l)),
+                }
+            }
+        }
+        for c in m.get("children").and_then(Json::as_array).unwrap_or(&[]) {
+            if let (Some(l), Some(t)) = (c.get("level").and_then(Json::as_str), c.get("message").and_then(Json::as_str)) {
+                if matches!(l, "help" | "note") && !t.starts_with("the following other types") && t.len() < 400 {
+                    out.push_str(&format!("\n  {}: {}", l, t));
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+/// What an app is made from. A change to any of it builds it again.
+fn fingerprint(dir: &Path, config: &LynConfig) -> String {
+    let mut all = String::new();
+    for (p, t) in sources(dir, config) {
+        all.push_str(&format!("{}\0{}\0", p, t));
+    }
+    let mut more = vec!["lyn.json".to_string(), ".env".to_string()];
+    more.extend(config.bootstrap.clone());
+    for p in more {
+        all.push_str(&format!("{}\0{}\0", p, fs::read_to_string(dir.join(&p)).unwrap_or_default()));
+    }
+    sha256_hex(all.as_bytes())[..16].to_string()
+}
+
+/// Ends the app with `lynrs serve`, whatever ends that.
+struct Running(Option<Child>);
+
+impl Running {
+    fn stop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct ServeOptions {
+    pub host: String,
+    pub port: Option<String>,
+    pub hot: bool,
+}
+
+/// Builds the app and runs it. In development it is built again when a file changes; while a change doesn't build, the
+/// app that runs shows what is wrong on its pages.
+pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8, String> {
+    let env = Env::load_file(dir.join(".env"));
+    let production = env.is_production();
+    Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), production)?;
+    let builder = Builder::new(dir, production)?;
+    let hot = opts.hot && !production;
+    let mut app = Running(None);
+    let mut last = String::new();
+    let mut first = true;
+    loop {
+        let config = LynConfig::load(&builder.dir);
+        let now = fingerprint(&builder.dir, &config);
+        if now != last {
+            let status = builder.app_dir(&config).join("status/build.txt");
+            let _ = writeln!(out, "[lynrs] building {}{}", dir.display(), if first { " (the first build compiles lyn-rust too)" } else { "" });
+            let _ = out.flush();
+            first = false;
+            match builder.build(&config) {
+                Ok(exe) => {
+                    app.stop();
+                    write(&status, &format!("ok {}\n", now))?;
+                    // (a copy: the next build replaces the program while this one runs)
+                    let run = exe.with_file_name(format!("app-running{}", std::env::consts::EXE_SUFFIX));
+                    let _ = fs::remove_file(&run);
+                    fs::copy(&exe, &run).map_err(|e| format!("{}: {}", run.display(), e))?;
+                    let mut cmd = Command::new(&run);
+                    cmd.current_dir(&builder.dir).args(["--supervised", "--host", &opts.host, "--build", &now, "--status"]).arg(&status);
+                    if let Some(p) = &opts.port {
+                        cmd.args(["--port", p]);
+                    }
+                    if hot {
+                        cmd.arg("--hot");
+                    }
+                    app.0 = Some(cmd.stdin(Stdio::piped()).spawn().map_err(|e| format!("could not start {}: {}", run.display(), e))?);
+                }
+                Err(e) => {
+                    write(&status, &format!("error\n{}", e))?;
+                    let _ = writeln!(out, "{}", e);
+                    let _ = writeln!(out, "[lynrs] {}", if app.0.is_some() { "not rebuilt: the app's pages show this until it is fixed" } else { "nothing to serve until this is fixed" });
+                    if !hot {
+                        return Ok(1);
+                    }
+                }
+            }
+            let _ = out.flush();
+            last = now;
+        }
+        if let Some(c) = &mut app.0 {
+            if let Ok(Some(code)) = c.try_wait() {
+                app.0 = None;
+                let _ = writeln!(out, "[lynrs] the app ended ({})", code);
+                if !hot || !code.success() {
+                    return Ok(code.code().unwrap_or(1).clamp(0, 255) as u8);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// `lynrs build`: one optimized program.
+pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
+    let builder = Builder::new(dir, true)?;
+    let config = LynConfig::load(&builder.dir);
+    let _ = writeln!(out, "[lynrs] building {} (optimized: this takes a while)", dir.display());
+    let _ = out.flush();
+    let exe = match builder.build(&config) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = writeln!(out, "{}", e);
+            return Ok(1);
+        }
+    };
+    let to = if to.is_absolute() { to.to_path_buf() } else { builder.dir.join(to) };
+    fs::create_dir_all(&to).map_err(|e| format!("{}: {}", to.display(), e))?;
+    let target = to.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let _ = fs::remove_file(&target);
+    fs::copy(&exe, &target).map_err(|e| format!("{}: {}", target.display(), e))?;
+    let _ = writeln!(out, "Built {}. Run it in the project's folder: it reads .env and serves {}/", target.display(), config.public);
+    Ok(0)
+}

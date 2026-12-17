@@ -8,8 +8,9 @@ use std::fmt;
 
 pub const MAX_JSON_DEPTH: usize = 64;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Json {
+    #[default]
     Null,
     Bool(bool),
     Int(i64),
