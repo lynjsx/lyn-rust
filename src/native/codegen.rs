@@ -697,6 +697,55 @@ fn wrap_params(f: &Func, req: &str, read: &dyn Fn(&str, &str) -> String, problem
     (lets, format!("{}({})", f.name, args.join(", ")))
 }
 
+/// The fields of the form that the Admin Console makes of a function's parameters.
+fn admin_params(f: &Func, types: &Types, import: bool) -> Vec<String> {
+    let params: Vec<(&str, bool, Ty)> = f
+        .params
+        .iter()
+        .filter(|p| !is_request(&p.ty))
+        .map(|p| match types.parse(&p.ty) {
+            Ty::Opt(t) => (p.name.as_str(), false, *t),
+            t => (p.name.as_str(), true, t),
+        })
+        .collect();
+    // What gets the file: by its name, or else the first that can hold it
+    let csv = if !import { None } else {
+        let is = |t: &Ty| matches!(t, Ty::List(_) | Ty::Str);
+        params.iter().position(|p| matches!(p.0, "csv" | "rows") && is(&p.2)).or_else(|| params.iter().position(|p| matches!(p.2, Ty::List(_)))).or_else(|| params.iter().position(|p| p.2 == Ty::Str))
+    };
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, (name, required, t))| {
+            let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+            let mut options: Vec<String> = Vec::new();
+            let (value, input) = match t {
+                Ty::Int(..) => ("int", "number"),
+                Ty::Float => ("float", "number"),
+                Ty::Bool if *required => ("bool", "checkbox"),
+                Ty::Bool => {
+                    options = vec!["true".into(), "false".into()];
+                    ("string", "select")
+                }
+                Ty::Enum(e) => {
+                    options = types.enums.get(e).cloned().unwrap_or_default();
+                    ("string", "select")
+                }
+                Ty::Str | Ty::Char => ("string", match () {
+                    _ if has(&["password", "secret", "token"]) => "password",
+                    _ if has(&["email"]) => "email",
+                    _ if *name == "date" || name.ends_with("_date") => "date",
+                    _ if *name == "url" || name.ends_with("_url") || has(&["website"]) => "url",
+                    _ if has(&["body", "content", "description", "note", "message", "reason", "markdown", "html", "csv"]) => "textarea",
+                    _ => "text",
+                }),
+                _ => ("json", "json"),
+            };
+            format!("lyn::rt::serve::AdminParam {{ name: {:?}, value: {:?}, input: {:?}, options: &{:?}, required: {}, csv: {} }}", name, value, input, options, *required && input != "checkbox", csv == Some(i))
+        })
+        .collect()
+}
+
 fn guard_text(d: &FunctionDirectives, file: &str) -> String {
     let opt = |s: &Option<String>| s.as_ref().map_or("None".to_string(), |s| format!("Some({:?})", s));
     let perms: Vec<String> = d.permissions.iter().map(|p| format!("{:?}", p.key)).collect();
@@ -1139,11 +1188,11 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 extras[i].push((line, format!("pub(crate) fn __admin_{}(__req: &lyn::Request, __args: &lyn::Json) -> ::std::result::Result<lyn::Json, lyn::RpcError> {{ {}{} }}", func.name, lets, reply(&func.ret, &call))));
                 let cols: Vec<String> = a.columns.iter().flat_map(|c| c.split(',')).map(|c| format!("{:?}", c.trim())).collect();
                 spec.admin.push(format!(
-                    "lyn::rt::serve::Admin {{ name: {:?}, file: {:?}, group: {:?}, kind: {:?}, title: {:?}, description: {:?}, icon: {:?}, order: {}, columns: &[{}], confirm: {}, danger: {}, ability: {}, submit: {:?}, auto_load: {}, call: file{}::__admin_{}, guard: {} }}",
+                    "lyn::rt::serve::Admin {{ name: {:?}, file: {:?}, group: {:?}, kind: {:?}, title: {:?}, description: {:?}, icon: {:?}, order: {}, columns: &[{}], confirm: {}, danger: {}, ability: {}, submit: {:?}, auto_load: {}, params: &[{}], call: file{}::__admin_{}, guard: {} }}",
                     func.name, f.path, a.group, a.panel_type.unwrap_or(crate::compiler::AdminPanelType::Table).as_str(),
-                    a.title.clone().unwrap_or_else(|| func.name.clone()), a.description.clone().unwrap_or_default(), a.icon.clone().unwrap_or_else(|| "table".into()),
+                    a.title.clone().unwrap_or_default(), a.description.clone().or_else(|| d.doc_summary.clone()).unwrap_or_default(), a.icon.clone().unwrap_or_default(),
                     a.order, cols.join(", "), a.confirm.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.danger,
-                    a.ability.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.submit_label.clone().unwrap_or_default(), a.auto_load.unwrap_or(true), i, func.name, guard_text(d, &f.path)
+                    a.ability.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.submit_label.clone().unwrap_or_default(), a.auto_load.unwrap_or(true), admin_params(func, &known.types, a.panel_type == Some(crate::compiler::AdminPanelType::ImportCsv)).join(", "), i, func.name, guard_text(d, &f.path)
                 ));
             }
             problems.extend(probs.into_iter().map(|p| (i, p)));

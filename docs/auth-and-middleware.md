@@ -350,4 +350,4 @@ services in this version**: they need HTTPS, which the [client](endpoints.md#cal
 | Signing in works, and the next page says `Please sign in` | In production the cookie is `Secure`: use HTTPS. Or the app was restarted in between |
 | Signed out after each change while developing | `lynrs serve` restarts the app, and sessions are in memory |
 | `no browser calls helper(), so #[permission] guards nothing` | The attribute is on a function that only your Rust calls. Put it on the one that handlers call |
-| `UNIQUE constraint failed: lyn_roles.slug` at the start | The role is in the database already: see [Permissions](#permissions) |
+| `There is a role "author" already` at the start | The role is in the database already: see [Permissions](#permissions) |

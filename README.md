@@ -115,7 +115,7 @@ lynrs build                        # one optimized program: dist/app
 | Live updates | `live()` and `publish()` | [Live Updates](docs/live.md) |
 | Background work | Jobs with progress and retries, tasks at set times | [Jobs](docs/queue-and-schedule.md) |
 | Storage, mail, cache | Local disk, MinIO, mail through a local server, memory and Redis. No TLS to other services yet | [Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Cache](docs/cache.md) |
-| Admin console | `/_lyn/admin`: functions marked `#[admin]`, roles and Permission Objects. Its page doesn't work in 0.1.0; its functions and API do | [Admin Console](docs/admin.md) |
+| Admin console | `/_lyn/admin`: functions marked `#[admin]`, roles and Permission Objects | [Admin Console](docs/admin.md) |
 | Tools | Reloading that keeps state, tests beside the code, a language server, Studio, one program for production | [Hot Reloading](docs/hot-reloading.md), [Testing](docs/testing.md), [Editors](docs/editors.md), [Studio](docs/studio.md), [Deploying](docs/building-and-deploying.md) |
 
 ## Documentation

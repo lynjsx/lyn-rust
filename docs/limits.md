@@ -64,7 +64,6 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 
 ## Tools
 
-- The admin console's page doesn't work (**bug**). Its sign-in page, its functions and its API do: [Admin Console](admin.md).
 - Several screens of Studio don't work (**bug**): [Studio](studio.md#the-page).
 - `lynrs migrate`, `schedule:*`, `queue:*`, `test`, `make:model`, `make:job` and `make:mail` [don't do what they say](cli.md#commands-that-dont-work-yet) (**bug**).
 - The VS Code extension has no language server client, and the language server doesn't know Rust errors: [Editors](editors.md).

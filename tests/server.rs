@@ -170,3 +170,76 @@ fn a_broken_lyn_json_stops_everything() {
     let says = String::from_utf8_lossy(&done.stderr);
     assert!(!done.status.success() && says.contains("the app doesn't start: lyn.json:2:26"), "{says}");
 }
+
+/// Without users of its own, an app has one, who may do everything, also when its roles are in a database.
+#[test]
+#[cfg(feature = "sqlite")]
+fn the_one_user_may_do_everything() {
+    let s = Server::start(APP, &[("ROLES", "database")]);
+    assert_eq!(invoke(&s, "admin_refund", "X: y").1, r#"{"ok":true,"data":13}"#);
+}
+
+/// The names a page reads of a value: `it.title` for "it".
+fn reads(page: &str, of: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for (i, m) in page.match_indices(&format!("{of}.")) {
+        let before = page[..i].chars().next_back().unwrap_or(' ');
+        let name: String = page[i + m.len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let after = page[i + m.len() + name.len()..].chars().next().unwrap_or(' ');
+        if !before.is_alphanumeric() && !matches!(before, '_' | '.' | '$') && after != '(' && !name.is_empty() {
+            out.insert(name);
+        }
+    }
+    out
+}
+
+/// The Console's page gets every value it reads, and its functions run as their options say.
+#[test]
+fn the_consoles_page_gets_what_it_reads() {
+    let s = Server::start(APP, &[]);
+    let get = |p: &str| lyn::Json::parse(&s.ask("GET", &format!("/_lyn/admin/api/{p}"), &["X-Lyn-Admin: 1"], "").2).unwrap();
+    let (_, page) = s.get("/_lyn/admin");
+    let schema = get("schema");
+    let has = |v: &lyn::Json, name: &str, but: &[&str]| {
+        for field in reads(&page, name).iter().filter(|f| !but.contains(&f.as_str())) {
+            assert!(v.get(field).is_some(), "the page reads {name}.{field}, and gets {}", v.to_json_string());
+        }
+    };
+    let find = |id: &str| schema["items"].as_array().unwrap().iter().find(|i| i["id"].as_str() == Some(id)).unwrap_or_else(|| panic!("{id}")).clone();
+    has(&schema, "schema", &["error"]);
+    has(&schema["counts"], "counts", &[]);
+    let item = find("admin_change");
+    has(&item, "it", &["hasUpload", "placeholders"]);
+    assert_eq!((item["title"].as_str(), item["description"].as_str(), item["submitLabel"].as_str()), (Some("Admin change"), Some("Changes a thing."), Some("Run")));
+    // What changes something waits for its button, whatever its options say; so does what must be told something
+    assert_eq!((item["autoLoad"].as_bool(), find("admin_list")["autoLoad"].as_bool(), find("admin_find")["autoLoad"].as_bool()), (Some(false), Some(true), Some(false)));
+    let fields: Vec<String> = item["params"].as_array().unwrap().iter().map(|p| format!("{} {} {} {}", p["name"].to_string_value(), p["value"].to_string_value(), p["input"].to_string_value(), p["required"].to_string_value())).collect();
+    assert_eq!(fields, ["id int number true", "size string select true", "note string textarea false", "sure bool checkbox false", "more json json true"]);
+    assert_eq!(item["params"][1]["options"][1]["value"].as_str(), Some("ExtraLarge"));
+    assert_eq!(find("admin_import")["params"].as_array().unwrap().iter().map(|p| p["csv"].as_bool().unwrap()).collect::<Vec<_>>(), [false, true]);
+    // The button of the sign-in page is wired to something
+    assert!(s.get("/_lyn/admin/login").1.contains("data-dev-id=\"admin@localhost\""));
+
+    // Access Control: a role, a group, and what they give
+    let send = |method: &str, what: &str, body: &str| {
+        let (status, _, b) = s.ask(method, &format!("/_lyn/admin/api/rbac/{what}"), &["X-Lyn-Admin: 1", JSON], body);
+        (status, lyn::Json::parse(&b).unwrap())
+    };
+    let (_, made) = send("POST", "roles", r#"{"name":"Support","permissions":["orders.*"]}"#);
+    let role = made["role"]["id"].as_i64().unwrap();
+    let (_, saved) = send("POST", "roles", &format!(r#"{{"id":{role},"name":"Help","permissions":["orders.see"]}}"#));
+    assert_eq!((saved["role"]["name"].as_str(), saved["role"]["permissionCount"].as_i64()), (Some("Help"), Some(1)));
+    let (_, group) = send("POST", "groups", &format!(r#"{{"name":"Staff","roleIds":[{role}],"memberIds":["7","8"]}}"#));
+    let id = group["group"]["id"].as_i64().unwrap();
+    assert_eq!(group["group"]["effectivePermissions"].to_json_string(), r#"["orders.see"]"#);
+    send("POST", "groups", &format!(r#"{{"id":{id},"memberIds":["7"]}}"#));
+    let state = get("rbac");
+    has(&state["roles"][0], "r", &["slug2", "length", "color", "sources"]);
+    has(&state["groups"][0], "g", &["count", "order", "icon"]);
+    let may = |user: &str| get(&format!("rbac/inspect?userId={user}&check=orders.see"))["check"]["allowed"].as_bool();
+    assert_eq!((may("7"), may("8")), (Some(true), Some(false)));
+    assert_eq!(send("POST", "roles", r#"{"name":"Help two","slug":"support"}"#).0, 400);
+    // A Permission Object of the code stays, one made here can go
+    send("POST", "permissions", r#"{"key":"reports.view","category":"Reports"}"#);
+    assert_eq!((send("DELETE", "permissions", r#"{"key":"reports.view"}"#).0, send("DELETE", "permissions", r#"{"key":"orders.see"}"#).0), (200, 400));
+}

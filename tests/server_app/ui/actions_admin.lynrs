@@ -10,3 +10,18 @@ pub fn admin_refund() -> i64 { 13 }
 
 #[admin(title = "Payroll", ability = "payroll.see")]
 pub fn admin_payroll() -> i64 { 14 }
+
+pub enum Size { Small, ExtraLarge }
+
+/// Changes a thing.
+#[admin(kind = "action", auto_load = true)]
+pub fn admin_change(id: i64, size: Size, note: Option<String>, sure: bool, more: Vec<i64>) -> String { format!("{id}") }
+
+#[admin(kind = "table")]
+pub fn admin_list(search: Option<String>) -> Vec<i64> { vec![] }
+
+#[admin(kind = "detail")]
+pub fn admin_find(id: i64) -> i64 { id }
+
+#[admin(kind = "import")]
+pub fn admin_import(name: String, lines: Vec<std::collections::BTreeMap<String, String>>) -> usize { lines.len() }

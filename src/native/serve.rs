@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use super::{object, Comp, Here, HERE};
+pub use crate::admin::AdminParam;
 use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
 use crate::auth::Permissions;
 use crate::compiler::AdminPanelType;
@@ -79,6 +80,7 @@ pub struct Admin {
     pub ability: Option<&'static str>,
     pub submit: &'static str,
     pub auto_load: bool,
+    pub params: &'static [AdminParam],
     pub call: fn(&Request, &Json) -> Result<Json, RpcError>,
     pub guard: Guard,
 }
@@ -139,6 +141,10 @@ impl Setup<'_> {
     /// The Console's functions then run for that user.
     pub fn admin_login(&mut self, f: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
         self.admin.set_login(f);
+    }
+    /// The app's accounts, for the Console to show in Access Control.
+    pub fn users(&mut self, f: impl Fn() -> Vec<crate::admin::ConsoleUser> + Send + Sync + 'static) {
+        self.admin.set_users(f);
     }
     /// The app's SQLite database: the file `DB_PATH` names (`app.db` in the project's folder without it). Studio shows it.
     pub fn open_db(&mut self) -> Result<Connection, String> {
@@ -452,10 +458,6 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     for (key, label, group, description, file) in spec.permissions {
         perms.define(key, label, group, description, file);
     }
-    if let Ok(r) = perms.create_role("Administrator", "admin", "Full access") {
-        let _ = perms.set_role_permissions(r.id, vec!["*".into()]);
-        let _ = perms.assign_role_to_user(ADMIN_USER, r.id);
-    }
     let mut app = App::new();
     app.set_production(production);
     app.rpc.debug = !production;
@@ -486,6 +488,19 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
+    }
+    if setup.user.is_none() {
+        // Whoever the Console lets in is the one user, who may do everything. (After the setup: roles may be in its database)
+        let role = match perms.role_with("*") {
+            Some(r) => r.id,
+            None => {
+                let slug = if perms.role_by_slug("admin").is_none() { "admin" } else { "administrator" };
+                let r = perms.create_role("Administrator", slug, "Full access")?;
+                perms.set_role_permissions(r.id, vec!["*".into()])?;
+                r.id
+            }
+        };
+        perms.assign_role_to_user(ADMIN_USER, role)?;
     }
     let schedule = setup.schedule.clone();
     let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
@@ -528,9 +543,10 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let mut groups: BTreeSet<String> = admin.groups();
     for a in spec.admin {
         if groups.insert(a.group.into()) {
-            admin.register_group(AdminGroupMeta { name: a.group.into(), icon: "table".into(), order: 10, description: String::new() });
+            admin.register_group(AdminGroupMeta { name: a.group.into(), icon: String::new(), order: 100, description: String::new() });
         }
         let (call, name, s) = (a.call, a.name, sh.clone());
+        admin.set_params(a.name, a.params.to_vec());
         admin.register(AdminItem {
             id: a.name.into(),
             group: a.group.into(),

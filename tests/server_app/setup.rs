@@ -3,6 +3,9 @@ use lyn::queue::{DispatchOptions, Queue};
 use lyn::{Json, Setup};
 
 pub fn setup(s: &mut Setup) -> Result<(), String> {
+    if s.env.get("ROLES").as_deref() == Some("database") {
+        return s.permissions.attach_db(lyn::db::Connection::open_memory()?);
+    }
     s.user(|req| req.cookie("who").map(str::to_string));
 
     // Three ways to say who may use the Admin Console, for the tests

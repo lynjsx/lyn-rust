@@ -72,7 +72,7 @@ pub fn Index() -> Node {
 - `#[auth]`, `#[auth(redirect = "/login")]`, `#[auth("ability")]`, `#[permission("tasks.edit", label = "Edit tasks", group = "Tasks")]`, `#[rate_limit(max = 10, decay = 60)]` work on pages, endpoints and server functions; `#[permission]` on a component makes it render nothing. Where an attribute would guard nothing it is the error `LYNRS011`. There is no `#[middleware]`.
 - Permission Objects are collected from `#[permission]`. In markup: `permission="tasks.edit"` and `is_allowed("tasks.edit")` (only in components and handlers). Roles: `s.permissions.create_role`, `set_role_permissions`, `assign_role_to_user`, `attach_db`.
 - `lyn::auth::AuthManager` has passwords, sessions (in memory), tokens.
-- `/_lyn/admin`: functions with `#[admin(group = "Orders", kind = "table", title = "...")]`, for who the console lets in (`LYN_ADMIN_PASSWORD` in production). The console's page doesn't work in 0.1.0; its sign-in, its functions (from handlers of your own page) and its API do.
+- `/_lyn/admin`: functions with `#[admin(group = "Orders", kind = "table", title = "...")]`, for who the console lets in (`LYN_ADMIN_PASSWORD` in production). Browser code can't call these functions.
 
 ## Not in this version
 

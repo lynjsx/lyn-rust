@@ -3,9 +3,6 @@
 The admin console is a place for an app's own admin functions at `/_lyn/admin`: lists, forms, CSV imports and actions, taken from functions you mark with `#[admin]`, and the management of roles and
 **Permission Objects**.
 
-> **In 0.1.0 the console's page doesn't work.** After signing in it stays at "Loading admin console...", with `Cannot read properties of undefined (reading 'total')` in the browser's console, as it
-> expects other data than the app sends. The sign-in page works, and so does everything behind the console: use it from [a page of your own](#a-page-of-your-own) or through [the API](#the-api).
-
 ## Admin functions
 
 ```rust
@@ -68,14 +65,41 @@ An admin function is a Rust function with parameters and a result that [JSON can
 
 | `kind` | Result |
 | --- | --- |
-| `table`, `log` | A list of structs |
-| `stats`, `detail` | One struct, or a number |
-| `chart` | A list with a label and a number each |
-| `form`, `action` | A message. The parameters become fields |
-| `import` | A message. The text of the CSV file is a parameter |
-| `custom` | Anything, shown as JSON |
+| `table`, `log` | A list of structs. The console searches, sorts and turns pages in the browser, and saves them as CSV |
+| `stats` | A struct: each field is a card, and a field with a list of structs a table |
+| `chart` | A list of structs with a `label` and a `value` |
+| `detail` | A struct |
+| `form`, `action` | A message, or a struct |
+| `import` | A message, or a struct of numbers. See [Imports](#imports) |
+| `custom` | Anything |
 
-`parse_csv_rfc4180` reads CSV with quotes and line breaks in fields; its result starts with the header line.
+The first line of the function's `///` comment is the description, when there is none.
+
+Parameters become fields. Numbers, a checkbox for `bool`, a choice for an enum, and JSON for lists and structs. The name of a `String` decides its field: `email`, `due_date`, `site_url`, `password`, and several lines
+for `note`, `message`, `description` and the like. `Option` may stay empty. `req: &Request` is no field: `req.user_id` says who runs the function.
+
+A `table`, `log`, `stats`, `chart` or `detail` is loaded when its tab opens, unless it must be told something first. The other kinds always wait for their button, and the tables beside them are loaded again
+afterwards.
+
+### Imports
+
+The console reads a CSV file, or pasted text, and shows its first rows before it is sent. The function gets either the text in `csv: String`, as above, or the rows, by the names in the first line:
+
+```rust
+// ui/admin/teas.lynrs
+use std::collections::HashMap;
+
+#[admin(group = "Teas", kind = "import", title = "Import teas", columns = "name, cents")]
+pub fn import_teas(rows: Vec<HashMap<String, String>>, dry_run: bool) -> Result<String, String> {
+    for (i, row) in rows.iter().enumerate() {
+        let cents: i64 = row.get("cents").and_then(|c| c.parse().ok()).ok_or(format!("Line {}: cents is no number", i + 2))?;
+        if !dry_run { println!("{} for {cents}", row["name"]); }
+    }
+    Ok(format!("{} teas", rows.len()))
+}
+```
+
+`columns` makes a template to download. `lyn::admin::parse_csv_rfc4180` reads the text of a CSV file, with quotes and line breaks in fields; its result starts with the first line.
 
 ## Who may use it
 
@@ -100,7 +124,7 @@ pub fn refund(id: i64, cents: i64) -> Result<String, String> {
 | | |
 | --- | --- |
 | Development, without a password | Open to this computer, and to no other |
-| With `LYN_ADMIN_PASSWORD` or `LYN_ADMIN_PASSWORD_HASH` in the environment or `.env` | Everyone must sign in at `/_lyn/admin/login`. In development, programs on this computer can do so without the password: use one to try the sign-in, not to keep someone out |
+| With `LYN_ADMIN_PASSWORD` or `LYN_ADMIN_PASSWORD_HASH` in the environment or `.env` | Everyone must sign in at `/_lyn/admin/login`. In development, this computer can also do so without the password |
 | Production, without a password or one of the rules below | Closed: `Lyn Admin is disabled in production until a guard, ability, or LYN_ADMIN_PASSWORD is configured` |
 
 An app with users of its own says in the [setup file](getting-started.md#the-setup-file) who of them may come in, in one or more of three ways:
@@ -118,8 +142,7 @@ s.admin_login(|name, password| {                        // the console's sign-in
 
 With `admin_login`, the console's functions run for the user whose id it gives.
 
-`LYN_ADMIN_PASSWORD` is one password for all: what you type as email is only a name to show then. The button "Sign in as Local Dev Admin" on the sign-in page doesn't work in
-0.1.0. A session lasts eight hours, and ends when the app restarts. After ten attempts in a minute from one address, the next
+`LYN_ADMIN_PASSWORD` is one password for all: what you type as email is only a name to show then. In development, the button "Sign in as Local Dev Admin" needs no password. A session lasts eight hours, and ends when the app restarts. After ten attempts in a minute from one address, the next
 get a 429.
 
 A hash keeps the password itself out of your files. Make one with Python, and put it in single quotes in `.env`:
@@ -136,55 +159,24 @@ PY
 
 Checking a hash takes about half a second in an optimized app and four in a development build.
 
-## A page of your own
-
-Event handlers can call admin functions, so an ordinary page does what the console would:
-
-```rust
-// ui/pages/office.lynrs
-pub fn Office() -> Node {
-    let mut orders: Vec<AdminOrder> = state(vec![]);
-    let mut csv = state("item,cents\nMug,1200\nSencha,450\n");
-    let mut message = state("");
-
-    return (
-        <main>
-            <h1>Office</h1>
-            <button id="load" onClick={|| orders = admin_orders()}>Show orders</button>
-            <table>
-                {orders.iter().map(|o| (
-                    <tr key={o.id}>
-                        <td>{o.item}</td>
-                        <td>{format!("{:.2}", o.cents as f64 / 100.0)}</td>
-                        <td><button onClick={|| if confirm("Delete it for good?") {
-                            match delete_order(o.id) { Ok(m) => message = m, Err(e) => message = e }
-                            orders = admin_orders();
-                        }}>Delete</button></td>
-                    </tr>
-                ))}
-            </table>
-            <textarea onMount={|el| el.value = csv} onInput={|e| csv = e.target.value}></textarea>
-            <button id="import" onClick={|| {
-                match import_orders(csv) { Ok(m) => message = m, Err(e) => message = e }
-                orders = admin_orders();
-            }}>Import</button>
-            <p>{message}</p>
-            <p><a href="/_lyn/admin/login" data-reload>Sign in</a></p>
-        </main>
-    );
-}
-```
-
-Sign in at `/_lyn/admin/login` first, and then open `/office`. The page itself is open to everyone, and shows nothing without the sign-in: the data comes from the functions.
-
 ## Access Control
 
 Roles, groups and Permission Objects decide what `#[permission("...")]`, `permission="..."` and `is_allowed("...")` answer: see [Permissions](auth-and-middleware.md#permissions).
 
 - A **Permission Object** is a permission that your code names, with the label, group and description you give it: `#[permission("orders.refund", label = "Refund orders", group = "Orders")]`. The app collects them at the
   start. A key that stands in markup only, in `permission="..."`, isn't collected: add it with `s.permissions.define(...)`.
-- A **role** has a list of permission keys. `orders.*` covers all that start with `orders.`, and `*` all. The role `Administrator`, with `*`, is made at each start.
+- A **role** has a list of permission keys. `orders.*` covers all that start with `orders.`, and `*` all. An app without `s.user` has a role `Administrator`, with `*`, for whoever the console lets in.
 - A **group** has users and roles. Users are the ids that `s.user` gives, as text.
+- The **inspector** shows what a user may do, and which role gives it.
+
+The console shows the users who are in a group or have a role. To choose from all accounts by name, list them in the setup file:
+
+```rust
+// in setup()
+use lyn::admin::ConsoleUser;
+
+s.users(|| vec![ConsoleUser { id: "1".into(), name: "Ann".into(), email: "ann@example.com".into() }]); // from your database
+```
 
 Changes are kept when the permissions are [in the database](auth-and-middleware.md#permissions) (`attach_db`), and otherwise until the app restarts. Anyone who is let in to the console can change them.
 
@@ -202,17 +194,15 @@ curl -b admin.txt -H 'X-Lyn-Admin: 1' -H 'Content-Type: application/json' -d '{"
 
 | Call | Does |
 | --- | --- |
-| `GET schema` | The groups with their items, and who you are |
+| `GET schema` | The groups, the functions with their fields, and who you are |
 | `POST invoke` | Runs a function: `{"id": "refund", "args": {"id": 7, "cents": 450}}`. The result is in `data` |
 | `POST login`, `POST logout` | |
-| `GET rbac` | All permissions, roles and groups |
-| `POST rbac/roles` | A new role: `{"name": "Support", "permissions": ["orders.*"]}` |
-| `PUT rbac/roles` | Its permissions: `{"id": 2, "permissions": ["orders.refund"]}` |
-| `DELETE rbac/roles`, `DELETE rbac/groups` | `{"id": 2}` |
-| `POST rbac/groups` | A new group: `{"name": "Staff"}` |
-| `POST rbac/groups` with an `action` | `{"action": "addMember", "groupId": 1, "userId": "7"}`, `removeMember`, or `{"action": "assignRole", "groupId": 1, "roleId": 2}` |
-| `POST rbac/permissions` | A new Permission Object: `{"key": "reports.view", "label": "See reports", "group": "Reports"}` |
-| `GET rbac/inspect?user=7&check=orders.refund` | What a user may do, and whether this is part of it |
+| `GET rbac` | All permissions, roles, groups and users. The calls below answer with the same, and what they saved |
+| `POST rbac/roles` | A new role: `{"name": "Support", "permissions": ["orders.*"]}`. With an `id`, changes of one |
+| `POST rbac/groups` | A new group: `{"name": "Staff", "roleIds": [2], "memberIds": ["7"]}`. With an `id`, changes of one |
+| `POST rbac/permissions` | A new Permission Object: `{"key": "reports.view", "label": "See reports", "category": "Reports"}` |
+| `DELETE rbac/roles`, `rbac/groups`, `rbac/permissions` | `{"id": 2}`, or `{"key": "reports.view"}`. Permissions that your code names stay |
+| `GET rbac/inspect?userId=7&check=orders.refund` | The roles, groups and permissions of a user, and whether this one is among them |
 
 Give a user a role directly in code, with `s.permissions.assign_role_to_user`.
 

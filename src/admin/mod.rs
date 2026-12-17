@@ -12,6 +12,10 @@
 //!   and sets `X-Frame-Options: DENY` + `Content-Security-Policy: frame-ancestors 'none'`.
 //! - Full interactive Granular RBAC (`#rbac`) API: Roles, Permission Objects, User Groups & Effective Access Inspector.
 
+mod access;
+
+pub use access::ConsoleUser;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -37,6 +41,9 @@ pub type AdminAskFn = Arc<dyn Fn(&Request, &str) -> bool + Send + Sync>;
 /// What was typed on the sign-in page: the id of the user it is, if they may use the Console
 pub type AdminLoginFn = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
+/// The accounts of the app, for Access Control
+pub type AdminUsersFn = Arc<dyn Fn() -> Vec<ConsoleUser> + Send + Sync>;
+
 /// What an app gives after the panel was made.
 #[derive(Clone, Default)]
 struct AdminHooks {
@@ -44,6 +51,7 @@ struct AdminHooks {
     ability: Option<String>,
     login: Option<AdminLoginFn>,
     asks: Option<AdminAskFn>,
+    users: Option<AdminUsersFn>,
 }
 
 #[derive(Clone)]
@@ -67,6 +75,59 @@ pub struct AdminItem {
     pub fn_name: String,
     pub source: String,
     pub handler: AdminInvokeFn,
+}
+
+/// A parameter of an item, as a field of its form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminParam {
+    pub name: &'static str,
+    /// `int`, `float`, `bool`, `string`, or `json` for anything with parts
+    pub value: &'static str,
+    /// The input: `text`, `number`, `checkbox`, `select`, `textarea`, `json`...
+    pub input: &'static str,
+    pub options: &'static [&'static str],
+    pub required: bool,
+    /// Gets the file of an import: its text, or its rows
+    pub csv: bool,
+}
+
+impl AdminParam {
+    fn to_json(&self) -> Json {
+        Json::from_pairs([
+            ("name", Json::from(self.name)),
+            ("label", Json::from(humanize(self.name))),
+            ("value", Json::from(self.value)),
+            ("input", Json::from(self.input)),
+            ("options", Json::Array(self.options.iter().map(|o| Json::from_pairs([("value", Json::from(*o)), ("label", Json::from(humanize(o)))])).collect())),
+            ("required", Json::Bool(self.required)),
+            ("csv", Json::Bool(self.csv)),
+            ("step", Json::from(if self.value == "float" { "any" } else { "1" })),
+        ])
+    }
+}
+
+/// `import_orders` as "Import orders"
+pub fn humanize(name: &str) -> String {
+    let mut out = String::new();
+    let mut before = ' ';
+    for c in name.chars() {
+        if matches!(c, '_' | '-' | '.') {
+            out.push(' ');
+        } else if c.is_uppercase() && before.is_lowercase() {
+            out.push(' ');
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+        before = c;
+    }
+    let out = out.trim();
+    out.chars().take(1).flat_map(char::to_uppercase).chain(out.chars().skip(1)).collect()
+}
+
+fn slug(name: &str) -> String {
+    let words: Vec<String> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    if words.is_empty() { "general".into() } else { words.join("-") }
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +184,7 @@ pub struct AdminPanel {
     permissions: Arc<RwLock<Permissions>>,
     groups: Arc<RwLock<Vec<AdminGroupMeta>>>,
     items: Arc<RwLock<Vec<AdminItem>>>,
+    params: Arc<RwLock<BTreeMap<String, Vec<AdminParam>>>>,
     sessions: Arc<Mutex<BTreeMap<String, AdminSession>>>,
     login_limiter: RateLimiter,
 }
@@ -136,6 +198,7 @@ impl AdminPanel {
             permissions: Arc::new(RwLock::new(Permissions::new())),
             groups: Arc::new(RwLock::new(Vec::new())),
             items: Arc::new(RwLock::new(Vec::new())),
+            params: Arc::default(),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             login_limiter: RateLimiter::new(),
         }
@@ -159,6 +222,11 @@ impl AdminPanel {
     /// How the abilities of the Console and its items are asked.
     pub fn set_asks(&self, asks: impl Fn(&Request, &str) -> bool + Send + Sync + 'static) {
         self.own.write().unwrap().asks = Some(Arc::new(asks));
+    }
+
+    /// The accounts that Access Control shows.
+    pub fn set_users(&self, users: impl Fn() -> Vec<ConsoleUser> + Send + Sync + 'static) {
+        self.own.write().unwrap().users = Some(Arc::new(users));
     }
 
     pub fn own_ability(&self) -> Option<String> {
@@ -306,11 +374,7 @@ impl AdminPanel {
             let res = match action {
                 "schema" => self.api_schema(req, identity.as_deref().unwrap_or("admin")),
                 "invoke" => self.api_invoke(req),
-                "rbac" => self.api_rbac_get(),
-                "rbac/roles" => self.api_rbac_roles(req),
-                "rbac/groups" => self.api_rbac_groups(req),
-                "rbac/permissions" => self.api_rbac_permissions(req),
-                "rbac/inspect" => self.api_rbac_inspect(req),
+                "rbac" | "rbac/roles" | "rbac/groups" | "rbac/permissions" | "rbac/inspect" => self.api_rbac(action, req),
                 _ => Response::json_raw(404, r#"{"ok":false,"error":"Unknown admin API endpoint"}"#),
             };
             return with_admin_headers(res);
@@ -410,7 +474,8 @@ impl AdminPanel {
         }
         let body = req.json().unwrap_or(Json::Null);
         let identity = body
-            .get("email")
+            .get("id")
+            .or_else(|| body.get("email"))
             .and_then(Json::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("dev-admin@localhost");
@@ -461,72 +526,114 @@ impl AdminPanel {
     }
 
     fn api_schema(&self, req: &Request, identity: &str) -> Response {
-        let items = self.items.read().unwrap().clone();
-        let groups_meta = self.groups.read().unwrap().clone();
+        let mut items: Vec<AdminItem> = self.items.read().unwrap().clone();
+        items.retain(|i| i.ability.as_ref().is_none_or(|ab| self.has(req, ab))); // (H-13)
+        items.sort_by(|a, b| (a.order, &a.title).cmp(&(b.order, &b.title)));
+        let params = self.params.read().unwrap().clone();
 
-        let mut grouped: BTreeMap<String, Vec<Json>> = BTreeMap::new();
+        let mut by_type: BTreeMap<&str, i64> = BTreeMap::new();
+        let mut list = Vec::new();
+        let mut groups: Vec<(i32, i32, String, i64)> = Vec::new(); // order of the group, of its first item, name, how many
         for item in &items {
-            // Per-item ability check (H-13: fail-closed when ability is set!)
-            if item.ability.as_ref().is_some_and(|ab| !self.has(req, ab)) {
-                continue;
+            let kind = item.panel_type.as_str();
+            *by_type.entry(kind).or_default() += 1;
+            match groups.iter_mut().find(|g| g.2 == item.group) {
+                Some(g) => g.3 += 1,
+                None => {
+                    let order = self.groups.read().unwrap().iter().find(|m| m.name == item.group).map_or(100, |m| m.order);
+                    groups.push((order, item.order, item.group.clone(), 1));
+                }
             }
-            let mut m = Json::object();
-            m.insert("id", Json::from(item.id.as_str()));
-            m.insert("group", Json::from(item.group.as_str()));
-            m.insert("type", Json::from(item.panel_type.as_str()));
-            m.insert("title", Json::from(item.title.as_str()));
-            m.insert("description", Json::from(item.description.as_str()));
-            m.insert("icon", Json::from(item.icon.as_str()));
-            m.insert("order", Json::Int(item.order as i64));
-            m.insert("columns", Json::from(item.columns.clone()));
-            if let Some(c) = &item.confirm {
-                m.insert("confirm", Json::from(c.as_str()));
-            }
-            m.insert("danger", Json::Bool(item.danger));
-            m.insert("submitLabel", Json::from(item.submit_label.as_str()));
-            m.insert("autoLoad", Json::Bool(item.auto_load));
-            m.insert("kind", Json::from(item.kind.as_str()));
-            m.insert("method", Json::from(item.method.as_str()));
-            if let Some(p) = &item.path {
-                m.insert("path", Json::from(p.as_str()));
-            }
-            m.insert("fn", Json::from(item.fn_name.as_str()));
-            grouped.entry(item.group.clone()).or_default().push(m);
+            let fields = params.get(&item.id).cloned().unwrap_or_default();
+            // What only reads is asked when the Console shows it; nothing that changes something ever is
+            let reads = matches!(kind, "table" | "stats" | "chart" | "log" | "detail");
+            let auto = item.auto_load && reads && !fields.iter().any(|f| f.required);
+            let submit = match (item.submit_label.trim(), kind) {
+                (l, _) if !l.is_empty() => l,
+                (_, "table" | "log") => "Load",
+                (_, "stats" | "chart" | "detail") => "Fetch",
+                (_, "form") => "Submit",
+                (_, "action") => "Run",
+                (_, "import") => "Import CSV",
+                _ => "Run",
+            };
+            list.push(Json::from_pairs([
+                ("id", Json::from(item.id.as_str())),
+                ("group", Json::from(item.group.as_str())),
+                ("groupSlug", Json::from(slug(&item.group))),
+                ("type", Json::from(kind)),
+                ("title", Json::from(if item.title.is_empty() { humanize(&item.id) } else { item.title.clone() })),
+                ("description", Json::from(item.description.as_str())),
+                ("icon", Json::from(item.icon.as_str())),
+                ("order", Json::from(item.order)),
+                ("columns", Json::from(item.columns.clone())),
+                ("confirm", Json::from(item.confirm.clone())),
+                ("danger", Json::Bool(item.danger)),
+                ("ability", Json::from(item.ability.clone())),
+                ("submitLabel", Json::from(submit)),
+                ("autoLoad", Json::Bool(auto)),
+                ("kind", Json::from(item.kind.as_str())),
+                ("method", Json::from(item.method.as_str())),
+                ("path", Json::from(item.path.clone())),
+                ("fn", Json::from(item.fn_name.as_str())),
+                ("source", Json::from(item.source.as_str())),
+                ("params", Json::Array(fields.iter().map(AdminParam::to_json).collect())),
+            ]));
         }
-
-        let mut group_arr = Vec::new();
-        for (gname, gitems) in grouped {
-            let meta = groups_meta.iter().find(|g| g.name == gname);
-            let mut gm = Json::object();
-            gm.insert("name", Json::from(gname.as_str()));
-            gm.insert("icon", Json::from(meta.map(|m| m.icon.as_str()).unwrap_or("grid")));
-            gm.insert("order", Json::Int(meta.map(|m| m.order).unwrap_or(100) as i64));
-            gm.insert("description", Json::from(meta.map(|m| m.description.as_str()).unwrap_or("")));
-            gm.insert("items", Json::Array(gitems));
-            group_arr.push(gm);
-        }
-
-        let (roles_cnt, perms_cnt, groups_cnt) = self.permissions.read().unwrap().summary();
-        let rbac_sum = Json::from_pairs([
-            ("roles", Json::Int(roles_cnt as i64)),
-            ("permissions", Json::Int(perms_cnt as i64)),
-            ("groups", Json::Int(groups_cnt as i64)),
+        groups.sort();
+        let of_kind = |k: &str| Json::from(items.iter().filter(|i| i.kind == k).count());
+        let counts = Json::from_pairs([
+            ("total", Json::from(items.len())),
+            ("groups", Json::from(groups.len())),
+            ("endpoints", of_kind("endpoint")),
+            ("rpcs", of_kind("rpc")),
+            ("adminRpcs", of_kind("admin_rpc")),
+            ("byType", Json::from_pairs(by_type.into_iter().map(|(k, n)| (k, Json::Int(n))))),
         ]);
+        let metas = self.groups.read().unwrap().clone();
+        let groups = groups.into_iter().map(|(order, _, name, count)| {
+            let meta = metas.iter().find(|g| g.name == name);
+            Json::from_pairs([
+                ("name", Json::from(name.as_str())),
+                ("slug", Json::from(slug(&name))),
+                ("icon", Json::from(meta.map_or("folder", |m| m.icon.as_str()))),
+                ("order", Json::from(order)),
+                ("description", Json::from(meta.map_or("", |m| m.description.as_str()))),
+                ("count", Json::Int(count)),
+            ])
+        });
+        let (roles, permissions, user_groups) = self.permissions.read().unwrap().summary();
+        let dev = self.dev_mode_active();
+        Response::json(200, &Json::from_pairs([
+            ("ok", Json::Bool(true)),
+            ("title", Json::from(self.opts.title.as_str())),
+            ("prefix", Json::from(self.opts.prefix.as_str())),
+            ("rpcPath", Json::from("/_lyn/rpc")),
+            ("framework", Json::from("lyn-rust")),
+            ("version", Json::from(env!("CARGO_PKG_VERSION"))),
+            ("production", Json::Bool(self.opts.production)),
+            ("mode", Json::from(if dev { "dev-loopback" } else { "guarded" })),
+            ("identity", Json::from(identity)),
+            ("user", if dev { Json::Null } else { Json::from_pairs([("name", Json::from(identity))]) }),
+            ("loggedIn", Json::Bool(self.session(req).is_some())),
+            ("loginAvailable", Json::Bool(self.can_sign_in())),
+            ("studioUrl", Json::from(self.opts.studio_url.clone().filter(|_| !self.opts.production))),
+            ("counts", counts),
+            ("groups", Json::Array(groups.collect())),
+            ("items", Json::Array(list)),
+            ("rbacSummary", Json::from_pairs([("roles", Json::from(roles)), ("permissions", Json::from(permissions)), ("groups", Json::from(user_groups))])),
+        ]))
+    }
 
-        let mut out = Json::object();
-        out.insert("ok", Json::Bool(true));
-        out.insert("title", Json::from(self.opts.title.as_str()));
-        out.insert("prefix", Json::from(self.opts.prefix.as_str()));
-        out.insert("identity", Json::from(identity));
-        out.insert("production", Json::Bool(self.opts.production));
-        if let Some(su) = &self.opts.studio_url {
-            if !self.opts.production {
-                out.insert("studioUrl", Json::from(su.as_str()));
-            }
-        }
-        out.insert("groups", Json::Array(group_arr));
-        out.insert("rbacSummary", rbac_sum);
-        Response::json(200, &out)
+    /// Whether there is something to sign in to the Console with.
+    fn can_sign_in(&self) -> bool {
+        let given = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
+        given(&self.opts.admin_password) || given(&self.opts.admin_password_hash) || self.own.read().unwrap().login.is_some() || self.auth.read().unwrap().is_some()
+    }
+
+    /// What an item asks for in its form.
+    pub fn set_params(&self, id: impl Into<String>, params: Vec<AdminParam>) {
+        self.params.write().unwrap().insert(id.into(), params);
     }
 
     fn api_invoke(&self, req: &Request) -> Response {
@@ -576,135 +683,6 @@ impl AdminPanel {
         }
     }
 
-    fn api_rbac_get(&self) -> Response {
-        let mut snap = self.permissions.read().unwrap().snapshot_json();
-        snap.insert("ok", Json::Bool(true));
-        Response::json(200, &snap)
-    }
-
-    fn api_rbac_roles(&self, req: &Request) -> Response {
-        let perms = self.permissions.read().unwrap().clone();
-        let body = req.json().unwrap_or(Json::Null);
-        match req.method.as_str() {
-            "POST" => {
-                let name = body.get("name").and_then(Json::as_str).unwrap_or("").trim();
-                let slug = body.get("slug").and_then(Json::as_str).unwrap_or("");
-                let desc = body.get("description").and_then(Json::as_str).unwrap_or("");
-                if name.is_empty() {
-                    return Response::json_raw(400, r#"{"ok":false,"error":"Role name is required"}"#);
-                }
-                match perms.create_role(name, slug, desc) {
-                    Ok(role) => {
-                        if let Some(plist) = body.get("permissions").and_then(Json::as_array) {
-                            let keys: Vec<String> = plist.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect();
-                            let _ = perms.set_role_permissions(role.id, keys);
-                        }
-                        self.api_rbac_get()
-                    }
-                    Err(e) => Response::json(400, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(e))])),
-                }
-            }
-            "PUT" | "PATCH" => {
-                let id = body.get("id").and_then(Json::as_i64).unwrap_or(0);
-                let keys: Vec<String> = body
-                    .get("permissions")
-                    .and_then(Json::as_array)
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
-                    .unwrap_or_default();
-                match perms.set_role_permissions(id, keys) {
-                    Ok(()) => self.api_rbac_get(),
-                    Err(e) => Response::json(400, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(e))])),
-                }
-            }
-            "DELETE" => {
-                let id = body.get("id").and_then(Json::as_i64).unwrap_or(0);
-                match perms.delete_role(id) {
-                    Ok(()) => self.api_rbac_get(),
-                    Err(e) => Response::json(400, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(e))])),
-                }
-            }
-            _ => Response::json_raw(405, r#"{"ok":false,"error":"Method Not Allowed"}"#),
-        }
-    }
-
-    fn api_rbac_groups(&self, req: &Request) -> Response {
-        let perms = self.permissions.read().unwrap().clone();
-        let body = req.json().unwrap_or(Json::Null);
-        match req.method.as_str() {
-            "POST" => {
-                if let Some(action) = body.get("action").and_then(Json::as_str) {
-                    let gid = body.get("groupId").or_else(|| body.get("id")).and_then(Json::as_i64).unwrap_or(0);
-                    let res = match action {
-                        "addMember" => perms.add_user_to_group(gid, body.get("userId").and_then(Json::as_str).unwrap_or("")),
-                        "removeMember" => perms.remove_user_from_group(gid, body.get("userId").and_then(Json::as_str).unwrap_or("")),
-                        "assignRole" => perms.assign_role_to_group(gid, body.get("roleId").and_then(Json::as_i64).unwrap_or(0)),
-                        _ => Err("Unknown group action".to_string()),
-                    };
-                    return match res {
-                        Ok(()) => self.api_rbac_get(),
-                        Err(e) => Response::json(400, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(e))])),
-                    };
-                }
-                let name = body.get("name").and_then(Json::as_str).unwrap_or("").trim();
-                let slug = body.get("slug").and_then(Json::as_str).unwrap_or("");
-                let desc = body.get("description").and_then(Json::as_str).unwrap_or("");
-                if name.is_empty() {
-                    return Response::json_raw(400, r#"{"ok":false,"error":"Group name is required"}"#);
-                }
-                match perms.create_user_group(name, slug, desc) {
-                    Ok(_) => self.api_rbac_get(),
-                    Err(e) => Response::json(400, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(e))])),
-                }
-            }
-            "DELETE" => {
-                let id = body.get("id").and_then(Json::as_i64).unwrap_or(0);
-                match perms.delete_user_group(id) {
-                    Ok(()) => self.api_rbac_get(),
-                    Err(e) => Response::json(400, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(e))])),
-                }
-            }
-            _ => Response::json_raw(405, r#"{"ok":false,"error":"Method Not Allowed"}"#),
-        }
-    }
-
-    fn api_rbac_permissions(&self, req: &Request) -> Response {
-        let perms = self.permissions.read().unwrap().clone();
-        let body = req.json().unwrap_or(Json::Null);
-        match req.method.as_str() {
-            "POST" => {
-                let key = body.get("key").and_then(Json::as_str).unwrap_or("").trim();
-                let label = body.get("label").and_then(Json::as_str).unwrap_or(key);
-                let group = body.get("group").and_then(Json::as_str).unwrap_or("General");
-                let desc = body.get("description").and_then(Json::as_str).unwrap_or("");
-                if key.is_empty() {
-                    return Response::json_raw(400, r#"{"ok":false,"error":"Permission key is required"}"#);
-                }
-                perms.define(key, label, group, desc, "admin");
-                self.api_rbac_get()
-            }
-            _ => self.api_rbac_get(),
-        }
-    }
-
-    fn api_rbac_inspect(&self, req: &Request) -> Response {
-        let perms = self.permissions.read().unwrap().clone();
-        let uid = req.query_param("user").or_else(|| req.query_param("userId")).unwrap_or("").trim();
-        let check = req.query_param("check").unwrap_or("").trim();
-        let effective = perms.effective_permissions(uid);
-        let allowed = if check.is_empty() {
-            false
-        } else {
-            perms.check(Some(uid), check)
-        };
-        let mut out = Json::object();
-        out.insert("ok", Json::Bool(true));
-        out.insert("user", Json::from(uid));
-        out.insert("check", Json::from(check));
-        out.insert("allowed", Json::Bool(allowed));
-        out.insert("effective", Json::from(effective));
-        Response::json(200, &out)
-    }
-
     fn render_admin_html(&self) -> String {
         let base_json = Json::from(self.opts.prefix.as_str()).to_script_json();
         ADMIN_HTML
@@ -716,7 +694,7 @@ impl AdminPanel {
     fn render_login_html(&self, req: &Request) -> String {
         let base_json = Json::from(self.opts.prefix.as_str()).to_script_json();
         let dev_picker = if !self.opts.production && is_dev_request_allowed(req) {
-            r#"<div class="dev-box"><strong>Localhost Dev Quick Sign-In</strong><button type="button" class="btn-dev" onclick="devQuickLogin('admin@localhost')">Sign in as Local Dev Admin</button></div>"#
+            r#"<div class="dev-box"><strong>Localhost Dev Quick Sign-In</strong><button type="button" class="btn-dev" data-dev-id="admin@localhost">Sign in as Local Dev Admin</button></div>"#
         } else {
             ""
         };
