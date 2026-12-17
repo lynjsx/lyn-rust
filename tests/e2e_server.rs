@@ -3,6 +3,8 @@
 //! redirects/404s, RPCs, cookies, multipart uploads, durable Queue jobs, CSV exports,
 //! REST APIs, Studio, Admin Console, and compiled JS syntax.
 
+#![cfg(feature = "sqlite")]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;

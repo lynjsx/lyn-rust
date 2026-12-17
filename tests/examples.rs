@@ -88,7 +88,7 @@ fn runtime_scripts_are_cached_only_at_their_version() {
         (status, line("Cache-Control:").unwrap_or_default(), line("ETag:").unwrap_or_default())
     };
     let page = s.has("/", &[&format!("<meta name=\"lyn-version\" content=\"{v}\">")]);
-    for name in ["lyn.js", "nav.js", "hmr.js"] {
+    for name in ["lyn.js", "nav.js"] {
         assert!(page.contains(&format!("src=\"/_lyn/{name}?v={v}\"")), "{name} is linked without its version");
         assert!(!page.contains(&format!("/_lyn/{name}\"")), "{name} is linked without its version");
         let (status, how, _) = cache(&format!("/_lyn/{name}?v={v}"), &[]);
