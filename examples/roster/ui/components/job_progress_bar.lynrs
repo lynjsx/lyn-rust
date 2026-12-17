@@ -1,31 +1,28 @@
-pub fn JobProgressBar(jobId: i64, label: &str) -> Node {
-    let mut job = live("job", job_progress(jobId));
-    let pct = coalesce(job.progress, 0);
-    let state = coalesce(job.status, "pending");
-    let msg = coalesce(job.message, "Queued...");
-    let err = coalesce(job.error, "");
-    let download_url = get(job.result, "downloadUrl", "");
-    let details = get(job.result, "details", []);
+// How a job goes, told by the queue as it does it.
+pub fn JobProgressBar(req: &Request, id: i64, label: &str) -> Node {
+    let mut job: Option<Job> = live(format!("job:{id}"), job_progress(req, id));
+    let Some(job) = &job else { return (<div class="job-box">There is no such job.</div>) };
+    let pct = job.progress;
+    let status = &job.status;
+    let details = job.result.details.clone().unwrap_or_default();
 
     return (
-        <div class={cx("job-card", "job-" + state)}>
+        <div class={cx!("job-card", format!("job-{status}"))}>
             <div class="job-head">
-                <strong>{label} #{jobId}</strong>
-                <span class={cx("pill", "pill-" + state)}>{upper(state)} · {pct}%</span>
+                <strong>{label} #{id}</strong>
+                <span class={cx!("pill", format!("pill-{status}"))}>{status.to_uppercase()} · {pct}%</span>
             </div>
             <div class="progress-track">
-                <div class="progress-fill" style={{ "width": to_string(pct) + "%" }}></div>
+                <div class="progress-fill" style={{ "width": format!("{pct}%") }}></div>
             </div>
-            <p class="job-msg">{msg}</p>
-            {state == "failed" && err != "" ? <p class="err-text">{err}</p> : null}
-            {download_url != "" ? (
-                <a class="btn btn-primary btn-sm" href={download_url} data-reload>Download Payroll CSV</a>
-            ) : null}
-            {len(details) > 0 ? (
+            <p class="job-msg">{job.message}</p>
+            {if status == "failed" { <p class="err-text">{job.error}</p> }}
+            {if let Some(url) = &job.result.download_url { <a class="btn btn-primary btn-sm" href={url} data-reload>Download Payroll CSV</a> }}
+            {if details.len() > 0 {
                 <ul class="job-details">
-                    {map(details, |line| <li>{line}</li>)}
+                    {details.iter().map(|line| <li>{line}</li>)}
                 </ul>
-            ) : null}
+            }}
         </div>
     );
 }

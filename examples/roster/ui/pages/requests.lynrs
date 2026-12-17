@@ -1,80 +1,78 @@
-pub fn Requests() -> Node {
-    let mut data = live("roster", list_requests());
-    let mut user = state(null);
+#[auth(redirect = "/login")]
+pub fn Requests(req: &Request) -> Node {
+    let mut data: RequestsData = live("roster", list_requests(req));
+    let is_manager = me(req).is_some_and(|u| u.role == "manager" || u.role == "lead");
+    let (soon, after) = (lyn::dates::add_days_ymd(&lyn::dates::today_ymd(), 3), lyn::dates::add_days_ymd(&lyn::dates::today_ymd(), 4));
+    let first_shift = data.my_shifts.first().map_or(0, |s| s.id);
     let mut toast = context("toast", "");
-    let mut active_tab = state("pending");
+    let mut active_tab = state(Page::query("tab", "pending"));
 
-    let is_manager = user != null && in_array(coalesce(user.role, ""), ["manager", "lead"]);
-    let pending_count = coalesce(data.pendingCount, 0);
-    let swaps = coalesce(data.swaps, []);
-    let time_off = coalesce(data.timeOff, []);
-    let my_shifts = coalesce(data.myShifts, []);
-    let employees = coalesce(data.employees, []);
+    let pending_count = data.pending_count;
 
-    Page::title((if pending_count > 0 { "(" + to_string(pending_count) + ") " } else { "" }) + "Swaps & Time Off — ShiftGrid");
+    Page::title(format!("{}Swaps & Time Off — ShiftGrid", if pending_count > 0 { format!("({pending_count}) ") } else { String::new() }));
 
-    let mut swap_shift_id = state(0);
+    let mut swap_shift_id = state(first_shift);
     let mut swap_target_id = state(0);
     let mut swap_reason = state("");
     let mut swap_err = state("");
 
-    let mut off_start = state("");
-    let mut off_end = state("");
+    let mut off_start = state(soon);
+    let mut off_end = state(after);
     let mut off_type = state("pto");
     let mut off_reason = state("");
     let mut off_err = state("");
 
-    let visible_swaps = filter(swaps, |s| active_tab == "all" || active_tab == "swaps" || (active_tab == "pending" && s.status == "pending"));
-    let visible_off = filter(time_off, |o| active_tab == "all" || active_tab == "timeoff" || (active_tab == "pending" && o.status == "pending"));
+    let visible_swaps = data.swaps.iter().filter(|s| active_tab == "all" || active_tab == "swaps" || (active_tab == "pending" && s.status == "pending")).collect::<Vec<_>>();
+    let visible_off = data.time_off.iter().filter(|o| active_tab == "all" || active_tab == "timeoff" || (active_tab == "pending" && o.status == "pending")).collect::<Vec<_>>();
 
-    let set_tab = |t| {
+    let set_tab = |t: &str| {
         active_tab = t;
-        navigate("/requests?tab=" + urlencode(t), shallow: true);
+        push_url(format!("/requests?tab={t}"));
     };
 
-    let submit_swap = |e| {
+    let submit_swap = |e: Event| {
         e.preventDefault();
         swap_err = "";
-        try {
-            create_swap_request(swap_shift_id, swap_target_id, swap_reason);
-            swap_reason = "";
-            data = list_requests();
-            toast = "Shift swap request submitted.";
-        } catch (err) {
-            swap_err = err.message;
+        match create_swap_request(swap_shift_id, swap_target_id, swap_reason) {
+            Ok(_) => {
+                swap_reason = "";
+                data = list_requests();
+                toast = "Shift swap request submitted.";
+            }
+            Err(err) => { swap_err = err; }
         }
     };
 
-    let submit_off = |e| {
+    let submit_off = |e: Event| {
         e.preventDefault();
         off_err = "";
-        try {
-            create_time_off(off_start, off_end, off_type, off_reason);
-            off_reason = "";
-            data = list_requests();
-            toast = "Time-off request submitted.";
-        } catch (err) {
-            off_err = err.message;
+        match create_time_off(off_start, off_end, off_type, off_reason) {
+            Ok(_) => {
+                off_reason = "";
+                data = list_requests();
+                toast = "Time-off request submitted.";
+            }
+            Err(err) => { off_err = err; }
         }
     };
 
-    let decide_swap = |id, decision| {
-        try {
-            review_swap(id, decision);
-            data = list_requests();
-            toast = "Swap request " + decision + ".";
-        } catch (err) {
-            toast = err.message;
+    let decide_swap = |id: i64, decision: &str| {
+        match review_swap(id, decision) {
+            Ok(_) => {
+                data = list_requests();
+                toast = format!("Swap request {decision}.");
+            }
+            Err(err) => { toast = err; }
         }
     };
 
-    let decide_off = |id, decision| {
-        try {
-            review_time_off(id, decision);
-            data = list_requests();
-            toast = "Time-off request " + decision + ".";
-        } catch (err) {
-            toast = err.message;
+    let decide_off = |id: i64, decision: &str| {
+        match review_time_off(id, decision) {
+            Ok(_) => {
+                data = list_requests();
+                toast = format!("Time-off request {decision}.");
+            }
+            Err(err) => { toast = err; }
         }
     };
 
@@ -88,34 +86,32 @@ pub fn Requests() -> Node {
                     </p>
                 </div>
                 <div class="seg">
-                    <button type="button" class={cx("seg-btn", { "active": active_tab == "pending" })} onClick={|| set_tab("pending")}>Pending ({pending_count})</button>
-                    <button type="button" class={cx("seg-btn", { "active": active_tab == "swaps" })} onClick={|| set_tab("swaps")}>Swaps</button>
-                    <button type="button" class={cx("seg-btn", { "active": active_tab == "timeoff" })} onClick={|| set_tab("timeoff")}>Time Off</button>
-                    <button type="button" class={cx("seg-btn", { "active": active_tab == "all" })} onClick={|| set_tab("all")}>All</button>
+                    <button type="button" class={cx!("seg-btn", { "active": active_tab == "pending" })} onClick={|| set_tab("pending")}>Pending ({pending_count})</button>
+                    <button type="button" class={cx!("seg-btn", { "active": active_tab == "swaps" })} onClick={|| set_tab("swaps")}>Swaps</button>
+                    <button type="button" class={cx!("seg-btn", { "active": active_tab == "timeoff" })} onClick={|| set_tab("timeoff")}>Time Off</button>
+                    <button type="button" class={cx!("seg-btn", { "active": active_tab == "all" })} onClick={|| set_tab("all")}>All</button>
                 </div>
             </header>
 
             <div class="two-col">
                 <section class="panel">
-                    <h2>Shift Swap Requests ({len(visible_swaps)})</h2>
-                    {len(visible_swaps) == 0 ? (
-                        <p class="muted">No swap requests match this filter.</p>
-                    ) : (
+                    <h2>Shift Swap Requests ({visible_swaps.len()})</h2>
+                    {if visible_swaps.len() == 0 { <p class="muted">No swap requests match this filter.</p> } else {
                         <div class="req-list">
-                            {map(visible_swaps, |s| (
+                            {visible_swaps.iter().map(|s| (
                                 <div key={s.id} class="req-card">
                                     <div class="row-between">
                                         <div>
                                             <span class="dot" style={{ "background": s.dept_color }}></span>
                                             <strong>{s.requester_name}</strong> → <strong>{s.target_name}</strong>
                                         </div>
-                                        <span class={cx("pill", "pill-" + s.status)}>{upper(s.status)}</span>
+                                        <span class={cx!("pill", format!("pill-{}", s.status))}>{s.status.to_uppercase()}</span>
                                     </div>
                                     <div class="small muted">
                                         {s.dept_code} · {s.shift_date} ({s.shift_time})
                                     </div>
                                     <p class="req-reason">{s.reason}</p>
-                                    {s.status == "pending" && is_manager ? (
+                                    {if s.status == "pending" && is_manager {
                                         <div class="row-gap">
                                             <button type="button" class="btn btn-sm btn-primary" onClick={|| decide_swap(s.id, "approved")}>
                                                 Approve &amp; Reassign
@@ -124,30 +120,26 @@ pub fn Requests() -> Node {
                                                 Reject
                                             </button>
                                         </div>
-                                    ) : (s.reviewed_by != null && s.reviewed_by != "" ? (
-                                        <div class="small muted">Reviewed by {s.reviewed_by}</div>
-                                    ) : null)}
+                                    } else if let Some(by) = &s.reviewed_by { <div class="small muted">Reviewed by {by}</div> }}
                                 </div>
                             ))}
                         </div>
-                    )}
+                    }}
                 </section>
 
                 <section class="panel">
-                    <h2>Time-Off Requests ({len(visible_off)})</h2>
-                    {len(visible_off) == 0 ? (
-                        <p class="muted">No time-off requests match this filter.</p>
-                    ) : (
+                    <h2>Time-Off Requests ({visible_off.len()})</h2>
+                    {if visible_off.len() == 0 { <p class="muted">No time-off requests match this filter.</p> } else {
                         <div class="req-list">
-                            {map(visible_off, |o| (
+                            {visible_off.iter().map(|o| (
                                 <div key={o.id} class="req-card">
                                     <div class="row-between">
-                                        <strong>{o.employee_name} · {upper(o.type)}</strong>
-                                        <span class={cx("pill", "pill-" + o.status)}>{upper(o.status)}</span>
+                                        <strong>{o.employee_name} · {o.kind.to_uppercase()}</strong>
+                                        <span class={cx!("pill", format!("pill-{}", o.status))}>{o.status.to_uppercase()}</span>
                                     </div>
                                     <div class="small muted">{o.start_date} → {o.end_date}</div>
                                     <p class="req-reason">{o.reason}</p>
-                                    {o.status == "pending" && is_manager ? (
+                                    {if o.status == "pending" && is_manager {
                                         <div class="row-gap">
                                             <button type="button" class="btn btn-sm btn-primary" onClick={|| decide_off(o.id, "approved")}>
                                                 Approve
@@ -156,36 +148,32 @@ pub fn Requests() -> Node {
                                                 Reject
                                             </button>
                                         </div>
-                                    ) : (o.reviewed_by != null && o.reviewed_by != "" ? (
-                                        <div class="small muted">Reviewed by {o.reviewed_by}</div>
-                                    ) : null)}
+                                    } else if let Some(by) = &o.reviewed_by { <div class="small muted">Reviewed by {by}</div> }}
                                 </div>
                             ))}
                         </div>
-                    )}
+                    }}
                 </section>
             </div>
 
             <div class="two-col">
                 <section class="panel">
                     <h2>Request a Shift Swap</h2>
-                    {len(my_shifts) == 0 ? (
-                        <p class="muted">You have no upcoming assigned shifts to swap.</p>
-                    ) : (
+                    {if data.my_shifts.len() == 0 { <p class="muted">You have no upcoming assigned shifts to swap.</p> } else {
                         <form onSubmit={submit_swap} class="stack">
                             <label class="field">
                                 <span>Your Upcoming Shift</span>
-                                <select value={swap_shift_id} onChange={|e| swap_shift_id = to_int(e.target.value)}>
-                                    {map(my_shifts, |sh| (
+                                <select value={swap_shift_id} onChange={|e| swap_shift_id = parse_int(e.target.value)}>
+                                    {data.my_shifts.iter().map(|sh| (
                                         <option key={sh.id} value={sh.id}>{sh.label}</option>
                                     ))}
                                 </select>
                             </label>
                             <label class="field">
                                 <span>Proposed Replacement</span>
-                                <select value={swap_target_id} onChange={|e| swap_target_id = to_int(e.target.value)}>
+                                <select value={swap_target_id} onChange={|e| swap_target_id = parse_int(e.target.value)}>
                                     <option value="0">— Open Swap (Release to Pool) —</option>
-                                    {map(employees, |e| (
+                                    {data.employees.iter().map(|e| (
                                         <option key={e.id} value={e.id}>{e.name} ({e.title})</option>
                                     ))}
                                 </select>
@@ -194,10 +182,10 @@ pub fn Requests() -> Node {
                                 <span>Reason</span>
                                 <input type="text" value={swap_reason} onInput={|e| swap_reason = e.target.value} placeholder="e.g. Medical appointment" required />
                             </label>
-                            {swap_err != "" ? <div class="alert alert-danger">{swap_err}</div> : null}
+                            {if swap_err != "" { <div class="alert alert-danger">{swap_err}</div> }}
                             <button type="submit" class="btn btn-primary">Submit Swap Request</button>
                         </form>
-                    )}
+                    }}
                 </section>
 
                 <section class="panel">
@@ -225,7 +213,7 @@ pub fn Requests() -> Node {
                             <span>Reason</span>
                             <input type="text" value={off_reason} onInput={|e| off_reason = e.target.value} placeholder="e.g. Family trip" required />
                         </label>
-                        {off_err != "" ? <div class="alert alert-danger">{off_err}</div> : null}
+                        {if off_err != "" { <div class="alert alert-danger">{off_err}</div> }}
                         <button type="submit" class="btn btn-primary">Submit Time-Off Request</button>
                     </form>
                 </section>

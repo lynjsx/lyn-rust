@@ -1,20 +1,20 @@
 pub fn Login() -> Node {
     Page::title("Sign In — ShiftGrid");
-    let mut accounts = state([]);
+    let accounts = personas();
     let mut email = state("elena@shiftgrid.io");
     let mut password = state("demo1234");
     let mut error = state("");
     let mut busy = state(false);
 
-    let submit = |e| {
+    let submit = |e: Event| {
         e.preventDefault();
         busy = true;
         error = "";
-        try {
-            sign_in_employee(email, password);
-            navigate("/", reload: true);
-        } catch (err) {
-            error = err.message;
+        match sign_in_employee(email, password) {
+            Ok(_) => {
+                load_page("/");
+            }
+            Err(err) => { error = err; }
         }
         busy = false;
     };
@@ -41,26 +41,26 @@ pub fn Login() -> Node {
                     <span>Password</span>
                     <input type="password" value={password} onInput={|e| password = e.target.value} required />
                 </label>
-                {error != "" ? <div class="alert alert-danger">{error}</div> : null}
+                {if error != "" { <div class="alert alert-danger">{error}</div> }}
                 <button type="submit" class="btn btn-primary btn-block" disabled={busy}>
-                    {busy ? "Signing in..." : "Sign In"}
+                    {if busy { "Signing in..." } else { "Sign In" }}
                 </button>
             </form>
 
             <div class="divider">Or 1-click demo persona</div>
             <div class="demo-grid">
-                {map(slice(accounts, 0, 4), |a| (
+                {accounts.iter().take(4).map(|a| (
                     <button
                         key={a.id}
                         type="button"
                         class="demo-btn"
                         onClick={|| {
                             switch_persona(a.id);
-                            navigate("/", reload: true);
+                            load_page("/");
                         }}
                     >
                         <strong>{a.name}</strong>
-                        <span class="muted">{upper(a.role)} · {a.title}</span>
+                        <span class="muted">{a.role.to_uppercase()} · {a.title}</span>
                     </button>
                 ))}
             </div>

@@ -367,3 +367,6 @@ input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color:
   .kpi-strip { grid-template-columns: repeat(2, 1fr); }
   .two-col, .form-grid { grid-template-columns: 1fr; }
 }
+
+/* The dark theme: the layout sets it */
+.app-shell.dark { --bg: #0b1120; --surface: #111827; --surface-2: #1e293b; --border: #263248; --text: #f1f5f9; --muted: #94a3b8; --accent: #6366f1; --accent-soft: rgba(99,102,241,.18); --shadow: 0 10px 30px rgba(0,0,0,.45); background: var(--bg); color: var(--text); }

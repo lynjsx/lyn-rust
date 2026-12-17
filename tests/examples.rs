@@ -156,6 +156,50 @@ fn kanban() {
     }
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn roster() {
+    let s = Server::start("examples/roster", &[]);
+    let page = s.has("/", &["ShiftGrid", "Unassigned Shifts", "Daily Staffing Coverage", "/style.css", "Elena Vance"]);
+    assert!(!page.contains("password_hash") && !page.contains("pbkdf2"), "{page}");
+    s.has("/requests", &["Shift Swaps", "pending item(s)"]);
+    s.has("/staff", &["Staff &amp; Departments", "Amara Okafor"]);
+    s.has("/analytics", &["Department Budget Utilization"]);
+    s.has("/login", &["Sign in to workspace"]);
+    s.has("/style.css", &[".roster-table"]);
+    assert_eq!(s.get("/nowhere").0, 404);
+    s.has("/api/holidays?year=2026&country=US", &["2026"]);
+    s.has("/api/roster/forecast", &["projected_cost"]);
+
+    // On a day of approved time off no shift is theirs
+    let week = s.call("list_week_roster", r#"[""]"#);
+    let days: Vec<&str> = week["days"].as_array().unwrap().iter().map(|d| d["date"].as_str().unwrap()).collect();
+    assert_eq!(days.len(), 7);
+    let employees = week["employees"].as_array().unwrap();
+    let (who, off) = employees.iter().find_map(|e| days.iter().find(|d| e["off"][**d].as_str().is_some()).map(|d| (e["id"].as_i64().unwrap(), *d))).expect("somebody's day off");
+    let shift = |who: i64, date: &str| {
+        format!(r#"[{{"id":0,"employee_id":{who},"department_id":1,"work_date":"{date}","start_time":"08:00","end_time":"16:00","break_mins":30,"shift_type":"morning","status":"draft","notes":"","dept_code":"","dept_color":"","hours":0}}]"#)
+    };
+    assert!(!s.call("preview_shift_conflicts", &shift(who, off))["hard"].as_array().unwrap().is_empty());
+    let (status, body) = s.rpc("save_shift", &shift(who, off), &[]);
+    assert!(status >= 400 && body.contains("PTO"), "{status} {body}");
+    assert_eq!(s.rpc("save_shift", &shift(0, "someday"), &[]).0, 400);
+
+    let job = s.call("dispatch_payroll_export", r#"[""]"#)["job_id"].as_i64().unwrap();
+    let csv = format!("/api/payroll/{job}/download");
+    assert!(s.get(&csv).1.starts_with("Employee,Department,Role,HourlyRate"));
+
+    let h = ["Content-Type: application/json", "X-Lyn-Rpc: 1"];
+    let (_, head, _) = s.ask("POST", "/_lyn/rpc", &h, r#"{"fn":"switch_persona","args":[4]}"#);
+    let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
+    let staff = &[&*format!("Cookie: {cookie}")];
+    assert_eq!(s.rpc("publish_week", r#"[""]"#, staff).0, 403);
+    assert_eq!(s.ask("GET", &csv, staff, "").0, 404);
+    assert_eq!(s.rpc("list_week_roster", r#"[""]"#, &["Cookie: shiftgrid_session=1"]).0, 401);
+
+    assert!(s.ask("GET", "/_lyn/admin/api/schema", &["X-Lyn-Admin: 1"], "").2.contains("ShiftGrid"));
+}
+
 /// A cached runtime script of another version breaks the page that links it: pages link it with its version, and only
 /// that address is cached without asking.
 #[test]
@@ -187,7 +231,7 @@ fn runtime_scripts_are_cached_only_at_their_version() {
 
 #[test]
 fn examples_have_no_problems() {
-    for name in ["site", "taskboard", "kanban"] {
+    for name in ["site", "taskboard", "kanban", "roster"] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
         let mut out = Vec::new();
         let code = cli::run(&["lynrs".into(), "check".into(), dir.to_string_lossy().into_owned()], &mut out);

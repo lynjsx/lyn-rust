@@ -35,69 +35,6 @@ fn rpc_post(app: &lyn::http::App, fn_name: &str, args: Json) -> Json {
 }
 
 #[test]
-fn e2e_roster_shiftgrid_parity() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/roster");
-    let _ = std::fs::remove_file(dir.join(".lyn-demo.db"));
-    let _ = std::fs::remove_file(dir.join(".lyn-demo.db-wal"));
-    let _ = std::fs::remove_file(dir.join(".lyn-demo.db-shm"));
-
-    let (app, _, _) = build_project_app(&dir, false, Some(false)).unwrap();
-    let mut t = lyn::testing::AppTester::new(&app);
-
-    // Core pages + CSS
-    t.get("/")
-        .assert_ok()
-        .assert_contains("ShiftGrid")
-        .assert_contains("Unassigned Shifts")
-        .assert_contains("Daily Staffing Coverage")
-        .assert_contains("/style.css");
-    t.get("/requests").assert_ok().assert_contains("Shift Swaps");
-    t.get("/staff").assert_ok().assert_contains("Staff &amp; Departments");
-    t.get("/analytics").assert_ok().assert_contains("Department Budget Utilization");
-    t.get("/login").assert_ok().assert_contains("Sign in to workspace");
-    t.get("/style.css").assert_ok().assert_contains(".roster-table");
-
-    // REST endpoints
-    t.get("/api/holidays?year=2026&country=US").assert_ok().assert_contains("2026");
-    t.get("/api/roster/forecast").assert_ok().assert_contains("projectedCost");
-
-    // Conflict preview RPC
-    let roster = rpc_post(&app, "list_week_roster", Json::Array(vec![Json::from("")]));
-    let days = roster.get("days").and_then(Json::as_array).expect("7 days");
-    assert_eq!(days.len(), 7);
-    let wed_date = days[2].get("date").and_then(Json::as_str).unwrap().to_string();
-    // Employee #2 (Liam O'Connor) has approved PTO seeded on Wednesday & Thursday
-    let conf = rpc_post(
-        &app,
-        "preview_shift_conflicts",
-        Json::Array(vec![
-            Json::Int(2),
-            Json::from(wed_date),
-            Json::from("08:00"),
-            Json::from("16:00"),
-            Json::Int(30),
-            Json::Int(0),
-        ]),
-    );
-    let hard = conf.get("hard").and_then(Json::as_array).expect("hard array");
-    assert!(!hard.is_empty(), "expected approved PTO hard conflict for Liam");
-
-    // Durable Queue payroll export + CSV download
-    let exp = rpc_post(&app, "dispatch_payroll_export", Json::Array(vec![Json::from("")]));
-    let jid = exp.get("jobId").and_then(Json::as_i64).expect("payroll job id");
-    rpc_post(&app, "process_queued_jobs", Json::Array(vec![Json::Int(5)]));
-    t.get(&format!("/api/payroll/{}/download", jid))
-        .assert_ok()
-        .assert_contains("Employee,Department,Role,HourlyRate");
-
-    // Admin Console schema
-    t.with_header("X-Lyn-Admin", "1")
-        .get("/_lyn/admin/api/schema")
-        .assert_ok()
-        .assert_contains("ShiftGrid");
-}
-
-#[test]
 fn e2e_coop_bayanicoop_parity() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/coop");
     let _ = std::fs::remove_file(dir.join(".lyn-demo.db"));
@@ -177,7 +114,7 @@ fn e2e_coop_bayanicoop_parity() {
 #[test]
 fn all_five_showcase_apps_pass_cli_check_and_split_plan() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    for name in ["roster", "coop"] {
+    for name in ["coop"] {
         let dir = base.join(name);
         let mut out = Vec::new();
         let rc = cli::run(

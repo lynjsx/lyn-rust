@@ -1,27 +1,36 @@
-#[route("GET", "/jobs/{jobId}")]
-pub fn Jobs(jobId: i64) -> Node {
+// One of your background jobs; somebody else's isn't found.
+#[route("GET", "/jobs/{id}")]
+#[auth(redirect = "/login")]
+pub fn JobPage(req: &Request, id: i64) -> Result<Node, RpcError> {
+    if job_progress(req, id).is_none() {
+        return Err(RpcError::not_found("No such job"));
+    }
     Page::title("Background Job Monitor — ShiftGrid");
-    let (work_res, work_status, work_err, working, run_worker) = call(|| process_queued_jobs(3));
+    return Ok(<JobMonitor req={req} id={id} />);
+}
+
+pub fn JobMonitor(req: &Request, id: i64) -> Node {
+    let (_, _, work_err, working, run_worker, ..) = call(|most: i64| process_queued_jobs(most));
 
     return (
         <div class="page">
             <header class="page-head">
                 <div>
                     <h1>Background Job Monitor</h1>
-                    <p class="muted">Live progress pushed over Lyn Queue + <code>live("job:{jobId}")</code>.</p>
+                    <p class="muted">Live progress pushed over Lyn Queue + <code>live("job:{id}")</code>.</p>
                 </div>
                 <div class="head-actions">
-                    <button type="button" class="btn btn-ghost" onClick={run_worker} disabled={working}>
-                        {working ? "Running Worker..." : "↻ Run Queue Worker"}
+                    <button type="button" class="btn btn-ghost" onClick={|| { run_worker(3); }} disabled={working}>
+                        {if working { "Running Worker..." } else { "↻ Run Queue Worker" }}
                     </button>
                     <a href="/" class="btn btn-ghost">← Back to Roster</a>
                     <a href="/analytics" class="btn btn-primary">Budget &amp; Payroll</a>
                 </div>
             </header>
 
-            {work_err != null ? <div class="alert alert-danger">{work_err}</div> : null}
+            {if work_err.is_some() { <div class="alert alert-danger">{work_err}</div> }}
 
-            <JobProgressBar jobId={jobId} label="ShiftGrid Job" />
+            <JobProgressBar req={req} id={id} label="ShiftGrid Job" />
         </div>
     );
 }
