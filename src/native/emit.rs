@@ -697,6 +697,9 @@ impl<'a> Emitter<'a> {
         }
         let mark = guard_mark(&ids);
         self.guards.insert(ids);
+        if js.contains("=>") {
+            return format!("{}({})", mark, js);
+        }
         format!("{}{}", mark, js)
     }
 

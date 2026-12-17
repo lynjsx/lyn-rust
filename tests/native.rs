@@ -2,129 +2,22 @@
 //! in Rust, what the browser code does after each click (with Node, when there is one), who gets which data, and what
 //! the compiler refuses.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::process::Command;
 
-use lyn::compiler::LynConfig;
 use lyn::native::codegen::translate;
-use lyn::native::run::Builder;
 
-/// The app as a program, built once.
-fn program() -> &'static (PathBuf, PathBuf) {
-    static APP: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-    APP.get_or_init(|| {
-        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_app");
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native_app");
-        for part in ["ui", "public", "database"] {
-            let _ = std::fs::remove_dir_all(dir.join(part));
-        }
-        for db in ["app.db", "app.db-wal", "app.db-shm"] {
-            let _ = std::fs::remove_file(dir.join(db));
-        }
-        copy(&from, &dir);
-        let exe = Builder::new(&dir, false).and_then(|b| b.build(&LynConfig::load(&dir))).unwrap_or_else(|e| panic!("the app doesn't build:\n{e}"));
-        (dir, exe)
-    })
-}
+mod common;
+use common::{copy, program, Server};
 
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap().flatten() {
-        let name = e.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if e.path().is_dir() {
-            copy(&e.path(), &to.join(name));
-        } else {
-            std::fs::copy(e.path(), to.join(name)).unwrap();
-        }
-    }
-}
-
-struct Server {
-    port: u16,
-    child: Child,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Server {
-    fn start(env: &[(&str, &str)]) -> Self {
-        let (dir, exe) = program();
-        // (one at a time, so that two don't find the same port free)
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..5 {
-            if let Some(s) = Self::try_start(dir, exe, env) {
-                return s;
-            }
-        }
-        panic!("the app didn't start");
-    }
-
-    fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Option<Self> {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut cmd = Command::new(exe);
-        cmd.current_dir(dir).args(["--port", &port.to_string()]).stdout(Stdio::null());
-        for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
-            cmd.env_remove(k);
-        }
-        let mut s = Server { port, child: cmd.envs(env.iter().copied()).spawn().unwrap() };
-        let until = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(30));
-            if s.child.try_wait().unwrap().is_some() {
-                return None; // the port was taken
-            }
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Some(s);
-            }
-        }
-        None
-    }
-
-    /// The status, the headers and the body.
-    fn ask(&self, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, String, String) {
-        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        let host = if headers.iter().any(|h| h.starts_with("Host:")) { String::new() } else { format!("Host: 127.0.0.1:{}\r\n", self.port) };
-        let more: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
-        write!(s, "{method} {path} HTTP/1.1\r\n{host}{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        let mut all = Vec::new();
-        s.read_to_end(&mut all).unwrap();
-        let all = String::from_utf8_lossy(&all).into_owned();
-        let (head, body) = all.split_once("\r\n\r\n").unwrap_or((&all, ""));
-        (head.split(' ').nth(1).unwrap().parse().unwrap(), head.to_string(), body.to_string())
-    }
-
-    fn get(&self, path: &str) -> (u16, String) {
-        let (s, _, b) = self.ask("GET", path, &[], "");
-        (s, b)
-    }
-
-    fn rpc(&self, f: &str, args: &str, headers: &[&str]) -> (u16, String) {
-        let mut h = vec!["Content-Type: application/json", "X-Lyn-Rpc: 1"];
-        h.extend(headers);
-        let (s, _, b) = self.ask("POST", "/_lyn/rpc", &h, &format!(r#"{{"fn":"{f}","args":{args}}}"#));
-        (s, b)
-    }
-}
+const APP: &str = "tests/native_app";
 
 /// What a proxy on the same machine passes on.
 const PROXIED: &[&str] = &["Host: shop.example.com", "X-Forwarded-For: 203.0.113.9", "X-Forwarded-Proto: https"];
 
 #[test]
 fn runs_the_apps_own_rust() {
-    let s = Server::start(&[]);
+    let s = Server::start(APP, &[]);
     let (status, home) = s.get("/");
     assert_eq!(status, 200);
     assert!(home.contains("<h1>mine 42</h1>"), "{home}");
@@ -177,7 +70,7 @@ fn runs_the_apps_own_rust() {
 /// `#[auth]`, `#[permission]` and `#[rate_limit]` on pages, endpoints and server functions; the app's users have a cookie.
 #[test]
 fn guards_run() {
-    let s = Server::start(&[]);
+    let s = Server::start(APP, &[]);
     let (ann, bob) = ("Cookie: who=ann", "Cookie: who=bob");
     assert_eq!(s.rpc("mine", "[]", &[]).0, 401);
     assert_eq!(s.rpc("mine", "[]", &[bob]).0, 200);
@@ -220,7 +113,7 @@ fn generated_code_compiles() {
 /// Only what browser code calls can be called; anything else is as unknown as a name that doesn't exist.
 #[test]
 fn only_called_functions_are_reachable() {
-    let s = Server::start(&[]);
+    let s = Server::start(APP, &[]);
     let mut both: Vec<&str> = PROXIED.to_vec();
     both.push("Cookie: who=ann");
     for who in [&[][..], &["Cookie: who=ann"], &["Cookie: who=admin@localhost"], PROXIED, &both] {
@@ -254,7 +147,7 @@ fn only_called_functions_are_reachable() {
 /// What has `#[admin]` is only for who the Admin Console lets in, wherever it is called.
 #[test]
 fn the_admin_console_and_its_functions_are_closed() {
-    let dev = Server::start(&[]);
+    let dev = Server::start(APP, &[]);
     let everywhere = |s: &Server, who: &[&str]| {
         let mut h = vec!["X-Lyn-Admin: 1"];
         h.extend(who);
@@ -293,7 +186,7 @@ fn the_admin_console_and_its_functions_are_closed() {
 
     // With a password, nobody is let in without it: not this computer, and not the app's own users
     for env in [&[("LYN_ADMIN_PASSWORD", "open sesame")][..], &[("LYN_ADMIN_PASSWORD", "open sesame"), ("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]] {
-        let s = Server::start(env);
+        let s = Server::start(APP, env);
         for who in [&[][..], &["Cookie: who=ann"], &["Cookie: who=admin@localhost"]] {
             for (status, body) in everywhere(&s, who) {
                 assert!(matches!(status, 401 | 403), "{who:?} {status} {body}");
@@ -322,7 +215,7 @@ fn the_admin_callback_keeps_ordinary_users_out() {
         if production {
             env.extend([("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]);
         }
-        let s = Server::start(&env);
+        let s = Server::start(APP, &env);
         let all = |who: &str| {
             let h = ["X-Lyn-Admin: 1", "Content-Type: application/json", who];
             [
@@ -385,8 +278,8 @@ fn migrations_run() {
 /// The app's jobs and scheduled tasks are run by the app, which is where their code is.
 #[test]
 fn jobs_and_tasks_are_the_apps() {
-    let s = Server::start(&[]);
-    let (dir, exe) = program();
+    let s = Server::start(APP, &[]);
+    let (dir, exe) = program(APP);
     let app = |args: &[&str]| {
         let out = Command::new(exe).current_dir(dir).args(args).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -428,7 +321,7 @@ fn check_full_has_the_errors_of_rustc() {
 /// Of a list of rows, the page has the fields that browser code reads.
 #[test]
 fn a_page_has_only_the_fields_it_reads() {
-    let s = Server::start(&[]);
+    let s = Server::start(APP, &[]);
     let page = s.get("/p/list").1;
     assert!(page.contains(r#"{"id":2,"name":"P2","boss":{"name":"B2"},"notes":[{"text":"n0"},{"text":"n1"}]}"#), "{page}");
     assert!(!page.contains("H1DDEN") && !page.contains("password_hash"), "{page}");
@@ -439,7 +332,7 @@ fn a_page_has_only_the_fields_it_reads() {
 /// `live()` and `publish()`: the channels of the app's components are open, and no others.
 #[test]
 fn live_values() {
-    let s = Server::start(&[]);
+    let s = Server::start(APP, &[]);
     let page = s.get("/live").1;
     assert!(page.contains(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10]}}"#), "{page}");
     assert_eq!(s.rpc("tick", "[]", &[]).1, r#"{"ok":true,"result":1}"#);
@@ -456,7 +349,7 @@ fn browser_code_does_what_the_rust_does() {
         eprintln!("skipped: there is no node");
         return;
     }
-    let s = Server::start(&[]);
+    let s = Server::start(APP, &[]);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_test.mjs");
     let out = Command::new("node").arg(script).arg(format!("http://127.0.0.1:{}", s.port)).output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
