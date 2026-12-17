@@ -70,6 +70,13 @@ impl OutboundResponse {
 
 pub type MockTransportFn = Arc<dyn Fn(&OutboundRequest) -> Result<OutboundResponse, String> + Send + Sync>;
 
+const NOT_REACHED: &str = "Outbound connect failed";
+
+/// Whether an error of `send` means that nobody got the request, so it can't have done anything.
+pub fn never_arrived(error: &str) -> bool {
+    error.starts_with(NOT_REACHED)
+}
+
 #[derive(Clone, Default)]
 pub struct OutboundClient {
     mock: Option<MockTransportFn>,
@@ -125,13 +132,13 @@ impl OutboundClient {
         let timeout = Duration::from_millis(req.timeout_ms.max(100));
         let mut addrs = addr_str
             .to_socket_addrs()
-            .map_err(|e| format!("DNS resolution failed for '{}': {}", addr_str, e))?;
+            .map_err(|e| format!("{}: no address for '{}': {}", NOT_REACHED, addr_str, e))?;
         let sock_addr = addrs
             .next()
-            .ok_or_else(|| format!("No addresses resolved for '{}'", addr_str))?;
+            .ok_or_else(|| format!("{}: no address for '{}'", NOT_REACHED, addr_str))?;
 
         let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
-            .map_err(|e| format!("Outbound connect failed: {}", e))?;
+            .map_err(|e| format!("{}: {}", NOT_REACHED, e))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 

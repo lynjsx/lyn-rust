@@ -56,6 +56,7 @@ fn split(s: &mut Setup) -> Result<(), String> {
     // Calls of another service's functions go there
     let mut mesh = Mesh::new(me.clone().unwrap_or_else(|| "gateway".into()), &key)?;
     mesh.load_split_env(&nodes);
+    mesh.safe_to_repeat(&["yearly_total"]); // functions that only read: see below
     s.app.rpc.set_service_forwarder(me.clone(), Arc::new(move |service, name, args, req| mesh.forward_rpc(service, name, args, req)));
 
     let Some(me) = me else { return Ok(()) }; // the gateway
@@ -66,7 +67,7 @@ fn split(s: &mut Setup) -> Result<(), String> {
         match auth.verify(&token, &me, &req.method, &req.path, &req.body) {
             Ok(call) => {
                 req.user_id = call.user_id;
-                req.remote_addr = call.client_ip;
+                req.visitor_ip = call.client_ip;
                 next(req)
             }
             Err(e) => Response::text(401, e),
@@ -121,11 +122,11 @@ Only the setup code above reads these variables. Visitors reach the gateway only
 - The guards (`#[auth]`, `#[permission]`, `#[rate_limit]`) run in the service. It gets the id that `s.user` gives in the gateway, as `req.user_id`, and the visitor's address; no cookies or headers. Roles must be known there too: give them in
   the same setup file, or keep them in a shared database.
 - An error of the function reaches the visitor as usual. When no copy answers, it is `This part of the site doesn't answer right now. Please try again`, with status 502; the
-  addresses and the reason are in the gateway's output.
+  addresses and the reason are in the gateway's output. When the function may have run all the same, it is `This part of the site didn't answer. Please check whether it was done before you try again`.
 - A call that goes around in a circle ends after 8 steps with a 508.
 
-**A function can run twice.** When a copy fails with an internal error, or doesn't answer within ten seconds, the gateway gives the same call to the next one. Functions in a service with several copies must
-bear that.
+**A call runs once.** Another copy gets it when the first couldn't be reached or had no room for it. When a copy fails while it works on the call, or doesn't answer within ten seconds, the function may have run, so the call ends with an error.
+For functions that may run twice, such as those that only read, `mesh.safe_to_repeat(&["yearly_total"])` has the next copy try.
 
 Only calls from a browser are passed on. Where your Rust calls the function, as when a page renders, it runs in the same process.
 
