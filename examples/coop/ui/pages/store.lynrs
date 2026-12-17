@@ -1,106 +1,99 @@
-pub fn Store() -> Node {
+pub fn Store(req: &Request) -> Node {
+    if let Some(to) = turned_away(req) {
+        Page::redirect(to);
+        return Node::empty();
+    }
     Page::title("Coop Mart Online Store — BayaniCoop");
-    let mut data = state({});
+    let home = me(req).map_or(String::new(), |m| m.address);
+    let mut data: StoreData = live("coop", load_coop_mart(req));
+    let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut tab = state("shop");
     let mut category = state("All");
     let mut search = state("");
-    let mut cart = state([]);
+    let mut cart: Vec<CartItem> = state(vec![]);
     let mut payment_method = state("savings_deduct");
     let mut fulfillment_type = state("pickup");
-    let mut delivery_address = state("");
+    let mut delivery_address = state(home);
     let mut loan_term_months = state("12");
     let mut down_payment = state("2000");
-    let mut selected_co_makers = state([]);
+    let mut selected_co_makers: Vec<i64> = state(vec![]);
     let mut busy = state(false);
     let mut feedback = state("");
     let mut feedback_tone = state("info");
 
-    let member = coalesce(data.member, {});
-    let badges = coalesce(data.badges, {});
-    let products = coalesce(data.products, []);
-    let orders = coalesce(data.orders, []);
-    let all_orders = coalesce(data.allOrders, []);
-    let peers = coalesce(data.peers, []);
-    let app_cfg = coalesce(data.applianceConfig, {});
-    let can_manage = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
+    let member = &data.member;
+    let products = &data.products;
+    let orders = &data.orders;
+    let all_orders = &data.all_orders;
+    let peers = &data.peers;
+    let app_cfg = &data.appliance_config;
+    let can_manage = member.is_employee || member.is_director;
 
-    let q = lower(trim(search));
-    let filtered_products = filter(products, |p| {
+    let q = search.trim().to_lowercase();
+    let filtered_products = products.iter().filter(|p| {
         let cat_ok = category == "All" || p.category == category;
-        let hay = lower(coalesce(p.name, "") + " " + coalesce(p.sku, "") + " " + coalesce(p.category, ""));
-        return cat_ok && (q == "" || contains(hay, q));
-    });
-    let cart_total = sum_by(cart, |c| c.unitPrice * c.qty);
-    let can_use_app_loan = len(cart) == 1 && cart[0].qty == 1 && cart[0].applianceEligible;
+        let hay = format!("{} {} {}", p.name, p.sku, p.category).to_lowercase();
+        return cat_ok && (q == "" || hay.contains(&q));
+    }).collect::<Vec<_>>();
+    let cart_total = cart.iter().map(|c| c.unit_price * c.qty as f64).sum::<f64>();
+    let can_use_app_loan = cart.len() == 1 && cart[0].qty == 1 && cart[0].appliance_eligible;
 
-    let add_to_cart = |p| {
-        if p.stock <= 0 { return; }
-        let existing = find(cart, |c| c.productId == p.id);
-        if existing != null {
-            if existing.qty < p.stock {
-                cart = map(cart, |c| if c.productId == p.id { set_key(c, "qty", c.qty + 1) } else { c });
-            }
-        } else {
-            cart = push(cart, {
-                "productId": p.id,
-                "name": p.name,
-                "unitPrice": p.memberPrice,
-                "qty": 1,
-                "applianceEligible": p.applianceEligible,
-            });
+    let adj_cart = |product: i64, delta: i64| {
+        cart = cart.iter().map(|c| if c.product_id == product { CartItem { qty: c.qty + delta, ..c.clone() } } else { c.clone() }).filter(|c| c.qty > 0).collect();
+    };
+    let add_to_cart = |p: &Product| {
+        match cart.iter().find(|c| c.product_id == p.id) {
+            Some(c) => if c.qty < p.stock { adj_cart(p.id, 1); },
+            None => if p.stock > 0 {
+                cart.push(CartItem { product_id: p.id, name: p.name.clone(), unit_price: p.member_price, qty: 1, appliance_eligible: p.appliance_eligible });
+            },
         }
     };
 
-    let adj_cart = |pid, delta| {
-        cart = filter(map(cart, |c| if c.productId == pid { set_key(c, "qty", c.qty + delta) } else { c }), |c| c.qty > 0);
+    let toggle_cm = |id: i64| {
+        if selected_co_makers.contains(&id) { selected_co_makers.retain(|x| *x != id); } else { selected_co_makers.push(id); }
     };
 
-    let toggle_cm = |pid| {
-        selected_co_makers = if in_array(pid, selected_co_makers) {
-            filter(selected_co_makers, |x| x != pid)
-        } else {
-            push(selected_co_makers, pid)
-        };
-    };
-
-    let place_order = |e| {
+    let place_order = |e: Event| {
         e.preventDefault();
-        if len(cart) == 0 { return; }
+        if cart.len() == 0 { return; }
         busy = true;
-        let items_payload = map(cart, |c| ({ "productId": c.productId, "qty": c.qty }));
-        let res = submitStoreOrder(items_payload, payment_method, fulfillment_type, delivery_address, to_int(loan_term_months), to_float(down_payment), selected_co_makers);
-        busy = false;
-        if coalesce(res.ok, false) {
-            cart = [];
-            selected_co_makers = [];
-            feedback_tone = "success";
-            let ln = coalesce(res.loanNumber, "");
-            feedback = if ln != "" { "Order " + coalesce(res.orderNumber, "") + " placed with Appliance Loan " + ln + "!" } else { "Order " + coalesce(res.orderNumber, "") + " placed successfully!" };
-            tab = "orders";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Checkout failed.");
+        match submit_store_order(cart.clone(), &payment_method, &fulfillment_type, &delivery_address, parse_int(&loan_term_months), parse_float(&down_payment), selected_co_makers.clone()) {
+            Ok((order_number, loan_number, now)) => {
+                cart = vec![];
+                selected_co_makers = vec![];
+                feedback_tone = "success";
+                feedback = if !loan_number.is_empty() { format!("Order {order_number} placed with Appliance Loan {loan_number}!") } else { format!("Order {order_number} placed successfully!") };
+                tab = "orders";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let update_order_st = |oid, next_st| {
+    let update_order_st = |oid: i64, next_st: &str| {
         busy = true;
-        let res = submitStoreOrderStatus(oid, next_st);
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Order status updated to " + next_st + ".";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Failed to update order.");
+        match submit_store_order_status(oid, next_st) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = format!("Order status updated to {next_st}.");
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
     return (
         <div class="layout">
-            <CoopSidebar activePath="/store" member={member} badges={badges} />
+            <CoopSidebar req={req} active="/store" />
             <div class="main-col">
                 <header class="topbar">
                     <div>
@@ -108,22 +101,22 @@ pub fn Store() -> Node {
                         <div class="topbar-sub">Member-discounted groceries, appliances &amp; gadgets with Savings or Appliance Loan checkout</div>
                     </div>
                     <div class="topbar-actions">
-                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
-                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
-                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(member.share_capital)}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(member.regular_savings)}</span>
+                        <span class="badge">Pts: {member.reward_points}</span>
                     </div>
                 </header>
 
                 <main class="content">
-                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+                    {if feedback != "" { <div class={format!("alert alert-{feedback_tone}")}>{feedback}</div> }}
 
                     <div class="tabs">
-                        <button type="button" class={tab == "shop" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "shop"}>Catalog &amp; Cart ({len(cart)})</button>
-                        <button type="button" class={tab == "orders" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "orders"}>My Orders ({len(orders)})</button>
-                        {can_manage ? <button type="button" class={tab == "fulfillment" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "fulfillment"}>Staff Fulfillment ({len(all_orders)})</button> : null}
+                        <button type="button" class={if tab == "shop" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "shop"}>Catalog &amp; Cart ({cart.len()})</button>
+                        <button type="button" class={if tab == "orders" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "orders"}>My Orders ({orders.len()})</button>
+                        {if can_manage { <button type="button" class={if tab == "fulfillment" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "fulfillment"}>Staff Fulfillment ({all_orders.len()})</button> }}
                     </div>
 
-                    {tab == "shop" ? (
+                    {if tab == "shop" {
                         <div class="grid grid-3" style={{ "align-items": "start" }}>
                             <div style={{ "grid-column": "span 2", "display": "flex", "flex-direction": "column", "gap": "14px" }}>
                                 <div class="card">
@@ -146,12 +139,12 @@ pub fn Store() -> Node {
                                 </div>
 
                                 <div class="grid grid-2">
-                                    {map(filtered_products, |p| (
+                                    {filtered_products.iter().map(|p| (
                                         <div key={p.id} class="card" style={{ "display": "flex", "flex-direction": "column", "justify-content": "space-between", "gap": "12px" }}>
                                             <div>
                                                 <div class="card-header" style={{ "margin-bottom": "6px" }}>
                                                     <span class="badge">{p.category}</span>
-                                                    {p.applianceEligible ? <span class="badge badge-info">Appliance Loan Eligible</span> : null}
+                                                    {if p.appliance_eligible { <span class="badge badge-info">Appliance Loan Eligible</span> }}
                                                 </div>
                                                 <h3 class="card-title">{p.name}</h3>
                                                 <div class="card-sub mono">{p.sku} · Stock: {p.stock}</div>
@@ -159,11 +152,11 @@ pub fn Store() -> Node {
                                             </div>
                                             <div style={{ "display": "flex", "align-items": "center", "justify-content": "space-between", "border-top": "1px solid var(--border)", "padding-top": "10px" }}>
                                                 <div>
-                                                    <div style={{ "font-size": "1.15rem", "font-weight": "800" }}>₱{fmt_php(p.memberPrice)}</div>
-                                                    <div class="card-sub" style={{ "text-decoration": "line-through" }}>Retail ₱{fmt_php(p.retailPrice)}</div>
+                                                    <div style={{ "font-size": "1.15rem", "font-weight": "800" }}>₱{fmt_php(p.member_price)}</div>
+                                                    <div class="card-sub" style={{ "text-decoration": "line-through" }}>Retail ₱{fmt_php(p.retail_price)}</div>
                                                 </div>
                                                 <button type="button" class="btn btn-primary btn-sm" disabled={p.stock <= 0} onClick={|| add_to_cart(p)}>
-                                                    {p.stock > 0 ? "Add to Cart" : "Out of Stock"}
+                                                    {if p.stock > 0 { "Add to Cart" } else { "Out of Stock" }}
                                                 </button>
                                             </div>
                                         </div>
@@ -175,23 +168,21 @@ pub fn Store() -> Node {
                                 <div class="card-header">
                                     <div>
                                         <h2 class="card-title">Shopping Cart</h2>
-                                        <div class="card-sub">Savings balance: ₱{fmt_php(coalesce(member.regularSavings, 0))}</div>
+                                        <div class="card-sub">Savings balance: ₱{fmt_php(member.regular_savings)}</div>
                                     </div>
                                 </div>
 
-                                {len(cart) == 0 ? (
-                                    <div class="empty-state">Add items from Coop Mart to check out.</div>
-                                ) : (
+                                {if cart.len() == 0 { <div class="empty-state">Add items from Coop Mart to check out.</div> } else {
                                     <form style={{ "display": "flex", "flex-direction": "column", "gap": "12px" }} onSubmit={place_order}>
-                                        {map(cart, |item| (
-                                            <div key={item.productId} style={{ "display": "flex", "justify-content": "space-between", "align-items": "center", "border-bottom": "1px solid var(--border)", "padding-bottom": "8px" }}>
+                                        {cart.iter().map(|item| (
+                                            <div key={item.product_id} style={{ "display": "flex", "justify-content": "space-between", "align-items": "center", "border-bottom": "1px solid var(--border)", "padding-bottom": "8px" }}>
                                                 <div>
                                                     <div style={{ "font-weight": "600", "font-size": "0.88rem" }}>{item.name}</div>
-                                                    <div class="card-sub">₱{fmt_php(item.unitPrice)} × {item.qty}</div>
+                                                    <div class="card-sub">₱{fmt_php(item.unit_price)} × {item.qty}</div>
                                                 </div>
                                                 <div class="row-actions">
-                                                    <button type="button" class="btn btn-sm" onClick={|| adj_cart(item.productId, -1)}>-</button>
-                                                    <button type="button" class="btn btn-sm" onClick={|| adj_cart(item.productId, 1)}>+</button>
+                                                    <button type="button" class="btn btn-sm" onClick={|| adj_cart(item.product_id, -1)}>-</button>
+                                                    <button type="button" class="btn btn-sm" onClick={|| adj_cart(item.product_id, 1)}>+</button>
                                                 </div>
                                             </div>
                                         ))}
@@ -206,32 +197,32 @@ pub fn Store() -> Node {
                                             <select id="co-pay" value={payment_method} onChange={|e| payment_method = e.target.value}>
                                                 <option value="savings_deduct">Deduct from Regular Savings</option>
                                                 <option value="cash_pickup">Cash on Pickup / Delivery</option>
-                                                {can_use_app_loan ? <option value="appliance_loan">Finance via Appliance Loan</option> : null}
+                                                {if can_use_app_loan { <option value="appliance_loan">Finance via Appliance Loan</option> }}
                                             </select>
                                         </div>
 
-                                        {payment_method == "appliance_loan" && can_use_app_loan ? (
+                                        {if payment_method == "appliance_loan" && can_use_app_loan {
                                             <div style={{ "display": "flex", "flex-direction": "column", "gap": "10px", "background": "var(--surface-alt)", "padding": "10px", "border-radius": "8px", "border": "1px solid var(--border)" }}>
                                                 <div class="field">
                                                     <label for="co-dp">Down Payment (₱)</label>
                                                     <input id="co-dp" type="number" min="0" value={down_payment} onInput={|e| down_payment = e.target.value} />
                                                 </div>
                                                 <div class="field">
-                                                    <label for="co-term">Term ({coalesce(app_cfg.minTermMonths, 6)}–{coalesce(app_cfg.maxTermMonths, 24)} mos)</label>
-                                                    <input id="co-term" type="number" min={coalesce(app_cfg.minTermMonths, 6)} max={coalesce(app_cfg.maxTermMonths, 24)} value={loan_term_months} onInput={|e| loan_term_months = e.target.value} />
+                                                    <label for="co-term">Term ({app_cfg.min_term_months}–{app_cfg.max_term_months} mos)</label>
+                                                    <input id="co-term" type="number" min={app_cfg.min_term_months} max={app_cfg.max_term_months} value={loan_term_months} onInput={|e| loan_term_months = e.target.value} />
                                                 </div>
                                                 <div class="field">
-                                                    <label>Co-Makers (need {coalesce(app_cfg.requiredCoMakers, 1)})</label>
+                                                    <label>Co-Makers (need {app_cfg.required_co_makers})</label>
                                                     <div style={{ "display": "flex", "flex-wrap": "wrap", "gap": "6px" }}>
-                                                        {map(peers, |peer| (
-                                                            <button key={peer.id} type="button" class={in_array(peer.id, selected_co_makers) ? "btn btn-primary btn-sm" : "btn btn-sm"} onClick={|| toggle_cm(peer.id)}>
-                                                                {in_array(peer.id, selected_co_makers) ? "✓ " : "+ "}{peer.name}
+                                                        {peers.iter().map(|peer| (
+                                                            <button key={peer.id} type="button" class={if selected_co_makers.contains(&peer.id) { "btn btn-primary btn-sm" } else { "btn btn-sm" }} onClick={|| toggle_cm(peer.id)}>
+                                                                {if selected_co_makers.contains(&peer.id) { "✓ " } else { "+ " }}{peer.name}
                                                             </button>
                                                         ))}
                                                     </div>
                                                 </div>
                                             </div>
-                                        ) : null}
+                                        }}
 
                                         <div class="field">
                                             <label for="co-ful">Fulfillment</label>
@@ -241,26 +232,24 @@ pub fn Store() -> Node {
                                             </select>
                                         </div>
 
-                                        {fulfillment_type == "delivery" ? (
+                                        {if fulfillment_type == "delivery" {
                                             <div class="field">
                                                 <label for="co-addr">Delivery Address</label>
                                                 <input id="co-addr" value={delivery_address} onInput={|e| delivery_address = e.target.value} required />
                                             </div>
-                                        ) : null}
+                                        }}
 
                                         <button class="btn btn-primary" type="submit" disabled={busy}>Place Order</button>
                                     </form>
-                                )}
+                                }}
                             </div>
                         </div>
-                    ) : (tab == "orders" ? (
+                    } else if tab == "orders" {
                         <div class="card">
                             <div class="card-header">
                                 <h2 class="card-title">My Store Orders</h2>
                             </div>
-                            {len(orders) == 0 ? (
-                                <div class="empty-state">No store orders yet.</div>
-                            ) : (
+                            {if orders.len() == 0 { <div class="empty-state">No store orders yet.</div> } else {
                                 <div class="table-wrap">
                                     <table>
                                         <thead>
@@ -274,22 +263,22 @@ pub fn Store() -> Node {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {map(orders, |o| (
+                                            {orders.iter().map(|o| (
                                                 <tr key={o.id}>
-                                                    <td class="mono">{o.orderNumber}</td>
-                                                    <td>{join(map(coalesce(o.items, []), |i| to_string(i.qty) + "× " + i.name), ", ")}</td>
-                                                    <td><span class="badge">{o.paymentMethod}</span></td>
-                                                    <td>{o.fulfillmentType}</td>
-                                                    <td class="num">₱{fmt_php(o.totalAmount)}</td>
-                                                    <td><span class={o.status == "completed" ? "badge badge-success" : (o.status == "cancelled" ? "badge badge-danger" : "badge badge-warning")}>{o.status}</span></td>
+                                                    <td class="mono">{o.order_number}</td>
+                                                    <td>{o.items.iter().map(|i| format!("{}× {}", i.qty, i.name)).collect::<Vec<_>>().join(", ")}</td>
+                                                    <td><span class="badge">{o.payment_method}</span></td>
+                                                    <td>{o.fulfillment_type}</td>
+                                                    <td class="num">₱{fmt_php(o.total_amount)}</td>
+                                                    <td><span class={if o.status == "completed" { "badge badge-success" } else if o.status == "cancelled" { "badge badge-danger" } else { "badge badge-warning" }}>{o.status}</span></td>
                                                 </tr>
                                             ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            )}
+                            }}
                         </div>
-                    ) : (
+                    } else {
                         <div class="card">
                             <div class="card-header">
                                 <h2 class="card-title">Store Order Fulfillment Queue (Staff)</h2>
@@ -308,22 +297,18 @@ pub fn Store() -> Node {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {map(all_orders, |o| (
+                                        {all_orders.iter().map(|o| (
                                             <tr key={o.id}>
-                                                <td class="mono">{o.orderNumber}</td>
-                                                <td>{o.memberName}</td>
-                                                <td>{join(map(coalesce(o.items, []), |i| to_string(i.qty) + "× " + i.name), ", ")}</td>
-                                                <td>{o.paymentMethod}</td>
-                                                <td class="num">₱{fmt_php(o.totalAmount)}</td>
+                                                <td class="mono">{o.order_number}</td>
+                                                <td>{o.member_name}</td>
+                                                <td>{o.items.iter().map(|i| format!("{}× {}", i.qty, i.name)).collect::<Vec<_>>().join(", ")}</td>
+                                                <td>{o.payment_method}</td>
+                                                <td class="num">₱{fmt_php(o.total_amount)}</td>
                                                 <td><span class="badge">{o.status}</span></td>
                                                 <td>
                                                     <div class="row-actions">
-                                                        {o.status == "pending_fulfillment" ? (
-                                                            <button type="button" class="btn btn-sm" disabled={busy} onClick={|| update_order_st(o.id, "ready_for_release")}>Mark Ready</button>
-                                                        ) : null}
-                                                        {o.status == "pending_fulfillment" || o.status == "ready_for_release" ? (
-                                                            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| update_order_st(o.id, "completed")}>Complete</button>
-                                                        ) : null}
+                                                        {if o.status == "pending_fulfillment" { <button type="button" class="btn btn-sm" disabled={busy} onClick={|| update_order_st(o.id, "ready_for_release")}>Mark Ready</button> }}
+                                                        {if o.status == "pending_fulfillment" || o.status == "ready_for_release" { <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| update_order_st(o.id, "completed")}>Complete</button> }}
                                                     </div>
                                                 </td>
                                             </tr>
@@ -332,7 +317,7 @@ pub fn Store() -> Node {
                                 </table>
                             </div>
                         </div>
-                    ))}
+                    }}
                 </main>
             </div>
         </div>

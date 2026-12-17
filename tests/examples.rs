@@ -200,6 +200,61 @@ fn roster() {
     assert!(s.ask("GET", "/_lyn/admin/api/schema", &["X-Lyn-Admin: 1"], "").2.contains("ShiftGrid"));
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn coop() {
+    let s = Server::start("examples/coop", &[]);
+    s.has("/", &["BayaniCoop", "Elena Santos", "Quick Role Switcher"]);
+    s.has("/balances", &["Personal Statement of Account", "Cooperative Balance Sheet"]);
+    s.has("/savings", &["Share Capital (CBU)", "Record Deposit"]);
+    s.has("/loans", &["Live Amortization Quote", "Regular Multi-Purpose Loan"]);
+    s.has("/appliances", &["Appliance Loan Configurator", "FrostFree Inverter Refrigerator"]);
+    s.has("/store", &["Coop Mart Online Store", "Dinorado Premium Rice"]);
+    s.has("/raffles", &["Annual General Assembly Grand Raffle 2026", "GA26-0001"]);
+    s.has("/approvals", &["Lia Navarro", "LN-2026-0003"]);
+    s.has("/employees", &["Configurable Loan Products", "Active Loan Configurations"]);
+    s.has("/board", &["Board of Directors Roster", "RES-2026-02"]);
+    s.has("/petty-cash", &["Petty Cash Vouchers (PCV)", "PCV-2026-013"]);
+    s.has("/login", &["Quick Demo Accounts"]);
+    s.has("/signup", &["New Member Signup"]);
+    s.has("/style.css", &["--primary: #0f6b4a"]);
+    s.has("/favicon.svg", &["<svg"]);
+    assert_eq!(s.get("/nowhere").0, 404);
+
+    s.has("/export/ledger.csv", &["CBU-2026"]);
+    s.has("/api/v1/health", &["bayanicoop-api"]);
+    s.has("/api/v1/summary", &["total_assets"]);
+    s.has("/api/v1/loan-configs", &["Regular Multi-Purpose Loan"]);
+    s.has("/api/v1/loan-quote?config_id=1&principal=20000&term_months=12", &["monthly_payment"]);
+    s.has("/api/v1/store/products", &["APP-REF-230"]);
+    s.has("/api/v1/raffles", &["GA26-0001"]);
+
+    let before = s.call("load_savings", "[]")["member"]["regular_savings"].as_f64().unwrap();
+    let after = s.call("savings_deposit", r#"[1,"regular_savings",2500,"a test"]"#);
+    assert_eq!(after["member"]["regular_savings"].as_f64(), Some(before + 2500.0));
+    let (status, body) = s.rpc("savings_deposit", r#"[1,"regular_savings",5,""]"#, &[]);
+    assert!(status == 422 && body.contains("Minimum deposit"), "{body}");
+    assert!(s.call("loans_quote", "[1,30000,12]")["quote"]["monthly_payment"].as_f64().unwrap() > 2500.0);
+    assert!(s.call("submit_raffle_draw", "[1,0]")[0]["winner_ticket_no"].as_str().is_some());
+    assert!(s.call("submit_member_decision", r#"[7,"approve"]"#)["pending_members"].as_array().unwrap().is_empty());
+
+    // Whoever signs up waits: no page but /pending, no data, until somebody lets them in
+    let h = ["Content-Type: application/json", "X-Lyn-Rpc: 1"];
+    let (status, head, body) = s.ask("POST", "/_lyn/rpc", &h, r#"{"fn":"sign_up","args":["Juan Cruz","juan@coop.local","","","",5000,"secret9"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let cookie = format!("Cookie: {}", head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap());
+    let (status, head, _) = s.ask("GET", "/board", &[&cookie], "");
+    assert!(status == 302 && head.contains("Location: /pending"), "{head}");
+    assert!(s.ask("GET", "/pending", &[&cookie], "").2.contains("Juan Cruz"));
+    assert_eq!(s.rpc("load_savings", "[]", &[&cookie]).0, 401);
+    assert_eq!(s.rpc("sign_in", r#"["juan@coop.local","coop1234"]"#, &[]).0, 401);
+    assert_eq!(s.rpc("load_savings", "[]", &["Cookie: bayanicoop_session=1"]).0, 401);
+
+    let admin = &["X-Lyn-Admin: 1", "Content-Type: application/json"];
+    let (status, _, body) = s.ask("POST", "/_lyn/admin/api/invoke", admin, r#"{"id":"coop_members","args":{}}"#);
+    assert!(status == 200 && body.contains("Juan Cruz") && !body.contains("password"), "{body}");
+}
+
 /// A cached runtime script of another version breaks the page that links it: pages link it with its version, and only
 /// that address is cached without asking.
 #[test]
@@ -231,7 +286,7 @@ fn runtime_scripts_are_cached_only_at_their_version() {
 
 #[test]
 fn examples_have_no_problems() {
-    for name in ["site", "taskboard", "kanban", "roster"] {
+    for name in ["site", "taskboard", "kanban", "roster", "coop"] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
         let mut out = Vec::new();
         let code = cli::run(&["lynrs".into(), "check".into(), dir.to_string_lossy().into_owned()], &mut out);

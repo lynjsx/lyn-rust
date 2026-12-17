@@ -10,16 +10,15 @@ pub fn Signup() -> Node {
     let mut error = state("");
     let mut busy = state(false);
 
-    let submit = |e| {
+    let submit = |e: Event| {
         e.preventDefault();
         busy = true;
         error = "";
-        try {
-            let dest = signUp(name, email, phone, department, address, to_float(pledged), password);
-            navigate(dest, reload: true);
-        } catch (ex) {
-            error = ex.message;
-            busy = false;
+        match sign_up(&name, &email, &phone, &department, &address, parse_float(&pledged), &password) {
+            Ok(dest) => {
+                load_page(dest);
+            }
+            Err(ex) => { error = ex; busy = false; }
         }
     };
 
@@ -34,7 +33,7 @@ pub fn Signup() -> Node {
                     </div>
                 </div>
 
-                {error != "" ? <div class="alert alert-danger" style={{ "margin-bottom": "14px" }}>{error}</div> : null}
+                {if error != "" { <div class="alert alert-danger" style={{ "margin-bottom": "14px" }}>{error}</div> }}
 
                 <form class="form-grid" onSubmit={submit}>
                     <div class="field">

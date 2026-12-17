@@ -1,15 +1,18 @@
-pub fn CoopSidebar(activePath: &str, member: Json, badges: Json) -> Node {
+// The pages, with how much waits in each, and who is signed in. The numbers follow what anyone does.
+pub fn CoopSidebar(req: &Request, active: &str) -> Node {
+    let Some(member) = me(req) else { return (<aside class="sidebar"></aside>) };
+    let mut badges: Badges = live("coop", badges(req));
     let mut busy = state(false);
-    let is_staff = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
-    let pending_cm = coalesce(badges.pendingCoMaker, 0);
-    let pending_ord = if is_staff { coalesce(badges.pendingOrders, 0) } else { 0 };
-    let pending_app = coalesce(badges.pendingApprovals, 0);
-    let pending_brd = coalesce(badges.pendingBoard, 0);
+    let is_staff = member.is_employee || member.is_director;
+    let pending_cm = badges.pending_co_maker;
+    let pending_ord = if is_staff { badges.pending_orders } else { 0 };
+    let pending_app = badges.pending_approvals;
+    let pending_brd = badges.pending_board;
 
+    let link = |path: &str| if path == active { "nav-link active" } else { "nav-link" };
     let do_sign_out = || {
         busy = true;
-        let next_url = signOut();
-        navigate(next_url, reload: true);
+        load_page(sign_out());
     };
 
     return (
@@ -25,27 +28,27 @@ pub fn CoopSidebar(activePath: &str, member: Json, badges: Json) -> Node {
             <div>
                 <div class="nav-section-label">Member Services</div>
                 <nav class="nav-list">
-                    <a class={activePath == "/" ? "nav-link active" : "nav-link"} href="/">
+                    <a class={link("/")} href="/">
                         <span>Dashboard</span>
                     </a>
-                    <a class={activePath == "/balances" ? "nav-link active" : "nav-link"} href="/balances">
+                    <a class={link("/balances")} href="/balances">
                         <span>Balance View</span>
                     </a>
-                    <a class={activePath == "/savings" ? "nav-link active" : "nav-link"} href="/savings">
+                    <a class={link("/savings")} href="/savings">
                         <span>Savings &amp; CBU</span>
                     </a>
-                    <a class={activePath == "/loans" ? "nav-link active" : "nav-link"} href="/loans">
+                    <a class={link("/loans")} href="/loans">
                         <span>Loans &amp; Co-Makers</span>
-                        {pending_cm > 0 ? <span class="nav-pill">{pending_cm}</span> : null}
+                        {if pending_cm > 0 { <span class="nav-pill">{pending_cm}</span> }}
                     </a>
-                    <a class={activePath == "/appliances" ? "nav-link active" : "nav-link"} href="/appliances">
+                    <a class={link("/appliances")} href="/appliances">
                         <span>Appliance Loans</span>
                     </a>
-                    <a class={activePath == "/store" ? "nav-link active" : "nav-link"} href="/store">
+                    <a class={link("/store")} href="/store">
                         <span>Online Store</span>
-                        {pending_ord > 0 ? <span class="nav-pill">{pending_ord}</span> : null}
+                        {if pending_ord > 0 { <span class="nav-pill">{pending_ord}</span> }}
                     </a>
-                    <a class={activePath == "/raffles" ? "nav-link active" : "nav-link"} href="/raffles">
+                    <a class={link("/raffles")} href="/raffles">
                         <span>Raffle Draws</span>
                     </a>
                 </nav>
@@ -54,18 +57,18 @@ pub fn CoopSidebar(activePath: &str, member: Json, badges: Json) -> Node {
             <div>
                 <div class="nav-section-label">Operations &amp; Governance</div>
                 <nav class="nav-list">
-                    <a class={activePath == "/approvals" ? "nav-link active" : "nav-link"} href="/approvals">
+                    <a class={link("/approvals")} href="/approvals">
                         <span>Approvals Queue</span>
-                        {pending_app > 0 ? <span class="nav-pill">{pending_app}</span> : null}
+                        {if pending_app > 0 { <span class="nav-pill">{pending_app}</span> }}
                     </a>
-                    <a class={activePath == "/employees" ? "nav-link active" : "nav-link"} href="/employees">
+                    <a class={link("/employees")} href="/employees">
                         <span>Employees &amp; Config</span>
                     </a>
-                    <a class={activePath == "/board" ? "nav-link active" : "nav-link"} href="/board">
+                    <a class={link("/board")} href="/board">
                         <span>Board of Directors</span>
-                        {pending_brd > 0 ? <span class="nav-pill">{pending_brd}</span> : null}
+                        {if pending_brd > 0 { <span class="nav-pill">{pending_brd}</span> }}
                     </a>
-                    <a class={activePath == "/petty-cash" ? "nav-link active" : "nav-link"} href="/petty-cash">
+                    <a class={link("/petty-cash")} href="/petty-cash">
                         <span>Petty Cash</span>
                     </a>
                 </nav>
@@ -73,9 +76,9 @@ pub fn CoopSidebar(activePath: &str, member: Json, badges: Json) -> Node {
 
             <div class="sidebar-footer">
                 <div class="user-chip">
-                    <div class="user-chip-name">{coalesce(member.name, "Member")}</div>
-                    <div class="user-chip-role">{coalesce(member.memberCode, "")}</div>
-                    <div class="user-chip-role">{coalesce(member.roleLabel, "Active Member")}</div>
+                    <div class="user-chip-name">{member.name}</div>
+                    <div class="user-chip-role">{member.member_code}</div>
+                    <div class="user-chip-role">{member.role_label}</div>
                 </div>
                 <button class="btn btn-sm" style={{ "width": "100%" }} type="button" disabled={busy} onClick={do_sign_out}>
                     Sign Out

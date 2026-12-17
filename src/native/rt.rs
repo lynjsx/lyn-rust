@@ -899,7 +899,7 @@ pub fn parse_float(s: impl AsRef<str>) -> f64 {
 /// A number with commas and a fixed number of decimals: `number_format(1234.5, 2)` is "1,234.50".
 pub fn number_format(n: impl Into<Number>, decimals: usize) -> String {
     let s = format!("{:.*}", decimals, n.into().0);
-    let (sign, s) = s.strip_prefix('-').map_or(("", s.as_str()), |r| ("-", r));
+    let (sign, s) = s.strip_prefix('-').map_or(("", s.as_str()), |r| (if r.contains(|c| matches!(c, '1'..='9')) { "-" } else { "" }, r));
     let (whole, rest) = s.split_once('.').map_or((s, String::new()), |(a, b)| (a, format!(".{}", b)));
     let mut out = String::new();
     for (i, c) in whole.chars().enumerate() {

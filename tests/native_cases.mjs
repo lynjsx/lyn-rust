@@ -41,7 +41,7 @@ export const cases = [
   T('/m/visitor/zed', ['label'], [null, 'closed'], ['inc', 'nobody']),
   T('/m/cart/admin', ['label'], [null, 'mug:1 '], ['inc', 'apple:2 mug:1 '], ['inc', 'apple:4 mug:1 '], ['none', 'apple:4 gone']),
   T('/m/cart/bob', ['label'], [null, 'mug:1 '], ['inc', 'apple:2 mug:1 ']),
-  T('/m/json', ['label'], [null, 'one1 1 y1 3 true 3 9  false 0'], ['take', 'one1 1 y1 3 true 3 9 4one1 false 0'], ['inc', 'one2 2 y2 3 true 7 7 4one1 true 8'], ['take', 'one2 2 y2 3 true 7 7 7one2 true 8']),
+  T('/m/json', ['label'], [null, 'one1 1 y1 3 true 3 9  false 0 0.00'], ['take', 'one1 1 y1 3 true 3 9 4one1 false 0 0.00'], ['inc', 'one2 2 y2 3 true 7 7 4one1 true 8 0.00'], ['take', 'one2 2 y2 3 true 7 7 7one2 true 8 0.00']),
   T('/c/rows', ['label', 'list'], [null, '2 success ', 'DocsTests'], ['inc', '1 success ', 'Tests'], ['reload', '1 success ', 'Tests']),
   T('/c/save', ['label', 'problem', 'half'], [null, 'idle 0 - ', 'none', '  0 '], ['inc', 'error 422 - failed', 'is missing', '  0 '], ['name', 'error 422 - failed', 'is missing', '  0 x'],
     ['inc', 'success 201 x:3 ', 'none', '  0 x'], ['half3', 'success 201 x:3 ', 'none', ' 3 is odd 422 x'], ['half4', 'success 201 x:3 ', 'none', '2  200 2']),

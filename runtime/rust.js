@@ -522,7 +522,7 @@
       return (neg ? '-' : '') + head;
     },
     rs_group(v, n) {
-      const s = php.rs_fixed(Number(v), n);
+      const s = php.rs_fixed(Number(v), n).replace(/^-(?=[0.]*$)/, '');
       const [whole, rest] = s.split('.');
       return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (rest === undefined ? '' : '.' + rest);
     },

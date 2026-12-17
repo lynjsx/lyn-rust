@@ -1,0 +1,322 @@
+// The functions that BayaniCoop's pages and the browser call. The data itself is in store.rs.
+use crate::bootstrap::{store, typed};
+
+// Who is asking
+
+pub fn me(req: &Request) -> Option<Member> {
+    store().resolve_member(req).map(typed)
+}
+
+/// The member's id, 0 for nobody.
+pub fn id(req: &Request) -> i64 {
+    me(req).map_or(0, |m| m.id)
+}
+
+/// Where a page sends who may not see it: to sign in, or to wait for approval.
+pub fn turned_away(req: &Request) -> Option<&'static str> {
+    match me(req) { None => Some("/login"), Some(m) if m.status != "active" => Some("/pending"), _ => None }
+}
+
+pub fn demo() -> bool {
+    store().session.demo
+}
+
+pub fn switch_demo(email: &str) -> Result<String, RpcError> {
+    store().switch_demo(email).map(typed)
+}
+
+#[rate_limit(max = 10, decay = 60)]
+pub fn sign_in(email: &str, password: &str) -> Result<String, RpcError> {
+    store().sign_in(email, password).map(typed)
+}
+
+#[rate_limit(max = 10, decay = 60)]
+pub fn sign_up(name: &str, email: &str, phone: &str, department: &str, address: &str, pledge: f64, password: &str) -> Result<String, RpcError> {
+    store().sign_up(name, email, phone, department, address, pledge, password).map(typed)
+}
+
+pub fn sign_out() -> Result<String, RpcError> {
+    store().sign_out().map(typed)
+}
+
+// What each page shows its member
+
+#[auth]
+pub fn load_dashboard(req: &Request) -> DashboardData {
+    let me = id(req);
+    typed(store().read(|c| c.dashboard_data(me)))
+}
+
+#[auth]
+pub fn load_balances(req: &Request) -> BalancesData {
+    let me = id(req);
+    typed(store().read(|c| c.balances_data(me)))
+}
+
+#[auth]
+pub fn load_savings(req: &Request) -> SavingsData {
+    let me = id(req);
+    typed(store().read(|c| c.savings_data(me)))
+}
+
+#[auth]
+pub fn load_loans(req: &Request) -> LoansData {
+    let me = id(req);
+    typed(store().read(|c| c.loan_page_data(me)))
+}
+
+#[auth]
+pub fn load_coop_mart(req: &Request) -> StoreData {
+    let me = id(req);
+    typed(store().read(|c| c.store_data(me)))
+}
+
+#[auth]
+pub fn load_raffles(req: &Request) -> RafflesData {
+    let me = id(req);
+    typed(store().read(|c| c.raffles_data(me)))
+}
+
+#[auth]
+pub fn load_approvals(req: &Request) -> ApprovalsData {
+    let me = id(req);
+    typed(store().read(|c| c.approvals_data(me)))
+}
+
+#[auth]
+pub fn load_employees(req: &Request) -> EmployeesData {
+    let me = id(req);
+    typed(store().read(|c| c.employees_data(me)))
+}
+
+#[auth]
+pub fn load_board(req: &Request) -> BoardData {
+    let me = id(req);
+    typed(store().read(|c| c.board_data(me)))
+}
+
+#[auth]
+pub fn load_petty_cash(req: &Request) -> PettyCashData {
+    let me = id(req);
+    typed(store().read(|c| c.petty_cash_data(me)))
+}
+
+#[auth]
+pub fn badges(req: &Request) -> Badges {
+    let me = id(req);
+    typed(store().read(|c| c.member_badges(me)))
+}
+
+// What members and staff do: each gives the page as it is then. Who may do it is in store.rs
+
+#[auth]
+pub fn respond_dash_co_maker(req: &Request, request: i64, decision: &str) -> Result<DashboardData, RpcError> {
+    store().respond_dash_co_maker(req, request, decision).map(typed)
+}
+
+#[auth]
+pub fn savings_deposit(req: &Request, member: i64, account: &str, amount: f64, note: &str) -> Result<SavingsData, RpcError> {
+    store().savings_deposit(req, member, account, amount, note).map(typed)
+}
+
+#[auth]
+pub fn savings_withdraw(req: &Request, account: &str, amount: f64, note: &str) -> Result<SavingsData, RpcError> {
+    store().savings_withdraw(req, account, amount, note).map(typed)
+}
+
+#[auth]
+pub fn savings_transfer(req: &Request, from: &str, to: &str, amount: f64) -> Result<SavingsData, RpcError> {
+    store().savings_transfer(req, from, to, amount).map(typed)
+}
+
+#[auth]
+pub fn savings_post_dividends(req: &Request, savings_pct: f64, cbu_pct: f64) -> Result<(f64, SavingsData), RpcError> {
+    store().savings_post_dividends(req, savings_pct, cbu_pct).map(typed)
+}
+
+#[auth]
+pub fn loans_quote(req: &Request, config: i64, principal: f64, months: i64) -> Result<Option<Quote>, RpcError> {
+    store().loans_quote(req, config, principal, months).map(typed)
+}
+
+#[auth]
+pub fn loans_apply(req: &Request, config: i64, principal: f64, months: i64, purpose: &str, co_makers: Vec<i64>) -> Result<(String, LoansData), RpcError> {
+    store().loans_apply(req, config, principal, months, purpose, co_makers).map(typed)
+}
+
+#[auth]
+pub fn loans_co_maker_decision(req: &Request, request: i64, decision: &str, note: &str) -> Result<LoansData, RpcError> {
+    store().loans_co_maker_decision(req, request, decision, note).map(typed)
+}
+
+#[auth]
+pub fn loans_repay(req: &Request, loan: i64, source: &str) -> Result<LoansData, RpcError> {
+    store().loans_repay(req, loan, source).map(typed)
+}
+
+#[auth]
+pub fn get_appliance_quote(req: &Request, config: i64, principal: f64, months: i64, down_payment: f64) -> Result<Option<Quote>, RpcError> {
+    store().get_appliance_quote(req, config, principal, months, down_payment).map(typed)
+}
+
+#[auth]
+pub fn submit_appliance_loan(req: &Request, config: i64, product: i64, principal: f64, months: i64, down_payment: f64, co_makers: Vec<i64>) -> Result<(String, LoansData), RpcError> {
+    store().submit_appliance_loan(req, config, product, principal, months, down_payment, co_makers).map(typed)
+}
+
+#[auth]
+pub fn submit_appliance_delivery(req: &Request, loan: i64) -> Result<LoansData, RpcError> {
+    store().submit_appliance_delivery(req, loan).map(typed)
+}
+
+#[auth]
+pub fn submit_store_order(req: &Request, items: Vec<CartItem>, payment: &str, fulfillment: &str, address: &str, months: i64, down_payment: f64, co_makers: Vec<i64>) -> Result<(String, String, StoreData), RpcError> {
+    store().submit_store_order(req, items.iter().map(ToJson::to_json).collect(), payment, fulfillment, address, months, down_payment, co_makers).map(typed)
+}
+
+#[auth]
+pub fn submit_store_order_status(req: &Request, order: i64, next: &str) -> Result<StoreData, RpcError> {
+    store().submit_store_order_status(req, order, next).map(typed)
+}
+
+#[auth]
+pub fn submit_new_raffle_campaign(req: &Request, title: &str, description: &str, draw_date: &str, prizes: &str) -> Result<(i64, RafflesData), RpcError> {
+    store().submit_new_raffle_campaign(req, title, description, draw_date, prizes).map(typed)
+}
+
+#[auth]
+pub fn submit_raffle_tickets(req: &Request, campaign: i64, member: i64, count: i64, reason: &str) -> Result<(i64, RafflesData), RpcError> {
+    store().submit_raffle_tickets(req, campaign, member, count, reason).map(typed)
+}
+
+#[auth]
+pub fn submit_raffle_bulk_tickets(req: &Request, campaign: i64, per: f64) -> Result<(i64, RafflesData), RpcError> {
+    store().submit_raffle_bulk_tickets(req, campaign, per).map(typed)
+}
+
+#[auth]
+pub fn submit_raffle_draw(req: &Request, campaign: i64, prize: i64) -> Result<(Prize, RafflesData), RpcError> {
+    store().submit_raffle_draw(req, campaign, prize).map(typed)
+}
+
+#[auth]
+pub fn submit_member_decision(req: &Request, member: i64, decision: &str) -> Result<ApprovalsData, RpcError> {
+    store().submit_member_decision(req, member, decision).map(typed)
+}
+
+#[auth]
+pub fn submit_staff_loan_decision(req: &Request, loan: i64, decision: &str, note: &str) -> Result<ApprovalsData, RpcError> {
+    store().submit_staff_loan_decision(req, loan, decision, note).map(typed)
+}
+
+#[auth]
+pub fn submit_board_loan_decision(req: &Request, loan: i64, vote: &str, note: &str) -> Result<ApprovalsData, RpcError> {
+    store().submit_board_loan_decision(req, loan, vote, note).map(typed)
+}
+
+#[auth]
+pub fn submit_disburse_loan(req: &Request, loan: i64) -> Result<ApprovalsData, RpcError> {
+    store().submit_disburse_loan(req, loan).map(typed)
+}
+
+#[auth]
+pub fn submit_petty_cash_action(req: &Request, voucher: i64, action: &str) -> Result<ApprovalsData, RpcError> {
+    store().submit_petty_cash_action(req, voucher, action).map(typed)
+}
+
+#[auth]
+pub fn employees_save_roles(req: &Request, member: i64, is_employee: bool, staff_role: &str, salary: f64, is_director: bool, board_role: &str) -> Result<EmployeesData, RpcError> {
+    store().employees_save_roles(req, member, is_employee, staff_role, salary, is_director, board_role).map(typed)
+}
+
+#[auth]
+pub fn submit_resolution(req: &Request, title: &str, category: &str, summary: &str) -> Result<BoardData, RpcError> {
+    store().submit_resolution(req, title, category, summary).map(typed)
+}
+
+#[auth]
+pub fn submit_resolution_vote(req: &Request, resolution: i64, vote: &str, remark: &str) -> Result<BoardData, RpcError> {
+    store().submit_resolution_vote(req, resolution, vote, remark).map(typed)
+}
+
+#[auth]
+pub fn submit_board_loan_vote(req: &Request, loan: i64, vote: &str, note: &str) -> Result<BoardData, RpcError> {
+    store().submit_board_loan_vote(req, loan, vote, note).map(typed)
+}
+
+#[auth]
+pub fn submit_petty_voucher(req: &Request, payee: &str, category: &str, amount: f64, purpose: &str, receipt: &str) -> Result<PettyCashData, RpcError> {
+    store().submit_petty_voucher(req, payee, category, amount, purpose, receipt).map(typed)
+}
+
+#[auth]
+pub fn submit_voucher_step(req: &Request, voucher: i64, action: &str, spent: f64, receipt: &str) -> Result<PettyCashData, RpcError> {
+    store().submit_voucher_step(req, voucher, action, spent, receipt).map(typed)
+}
+
+#[auth]
+pub fn submit_replenish(req: &Request, amount: f64, note: &str) -> Result<PettyCashData, RpcError> {
+    store().submit_replenish(req, amount, note).map(typed)
+}
+
+#[auth]
+pub fn employees_save_loan_config(req: &Request, c: LoanConfig) -> Result<EmployeesData, RpcError> {
+    let (ratio, above) = (c.min_share_capital_ratio, c.board_approval_above); 
+    let (least, most, from, to) = (c.min_amount, c.max_amount, c.min_term_months, c.max_term_months);
+    store().employees_save_loan_config(req, c.id, &c.code, &c.name, &c.description, c.interest_rate_annual, &c.interest_method, least, most, from, to, c.processing_fee_pct, c.required_co_makers, ratio, above, c.is_appliance, c.active).map(typed)
+}
+
+#[auth]
+pub fn employees_save_product(req: &Request, p: Product) -> Result<EmployeesData, RpcError> {
+    let (price, most) = (p.member_price, p.warranty_months);
+    store().employees_save_product(req, p.id, &p.sku, &p.name, &p.category, p.retail_price, price, p.stock, p.appliance_eligible, most, &p.description).map(typed)
+}
+
+// Addresses for programs, and files
+
+#[route("GET", "/export/ledger.csv")]
+pub fn api_ledger(req: &Request) -> Response {
+    store().api_export_ledger_csv(req)
+}
+
+#[route("GET", "/api/v1/health")]
+pub fn api_health(req: &Request) -> Response {
+    store().api_v1_health(req)
+}
+
+#[route("GET", "/api/v1/summary")]
+pub fn api_summary(req: &Request) -> Response {
+    store().api_v1_summary(req)
+}
+
+#[route("GET", "/api/v1/loan-configs")]
+pub fn api_loan_configs(req: &Request) -> Response {
+    store().api_v1_loan_configs(req)
+}
+
+#[route("GET", "/api/v1/loan-quote")]
+pub fn api_loan_quote(req: &Request) -> Response {
+    store().api_v1_loan_quote(req)
+}
+
+#[route("GET", "/api/v1/store/products")]
+pub fn api_products(req: &Request) -> Response {
+    store().api_v1_store_products(req)
+}
+
+#[route("GET", "/api/v1/raffles")]
+pub fn api_raffles(req: &Request) -> Response {
+    store().api_v1_raffles(req)
+}
+
+// For the Admin Console
+
+#[admin(group = "BayaniCoop", kind = "stats", title = "Cooperative Treasury", description = "Live assets, receivables, and operating surplus", order = 1)]
+pub fn coop_treasury() -> Result<Json, String> {
+    store().coop_treasury()
+}
+
+#[admin(group = "BayaniCoop", kind = "table", title = "Members & Balances", description = "All registered cooperative members", columns = "member_code,name,status,share_capital,regular_savings", order = 2)]
+pub fn coop_members() -> Result<Vec<Member>, String> {
+    store().coop_members().map(typed)
+}
