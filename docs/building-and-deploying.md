@@ -1,0 +1,163 @@
+# Building and Deploying
+
+`lynrs build` makes one program of the app: your Rust, the pages, the browser scripts and the web server, optimized. The server it runs on needs
+neither Rust nor `lynrs`.
+
+```bash
+lynrs build
+# [lynrs] building . (optimized: this takes a while)
+# Built /home/ann/shop/dist/app. Run it in the project's folder: it reads .env and serves public/
+```
+
+The first time it takes half a minute or so, and afterwards only as long as what changed. A small app is a file of about 3 MB. `lynrs build --out
+release` puts it in `release/app`. Errors are shown as with `lynrs serve`, and the command then exits with 1.
+
+## What to copy to the server
+
+The program looks for a few files in the folder it is started in:
+
+| File | For |
+| --- | --- |
+| `lyn.json` | The names of the folder with static files and the kind of navigation. Without it the defaults count |
+| `public/` | Static files |
+| `.env` | Settings, if you don't set them another way |
+| Your database, storage folders, ... | Where your setup file says. Relative paths start at the same folder |
+
+The `.lynrs` files and the setup file are in the program. So:
+
+```bash
+lynrs build
+rm -rf release && mkdir release
+cp dist/app lyn.json release/
+cp -r public release/
+rsync -a release/ shop@shop.example.com:/srv/shop/
+```
+
+The server needs SQLite's library (`libsqlite3-0` on Debian and Ubuntu), unless the app is [built without it](#without-sqlite).
+
+### Build on the same system
+
+`lynrs build` makes a program for the machine it runs on, so build for a Linux server on Linux, for example in [CI](cli.md#checking-in-ci), with a
+glibc no newer than the server's. There is no option for another target. Don't set one for Cargo either (`CARGO_BUILD_TARGET`, or `build.target`
+in a Cargo configuration): `lynrs` then says `Built`, but copies the program of an earlier build, or fails to find one.
+
+## Running
+
+```bash
+cd /srv/shop
+LYN_ENV=production APP_SECRET=… ./app --port 8080
+# Lyn-Rust (production) on http://127.0.0.1:8080
+#   Admin:  http://127.0.0.1:8080/_lyn/admin
+```
+
+| | Default |
+| --- | --- |
+| `--host`, or `APP_HOST` | `127.0.0.1` |
+| `--port`, or `APP_PORT` | `8080` |
+
+`LYN_ENV` can also be in `.env`. Without `LYN_ENV=production` (or `APP_ENV=production`) the program runs in development mode, with Studio and an open
+admin console for requests from the same computer, so never leave it out on a server. As a systemd service:
+
+```ini
+[Service]
+WorkingDirectory=/srv/shop
+ExecStart=/srv/shop/app
+Environment=LYN_ENV=production APP_PORT=8080
+EnvironmentFile=/etc/shop.env
+Restart=always
+User=shop
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/shop.env` holds `APP_SECRET=…` (make one with `openssl rand -hex 32`) and other secrets, readable by root only. The user `shop` must be able to
+write to the database's folder.
+
+`GET /_lyn/health` answers `{"ok":true,"status":"healthy"}`, for monitoring.
+
+## HTTPS and the proxy
+
+The program speaks plain HTTP/1.1, and closes the connection after each answer. Put a web server in front for HTTPS. With Caddy:
+
+```text
+shop.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+With nginx, inside the `server` block that has your certificate:
+
+```text
+client_max_body_size 10m;
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+}
+```
+
+The `Host` must be the one the browser sent. With another one, server functions and forms answer `Cross-site RPC request refused`.
+
+Then tell the app to believe the proxy's headers, in the setup file. Without this, all visitors have the proxy's address, so they share every
+[rate limit](auth-and-middleware.md#rate-limits):
+
+```rust
+// in setup()
+if s.production {
+    s.app.trusted_proxies = vec!["127.0.0.1".into()];
+}
+```
+
+## What production mode changes
+
+| | Development | Production |
+| --- | --- | --- |
+| Studio, `/_lyn/hmr` | On, for this computer | 404 |
+| Errors in a page | The message | `500 Internal Server Error` |
+| Errors in a server function that aren't for the visitor | The message | `Internal Server Error` |
+| `APP_SECRET` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
+| Admin console | Open on this computer | 403 until there is a [password](admin.md#signing-in) |
+| Session cookie of `AuthManager` | `Secure` when you say the request is HTTPS | Always `Secure`, so signing in over plain HTTP doesn't work |
+
+The message and the place of every panic are in the program's output in both, so `journalctl -u shop` shows them.
+
+## Static files
+
+Files in `public/` are sent with `Cache-Control: public, max-age=3600`: a changed stylesheet may be seen an hour late. Give it a new address when it
+changes, from the layout:
+
+```rust
+// ui/pages/layout.lynrs
+pub fn Layout(children: Node) -> Node {
+    Page::head(r#"<link rel="stylesheet" href="/style.css?v=2">"#);
+    return (<main>{children}</main>);
+}
+```
+
+Files are read whole for each request, without `ETag`, ranges or compression. Let the web server in front send large ones.
+
+## One process
+
+A request gets a thread of its own, up to 512 at a time (the next ones get a 503). An app uses all processor cores.
+
+What is in memory is gone after a restart, and isn't shared with other processes: the sessions and users of
+[`AuthManager`](auth-and-middleware.md#sign-in), rate limits, `MemoryCache`, the events of [`live()`](live.md). Run one process. For an update, replace
+the file and restart the service; there is no graceful shutdown, so requests that are running are cut off, and jobs run again
+([after a minute](queue-and-schedule.md#when-the-app-stops)).
+
+## Without SQLite
+
+An app that has no database can do without the library. Install `lynrs` without its default feature, and it builds apps without it:
+
+```bash
+cargo install --path lyn-rust --no-default-features
+```
+
+`Connection::open_sqlite` then fails with `SQLite feature is disabled; cannot open 'data.db'`.
+
+## Serving without building
+
+`LYN_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server, builds again when a
+file changes, and **ends when a build fails**.
