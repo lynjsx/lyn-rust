@@ -32,6 +32,13 @@ export const cases = [
     ['sinc', '10', '1', 'Cart: 0', '0 in cart'], ['cart', '10', '1', 'Cart: 1', '1 in cart']),
   T('/p/list', ['label', 'pairs', 'found', 'long'], [null, 'P1(1)P2<B2(2)P3<B3(3)', '012', 'none', '3 of 3'], ['p2', 'P1(1)P2<B2(2)P3<B3(3)', '012', 'P2 n0', '3 of 3'],
     ['inc', 'P2<B2(2)', '0P11P22P3', 'P2 n0', '3 of 3']),
+  T('/m/tabs', ['label', 'draft', 'tags'], [null, 'Home 1', 'none', 'A'], ['inc', 'Posts 1', 'none', 'A'], ['edit', 'Posts 2', 'new #7 Low', 'T1 A'], ['edit', 'Posts 3', 'new #7 Low', 'T2 T1 A'],
+    ['all', 'Posts 1', 'new #7 Low', '4'], ['inc', 'About 1', 'new #7 Low', '4'], ['inc', 'Home 1', 'new #7 Low', '4']),
+  T('/m/else', ['label'], [null, 'none of 3'], ['inc', 'Docs .. small'], ['inc', 'Tests . big'], ['inc', 'none of 3'], ['inc', 'Docs .. small']),
+  T('/m/nested', ['label', 'step'], [null, '', '1'], ['1-t1', '<ann>Ship <it>t1x1', '1'], ['inc', '<ann>Ship <it>t1x1', '2'], ['2-t2', '<ann>Ship <it>t1x1|<ann>Docst2x2', '2'],
+    ['inc', '<ann>Ship <it>t1x1|<ann>Docst2x2', '4 big <ann>']),
+  T('/m/visitor/P2', ['label'], [null, 'closed'], ['inc', 'P2 (2)'], ['inc', 'closed']),
+  T('/m/visitor/zed', ['label'], [null, 'closed'], ['inc', 'nobody']),
   T('/console', ['count'], [null, 'You have 1 items, 1 of them new.'], ['more', 'You have 2 items, 2 of them new.'], ['more', 'You have 3 items, 3 of them new.']),
   T('/v/hoist', ['label', 'empty'], [null, 'closed', '3'], ['inc', 'day 3', '3'], ['inc', 'closed', '3']),
 ];

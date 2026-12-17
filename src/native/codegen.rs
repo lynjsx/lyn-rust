@@ -87,13 +87,14 @@ impl<'a> Out<'a> {
 }
 
 struct Gen<'a> {
-    src: &'a str,
     known: &'a Known,
     plan: Plan,
     sc: Scope<'a>,
     problems: Vec<Problem>,
     name: &'a str,
     depth: usize,
+    /// The next `{expr}` is the last child of its element
+    last: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -190,7 +191,7 @@ impl<'a> Gen<'a> {
         if self.plan.island {
             out.push("__isl.finish(");
         }
-        let block = self.plan.blocks.get(&e.id).copied();
+        let block = self.plan.blocks.remove(&e.id);
         if let Some(b) = block {
             out.push(&format!("lyn::rt::block({}, ", b));
         }
@@ -376,7 +377,7 @@ impl<'a> Gen<'a> {
                 out.push("lyn::rt::fragment(vec![");
             } else {
                 out.push(&format!("lyn::rt::el({:?}, vec![", el.tag));
-                if let Some(n) = self.plan.elements.get(&el.span.start) {
+                if let Some(n) = self.plan.elements.remove(&el.span.start) {
                     out.push(&format!("lyn::rt::attr_str(\"data-pe-e\", \"{}\"), ", n));
                 }
                 for a in &el.attrs {
@@ -420,18 +421,8 @@ impl<'a> Gen<'a> {
                 Child::Element(x) => self.element(x, out),
                 Child::Expr(e) => {
                     out.sync(e.span.start);
-                    let last = i + 1 == el.children.len();
-                    if let Some(n) = self.plan.texts.get(&e.id).copied() {
-                        out.push(&format!("lyn::rt::text_slot({}, {}, ", n, last));
-                        self.node(e, out);
-                        out.push(")");
-                    } else if let Some(n) = self.plan.blocks.get(&e.id).copied() {
-                        out.push(&format!("lyn::rt::block({}, ", n));
-                        self.node(e, out);
-                        out.push(")");
-                    } else {
-                        self.node(e, out);
-                    }
+                    self.last = i + 1 == el.children.len();
+                    self.node(e, out);
                 }
             }
             out.push(", ");
@@ -461,8 +452,23 @@ impl<'a> Gen<'a> {
         out.copy(b.span.end - 1, b.span.end);
     }
 
-    /// `{expr}` between tags, as a Node.
+    /// `{expr}` between tags, as a Node: with its marker when the browser writes it again.
     fn node(&mut self, e: &'a Expr, out: &mut Out<'a>) {
+        let last = std::mem::take(&mut self.last);
+        if let Some(n) = self.plan.texts.remove(&e.id) {
+            out.push(&format!("lyn::rt::text_slot({}, {}, ", n, last));
+            self.node_in(e, out);
+            out.push(")");
+        } else if let Some(n) = self.plan.blocks.remove(&e.id) {
+            out.push(&format!("lyn::rt::block({}, ", n));
+            self.node_in(e, out);
+            out.push(")");
+        } else {
+            self.node_in(e, out);
+        }
+    }
+
+    fn node_in(&mut self, e: &'a Expr, out: &mut Out<'a>) {
         match &e.kind {
             Kind::Jsx(el) => self.element(el, out),
             Kind::Paren(x) => self.node(x, out),
@@ -862,10 +868,13 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             for (pos, list) in &plan.inserts {
                 inserts.extend(list.iter().map(|t| (*pos, t.clone())));
             }
-            let mut g = Gen { src: &f.source, known: &known, plan, sc: Scope::new(&known.types, func), problems: vec![], name: &func.name, depth: 0 };
+            let mut g = Gen { known: &known, plan, sc: Scope::new(&known.types, func), problems: vec![], name: &func.name, depth: 0, last: false };
             let mut o = Out { src: &f.source, text: std::mem::take(&mut out.text), line: out.line, inserts, next: 0 };
             g.function(func, &mut o);
-            debug_assert!(g.src.len() == f.source.len());
+            // Every place the browser's code writes to must be marked in what the server sends, or it would go stale
+            if !(g.plan.texts.is_empty() && g.plan.blocks.is_empty() && g.plan.elements.is_empty() && o.next == o.inserts.len()) {
+                g.err(func.at, "LYNRS014", format!("a part of {} that changes with state isn't marked in its markup. This is a bug of lynrs: please report it with the component", func.name));
+            }
             out.text = o.text;
             out.line = o.line;
             problems.extend(g.problems.into_iter().map(|p| (i, p)));

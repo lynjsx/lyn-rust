@@ -2781,6 +2781,10 @@ impl<'a> Emitter<'a> {
     // --- expressions --------------------------------------------------------------------------------------------------
 
     fn name_js(&mut self, d: usize, pos: usize) -> String {
+        if let Some(c) = self.sc.decls[d].closure.filter(|_| !self.sc.decls[d].needed) {
+            let js = self.closure_let(d, c); // (it reads no state: written where it is used)
+            return format!("({})", js);
+        }
         if !self.sc.decls[d].dynamic && is_markup(&self.sc.decls[d].ty) && !self.inline_local(d) {
             // Markup the server has: written again when it is a local's, with one value
             if let Some(e) = self.sc.decls[d].init.filter(|_| self.sc.decls[d].writes.len() == 1) {
@@ -3344,10 +3348,10 @@ impl<'a> Emitter<'a> {
                 if self.sc.decls[d].closure.is_none() {
                     return self.err(at, "LYNRS012", format!("`{}` isn't a function", name));
                 }
+                let js = self.name_js(d, f.span.start);
                 if self.acting_closures.contains(&d) && !self.handler {
                     return self.err(at, "LYNRS012", format!("`{}` changes state or calls the server: it can only be called by an event handler", name));
                 }
-                let js = self.name_js(d, f.span.start);
                 let list: Vec<String> = args.iter().map(|a| self.js(a)).collect();
                 if self.async_closures.contains(&d) {
                     self.awaits = true;
