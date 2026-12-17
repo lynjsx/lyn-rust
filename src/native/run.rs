@@ -294,7 +294,28 @@ fn fingerprint(dir: &Path, config: &LynConfig) -> String {
         all.push_str(&format!("{}\0{}\0", p, t));
     }
     let mut more = vec!["lyn.json".to_string(), ".env".to_string()];
-    more.extend(config.bootstrap.clone());
+    // The app's own Rust: the setup and the modules beside it, and the migrations that it runs
+    fn rust(dir: &Path, depth: usize, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (p, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist") {
+                continue;
+            }
+            if p.is_dir() && depth < 4 {
+                rust(&p, depth + 1, out);
+            } else if name.ends_with(".rs") || name.ends_with(".sql") {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(b) = &config.bootstrap {
+        let mut found = Vec::new();
+        rust(dir.join(b).parent().unwrap_or(dir), 0, &mut found);
+        rust(&dir.join(&config.migrations), 0, &mut found);
+        found.sort();
+        found.dedup();
+        more.extend(found);
+    }
     for p in more {
         all.push_str(&format!("{}\0{}\0", p, fs::read_to_string(dir.join(&p)).unwrap_or_default()));
     }

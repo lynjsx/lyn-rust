@@ -290,7 +290,7 @@ impl<'a> Gen<'a> {
                         (None, Some(t), _) => out.push(&format!("None::<{}>", t)),
                         (None, None, Some((f, a))) if self.known.fns.contains_key(f) => {
                             let how = if self.known.results.contains(f) { "lyn::rt::ok_of" } else { "lyn::rt::none_of" };
-                            let values = vec!["lyn::rt::any()"; a.len() + self.known.requests.get(f).copied().unwrap_or(0)];
+                            let values = vec!["lyn::rt::any()"; a.len() + self.known.requests.get(f).map_or(0, Vec::len)];
                             out.push(&format!("{}(|| {}({}))", how, f, values.join(", ")));
                         }
                         _ => out.push("None::<lyn::Json>"),
@@ -806,7 +806,7 @@ fn learn(k: &mut Known, func: &Func) {
         return;
     }
     k.fns.insert(name.clone(), func.params.iter().filter(|p| !is_request(&p.ty)).map(|p| p.ty.clone()).collect());
-    k.requests.insert(name.clone(), func.params.iter().filter(|p| is_request(&p.ty)).count());
+    k.requests.insert(name.clone(), func.params.iter().enumerate().filter(|(_, p)| is_request(&p.ty)).map(|(i, _)| i).collect());
     if func.directives.admin.is_some() {
         k.admin.insert(name.clone());
     }
@@ -918,7 +918,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     let mut rpcs: BTreeSet<(usize, String)> = BTreeSet::new();
     // (also from components no page has)
     let mut named: BTreeSet<(usize, String)> = BTreeSet::new();
-    let mut channels: BTreeSet<String> = BTreeSet::new();
+    let mut channels: BTreeSet<(String, String)> = BTreeSet::new();
     let mut texts: Vec<String> = Vec::new();
     let mut extras: Vec<Vec<(usize, String)>> = Vec::new();
     for (i, f) in files.iter().enumerate() {
@@ -1227,7 +1227,7 @@ struct Spec {
 }
 
 impl Spec {
-    fn main(&self, files: &[FileItems], channels: &BTreeSet<String>) -> String {
+    fn main(&self, files: &[FileItems], channels: &BTreeSet<(String, String)>) -> String {
         let mut s = String::from("// Written by lynrs: the app's pages, endpoints and server functions, and the server that runs them.\n#![allow(warnings)]\n");
         for (i, f) in files.iter().enumerate() {
             s.push_str(&format!("mod file{}; // {}\n", i, f.path));

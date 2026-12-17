@@ -802,7 +802,7 @@ pub fn context<T>(_name: &str, first: T) -> T {
     first
 }
 /// `let rows = live("tasks", load_tasks());`: loaded again in every browser after `publish("tasks")`.
-pub fn live<T>(_channel: &str, first: T) -> T {
+pub fn live<T>(_channel: impl AsRef<str>, first: T) -> T {
     first
 }
 

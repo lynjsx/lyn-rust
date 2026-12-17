@@ -1,40 +1,202 @@
-// Server RPC declarations for SprintFlow Kanban (backed by native Rust SQLite engine).
+// The functions that SprintFlow's pages and the browser call. The data itself is in store.rs.
+use crate::bootstrap::{store, typed};
 
-pub fn list_projects() -> Json { Json::array() }
-pub fn switch_user(user_id: i64) -> Json { Json::Null }
-pub fn sign_in_user(email: &str, password: &str) -> Json { Json::Null }
-pub fn sign_out_user() -> bool { true }
-pub fn load_kanban_board(project_code: &str) -> Json { Json::object() }
-pub fn move_kanban_task(task_id: i64, target_col_id: i64, before_task_id: i64) -> Json { Json::object() }
-pub fn quick_create_task(project_id: i64, col_id: i64, title: &str, sprint_id: i64) -> Json { Json::object() }
-pub fn get_task_detail(task_id: i64) -> Json { Json::object() }
-pub fn save_task_detail(
-    task_id: i64,
-    title: &str,
-    desc: &str,
-    col_id: i64,
-    sprint_id: i64,
-    priority: &str,
-    task_type: &str,
-    pts: i64,
-    assignee_id: i64,
-    due_date: &str,
-    labels: &str,
-) -> Json { Json::object() }
-pub fn delete_kanban_task(task_id: i64) -> bool { true }
-pub fn add_checklist_item(task_id: i64, text: &str) -> Json { Json::array() }
-pub fn toggle_checklist_item(task_id: i64, idx: i64) -> Json { Json::array() }
-pub fn add_task_comment(task_id: i64, body: &str) -> Json { Json::array() }
-pub fn save_board_column(project_id: i64, col_id: i64, name: &str, color: &str, wip_limit: i64) -> i64 { 0 }
-pub fn load_sprints_overview(project_code: &str) -> Json { Json::object() }
-pub fn assign_task_sprint(task_id: i64, sprint_id: i64) -> bool { true }
-pub fn create_sprint(project_id: i64, name: &str, goal: &str, start_date: &str, end_date: &str) -> i64 { 0 }
-pub fn transition_sprint(sprint_id: i64, status: &str) -> Json { Json::object() }
-pub fn load_team_workload() -> Json { Json::object() }
-pub fn send_sprint_digest(recipient_email: &str) -> Json { Json::object() }
-pub fn load_insights(project_code: &str) -> Json { Json::object() }
-pub fn dispatch_auto_balance(project_id: i64) -> Json { Json::object() }
-pub fn dispatch_project_export(project_id: i64) -> Json { Json::object() }
-pub fn process_kanban_jobs(max: i64) -> Json { Json::object() }
-pub fn job_progress(job_id: i64) -> Json { Json::object() }
-pub fn trigger_scheduled_tasks() -> Json { Json::object() }
+// Who is asking
+
+pub fn me(req: &Request) -> Option<User> {
+    store().resolve_user(req).map(typed)
+}
+
+/// For the persona switcher of the demo; nobody in production.
+pub fn personas() -> Vec<User> {
+    if store().session.demo { typed(store().demo_users()) } else { vec![] }
+}
+
+pub fn switch_user(id: i64) -> Result<(), RpcError> {
+    store().switch_user(id).map(|_| ())
+}
+
+#[rate_limit(max = 10, decay = 60)]
+pub fn sign_in_user(email: &str, password: &str) -> Result<(), RpcError> {
+    store().sign_in_user(email, password).map(|_| ())
+}
+
+pub fn sign_out_user() {
+    store().session.sign_out()
+}
+
+// The board
+
+#[auth]
+pub fn list_projects() -> Vec<Project> {
+    typed(store().list_projects())
+}
+
+#[auth]
+pub fn load_kanban_board(code: &str) -> BoardData {
+    typed(store().load_kanban_board(code))
+}
+
+#[permission("tasks.edit", label = "Edit Tasks", group = "Tasks")]
+pub fn move_kanban_task(req: &Request, id: i64, column: i64, before: i64) -> Result<Moved, RpcError> {
+    store().move_kanban_task(req, id, column, before).map(typed)
+}
+
+#[permission("tasks.create", label = "Create Tasks", group = "Tasks")]
+pub fn quick_create_task(req: &Request, project: i64, column: i64, title: &str, sprint: i64) -> Result<Created, RpcError> {
+    store().quick_create_task(req, project, column, title, sprint).map(typed)
+}
+
+#[auth]
+pub fn get_task_detail(id: i64) -> Result<Detail, RpcError> {
+    store().get_task_detail(id).map(typed)
+}
+
+#[permission("tasks.edit")]
+pub fn save_task_detail(req: &Request, d: Detail) -> Result<Detail, RpcError> {
+    let (points, who) = (d.story_points, d.assignee_id);
+    store().save_task_detail(req, d.id, &d.title, &d.description, d.column_id, d.sprint_id, &d.priority, &d.kind, points, who, &d.due_date, &d.labels).map(typed)
+}
+
+#[permission("tasks.delete", label = "Delete Tasks", group = "Tasks")]
+pub fn delete_kanban_task(req: &Request, id: i64) -> Result<(), RpcError> {
+    store().delete_kanban_task(req, id).map(|_| ())
+}
+
+#[permission("tasks.edit")]
+pub fn add_checklist_item(req: &Request, id: i64, text: &str) -> Result<Vec<Check>, RpcError> {
+    store().add_checklist_item(req, id, text).map(typed)
+}
+
+#[permission("tasks.edit")]
+pub fn toggle_checklist_item(req: &Request, id: i64, index: i64) -> Result<Vec<Check>, RpcError> {
+    store().toggle_checklist_item(req, id, index).map(typed)
+}
+
+#[auth]
+pub fn add_task_comment(req: &Request, id: i64, body: &str) -> Result<Vec<Comment>, RpcError> {
+    store().add_task_comment(req, id, body).map(typed)
+}
+
+/// For admins and leads: the store says so.
+#[auth]
+pub fn save_board_column(req: &Request, project: i64, id: i64, name: &str, color: &str, wip_limit: i64) -> Result<i64, RpcError> {
+    store().save_board_column(req, project, id, name, color, wip_limit).map(typed)
+}
+
+// Sprints, the team, insights
+
+#[auth]
+pub fn load_sprints_overview(code: &str) -> SprintsData {
+    typed(store().load_sprints_overview(code))
+}
+
+#[permission("tasks.edit")]
+pub fn assign_task_sprint(req: &Request, id: i64, sprint: i64) -> Result<(), RpcError> {
+    store().assign_task_sprint(req, id, sprint).map(|_| ())
+}
+
+#[auth]
+pub fn create_sprint(req: &Request, project: i64, name: &str, goal: &str, start: &str, end: &str) -> Result<i64, RpcError> {
+    store().create_sprint(req, project, name, goal, start, end).map(typed)
+}
+
+#[auth]
+pub fn transition_sprint(req: &Request, id: i64, status: &str) -> Result<Transition, RpcError> {
+    store().transition_sprint(req, id, status).map(typed)
+}
+
+#[auth]
+pub fn load_team_workload() -> TeamData {
+    typed(store().load_team_workload())
+}
+
+#[auth]
+pub fn send_sprint_digest(req: &Request, to: &str) -> Result<JobStarted, RpcError> {
+    store().send_sprint_digest(req, to).map(typed)
+}
+
+#[auth]
+pub fn load_insights(req: &Request, code: &str) -> InsightsData {
+    typed(store().load_insights(code, &me(req).map_or(String::new(), |u| u.email)))
+}
+
+#[permission("insights.run_cron", label = "Run Scheduled Cron Tasks", group = "Insights")]
+pub fn trigger_scheduled_tasks(req: &Request) -> Result<String, RpcError> {
+    store().trigger_scheduled_tasks(req).map(typed)
+}
+
+// Jobs: whoever started one sees how it goes. In production `lynrs queue:work` does them
+
+#[auth]
+pub fn dispatch_auto_balance(req: &Request, project: i64) -> Result<JobStarted, RpcError> {
+    store().dispatch_auto_balance(req, project).map(typed)
+}
+
+#[permission("insights.export_csv", label = "Export Project CSV", group = "Insights")]
+pub fn dispatch_project_export(req: &Request, project: i64) -> Result<JobStarted, RpcError> {
+    store().dispatch_project_export(req, project).map(typed)
+}
+
+#[auth]
+pub fn process_kanban_jobs(most: i64) -> Result<(), RpcError> {
+    store().process_kanban_jobs(most).map(|_| ())
+}
+
+#[auth]
+pub fn job_progress(req: &Request, id: i64) -> Option<Job> {
+    store().job_progress(req, id).ok().map(typed)
+}
+
+// Addresses for programs, and files
+
+#[route("GET", "/api/health")]
+pub fn api_health(req: &Request) -> Response {
+    store().api_health(req)
+}
+
+#[route("GET", "/api/projects/metrics")]
+#[auth]
+pub fn api_metrics(project: Option<&str>) -> Metrics {
+    typed(store().project_metrics_json(project.unwrap_or("SFL")))
+}
+
+#[route("POST", "/api/tasks/{task_id}/attachments")]
+#[permission("tasks.edit")]
+pub fn api_attach(req: &Request) -> Response {
+    store().api_tasks_attachments(req)
+}
+
+#[route("GET", "/api/attachments/{id}/download")]
+#[auth]
+pub fn api_attachment(req: &Request) -> Response {
+    store().api_attachments_download(req)
+}
+
+#[route("GET", "/api/exports/{job_id}/download")]
+#[auth]
+pub fn api_export(req: &Request) -> Response {
+    store().api_exports_download(req)
+}
+
+// For the Admin Console
+
+#[admin(group = "Dashboard", kind = "stats", title = "Workspace Health", description = "Live database record counts and queue depth", order = 1)]
+pub fn sf_health() -> Result<Json, String> {
+    store().sf_health()
+}
+
+#[admin(group = "Users & Team", kind = "table", title = "Workspace Members", description = "Browse all registered SprintFlow accounts", columns = "id,name,email,role,title", order = 1)]
+pub fn sf_users() -> Result<Json, String> {
+    store().sf_users()
+}
+
+#[admin(group = "Users & Team", kind = "import", title = "Import Members CSV", description = "Bulk import workspace members (name,email,role,title)", columns = "name,email,role,title", order = 2)]
+pub fn sf_import_users(csv: &str) -> Result<Json, String> {
+    store().sf_import_users(csv)
+}
+
+#[admin(group = "Board & Tasks", kind = "table", title = "All Project Tasks", description = "Tasks across SFL, API, and MOB", columns = "code,title,priority,type,story_points", order = 1)]
+pub fn sf_tasks() -> Result<Json, String> {
+    store().sf_tasks()
+}

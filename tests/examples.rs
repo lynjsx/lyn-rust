@@ -77,6 +77,85 @@ fn taskboard() {
     assert!(s.get("/_lyn/studio/api/overview").1.contains("Lyn-Rust"));
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn kanban() {
+    let s = Server::start("examples/kanban", &[]);
+    s.has("/", &["SprintFlow Core", "SFL-101", "/style.css", "<title>SFL Board — SprintFlow</title>", "data-col-id"]);
+    s.has("/?project=API&q=redis", &["Realtime API &amp; Edge", "API-202"]);
+    s.has("/sprints", &["Product Backlog", "Sprint 14"]);
+    s.has("/team", &["Maya Lin", "Team Capacity"]);
+    s.has("/insights", &["kanban:overdue_digest"]);
+    s.has("/login", &["Sign In", "Or instant demo persona"]);
+    s.has("/style.css", &[".kanban-board"]);
+    assert_eq!(s.get("/nowhere").0, 404);
+    s.has("/api/projects/metrics?project=SFL", &["\"total_tasks\":16"]);
+
+    // A card is made, opened, moved above another, and the columns keep their order
+    let id = s.call("quick_create_task", r#"[1,1,"From a test",0]"#)["id"].as_i64().unwrap();
+    assert_eq!(s.call("get_task_detail", &format!("[{id}]"))["title"].as_str(), Some("From a test"));
+    let first = |column: i64| {
+        let board = s.call("load_kanban_board", r#"["SFL"]"#);
+        board["tasks"].as_array().unwrap().iter().find(|t| t["column_id"].as_i64() == Some(column)).unwrap()["id"].as_i64().unwrap()
+    };
+    let moved = s.call("move_kanban_task", &format!("[{id},2,{}]", first(2)));
+    assert_eq!((moved["column_name"].as_str(), moved["wip_exceeded"].as_bool()), (Some("Ready"), Some(false)));
+    assert_eq!(first(2), id);
+    assert_eq!(s.rpc("move_kanban_task", &format!("[{id},6,0]"), &[]).0, 400); // (another project's column)
+
+    // A file of a task: sent, listed, read
+    let form = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
+    let (status, _, body) = s.ask("POST", &format!("/api/tasks/{id}/attachments"), &["Content-Type: multipart/form-data; boundary=b", "X-Lyn-Rpc: 1"], form);
+    assert_eq!(status, 201, "{body}");
+    let file = Json::parse(&body).unwrap()["download_url"].as_str().unwrap().to_string();
+    assert_eq!(s.get(&file), (200, "hello".into()));
+
+    // A job is whose it is
+    let job = s.call("dispatch_project_export", "[1]")["job_id"].as_i64().unwrap();
+    let csv = format!("/api/exports/{job}/download");
+    assert!(s.get(&csv).1.starts_with("Code,Title,Column"));
+    s.has(&format!("/jobs/{job}"), &["Exported SFL CSV ("]);
+
+    // Signing in: a wrong password, a right one, and what a member may not
+    assert_eq!(s.rpc("sign_in_user", r#"["lucas@sprintflow.io","wrong"]"#, &[]).0, 401);
+    let h = ["Content-Type: application/json", "X-Lyn-Rpc: 1"];
+    let (status, head, _) = s.ask("POST", "/_lyn/rpc", &h, r#"{"fn":"sign_in_user","args":["lucas@sprintflow.io","demo1234"]}"#);
+    assert_eq!(status, 200);
+    let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
+    let lucas = &[&*format!("Cookie: {cookie}")];
+    assert_eq!(s.rpc("delete_kanban_task", &format!("[{id}]"), lucas).0, 403);
+    assert_eq!(s.rpc("create_sprint", r#"[1,"Mine","","",""]"#, lucas).0, 403);
+    assert_eq!(s.ask("GET", &csv, lucas, "").0, 404);
+    assert_eq!(s.ask("GET", &format!("/jobs/{job}"), lucas, "").0, 404);
+    assert!(!s.ask("GET", "/", lucas, "").2.contains("Add Column"));
+    // Nobody, or whoever writes a cookie themselves
+    for cookie in ["sprintflow_session=nobody", "sprintflow_session=1", "sprintflow_session=eyJzdWIiOiIxIn0.x"] {
+        let nobody = &[&*format!("Cookie: {cookie}")];
+        let (status, head, _) = s.ask("GET", "/", nobody, "");
+        assert!(status == 302 && head.contains("Location: /login"), "{head}");
+        assert_eq!(s.rpc("load_kanban_board", r#"["SFL"]"#, nobody).0, 401);
+        assert_eq!(s.ask("GET", &file, nobody, "").0, 401);
+        assert_eq!(s.ask("GET", "/_lyn/live?channels=kanban_board&cursor=0", nobody, "").0, 403);
+    }
+    assert_eq!(s.ask("GET", "/_lyn/live?channels=kanban_board,job:1&cursor=0", lucas, "").0, 200);
+
+    let admin = &["X-Lyn-Admin: 1", "Content-Type: application/json"];
+    assert!(s.ask("GET", "/_lyn/admin/api/schema", admin, "").2.contains("Workspace Health"));
+    let (_, _, body) = s.ask("POST", "/_lyn/admin/api/invoke", admin, r#"{"id":"sf_import_users","args":{"csv":"name,email,role,title\nNew,new@sprintflow.io,member,QA"}}"#);
+    assert_eq!(Json::parse(&body).unwrap()["data"]["imported"].as_i64(), Some(1), "{body}");
+
+    // In production nobody is signed in before they sign in, or becomes another; admins of the app are the Console's
+    let s = Server::start("examples/kanban", &[("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]);
+    assert_eq!(s.get("/").0, 302);
+    assert!(!s.has("/login", &["Sign In"]).contains("maya@sprintflow.io\\\""));
+    assert_eq!(s.rpc("switch_user", "[1]", &[]).0, 403);
+    for (who, status) in [("maya", 200), ("lucas", 401)] {
+        let (_, head, _) = s.ask("POST", "/_lyn/rpc", &h, &format!(r#"{{"fn":"sign_in_user","args":["{who}@sprintflow.io","demo1234"]}}"#));
+        let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
+        assert_eq!(s.ask("GET", "/_lyn/admin/api/schema", &["X-Lyn-Admin: 1", &format!("Cookie: {cookie}")], "").0, status, "{who}");
+    }
+}
+
 /// A cached runtime script of another version breaks the page that links it: pages link it with its version, and only
 /// that address is cached without asking.
 #[test]
@@ -108,7 +187,7 @@ fn runtime_scripts_are_cached_only_at_their_version() {
 
 #[test]
 fn examples_have_no_problems() {
-    for name in ["site", "taskboard"] {
+    for name in ["site", "taskboard", "kanban"] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(name);
         let mut out = Vec::new();
         let code = cli::run(&["lynrs".into(), "check".into(), dir.to_string_lossy().into_owned()], &mut out);

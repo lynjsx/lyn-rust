@@ -35,66 +35,6 @@ fn rpc_post(app: &lyn::http::App, fn_name: &str, args: Json) -> Json {
 }
 
 #[test]
-fn e2e_kanban_sprintflow_parity() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/kanban");
-    let _ = std::fs::remove_file(dir.join(".lyn-demo.db"));
-    let _ = std::fs::remove_file(dir.join(".lyn-demo.db-wal"));
-    let _ = std::fs::remove_file(dir.join(".lyn-demo.db-shm"));
-
-    let (app, _, _) = build_project_app(&dir, false, Some(false)).unwrap();
-    let mut t = lyn::testing::AppTester::new(&app);
-
-    // Core pages + CSS
-    t.get("/")
-        .assert_ok()
-        .assert_contains("SprintFlow")
-        .assert_contains("SprintFlow Core")
-        .assert_contains("SFL-1")
-        .assert_contains("/style.css")
-        .assert_not_contains("permission=\"");
-    t.get("/sprints").assert_ok().assert_contains("Sprints");
-    t.get("/team").assert_ok().assert_contains("Team");
-    t.get("/insights").assert_ok().assert_contains("Insights");
-    t.get("/login").assert_ok().assert_contains("Sign In");
-    t.get("/style.css").assert_ok().assert_contains(".kanban-board");
-
-    // Metrics API
-    t.get("/api/projects/metrics?project=SFL")
-        .assert_ok()
-        .assert_contains("totalTasks");
-
-    // RPC workflow: quick_create_task -> get_task_detail -> move_kanban_task
-    let created = rpc_post(
-        &app,
-        "quick_create_task",
-        Json::Array(vec![Json::Int(1), Json::Int(1), Json::from("E2E Kanban Card"), Json::Int(0)]),
-    );
-    let tid = created.get("id").and_then(Json::as_i64).expect("created task id");
-    let detail = rpc_post(&app, "get_task_detail", Json::Array(vec![Json::Int(tid)]));
-    assert_eq!(detail.get("title").and_then(Json::as_str), Some("E2E Kanban Card"));
-
-    let moved = rpc_post(
-        &app,
-        "move_kanban_task",
-        Json::Array(vec![Json::Int(tid), Json::Int(2), Json::Int(0)]),
-    );
-    assert!(moved.get("columnName").and_then(Json::as_str).is_some());
-
-    // Queue job export + CSV download
-    let exp = rpc_post(&app, "dispatch_project_export", Json::Array(vec![Json::Int(1)]));
-    let jid = exp.get("jobId").and_then(Json::as_i64).expect("export job id");
-    rpc_post(&app, "process_kanban_jobs", Json::Array(vec![Json::Int(5)]));
-    let csv = t.get(&format!("/api/exports/{}/download", jid));
-    csv.assert_ok().assert_contains("Code,Title,Column");
-
-    // Admin Console schema
-    t.with_header("X-Lyn-Admin", "1")
-        .get("/_lyn/admin/api/schema")
-        .assert_ok()
-        .assert_contains("SprintFlow");
-}
-
-#[test]
 fn e2e_roster_shiftgrid_parity() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/roster");
     let _ = std::fs::remove_file(dir.join(".lyn-demo.db"));
@@ -237,7 +177,7 @@ fn e2e_coop_bayanicoop_parity() {
 #[test]
 fn all_five_showcase_apps_pass_cli_check_and_split_plan() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    for name in ["kanban", "roster", "coop"] {
+    for name in ["roster", "coop"] {
         let dir = base.join(name);
         let mut out = Vec::new();
         let rc = cli::run(

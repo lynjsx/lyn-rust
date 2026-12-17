@@ -14,7 +14,7 @@ use super::bdd::{F, FALSE, TRUE};
 use super::flow::{Facts, Read, Sym, What};
 use super::items::Func;
 use super::parse::{is_ident_byte, skip_literal, skip_trivia};
-use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Scope};
+use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Live, Scope};
 use super::ty::{Ty, Types};
 use crate::runtime::FeatureFlags;
 
@@ -32,8 +32,8 @@ pub struct Known {
     pub results: HashSet<String>,
     /// Functions with `#[admin]`: only the Admin Console calls them
     pub admin: HashSet<String>,
-    /// How many parameters of each function are the request
-    pub requests: HashMap<String, usize>,
+    /// Which parameters of each function are the request
+    pub requests: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +75,8 @@ pub struct Output {
     pub js: String,
     pub helpers: BTreeSet<String>,
     pub rpcs: BTreeSet<String>,
-    pub channels: BTreeSet<String>,
+    /// Each with the function that loads what it tells about
+    pub channels: BTreeSet<(String, String)>,
     pub features: FeatureFlags,
     pub problems: Vec<Problem>,
 }
@@ -509,21 +510,24 @@ impl<'a> Emitter<'a> {
                 What::State(d) => {
                     let (name, after, live_of) = {
                         let x = &self.sc.decls[d];
-                        (x.name.clone(), x.after, x.live.as_ref().map(|(c, f, a)| (c.clone(), f.clone(), *a)))
+                        (x.name.clone(), x.after, x.live.clone())
                     };
                     self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.state({}, || lyn::rt::to_json(&{}));", js_str(&name), name));
                     send.push_str(&format!("if {} {{ __isl.send_state({}); }} ", test, js_str(&name)));
-                    if let Some((channel, f, args)) = live_of {
+                    if let Some(Live { channel, named, f, args }) = live_of {
                         if self.known.admin.contains(&f) {
                             let at = self.sc.decls[d].pos;
                             self.for_console(&f, at);
                         }
                         self.out.rpcs.insert(f.clone());
-                        self.out.channels.insert(channel.clone());
+                        self.out.channels.insert((channel.clone(), f.clone()));
+                        let channel = named.map_or(js_str(&channel), |a| format!("&{}", one_line(&self.src[a.span.start..a.span.end])));
                         self.out.features.live = true;
                         self.out.features.server = true;
-                        let list: Vec<String> = args.iter().map(|a| format!("lyn::rt::to_json(&({}))", one_line(&self.src[a.span.start..a.span.end]))).collect();
-                        self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.live({}, {}, {}, vec![{}]);", js_str(&name), js_str(&channel), js_str(&f), list.join(", ")));
+                        // (the request is not for the browser: the server has the next one itself)
+                        let req = self.known.requests.get(&f).cloned().unwrap_or_default();
+                        let list: Vec<String> = args.iter().enumerate().filter(|(i, _)| !req.contains(i)).map(|(_, a)| format!("lyn::rt::to_json(&({}))", one_line(&self.src[a.span.start..a.span.end]))).collect();
+                        self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.live({}, {}, {}, vec![{}]);", js_str(&name), channel, js_str(&f), list.join(", ")));
                         live.push_str(&format!("if {} {{ __isl.send_live({}); }} ", test, js_str(&name)));
                     }
                 }
@@ -3763,7 +3767,7 @@ impl<'a> Emitter<'a> {
             (Ty::Json, "as_bool", 0) => h(self, "rs_as", &["\"boolean\""]),
             (Ty::Json, "is_null", 0) => format!("({} == null)", o),
             (Ty::Json, "as_array", 0) => h(self, "rs_as", &["\"array\""]),
-            (Ty::Unknown, _, _) => self.err(at, "LYNRS012", format!("the compiler doesn't know the type of what .{}() is called on, and the browser needs it: declare it (`let x: String = ...`)", name)),
+            (Ty::Unknown, _, _) => self.err(at, "LYNRS012", format!("the compiler doesn't know the type of what .{}() is called on, and the browser needs it: declare it (`{}`)", name, if matches!(name, "preventDefault" | "prevent_default" | "stopPropagation" | "stop_propagation") { "|e: Event| ..." } else { "let x: String = ...`, `|x: &str| ..." })),
             _ => self.err(at, "LYNRS012", format!("the browser can't run .{}() here: compute it on the server, in a `let` or a server function", name)),
         }
     }

@@ -360,3 +360,6 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 @media (max-width: 600px) {
   .kpi-strip, .two-col, .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
 }
+
+/* The dark theme: the layout sets it */
+.app-shell.dark { --bg: #0b1120; --surface: #111827; --surface-2: #1e293b; --surface-3: #243247; --border: #26344d; --text: #f1f5f9; --muted: #94a3b8; --accent: #818cf8; --accent-soft: rgba(129,140,248,.16); --shadow: 0 12px 32px rgba(0,0,0,.48); background: var(--bg); color: var(--text); }

@@ -1,31 +1,26 @@
-#[route("GET", "/insights")]
+#[auth(redirect = "/login")]
 #[permission("insights.view", label = "View Sprint Insights", group = "Insights")]
-#[permission("insights.export_csv", label = "Export Project CSV", group = "Insights")]
-#[permission("insights.run_cron", label = "Run Scheduled Cron Tasks", group = "Insights")]
-pub fn Insights() -> Node {
-    let mut data = live("kanban_board", load_insights("SFL"));
-    let mut user = state(null);
+pub fn Insights(req: &Request) -> Node {
+    let code = Page::query("project", "SFL");
+    let mut data: InsightsData = live("kanban_board", load_insights(req, &code));
     let mut toast = context("toast", "");
 
-    let proj = data.project;
-    let proj_id = coalesce(proj.id, 1);
-    let proj_code = coalesce(proj.code, "SFL");
-    let proj_color = coalesce(proj.color, "#6366f1");
-    let total = max(1, coalesce(data.totalTasks, 1));
+    let proj = &data.project;
+    let proj_id = proj.id;
+    let proj_code = &proj.code;
+    let proj_color = &proj.color;
+    Page::title(format!("Insights & Cron · {proj_code} — SprintFlow"));
+    let total = max(1, data.total_tasks);
 
-    let (exp_job, exp_status, exp_err, exp_load, run_export) = call(|| {
-        let d = dispatch_project_export(proj_id);
-        process_kanban_jobs(3);
-        return d;
-    }, lazy: true);
+    let (exp_job, _, exp_err, exp_load, run_export, ..) = call(|project: i64| dispatch_project_export(project));
 
     let do_run_cron = || {
-        try {
-            let r = trigger_scheduled_tasks();
-            data = load_insights(proj_code);
-            toast = "Ran scheduled tasks: " + join(r.ran, ", ");
-        } catch (err) {
-            toast = err.message;
+        match trigger_scheduled_tasks() {
+            Ok(r) => {
+                data = load_insights(proj_code);
+                toast = format!("Ran scheduled tasks: {r}");
+            }
+            Err(err) => { toast = err; }
         }
     };
 
@@ -40,44 +35,44 @@ pub fn Insights() -> Node {
                     <p class="muted">Live task distribution, durable CSV exports, scheduled cron tasks &amp; audit stream</p>
                 </div>
                 <div class="head-actions">
-                    {map(data.projects, |p| (
-                        <a key={p.id} href={"/insights?project=" + urlencode(p.code)} class={cx("chip", { "active": p.code == proj_code })}>
+                    {data.projects.iter().map(|p| (
+                        <a key={p.id} href={format!("/insights?project={}", url_encode(&p.code))} class={cx!("chip", { "active": p.code == *proj_code })}>
                             {p.code}
                         </a>
                     ))}
                     <div permission="insights.export_csv">
-                        <button type="button" class="btn btn-primary" onClick={run_export} disabled={exp_load}>
-                            {exp_load ? "Exporting CSV..." : "⤓ Export Project CSV (Queue)"}
+                        <button type="button" class="btn btn-primary" onClick={|| { run_export(proj_id); }} disabled={exp_load}>
+                            {if exp_load { "Exporting CSV..." } else { "⤓ Export Project CSV (Queue)" }}
                         </button>
                     </div>
                 </div>
             </header>
 
-            {exp_status == "success" && exp_job != null && exp_job.jobId ? (
+            {if let Some(job) = &exp_job {
                 <div class="alert alert-ok row-between">
-                    <span>CSV export job <strong>#{exp_job.jobId}</strong> completed!</span>
+                    <span>CSV export job <strong>#{job.job_id}</strong> completed!</span>
                     <div class="row-gap">
-                        <a href={"/api/exports/" + to_string(exp_job.jobId) + "/download"} class="btn btn-sm btn-primary" data-reload>Download CSV</a>
-                        <a href={"/jobs/" + to_string(exp_job.jobId)} class="btn btn-sm btn-ghost">Job Monitor →</a>
+                        <a href={format!("/api/exports/{}/download", job.job_id)} class="btn btn-sm btn-primary" data-reload>Download CSV</a>
+                        <a href={format!("/jobs/{}", job.job_id)} class="btn btn-sm btn-ghost">Job Monitor →</a>
                     </div>
                 </div>
-            ) : null}
-            {exp_err != null ? <div class="alert alert-danger">{exp_err}</div> : null}
+            }}
+            {if exp_err.is_some() { <div class="alert alert-danger">{exp_err}</div> }}
 
             <div class="two-col">
                 <section class="panel">
                     <h2>Priority Breakdown</h2>
                     <div class="bar-list">
-                        {map(["urgent", "high", "medium", "low"], |prio| (
+                        {[("urgent", data.priorities.urgent), ("high", data.priorities.high), ("medium", data.priorities.medium), ("low", data.priorities.low)].iter().map(|(prio, n)| (
                             <div key={prio} class="bar-row">
                                 <div class="row-between small">
                                     <strong>{ucfirst(prio)}</strong>
-                                    <span>{get(data.priorities, prio, 0)}</span>
+                                    <span>{n}</span>
                                 </div>
                                 <div class="progress-track">
                                     <div
-                                        class={cx("progress-fill", "prio-bg-" + prio)}
-                                        style={{ "width": to_string(round((get(data.priorities, prio, 0) / total) * 100)) + "%" }}
+                                        class={cx!("progress-fill", format!("prio-bg-{prio}"))}
+                                        style={{ "width": format!("{}%", (*n * 100) / total) }}
                                     ></div>
                                 </div>
                             </div>
@@ -88,19 +83,17 @@ pub fn Insights() -> Node {
                 <section class="panel">
                     <div class="row-between">
                         <h2>Scheduled Cron Tasks</h2>
-                        {is_allowed("insights.run_cron") ? (
-                            <button type="button" class="btn btn-sm btn-ghost" onClick={do_run_cron}>▶ Run Now</button>
-                        ) : null}
+                        {if is_allowed("insights.run_cron") { <button type="button" class="btn btn-sm btn-ghost" onClick={do_run_cron}>▶ Run Now</button> }}
                     </div>
-                    <p class="small muted">Registered via <code>lyn::schedule::Schedule</code> (<code>lynrs schedule:list</code> / <code>lynrs schedule:run</code>)</p>
+                    <p class="small muted">Registered in <code>setup.rs</code> (<code>lynrs schedule:list</code> / <code>lynrs schedule:run</code>)</p>
                     <div class="cron-list">
-                        {map(data.scheduledTasks, |c| (
+                        {data.scheduled_tasks.iter().map(|c| (
                             <div key={c.name} class="cron-row">
                                 <div class="row-between">
                                     <strong>{c.name}</strong>
                                     <code class="cron-expr">{c.expression}</code>
                                 </div>
-                                <div class="small muted">{c.description} · Next: {c.nextRun}</div>
+                                <div class="small muted">{c.description} · Next: {c.next_run}</div>
                             </div>
                         ))}
                     </div>
@@ -111,7 +104,7 @@ pub fn Insights() -> Node {
                 <section class="panel">
                     <h2>Live Activity Stream</h2>
                     <div class="activity-list">
-                        {map(data.activities, |a| (
+                        {data.activities.iter().map(|a| (
                             <div key={a.id} class="activity-row">
                                 <div>
                                     <strong>{a.actor}</strong> · {a.summary}
@@ -124,20 +117,18 @@ pub fn Insights() -> Node {
 
                 <section class="panel">
                     <h2>Recent Background Jobs</h2>
-                    {len(data.recentJobs) == 0 ? (
-                        <p class="small muted">No background jobs dispatched yet. Click "Export Project CSV" above or "Auto-Balance" on Sprints.</p>
-                    ) : (
+                    {if data.recent_jobs.len() == 0 { <p class="small muted">No background jobs dispatched yet. Click "Export Project CSV" above or "Auto-Balance" on Sprints.</p> } else {
                         <div class="activity-list">
-                            {map(data.recentJobs, |j| (
-                                <div key={j.jobId} class="activity-row">
+                            {data.recent_jobs.iter().map(|j| (
+                                <div key={j.job_id} class="activity-row">
                                     <div>
-                                        <strong>#{j.jobId}</strong> · {coalesce(j.step, j.status)} ({j.progress}%)
+                                        <strong>#{j.job_id}</strong> · {j.step} ({j.progress}%)
                                     </div>
-                                    <a href={"/jobs/" + to_string(j.jobId)} class="btn btn-sm btn-ghost">Inspect</a>
+                                    <a href={format!("/jobs/{}", j.job_id)} class="btn btn-sm btn-ghost">Inspect</a>
                                 </div>
                             ))}
                         </div>
-                    )}
+                    }}
                 </section>
             </div>
         </div>

@@ -88,7 +88,8 @@ pub struct Spec {
     pub admin: &'static [Admin],
     /// Key, label, group, description, file
     pub permissions: &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)],
-    pub channels: &'static [&'static str],
+    /// Each with a function whose data it tells about
+    pub channels: &'static [(&'static str, &'static str)],
     pub layout: Option<Render>,
     pub not_found: Option<Render>,
     pub setup: Option<fn(&mut Setup) -> Result<(), String>>,
@@ -422,9 +423,6 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
 
     let live = LiveHub::new();
     *HUB.get_or_init(Default::default).write().unwrap() = Some(live.clone());
-    for c in spec.channels {
-        live.channel(*c, |_, _| true);
-    }
     let perms = Permissions::new();
     for (key, label, group, description, file) in spec.permissions {
         perms.define(key, label, group, description, file);
@@ -482,9 +480,19 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         status,
     });
 
-    let mut groups = BTreeSet::new();
+    // Who may call the function that live() names may hear that there is news. (What the app's setup says comes first.)
+    for (channel, _) in spec.channels {
+        let s = sh.clone();
+        live.channel(*channel, move |req, _| {
+            spec.channels.iter().filter(|c| c.0 == *channel).any(|(_, f)| {
+                spec.rpcs.iter().find(|r| r.name == *f).is_some_and(|r| s.check(&Guard { rate: None, ..r.guard }, f, req).is_ok())
+            })
+        });
+    }
+
+    let mut groups: BTreeSet<String> = admin.groups();
     for a in spec.admin {
-        if groups.insert(a.group) {
+        if groups.insert(a.group.into()) {
             admin.register_group(AdminGroupMeta { name: a.group.into(), icon: "table".into(), order: 10, description: String::new() });
         }
         let (call, name, s) = (a.call, a.name, sh.clone());

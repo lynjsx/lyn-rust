@@ -23,6 +23,16 @@ pub enum DeclKind {
     Runner,
 }
 
+/// `live("channel", f(args))`
+#[derive(Debug, Clone)]
+pub struct Live<'a> {
+    /// `job:*` for a channel that `format!` names
+    pub channel: String,
+    pub named: Option<&'a Expr>,
+    pub f: String,
+    pub args: &'a [Expr],
+}
+
 #[derive(Debug)]
 pub struct Decl<'a> {
     pub name: String,
@@ -44,7 +54,7 @@ pub struct Decl<'a> {
     /// `context("name", ...)`
     pub context: Option<String>,
     /// `live("channel", load(...))`: the channel, the function, its arguments
-    pub live: Option<(String, String, &'a [Expr])>,
+    pub live: Option<Live<'a>>,
     /// Of a runner: which of `Scope::calls`
     pub runner: usize,
 }
@@ -454,6 +464,22 @@ impl<'a> Scope<'a> {
             Kind::Str(s) => Some(s.clone()),
             _ => None,
         });
+        // (`live(format!("job:{id}"), ...)`: a channel of these, named when the page is made)
+        let many = match args.first().map(|a| &a.kind) {
+            Some(Kind::Macro(m, a)) if hook == "live" && m == "format" => match a.first().map(|a| &a.kind) {
+                Some(Kind::Str(s)) => Some(format!("{}*", s.split('{').next().unwrap_or(""))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let named = many.as_ref().and(args.first());
+        if let Some(a) = named {
+            self.expr(a);
+            if self.dynamic(a) {
+                self.errors.push((a.span.start, "LYNRS015", "the channel of live() can't depend on state: the server names it once".into()));
+            }
+        }
+        let first = first.or(many);
         let wants = if hook == "state" { 1 } else { 2 };
         if args.len() != wants || (wants == 2 && first.is_none()) {
             let how = if wants == 1 { "state(first value)" } else if hook == "context" { "context(\"name\", first value)" } else { "live(\"channel\", load())" };
@@ -475,7 +501,7 @@ impl<'a> Scope<'a> {
             "context" => self.decls[id].context = first,
             "live" | "live_channel" => match &init.bare().kind {
                 Kind::Call(f, a) if f.name().is_some_and(|n| self.types.fns.contains_key(n)) => {
-                    self.decls[id].live = Some((first.unwrap(), f.name().unwrap().to_string(), a));
+                    self.decls[id].live = Some(Live { channel: first.unwrap(), named, f: f.name().unwrap().to_string(), args: a });
                 }
                 _ => self.errors.push((init.span.start, "LYNRS015", "the value of live() comes from a function of yours, which the browser calls again: live(\"channel\", load())".into())),
             },
@@ -533,6 +559,8 @@ impl<'a> Scope<'a> {
 
     /// Declares the names of a pattern.
     pub fn bind(&mut self, p: &'a Pat, t: &Ty, pos: usize, after: usize, end: usize, kind: DeclKind) {
+        let said = p.ty.as_ref().map(|t| self.types.parse(t)).filter(|t| *t != Ty::Unknown);
+        let t = said.as_ref().unwrap_or(t);
         match &p.kind {
             PatKind::Bind(n, _, sub) => {
                 self.add(n, kind, t.clone(), pos, after, end);

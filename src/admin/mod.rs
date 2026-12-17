@@ -145,6 +145,11 @@ impl AdminPanel {
         self.groups.write().unwrap().push(g);
     }
 
+    /// The names of the groups there are.
+    pub fn groups(&self) -> std::collections::BTreeSet<String> {
+        self.groups.read().unwrap().iter().map(|g| g.name.clone()).collect()
+    }
+
     pub fn register(&self, item: AdminItem) {
         self.items.write().unwrap().push(item);
     }
