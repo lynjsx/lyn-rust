@@ -244,6 +244,7 @@ fn cli(args: &[&str]) -> (u8, String) {
 }
 
 /// `lynrs migrate` runs the app's migrations, once, and undoes them.
+#[cfg(feature = "sqlite")]
 #[test]
 fn migrations_run() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("migrations");
@@ -276,6 +277,7 @@ fn migrations_run() {
 }
 
 /// The app's jobs and scheduled tasks are run by the app, which is where their code is.
+#[cfg(feature = "sqlite")]
 #[test]
 fn jobs_and_tasks_are_the_apps() {
     let s = Server::start(APP, &[]);

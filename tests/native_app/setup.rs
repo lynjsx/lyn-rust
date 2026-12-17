@@ -22,7 +22,9 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
         s.admins(|req| req.cookie("who") == Some("boss"));
     }
 
-    let db = DB.get_or_init(|| s.open_db().expect("the database"));
+    // (there is none in a build without SQLite)
+    let Ok(db) = s.open_db() else { return Ok(()) };
+    let db = DB.get_or_init(|| db);
     s.migrate()?;
     let queue = s.open_queue()?;
     queue.register("mark", |_, args| {

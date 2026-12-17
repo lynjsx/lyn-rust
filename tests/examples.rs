@@ -32,6 +32,7 @@ fn site() {
     assert!(s.get("/api/catalog").1.contains("\"price\":3400"));
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn taskboard() {
     let s = Server::start("examples/taskboard", &[]);
@@ -72,6 +73,35 @@ fn taskboard() {
     s.has("/", &["Imported"]);
 
     assert!(s.get("/_lyn/studio/api/overview").1.contains("Lyn-Rust"));
+}
+
+/// A cached runtime script of another version breaks the page that links it: pages link it with its version, and only
+/// that address is cached without asking.
+#[test]
+fn runtime_scripts_are_cached_only_at_their_version() {
+    let s = Server::start("examples/site", &[]);
+    let v = lyn::runtime::runtime_version();
+    assert_eq!(v.len(), 16);
+    let cache = |path: &str, headers: &[&str]| {
+        let (status, head, _) = s.ask("GET", path, headers, "");
+        let line = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string());
+        (status, line("Cache-Control:").unwrap_or_default(), line("ETag:").unwrap_or_default())
+    };
+    let page = s.has("/", &[&format!("<meta name=\"lyn-version\" content=\"{v}\">")]);
+    for name in ["lyn.js", "nav.js", "hmr.js"] {
+        assert!(page.contains(&format!("src=\"/_lyn/{name}?v={v}\"")), "{name} is linked without its version");
+        assert!(!page.contains(&format!("/_lyn/{name}\"")), "{name} is linked without its version");
+        let (status, how, _) = cache(&format!("/_lyn/{name}?v={v}"), &[]);
+        assert_eq!((status, how.as_str()), (200, "public, max-age=31536000, immutable"));
+        for other in [format!("/_lyn/{name}?v=0123456789abcdef"), format!("/_lyn/{name}?v="), format!("/_lyn/{name}")] {
+            let (status, how, _) = cache(&other, &[]);
+            assert_eq!((status, how.as_str()), (200, "no-cache"), "{other}");
+        }
+    }
+    // Asking again answers the same about caching
+    let etag = cache("/_lyn/lyn.js", &[]).2;
+    let (status, how, _) = cache("/_lyn/lyn.js", &[&format!("If-None-Match: {etag}")]);
+    assert_eq!((status, how.as_str()), (304, "no-cache"));
 }
 
 #[test]
