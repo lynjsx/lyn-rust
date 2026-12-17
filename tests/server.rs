@@ -92,3 +92,45 @@ fn hidden_functions_are_not_in_the_console() {
     assert_eq!(s.get("/api/hidden"), (200, "4".into()));
     assert!(problems("#[admin(hidden = true)]\npub fn a() -> i64 { 1 }").contains("LYNRS011 a is hidden from the Admin Console and has no #[route]"));
 }
+
+const PRODUCTION: [(&str, &str); 2] = [("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")];
+
+/// The status, and the result or the error, of a function of the Admin Console.
+fn invoke(s: &Server, id: &str, who: &str) -> (u16, String) {
+    let (status, _, body) = s.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", JSON, who], &format!(r#"{{"id":"{id}","args":{{}}}}"#));
+    (status, body)
+}
+
+/// An app says itself who may use the Console, by a rule, by a permission, or with a sign-in of its own.
+#[test]
+fn the_app_says_who_may_use_the_console() {
+    for how in ["guard", "ability", "login"] {
+        let s = Server::start(APP, &[PRODUCTION[0], PRODUCTION[1], ("CONSOLE", how)]);
+        let login = |name: &str, password: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], &format!(r#"{{"email":"{name}","password":"{password}"}}"#));
+        let ann = if how == "login" {
+            assert_eq!((login("ann", "guess").0, login("bob", "tea").0), (401, 401));
+            let (status, head, _) = login("ann", "tea");
+            assert_eq!(status, 200);
+            let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
+            format!("Cookie: {cookie}")
+        } else {
+            assert_eq!(login("ann", "tea").0, 401);
+            "Cookie: who=ann".into()
+        };
+        assert_eq!(invoke(&s, "admin_me", &ann), (200, r#"{"ok":true,"data":"ann"}"#.into()), "{how}");
+        assert_eq!(invoke(&s, "admin_orders", &ann).1, r#"{"ok":true,"data":12}"#, "{how}: an ability is the user's permission");
+        assert_eq!(invoke(&s, "admin_refund", &ann).1, r#"{"ok":true,"data":13}"#, "{how}");
+        assert_eq!(invoke(&s, "admin_payroll", &ann).0, 403, "{how}");
+        for who in ["Cookie: who=bob", "Cookie: x=y"] {
+            assert_eq!(invoke(&s, "admin_me", who).0, 401, "{how} {who}");
+        }
+    }
+}
+
+/// Where the app's accounts are known to the Console, having one doesn't let anybody in.
+#[test]
+fn an_account_of_the_app_is_not_an_admin() {
+    let s = Server::start(APP, &[PRODUCTION[0], PRODUCTION[1], ("CONSOLE", "accounts")]);
+    let (status, _, body) = s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], r#"{"email":"bob@example.com","password":"coffee"}"#);
+    assert_eq!(status, 401, "{body}");
+}

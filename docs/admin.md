@@ -64,7 +64,7 @@ An admin function is a Rust function with parameters and a result that [JSON can
 | `submit_label` | none | The text on the button |
 | `auto_load` | `true` | Load when the console opens it |
 | `hidden` | `false` | Not in the console. For a function with a `#[route]`, which then answers only who the console lets in |
-| `ability` | none | Closes the item, unless you attach an `AuthManager`: [see below](#who-may-use-it) |
+| `ability` | none | Who sees and runs it: [see below](#who-may-use-it) |
 
 | `kind` | Result |
 | --- | --- |
@@ -79,10 +79,10 @@ An admin function is a Rust function with parameters and a result that [JSON can
 
 ## Who may use it
 
-**Wherever it is called, a function with `#[admin]` is only for who the console lets in**: through the console, from an event handler, or at a `#[route]` of its own. Others get a 401, `Only for the Admin
-Console`.
+**A function with `#[admin]` is only for who the console lets in**: through the console, or at a `#[route]` of its own. Others get a 401, `Only for the Admin Console`. Event handlers can't call it
+(`LYNRS011`).
 
-With `#[permission]` or `#[auth]` beside it, that decides instead, about the app's own user. Then `s.user` must know who it is: someone who is only signed in to the console gets `Please sign in`.
+With `#[permission]` or `#[auth]` beside it, the app's own user is asked as well, or instead of that at a `#[route]`. `req.user_id` has the user's id.
 
 ```rust
 // ui/admin/refunds.lynrs
@@ -93,8 +93,7 @@ pub fn refund(id: i64, cents: i64) -> Result<String, String> {
 }
 ```
 
-`ability = "..."` asks an `AuthManager` that you attach in the [setup file](getting-started.md#the-setup-file), with `s.admin.attach_auth(users.clone(), s.permissions.clone());`. Without one, nobody can use
-the item.
+`ability = "orders.refund"` shows the item only to who has this [permission](auth-and-middleware.md#permissions), or the ability that `s.ability` gives.
 
 ### Signing in
 
@@ -102,9 +101,24 @@ the item.
 | --- | --- |
 | Development, without a password | Open to this computer, and to no other |
 | With `LYN_ADMIN_PASSWORD` or `LYN_ADMIN_PASSWORD_HASH` in the environment or `.env` | Everyone must sign in at `/_lyn/admin/login`. In development, programs on this computer can do so without the password: use one to try the sign-in, not to keep someone out |
-| Production, without a password | Closed: `Lyn Admin is disabled in production until a guard, ability, or LYN_ADMIN_PASSWORD is configured` |
+| Production, without a password or one of the rules below | Closed: `Lyn Admin is disabled in production until a guard, ability, or LYN_ADMIN_PASSWORD is configured` |
 
-There is one password for the console, and no list of users: what you type as email is only a name to show. The button "Sign in as Local Dev Admin" on the sign-in page doesn't work in
+An app with users of its own says in the [setup file](getting-started.md#the-setup-file) who of them may come in, in one or more of three ways:
+
+```rust
+// in setup()
+s.user(|req| req.cookie("who").map(str::to_string));    // your own check
+
+s.admin_ability("console.open");                        // users with this permission, or this ability
+s.admins(|req| req.cookie("who") == Some("boss"));      // any rule about the request
+s.admin_login(|name, password| {                        // the console's sign-in page: the id of the user, or None
+    (name == "ann" && password == "correct horse").then(|| "1".to_string())
+});
+```
+
+With `admin_login`, the console's functions run for the user whose id it gives.
+
+`LYN_ADMIN_PASSWORD` is one password for all: what you type as email is only a name to show then. The button "Sign in as Local Dev Admin" on the sign-in page doesn't work in
 0.1.0. A session lasts eight hours, and ends when the app restarts. After ten attempts in a minute from one address, the next
 get a 429.
 
@@ -211,5 +225,5 @@ The session cookie is `Secure` in production, so `curl` sends it over HTTPS only
 | `{"ok":false,"error":"Missing X-Lyn-Admin: 1 header"}` | A call to the API without it, or its address opened in a browser |
 | `Only for the Admin Console` | Not signed in to the console, or signed in before the app restarted |
 | `Lyn Admin dev mode is restricted to localhost` | Development without a password, from another computer or through a tunnel |
-| `Forbidden: missing required item ability` | `ability` without an attached `AuthManager`, or the user hasn't got it |
-| `Please sign in` for a function that has `#[permission]` | The app's own user is asked, not the one of the console |
+| `Forbidden: missing required item ability` | The user hasn't got the `ability` of the item |
+| `Please sign in` for a function that has `#[permission]` | The app's own user is asked: sign in to the app, or use `admin_login` |

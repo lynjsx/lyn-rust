@@ -32,6 +32,20 @@ pub const ADMIN_SESSION_TTL_SECS: u64 = 8 * 3600;
 pub type AdminInvokeFn = Arc<dyn Fn(&Request, &Json) -> Result<Json, String> + Send + Sync>;
 pub type AdminGuardFn = Arc<dyn Fn(&Request) -> bool + Send + Sync>;
 
+/// Whether who asks has an ability or a permission of the app
+pub type AdminAskFn = Arc<dyn Fn(&Request, &str) -> bool + Send + Sync>;
+/// What was typed on the sign-in page: the id of the user it is, if they may use the Console
+pub type AdminLoginFn = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+/// What an app gives after the panel was made.
+#[derive(Clone, Default)]
+struct AdminHooks {
+    guard: Option<AdminGuardFn>,
+    ability: Option<String>,
+    login: Option<AdminLoginFn>,
+    asks: Option<AdminAskFn>,
+}
+
 #[derive(Clone)]
 pub struct AdminItem {
     pub id: String,
@@ -97,14 +111,14 @@ impl Default for AdminOptions {
 #[derive(Debug, Clone)]
 struct AdminSession {
     identity: String,
+    user: Option<String>,
     expires_at: u64,
 }
 
 #[derive(Clone)]
 pub struct AdminPanel {
     pub opts: AdminOptions,
-    /// A guard given after the panel was made (`set_guard`)
-    own_guard: Arc<RwLock<Option<AdminGuardFn>>>,
+    own: Arc<RwLock<AdminHooks>>,
     auth: Arc<RwLock<Option<AuthManager>>>,
     permissions: Arc<RwLock<Permissions>>,
     groups: Arc<RwLock<Vec<AdminGroupMeta>>>,
@@ -117,7 +131,7 @@ impl AdminPanel {
     pub fn new(opts: AdminOptions) -> Self {
         Self {
             opts,
-            own_guard: Arc::new(RwLock::new(None)),
+            own: Arc::default(),
             auth: Arc::new(RwLock::new(None)),
             permissions: Arc::new(RwLock::new(Permissions::new())),
             groups: Arc::new(RwLock::new(Vec::new())),
@@ -127,9 +141,53 @@ impl AdminPanel {
         }
     }
 
-    /// Who may use the Console: from then on only those `guard` answers `true` for, and whoever has the password.
+    /// Who may use the Console: from then on only those `guard` answers `true` for, and whoever signs in to it.
     pub fn set_guard(&self, guard: impl Fn(&Request) -> bool + Send + Sync + 'static) {
-        *self.own_guard.write().unwrap() = Some(Arc::new(guard));
+        self.own.write().unwrap().guard = Some(Arc::new(guard));
+    }
+
+    /// Lets in the app's users who have this ability or permission (`set_asks` says who has).
+    pub fn set_ability(&self, ability: impl Into<String>) {
+        self.own.write().unwrap().ability = Some(ability.into());
+    }
+
+    /// Who signs in to the Console, instead of one password for all.
+    pub fn set_login(&self, login: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
+        self.own.write().unwrap().login = Some(Arc::new(login));
+    }
+
+    /// How the abilities of the Console and its items are asked.
+    pub fn set_asks(&self, asks: impl Fn(&Request, &str) -> bool + Send + Sync + 'static) {
+        self.own.write().unwrap().asks = Some(Arc::new(asks));
+    }
+
+    pub fn own_ability(&self) -> Option<String> {
+        self.own.read().unwrap().ability.clone()
+    }
+
+    fn has(&self, req: &Request, ability: &str) -> bool {
+        let asks = self.own.read().unwrap().asks.clone();
+        if asks.is_some_and(|f| f(req, ability)) {
+            return true;
+        }
+        let auth = self.auth.read().unwrap().clone();
+        auth.is_some_and(|a| a.can(a.user(req).as_ref(), ability))
+    }
+
+    /// The app's user who signed in to the Console, when the app says who that is (`set_login`).
+    pub fn session_user(&self, req: &Request) -> Option<String> {
+        self.session(req)?.user
+    }
+
+    fn session(&self, req: &Request) -> Option<AdminSession> {
+        let tok = req.cookie(ADMIN_SESSION_COOKIE)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        let sess = sessions.get(tok)?.clone();
+        if now_unix() < sess.expires_at {
+            return Some(sess);
+        }
+        sessions.remove(tok);
+        None
     }
 
     pub fn attach_auth(&self, auth: AuthManager, perms: Permissions) {
@@ -156,7 +214,7 @@ impl AdminPanel {
 
     pub fn is_configured_for_production(&self) -> bool {
         self.opts.guard.is_some()
-            || self.own_guard.read().unwrap().is_some()
+            || { let own = self.own.read().unwrap(); own.guard.is_some() || own.ability.is_some() || own.login.is_some() }
             || self.opts.ability.is_some()
             || self.opts.admin_password.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
             || self.opts.admin_password_hash.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
@@ -268,23 +326,18 @@ impl AdminPanel {
 
     fn authenticate_request(&self, req: &Request) -> Option<String> {
         // 1. Custom guard predicate
-        let own = self.own_guard.read().unwrap().clone();
-        for guard in self.opts.guard.iter().chain(&own) {
+        let own = self.own.read().unwrap().clone();
+        for guard in self.opts.guard.iter().chain(&own.guard) {
             if guard(req) {
                 return Some(req.user_email.clone().unwrap_or_else(|| "guard-admin".to_string()));
             }
         }
         // 2. Server-side admin session cookie (H-11)
-        if let Some(tok) = req.cookie(ADMIN_SESSION_COOKIE) {
-            let now = now_unix();
-            let mut sessions = self.sessions.lock().unwrap();
-            if let Some(sess) = sessions.get(tok) {
-                if now < sess.expires_at {
-                    return Some(sess.identity.clone());
-                } else {
-                    sessions.remove(tok);
-                }
-            }
+        if let Some(sess) = self.session(req) {
+            return Some(sess.identity);
+        }
+        if own.ability.is_some_and(|a| self.has(req, &a)) {
+            return Some(req.user_email.clone().unwrap_or_else(|| "ability-admin".to_string()));
         }
         // 3. Ability gate via attached AuthManager (H-13)
         if let Some(ability) = &self.opts.ability {
@@ -317,6 +370,10 @@ impl AdminPanel {
         let password = body.get("password").and_then(Json::as_str).unwrap_or("");
 
         let mut verified_identity: Option<String> = None;
+        let own = self.own.read().unwrap().login.clone();
+        if let Some(user) = own.as_ref().and_then(|f| f(email, password)) {
+            return self.issue_admin_session(email, Some(user), req.is_https);
+        }
 
         if let Some(hash) = &self.opts.admin_password_hash {
             if verify_password(password, hash) {
@@ -326,13 +383,12 @@ impl AdminPanel {
             if ct_eq(password.as_bytes(), plain.as_bytes()) {
                 verified_identity = Some(if email.is_empty() { "admin".to_string() } else { email.to_string() });
             }
+        } else if own.is_some() {
+            // (it has answered)
         } else if let Some(auth) = self.auth.read().unwrap().as_ref() {
             if let Some(user) = auth.attempt(email, password) {
-                let ok = match &self.opts.ability {
-                    Some(ab) => auth.can(Some(&user), ab),
-                    None => true,
-                };
-                if ok {
+                // Having an account of the app isn't being an admin of it: without an ability to ask for, nobody is let in
+                if self.opts.ability.clone().or_else(|| self.own_ability()).is_some_and(|ab| auth.can(Some(&user), &ab)) {
                     verified_identity = Some(user.email);
                 }
             }
@@ -344,7 +400,7 @@ impl AdminPanel {
             return Response::json_raw(401, r#"{"ok":false,"error":"Invalid admin credentials"}"#);
         };
 
-        self.issue_admin_session(&identity, req.is_https)
+        self.issue_admin_session(&identity, None, req.is_https)
     }
 
     fn api_dev_login(&self, req: &Request) -> Response {
@@ -358,10 +414,10 @@ impl AdminPanel {
             .and_then(Json::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("dev-admin@localhost");
-        self.issue_admin_session(identity, req.is_https)
+        self.issue_admin_session(identity, None, req.is_https)
     }
 
-    fn issue_admin_session(&self, identity: &str, req_is_https: bool) -> Response {
+    fn issue_admin_session(&self, identity: &str, user: Option<String>, req_is_https: bool) -> Response {
         let Ok(token) = random_hex(32) else {
             return Response::json_raw(500, r#"{"ok":false,"error":"CSPRNG unavailable"}"#);
         };
@@ -369,6 +425,7 @@ impl AdminPanel {
             token.clone(),
             AdminSession {
                 identity: identity.to_string(),
+                user,
                 expires_at: now_unix() + ADMIN_SESSION_TTL_SECS,
             },
         );
@@ -406,20 +463,12 @@ impl AdminPanel {
     fn api_schema(&self, req: &Request, identity: &str) -> Response {
         let items = self.items.read().unwrap().clone();
         let groups_meta = self.groups.read().unwrap().clone();
-        let auth_opt = self.auth.read().unwrap().clone();
-        let current_user = auth_opt.as_ref().and_then(|a| a.user(req));
 
         let mut grouped: BTreeMap<String, Vec<Json>> = BTreeMap::new();
         for item in &items {
             // Per-item ability check (H-13: fail-closed when ability is set!)
-            if let Some(ab) = &item.ability {
-                let allowed = match (&auth_opt, &current_user) {
-                    (Some(a), Some(u)) => a.can(Some(u), ab),
-                    _ => false,
-                };
-                if !allowed {
-                    continue;
-                }
+            if item.ability.as_ref().is_some_and(|ab| !self.has(req, ab)) {
+                continue;
             }
             let mut m = Json::object();
             m.insert("id", Json::from(item.id.as_str()));
@@ -506,16 +555,9 @@ impl AdminPanel {
             return Response::json_raw(404, r#"{"ok":false,"error":"Unknown admin panel item"}"#);
         };
 
-        // Per-item ability enforcement (H-13: fail-closed without attach_auth)
-        if let Some(ab) = &item.ability {
-            let auth_opt = self.auth.read().unwrap().clone();
-            let allowed = match auth_opt {
-                Some(a) => a.can(a.user(req).as_ref(), ab),
-                None => false,
-            };
-            if !allowed {
-                return Response::json_raw(403, r#"{"ok":false,"error":"Forbidden: missing required item ability"}"#);
-            }
+        // Per-item ability enforcement (H-13: fail-closed when nobody says who has it)
+        if item.ability.as_ref().is_some_and(|ab| !self.has(req, ab)) {
+            return Response::json_raw(403, r#"{"ok":false,"error":"Forbidden: missing required item ability"}"#);
         }
 
         match (item.handler)(req, &params) {

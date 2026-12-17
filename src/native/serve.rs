@@ -130,6 +130,15 @@ impl Setup<'_> {
     pub fn admins(&mut self, f: impl Fn(&Request) -> bool + Send + Sync + 'static) {
         self.admin.set_guard(f);
     }
+    /// Lets the app's users into the Admin Console who have this ability (`ability`) or permission (`permissions`).
+    pub fn admin_ability(&mut self, ability: impl Into<String>) {
+        self.admin.set_ability(ability);
+    }
+    /// Who signs in on the Console's own page: gets the name and the password, and gives the id of the user who may use it.
+    /// The Console's functions then run for that user.
+    pub fn admin_login(&mut self, f: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
+        self.admin.set_login(f);
+    }
     /// The app's SQLite database: the file `DB_PATH` names (`app.db` in the project's folder without it). Studio shows it.
     pub fn open_db(&mut self) -> Result<Connection, String> {
         let db = Connection::open_sqlite(&database_path(self.dir, self.env).to_string_lossy(), true)?;
@@ -226,6 +235,19 @@ impl Shared {
         let may = g.permissions.iter().all(|p| self.perms.check(Some(&user), p))
             && g.ability.is_none_or(|a| self.ability.as_ref().is_some_and(|f| f(req, a)) || (self.ability.is_none() && self.user.is_none()));
         if may { Ok(()) } else { Err(Refused { status: 403, message: "Forbidden", retry: 0 }) }
+    }
+
+    /// Whether who asks in the Admin Console has an ability or a permission.
+    fn has(&self, req: &Request, ability: &str) -> bool {
+        let req = self.in_console(req);
+        self.ability.as_ref().is_some_and(|f| f(&req, ability)) || self.perms.check(req.user_id.as_deref(), ability)
+    }
+
+    /// The request as the Console's functions get it: from the app's user, or who signed in to the Console as one.
+    fn in_console(&self, req: &Request) -> Request {
+        let mut r = req.clone();
+        r.user_id = self.user(req).or_else(|| self.admin.session_user(req));
+        r
     }
 
     fn build_error(&self) -> Option<String> {
@@ -484,6 +506,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         status,
     });
 
+    if admin.own_ability().is_some() && sh.user.is_none() {
+        return Err("admin_ability() asks for the app's users: say who they are with user()".into());
+    }
+    let s = sh.clone();
+    admin.set_asks(move |req, ability| s.has(req, ability));
     let s = sh.clone();
     app.set_identity(Arc::new(move |req| s.user(req)));
 
@@ -523,6 +550,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             fn_name: a.name.into(),
             source: a.file.into(),
             handler: Arc::new(move |req, args| match catch_unwind(AssertUnwindSafe(|| {
+                let req = &s.in_console(req);
                 s.check(&a.guard, name, req).map_err(|r| RpcError::new(r.status, r.message))?;
                 call(req, args)
             })) {
