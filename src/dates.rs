@@ -139,3 +139,19 @@ pub fn format_ts_iso(ts: i64) -> String {
     let ss = secs % 60;
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_and_their_texts() {
+        for (text, day) in [("1970-01-01", 0), ("1969-12-31", -1), ("2000-02-29", 11_016), ("2026-12-18", 20_805)] {
+            assert_eq!((parse_ymd_days(text), format_days_ymd(day)), (Some(day), text.to_string()));
+        }
+        assert_eq!(add_days_ymd("2024-02-28", 2), "2024-03-01");
+        assert_eq!(monday_of_ymd(Some("2026-12-18")), "2026-12-14");
+        assert_eq!(format_ts_iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(parse_ymd_days("2026-13-01"), None);
+    }
+}

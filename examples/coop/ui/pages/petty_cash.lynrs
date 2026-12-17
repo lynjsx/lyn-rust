@@ -1,7 +1,12 @@
 #[route("GET", "/petty-cash")]
-pub fn PettyCash() -> Node {
+pub fn PettyCash(req: &Request) -> Node {
+    if let Some(to) = turned_away(req) {
+        Page::redirect(to);
+        return Node::empty();
+    }
     Page::title("Petty Cash Management — BayaniCoop");
-    let mut data = state({});
+    let mut data: PettyCashData = live("coop", load_petty_cash(req));
+    let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut payee = state("");
     let mut category = state("Office Supplies");
     let mut amount = state("1500");
@@ -16,71 +21,76 @@ pub fn PettyCash() -> Node {
     let mut feedback = state("");
     let mut feedback_tone = state("info");
 
-    let actor = coalesce(data.actor, {});
-    let badges = coalesce(data.badges, {});
-    let pc = coalesce(data.pettyCash, {});
-    let vouchers = coalesce(pc.vouchers, []);
-    let replenishments = coalesce(pc.replenishments, []);
-    let can_staff = coalesce(actor.isEmployee, false) || coalesce(actor.isDirector, false);
-    let pc_bal = coalesce(pc.balance, 0);
-    let pc_limit = max(1, coalesce(pc.fundLimit, 25000));
-    let pc_low = coalesce(pc.lowThreshold, 5000);
-    let pct = min(100, round((pc_bal / pc_limit) * 100));
+    let actor = &data.actor;
+    let pc = &data.petty_cash;
+    let vouchers = &pc.vouchers;
+    let replenishments = &pc.replenishments;
+    let can_staff = actor.is_employee || actor.is_director;
+    let pc_bal = pc.balance;
+    let pc_limit = pc.fund_limit.max(1.0);
+    let pc_low = pc.low_threshold;
+    let pct = (pc_bal / pc_limit * 100.0).round().min(100.0);
     let is_low = pc_bal <= pc_low;
-    let active_vouchers = len(filter(vouchers, |v| v.status != "liquidated" && v.status != "rejected"));
+    let active_vouchers = vouchers.iter().filter(|v| v.status != "liquidated" && v.status != "rejected").count();
 
-    let submit_voucher = |e| {
+    let submit_voucher = |e: Event| {
         e.preventDefault();
         busy = true;
-        let res = submitPettyVoucher(payee, category, to_float(amount), purpose, receipt_ref);
-        busy = false;
-        if coalesce(res.ok, false) {
-            payee = "";
-            purpose = "";
-            receipt_ref = "";
-            feedback_tone = "success";
-            feedback = "Petty cash voucher requested!";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Could not create voucher.");
+        match submit_petty_voucher(&payee, &category, parse_float(&amount), &purpose, &receipt_ref) {
+            Ok(now) => {
+                payee = "";
+                purpose = "";
+                receipt_ref = "";
+                feedback_tone = "success";
+                feedback = "Petty cash voucher requested!";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let submit_rep = |e| {
+    let submit_rep = |e: Event| {
         e.preventDefault();
         busy = true;
-        let res = submitReplenish(to_float(rep_amount), rep_note);
-        busy = false;
-        if coalesce(res.ok, false) {
-            rep_note = "";
-            feedback_tone = "success";
-            feedback = "Petty cash fund replenished from treasury!";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Replenishment failed.");
+        match submit_replenish(parse_float(&rep_amount), &rep_note) {
+            Ok(now) => {
+                rep_note = "";
+                feedback_tone = "success";
+                feedback = "Petty cash fund replenished from treasury!";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let do_step = |vid, act, spent, rref| {
+    let do_step = |vid: i64, act: &str, spent: f64, rref: &str| {
         busy = true;
-        let res = submitVoucherStep(vid, act, to_float(spent), rref);
+        match submit_voucher_step(vid, act, spent, rref) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = format!("Voucher updated ({act}).");
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
+        }
         busy = false;
         liq_vid = 0;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Voucher updated (" + act + ").";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Action failed.");
-        }
     };
 
     return (
         <div class="layout">
-            <CoopSidebar activePath="/petty-cash" member={actor} badges={badges} />
+            <CoopSidebar req={req} active="/petty-cash" />
             <div class="main-col">
                 <header class="topbar">
                     <div>
@@ -88,20 +98,20 @@ pub fn PettyCash() -> Node {
                         <div class="topbar-sub">Revolving petty cash fund, vouchers, disbursements &amp; liquidations</div>
                     </div>
                     <div class="topbar-actions">
-                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(actor.shareCapital, 0))}</span>
-                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(actor.regularSavings, 0))}</span>
-                        <span class="badge">Pts: {coalesce(actor.rewardPoints, 0)}</span>
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(actor.share_capital)}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(actor.regular_savings)}</span>
+                        <span class="badge">Pts: {actor.reward_points}</span>
                     </div>
                 </header>
 
                 <main class="content">
-                    {is_low ? (
+                    {if is_low {
                         <div class="alert alert-warning">
                             Low Petty Cash Alert: Current balance (₱{fmt_php(pc_bal)}) is at or below threshold (₱{fmt_php(pc_low)}).
                         </div>
-                    ) : null}
+                    }}
 
-                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+                    {if feedback != "" { <div class={format!("alert alert-{feedback_tone}")}>{feedback}</div> }}
 
                     <div class="grid grid-3">
                         <div class="stat-card">
@@ -111,13 +121,13 @@ pub fn PettyCash() -> Node {
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Fund Custodian</span>
-                            <span class="stat-value" style={{ "font-size": "1.2rem" }}>{coalesce(pc.custodianName, "Sofia Cruz")}</span>
+                            <span class="stat-value" style={{ "font-size": "1.2rem" }}>{pc.custodian_name}</span>
                             <span class="stat-note">Low-balance threshold: ₱{fmt_php(pc_low)}</span>
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Active Vouchers</span>
                             <span class="stat-value">{active_vouchers}</span>
-                            <span class="stat-note">Total vouchers recorded: {len(vouchers)}</span>
+                            <span class="stat-note">Total vouchers recorded: {vouchers.len()}</span>
                         </div>
                     </div>
 
@@ -126,9 +136,7 @@ pub fn PettyCash() -> Node {
                             <div class="card-header">
                                 <h2 class="card-title">Request Petty Cash Voucher</h2>
                             </div>
-                            {!can_staff ? (
-                                <div class="alert alert-warning">Only Cooperative Employees or Board Directors can request petty cash vouchers.</div>
-                            ) : (
+                            {if !can_staff { <div class="alert alert-warning">Only Cooperative Employees or Board Directors can request petty cash vouchers.</div> } else {
                                 <form class="form-grid" onSubmit={submit_voucher}>
                                     <div class="field">
                                         <label for="pc-payee">Payee / Vendor</label>
@@ -160,16 +168,14 @@ pub fn PettyCash() -> Node {
                                         <button class="btn btn-primary" type="submit" disabled={busy}>Submit Petty Cash Voucher</button>
                                     </div>
                                 </form>
-                            )}
+                            }}
                         </div>
 
                         <div class="card">
                             <div class="card-header">
                                 <h2 class="card-title">Replenish Revolving Fund</h2>
                             </div>
-                            {!can_staff ? (
-                                <div class="empty-state">Treasury / Staff authorization required.</div>
-                            ) : (
+                            {if !can_staff { <div class="empty-state">Treasury / Staff authorization required.</div> } else {
                                 <form class="form-grid" style={{ "margin-bottom": "16px" }} onSubmit={submit_rep}>
                                     <div class="field">
                                         <label for="rep-amt">Replenishment Amount (₱)</label>
@@ -183,7 +189,7 @@ pub fn PettyCash() -> Node {
                                         <button class="btn btn-primary" type="submit" disabled={busy}>Replenish Fund</button>
                                     </div>
                                 </form>
-                            )}
+                            }}
                             <div class="table-wrap">
                                 <table>
                                     <thead>
@@ -195,10 +201,10 @@ pub fn PettyCash() -> Node {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {map(replenishments, |r| (
+                                        {replenishments.iter().map(|r| (
                                             <tr key={r.id}>
-                                                <td class="mono">{substr(coalesce(r.createdAt, ""), 0, 10)}</td>
-                                                <td>{r.byName}</td>
+                                                <td class="mono">{r.created_at.chars().take(10).collect::<String>()}</td>
+                                                <td>{r.by_name}</td>
                                                 <td>{r.note}</td>
                                                 <td class="num">₱{fmt_php(r.amount)}</td>
                                             </tr>
@@ -228,29 +234,27 @@ pub fn PettyCash() -> Node {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {map(vouchers, |v| (
+                                    {vouchers.iter().map(|v| (
                                         <tr key={v.id}>
-                                            <td class="mono">{v.voucherNo}</td>
+                                            <td class="mono">{v.voucher_no}</td>
                                             <td>
                                                 <strong>{v.payee}</strong> · <span class="badge">{v.category}</span>
                                                 <div class="card-sub">{v.purpose}</div>
                                             </td>
-                                            <td>{v.requestedByName}</td>
+                                            <td>{v.requested_by_name}</td>
                                             <td class="num">₱{fmt_php(v.amount)}</td>
-                                            <td class="num">{v.actualSpent != null ? "₱" + fmt_php(v.actualSpent) : "—"}</td>
-                                            <td class="mono">{v.receiptRef}</td>
-                                            <td><span class={v.status == "liquidated" ? "badge badge-success" : (v.status == "rejected" ? "badge badge-danger" : "badge badge-warning")}>{v.status}</span></td>
+                                            <td class="num">{v.actual_spent.map(|n| format!("₱{}", fmt_php(n))).unwrap_or("—".to_string())}</td>
+                                            <td class="mono">{v.receipt_ref}</td>
+                                            <td><span class={if v.status == "liquidated" { "badge badge-success" } else if v.status == "rejected" { "badge badge-danger" } else { "badge badge-warning" }}>{v.status}</span></td>
                                             <td>
-                                                {can_staff && v.status == "requested" ? (
+                                                {if can_staff && v.status == "requested" {
                                                     <div class="row-actions">
                                                         <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_step(v.id, "approve", 0, "")}>Approve</button>
                                                         <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_step(v.id, "reject", 0, "")}>Reject</button>
                                                     </div>
-                                                ) : (can_staff && v.status == "approved" ? (
-                                                    <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_step(v.id, "disburse", 0, "")}>Disburse Cash</button>
-                                                ) : (can_staff && v.status == "disbursed" ? (
+                                                } else if can_staff && v.status == "approved" { <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_step(v.id, "disburse", 0, "")}>Disburse Cash</button> } else if can_staff && v.status == "disbursed" {
                                                     <div>
-                                                        {liq_vid == v.id ? (
+                                                        {if liq_vid == v.id {
                                                             <div style={{ "display": "flex", "flex-direction": "column", "gap": "6px", "min-width": "190px" }}>
                                                                 <input type="number" value={liq_spent} onInput={|e| liq_spent = e.target.value} placeholder="Actual spent" />
                                                                 <input value={liq_receipt} onInput={|e| liq_receipt = e.target.value} placeholder="Final OR #" />
@@ -259,11 +263,9 @@ pub fn PettyCash() -> Node {
                                                                     <button type="button" class="btn btn-sm" onClick={|| liq_vid = 0}>Cancel</button>
                                                                 </div>
                                                             </div>
-                                                        ) : (
-                                                            <button type="button" class="btn btn-sm" onClick={|| { liq_vid = v.id; liq_spent = to_string(v.amount); liq_receipt = coalesce(v.receiptRef, ""); }}>Liquidate</button>
-                                                        )}
+                                                        } else { <button type="button" class="btn btn-sm" onClick={|| { liq_vid = v.id; liq_spent = v.amount.to_string(); liq_receipt = v.receipt_ref; }}>Liquidate</button> }}
                                                     </div>
-                                                ) : null))}
+                                                }}
                                             </td>
                                         </tr>
                                     ))}

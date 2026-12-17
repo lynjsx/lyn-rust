@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lyn::admin::{AdminOptions, AdminPanel};
 use lyn::auth::{AuthManager, OAuthClient, OAuthProviderConfig, Permissions, OAUTH_STATE_COOKIE};
-use lyn::compiler::compile_source;
+use lyn::native::codegen::translate;
 use lyn::config::Env;
 use lyn::core::{safe_url, Attr, Node, Page};
 use lyn::crypto::{ct_eq, hash_password, password_needs_rehash, verify_password};
@@ -361,9 +361,9 @@ fn h25_h26_h27_output_and_runtime() {
     assert_eq!(safe_url("data:image/png;base64,AA", "src"), "data:image/png;base64,AA");
     assert_eq!(safe_url("https://a.test/1.png 1x, javascript:x 2x", "srcset"), "about:blank");
 
-    let bad = compile_source("pub fn X() -> Node { return (<iframe srcdoc={a} onclick={b}></iframe>); }", "x.lynrs");
-    assert!(bad.diagnostics.iter().any(|d| d.code == "LYNRS005"));
-    assert!(bad.diagnostics.iter().any(|d| d.code == "LYNRS006"));
+    let bad = translate(vec![("x.lynrs".into(), "pub fn X() -> Node { return (<iframe srcdoc={a} onclick={b}></iframe>); }".into())], "").problems;
+    assert!(bad.iter().any(|d| d.code == "LYNRS005"));
+    assert!(bad.iter().any(|d| d.code == "LYNRS006"));
 
     // H-27: Island JSON escaping + invalid UTF-8 sanitization
     let node = Node::island(

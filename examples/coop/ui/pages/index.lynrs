@@ -1,38 +1,41 @@
-pub fn Index() -> Node {
+pub fn Index(req: &Request) -> Node {
+    if let Some(to) = turned_away(req) {
+        Page::redirect(to);
+        return Node::empty();
+    }
     Page::title("Cooperative Dashboard — BayaniCoop");
-    let mut data = state({});
+    let mut data: DashboardData = live("coop", load_dashboard(req));
+    let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut busy = state(false);
     let mut msg = state("");
 
-    let member = coalesce(data.member, {});
-    let badges = coalesce(data.badges, {});
-    let total_savings = coalesce(member.shareCapital, 0) + coalesce(member.regularSavings, 0) + coalesce(member.timeDeposit, 0);
-    let loan_balance = coalesce(data.loanBalance, 0);
+    let member = &data.member;
+    let total_savings = member.share_capital + member.regular_savings + member.time_deposit;
+    let loan_balance = data.loan_balance;
     let net_equity = total_savings - loan_balance;
-    let pending_cm = coalesce(data.pendingCoMakerList, []);
-    let open_res = coalesce(data.openResolutions, []);
-    let recent_txns = coalesce(data.recentTxns, []);
-    let recent_audit = coalesce(data.recentAudit, []);
+    let pending_cm = &data.pending_co_maker_list;
+    let open_res = &data.open_resolutions;
+    let recent_txns = &data.recent_txns;
+    let recent_audit = &data.recent_audit;
 
-    let do_switch = |email| {
+    let do_switch = |email: &str| {
         busy = true;
-        let dest = switchDemo(email);
-        navigate(dest, reload: true);
+        load_page(switch_demo(email));
     };
 
-    let do_cm = |req_id, decision| {
-        let res = respondDashCoMaker(req_id, decision);
-        if coalesce(res.ok, false) {
-            data = res.data;
-            msg = if decision == "accept" { "Co-maker guarantee accepted." } else { "Co-maker request declined." };
-        } else {
-            msg = coalesce(res.error, "Unable to respond.");
+    let do_cm = |req_id: i64, decision: &str| {
+        match respond_dash_co_maker(req_id, decision) {
+            Ok(now) => {
+                data = now;
+                msg = if decision == "accept" { "Co-maker guarantee accepted." } else { "Co-maker request declined." };
+            }
+            Err(err) => { msg = err; }
         }
     };
 
     return (
         <div class="layout">
-            <CoopSidebar activePath="/" member={member} badges={badges} />
+            <CoopSidebar req={req} active="/" />
             <div class="main-col">
                 <header class="topbar">
                     <div>
@@ -40,9 +43,9 @@ pub fn Index() -> Node {
                         <div class="topbar-sub">Welcome back to BayaniCoop Multi-Purpose Cooperative</div>
                     </div>
                     <div class="topbar-actions">
-                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
-                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
-                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(member.share_capital)}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(member.regular_savings)}</span>
+                        <span class="badge">Pts: {member.reward_points}</span>
                     </div>
                 </header>
 
@@ -51,7 +54,7 @@ pub fn Index() -> Node {
                         <div class="stat-card">
                             <span class="stat-label">Total Savings &amp; CBU</span>
                             <span class="stat-value">₱{fmt_php(total_savings)}</span>
-                            <span class="stat-note">CBU ₱{fmt_php(coalesce(member.shareCapital, 0))} · Reg ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                            <span class="stat-note">CBU ₱{fmt_php(member.share_capital)} · Reg ₱{fmt_php(member.regular_savings)}</span>
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Active Loan Balance</span>
@@ -60,13 +63,13 @@ pub fn Index() -> Node {
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Co-Maker Exposure</span>
-                            <span class="stat-value">₱{fmt_php(coalesce(data.coMakerExposure, 0))}</span>
-                            <span class="stat-note">{coalesce(data.pendingCoMakerCount, 0)} pending invitation(s)</span>
+                            <span class="stat-value">₱{fmt_php(data.co_maker_exposure)}</span>
+                            <span class="stat-note">{data.pending_co_maker_count} pending invitation(s)</span>
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Raffle &amp; Rewards</span>
-                            <span class="stat-value">{coalesce(data.myTicketCount, 0)} Tickets</span>
-                            <span class="stat-note">{coalesce(member.rewardPoints, 0)} Coop Mart points</span>
+                            <span class="stat-value">{data.my_ticket_count} Tickets</span>
+                            <span class="stat-note">{member.reward_points} Coop Mart points</span>
                         </div>
                     </div>
 
@@ -96,10 +99,8 @@ pub fn Index() -> Node {
                                 </div>
                                 <a class="btn btn-sm" href="/loans">Open Loans Portal</a>
                             </div>
-                            {msg != "" ? <div class="alert alert-info" style={{ "margin-bottom": "12px" }}>{msg}</div> : null}
-                            {len(pending_cm) == 0 ? (
-                                <div class="empty-state">No pending co-maker invitations right now.</div>
-                            ) : (
+                            {if msg != "" { <div class="alert alert-info" style={{ "margin-bottom": "12px" }}>{msg}</div> }}
+                            {if pending_cm.len() == 0 { <div class="empty-state">No pending co-maker invitations right now.</div> } else {
                                 <div class="table-wrap">
                                     <table>
                                         <thead>
@@ -111,11 +112,11 @@ pub fn Index() -> Node {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {map(pending_cm, |r| (
+                                            {pending_cm.iter().map(|r| (
                                                 <tr key={r.id}>
-                                                    <td class="mono">{r.loanNumber}</td>
-                                                    <td>{r.borrowerName}</td>
-                                                    <td class="num">₱{fmt_php(r.guaranteedAmount)}</td>
+                                                    <td class="mono">{r.loan_number}</td>
+                                                    <td>{r.borrower_name}</td>
+                                                    <td class="num">₱{fmt_php(r.guaranteed_amount)}</td>
                                                     <td>
                                                         <div class="row-actions">
                                                             <button type="button" class="btn btn-primary btn-sm" onClick={|| do_cm(r.id, "accept")}>Accept</button>
@@ -127,7 +128,7 @@ pub fn Index() -> Node {
                                         </tbody>
                                     </table>
                                 </div>
-                            )}
+                            }}
                         </div>
 
                         <div class="card">
@@ -138,26 +139,24 @@ pub fn Index() -> Node {
                                 </div>
                                 <a class="btn btn-sm" href="/board">Board Portal</a>
                             </div>
-                            {len(open_res) == 0 ? (
-                                <div class="empty-state">No open board resolutions.</div>
-                            ) : (
+                            {if open_res.len() == 0 { <div class="empty-state">No open board resolutions.</div> } else {
                                 <div class="table-wrap">
                                     <table>
                                         <thead>
                                             <tr><th>Code</th><th>Title</th><th>Votes</th></tr>
                                         </thead>
                                         <tbody>
-                                            {map(open_res, |res| (
+                                            {open_res.iter().map(|res| (
                                                 <tr key={res.id}>
                                                     <td class="mono">{res.code}</td>
                                                     <td>{res.title}</td>
-                                                    <td><span class="badge badge-info">{len(coalesce(res.votes, []))} cast</span></td>
+                                                    <td><span class="badge badge-info">{res.votes.len()} cast</span></td>
                                                 </tr>
                                             ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            )}
+                            }}
                         </div>
                     </div>
 
@@ -176,10 +175,10 @@ pub fn Index() -> Node {
                                         <tr><th>Ref</th><th>Account</th><th>Description</th><th class="num">Amount</th></tr>
                                     </thead>
                                     <tbody>
-                                        {map(recent_txns, |t| (
+                                        {recent_txns.iter().map(|t| (
                                             <tr key={t.id}>
                                                 <td class="mono">{t.reference}</td>
-                                                <td>{t.accountType}</td>
+                                                <td>{t.account_type}</td>
                                                 <td>{t.note}</td>
                                                 <td class="num">₱{fmt_php(t.amount)}</td>
                                             </tr>
@@ -202,9 +201,9 @@ pub fn Index() -> Node {
                                         <tr><th>Actor</th><th>Action</th><th>Detail</th></tr>
                                     </thead>
                                     <tbody>
-                                        {map(recent_audit, |a| (
+                                        {recent_audit.iter().map(|a| (
                                             <tr key={a.id}>
-                                                <td><strong>{a.actorName}</strong></td>
+                                                <td><strong>{a.actor_name}</strong></td>
                                                 <td><span class="badge">{a.action}</span></td>
                                                 <td>{a.detail}</td>
                                             </tr>

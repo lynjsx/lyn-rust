@@ -1,92 +1,100 @@
-pub fn Loans() -> Node {
+pub fn Loans(req: &Request) -> Node {
+    if let Some(to) = turned_away(req) {
+        Page::redirect(to);
+        return Node::empty();
+    }
     Page::title("Loans & Co-Makers — BayaniCoop");
-    let mut data = state({});
+    let mut data: LoansData = live("coop", load_loans(req));
+    let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut active_tab = state("apply");
-    let mut selected_config_id = state(1);
+    let first = data.configs.first().map_or(1, |c| c.id);
+    let mut selected_config_id = state(first);
     let mut principal = state("20000");
     let mut term_months = state("12");
     let mut purpose = state("");
-    let mut selected_co_makers = state([]);
+    let mut selected_co_makers: Vec<i64> = state(vec![]);
     let mut expanded_loan_id = state(0);
     let mut co_maker_note = state("");
     let mut busy = state(false);
     let mut feedback = state("");
     let mut feedback_tone = state("info");
-    let mut quote = state(null);
+    let first_quote = loans_quote(req, first, 20000.0, 12).ok().flatten();
+    let mut quote: Option<Quote> = state(first_quote);
 
-    let member = coalesce(data.member, {});
-    let badges = coalesce(data.badges, {});
-    let configs = coalesce(data.configs, []);
-    let peers = coalesce(data.peers, []);
-    let my_loans = coalesce(data.myLoans, []);
-    let cm_details = coalesce(data.coMakerDetails, []);
-    let incoming_cm = coalesce(data.incomingCoMaker, []);
+    let member = &data.member;
+    let configs = &data.configs;
+    let peers = &data.peers;
+    let my_loans = &data.my_loans;
+    let cm_details = &data.co_maker_details;
+    let incoming_cm = &data.incoming_co_maker;
 
-    let active_configs = filter(configs, |c| c.active);
-    let current_cfg = coalesce(find(active_configs, |c| c.id == selected_config_id), if len(active_configs) > 0 { active_configs[0] } else { null });
-    let min_cbu_needed = if current_cfg != null { round(to_float(principal) * coalesce(current_cfg.minShareCapitalRatio, 0)) } else { 0 };
-    let pending_cm_count = len(filter(incoming_cm, |r| r.status == "pending"));
+    let active_configs = configs.iter().filter(|c| c.active).collect::<Vec<_>>();
+    let current_cfg = active_configs.iter().find(|c| c.id == selected_config_id);
+    let min_cbu_needed = current_cfg.map_or(0.0, |c| (parse_float(&principal) * c.min_share_capital_ratio).round());
+    let pending_cm_count = incoming_cm.iter().filter(|r| r.status == "pending").count();
 
-    let toggle_cm = |pid| {
-        selected_co_makers = if in_array(pid, selected_co_makers) {
-            filter(selected_co_makers, |x| x != pid)
-        } else {
-            push(selected_co_makers, pid)
-        };
+    let toggle_cm = |id: i64| {
+        if selected_co_makers.contains(&id) { selected_co_makers.retain(|x| *x != id); } else { selected_co_makers.push(id); }
     };
 
-    let submit_loan = |e| {
+    let submit_loan = |e: Event| {
         e.preventDefault();
-        if current_cfg != null {
+        if let Some(cfg) = current_cfg {
             busy = true;
-            let res = loansApply(to_int(current_cfg.id), to_float(principal), to_int(term_months), purpose, selected_co_makers);
-            busy = false;
-            if coalesce(res.ok, false) {
-                purpose = "";
-                selected_co_makers = [];
-                feedback_tone = "success";
-                feedback = "Loan " + coalesce(res.loanNumber, "") + " submitted! Awaiting co-maker / staff approval.";
-                active_tab = "myloans";
-                data = res.data;
-            } else {
+            match loans_apply(cfg.id, parse_float(&principal), parse_int(&term_months), &purpose, selected_co_makers.clone()) {
+                Ok((loan_number, now)) => {
+                    purpose = "";
+                    selected_co_makers = vec![];
+                    feedback_tone = "success";
+                    feedback = format!("Loan {} submitted! Awaiting co-maker / staff approval.", loan_number);
+                    active_tab = "myloans";
+                    data = now;
+                }
+                Err(err) => {
                 feedback_tone = "danger";
-                feedback = coalesce(res.error, "Loan submission failed.");
+                feedback = err;
+            }
+            }
+            busy = false;
+        }
+    };
+
+    let do_repay = |loan_id: i64, src: &str| {
+        busy = true;
+        match loans_repay(loan_id, src) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = "Installment payment recorded!";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
             }
         }
+        busy = false;
     };
 
-    let do_repay = |loan_id, src| {
+    let do_cm_decision = |req_id: i64, decision: &str| {
         busy = true;
-        let res = loansRepay(loan_id, src);
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Installment payment recorded!";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Payment failed.");
+        match loans_co_maker_decision(req_id, decision, co_maker_note) {
+            Ok(now) => {
+                co_maker_note = "";
+                feedback_tone = "success";
+                feedback = format!("Co-maker guarantee {decision}ed.");
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
-    };
-
-    let do_cm_decision = |req_id, decision| {
-        busy = true;
-        let res = loansCoMakerDecision(req_id, decision, co_maker_note);
         busy = false;
-        if coalesce(res.ok, false) {
-            co_maker_note = "";
-            feedback_tone = "success";
-            feedback = "Co-maker guarantee " + decision + "ed.";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Could not update co-maker status.");
-        }
     };
 
     return (
         <div class="layout">
-            <CoopSidebar activePath="/loans" member={member} badges={badges} />
+            <CoopSidebar req={req} active="/loans" />
             <div class="main-col">
                 <header class="topbar">
                     <div>
@@ -94,22 +102,22 @@ pub fn Loans() -> Node {
                         <div class="topbar-sub">Configurable loan products, live amortization quotes, repayments &amp; co-maker consent</div>
                     </div>
                     <div class="topbar-actions">
-                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
-                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
-                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(member.share_capital)}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(member.regular_savings)}</span>
+                        <span class="badge">Pts: {member.reward_points}</span>
                     </div>
                 </header>
 
                 <main class="content">
-                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+                    {if feedback != "" { <div class={format!("alert alert-{feedback_tone}")}>{feedback}</div> }}
 
                     <div class="tabs">
-                        <button type="button" class={active_tab == "apply" ? "tab-btn active" : "tab-btn"} onClick={|| active_tab = "apply"}>Apply &amp; Loan Calculator</button>
-                        <button type="button" class={active_tab == "myloans" ? "tab-btn active" : "tab-btn"} onClick={|| active_tab = "myloans"}>My Loans ({len(my_loans)})</button>
-                        <button type="button" class={active_tab == "comakers" ? "tab-btn active" : "tab-btn"} onClick={|| active_tab = "comakers"}>Co-Maker Requests ({pending_cm_count} pending)</button>
+                        <button type="button" class={if active_tab == "apply" { "tab-btn active" } else { "tab-btn" }} onClick={|| active_tab = "apply"}>Apply &amp; Loan Calculator</button>
+                        <button type="button" class={if active_tab == "myloans" { "tab-btn active" } else { "tab-btn" }} onClick={|| active_tab = "myloans"}>My Loans ({my_loans.len()})</button>
+                        <button type="button" class={if active_tab == "comakers" { "tab-btn active" } else { "tab-btn" }} onClick={|| active_tab = "comakers"}>Co-Maker Requests ({pending_cm_count} pending)</button>
                     </div>
 
-                    {active_tab == "apply" ? (
+                    {if active_tab == "apply" {
                         <div class="grid grid-2">
                             <div class="card">
                                 <div class="card-header">
@@ -124,37 +132,37 @@ pub fn Loans() -> Node {
                                     <div class="field full">
                                         <label for="ln-cfg">Loan Product</label>
                                         <select id="ln-cfg" value={selected_config_id} onChange={|e| {
-                                            selected_config_id = to_int(e.target.value);
-                                            quote = loansQuote(selected_config_id, to_float(principal), to_int(term_months));
+                                            selected_config_id = parse_int(e.target.value);
+                                            quote = loans_quote(selected_config_id, parse_float(&principal), parse_int(&term_months));
                                         }}>
-                                            {map(active_configs, |c| (
-                                                <option key={c.id} value={c.id}>{c.name} ({c.interestRateAnnual}% {c.interestMethod})</option>
+                                            {active_configs.iter().map(|c| (
+                                                <option key={c.id} value={c.id}>{c.name} ({c.interest_rate_annual}% {c.interest_method})</option>
                                             ))}
                                         </select>
                                     </div>
 
-                                    {current_cfg != null ? (
+                                    {if let Some(c) = current_cfg {
                                         <div class="field full">
                                             <div class="alert alert-info">
-                                                <strong>{current_cfg.code} Rules:</strong> Amount ₱{fmt_php(current_cfg.minAmount)}–₱{fmt_php(current_cfg.maxAmount)} · Term {current_cfg.minTermMonths}–{current_cfg.maxTermMonths} mos · Fee {current_cfg.processingFeePct}% · Co-makers required: <strong>{current_cfg.requiredCoMakers}</strong> · Board approval above ₱{fmt_php(current_cfg.boardApprovalAbove)}
+                                                <strong>{c.code} Rules:</strong> Amount ₱{fmt_php(c.min_amount)}–₱{fmt_php(c.max_amount)} · Term {c.min_term_months}–{c.max_term_months} mos · Fee {c.processing_fee_pct}% · Co-makers required: <strong>{c.required_co_makers}</strong> · Board approval above ₱{fmt_php(c.board_approval_above)}
                                             </div>
                                         </div>
-                                    ) : null}
+                                    }}
 
                                     <div class="field">
                                         <label for="ln-amt">Loan Amount (₱)</label>
                                         <input id="ln-amt" type="number" min="1000" step="500" value={principal} onInput={|e| {
                                             principal = e.target.value;
-                                            quote = loansQuote(selected_config_id, to_float(principal), to_int(term_months));
+                                            quote = loans_quote(selected_config_id, parse_float(&principal), parse_int(&term_months));
                                         }} required />
-                                        <span class="card-sub">Required CBU: ₱{fmt_php(min_cbu_needed)} (Your CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))})</span>
+                                        <span class="card-sub">Required CBU: ₱{fmt_php(min_cbu_needed)} (Your CBU: ₱{fmt_php(member.share_capital)})</span>
                                     </div>
 
                                     <div class="field">
                                         <label for="ln-term">Term (Months)</label>
                                         <input id="ln-term" type="number" min="1" max="60" value={term_months} onInput={|e| {
                                             term_months = e.target.value;
-                                            quote = loansQuote(selected_config_id, to_float(principal), to_int(term_months));
+                                            quote = loans_quote(selected_config_id, parse_float(&principal), parse_int(&term_months));
                                         }} required />
                                     </div>
 
@@ -164,11 +172,11 @@ pub fn Loans() -> Node {
                                     </div>
 
                                     <div class="field full">
-                                        <label>Select Co-Makers ({len(selected_co_makers)} selected)</label>
+                                        <label>Select Co-Makers ({selected_co_makers.len()} selected)</label>
                                         <div style={{ "display": "flex", "flex-wrap": "wrap", "gap": "8px", "margin-top": "4px" }}>
-                                            {map(peers, |p| (
-                                                <button key={p.id} type="button" class={in_array(p.id, selected_co_makers) ? "btn btn-primary btn-sm" : "btn btn-sm"} onClick={|| toggle_cm(p.id)}>
-                                                    {in_array(p.id, selected_co_makers) ? "✓ " : "+ "}{p.name} ({p.memberCode})
+                                            {peers.iter().map(|p| (
+                                                <button key={p.id} type="button" class={if selected_co_makers.contains(&p.id) { "btn btn-primary btn-sm" } else { "btn btn-sm" }} onClick={|| toggle_cm(p.id)}>
+                                                    {if selected_co_makers.contains(&p.id) { "✓ " } else { "+ " }}{p.name} ({p.member_code})
                                                 </button>
                                             ))}
                                         </div>
@@ -187,25 +195,23 @@ pub fn Loans() -> Node {
                                         <div class="card-sub">Calculated server-side from active loan rules</div>
                                     </div>
                                 </div>
-                                {quote == null ? (
-                                    <div class="empty-state">Calculating loan quote...</div>
-                                ) : (
+                                {if let Some(q) = &quote {
                                     <div style={{ "display": "flex", "flex-direction": "column", "gap": "14px" }}>
                                         <div class="grid grid-2">
                                             <div class="stat-card">
                                                 <span class="stat-label">Monthly Payment</span>
-                                                <span class="stat-value">₱{fmt_php(quote.quote.monthlyPayment)}</span>
+                                                <span class="stat-value">₱{fmt_php(q.quote.monthly_payment)}</span>
                                             </div>
                                             <div class="stat-card">
                                                 <span class="stat-label">Net Cash Proceeds</span>
-                                                <span class="stat-value">₱{fmt_php(quote.quote.netProceeds)}</span>
-                                                <span class="stat-note">Processing fee: ₱{fmt_php(quote.quote.processingFee)}</span>
+                                                <span class="stat-value">₱{fmt_php(q.quote.net_proceeds)}</span>
+                                                <span class="stat-note">Processing fee: ₱{fmt_php(q.quote.processing_fee)}</span>
                                             </div>
                                         </div>
                                         <table>
                                             <tbody>
-                                                <tr><td>Total Interest ({quote.quote.interestRateAnnual}% {quote.quote.interestMethod})</td><td class="num">₱{fmt_php(quote.quote.totalInterest)}</td></tr>
-                                                <tr><td>Total Payable</td><td class="num"><strong>₱{fmt_php(quote.quote.totalPayable)}</strong></td></tr>
+                                                <tr><td>Total Interest ({q.quote.interest_rate_annual}% {q.quote.interest_method})</td><td class="num">₱{fmt_php(q.quote.total_interest)}</td></tr>
+                                                <tr><td>Total Payable</td><td class="num"><strong>₱{fmt_php(q.quote.total_payable)}</strong></td></tr>
                                             </tbody>
                                         </table>
                                         <div class="table-wrap" style={{ "max-height": "260px", "overflow-y": "auto" }}>
@@ -220,10 +226,10 @@ pub fn Loans() -> Node {
                                                     </tr>
                                                 </thead>
                                                 <tbody>
-                                                    {map(coalesce(quote.schedule, []), |row| (
+                                                    {q.schedule.iter().map(|row| (
                                                         <tr key={row.installment}>
                                                             <td>{row.installment}</td>
-                                                            <td class="mono">{row.dueDate}</td>
+                                                            <td class="mono">{row.due_date}</td>
                                                             <td class="num">₱{fmt_php(row.principal)}</td>
                                                             <td class="num">₱{fmt_php(row.interest)}</td>
                                                             <td class="num">₱{fmt_php(row.total)}</td>
@@ -233,55 +239,53 @@ pub fn Loans() -> Node {
                                             </table>
                                         </div>
                                     </div>
-                                )}
+                                } else { <div class="empty-state">Calculating loan quote...</div> }}
                             </div>
                         </div>
-                    ) : (active_tab == "myloans" ? (
+                    } else if active_tab == "myloans" {
                         <div class="card">
                             <div class="card-header">
                                 <h2 class="card-title">My Loan Applications &amp; Repayment Schedules</h2>
                             </div>
-                            {len(my_loans) == 0 ? (
-                                <div class="empty-state">You have not applied for any loans yet.</div>
-                            ) : (
+                            {if my_loans.len() == 0 { <div class="empty-state">You have not applied for any loans yet.</div> } else {
                                 <div style={{ "display": "flex", "flex-direction": "column", "gap": "14px" }}>
-                                    {map(my_loans, |l| (
+                                    {my_loans.iter().map(|l| (
                                         <div key={l.id} class="card" style={{ "background": "var(--surface-alt)" }}>
                                             <div class="card-header">
                                                 <div>
-                                                    <strong>{l.loanNumber}</strong> · {l.configName}
-                                                    {l.isAppliance && l.applianceName != null ? <span class="badge badge-info" style={{ "margin-left": "8px" }}>{l.applianceName}</span> : null}
-                                                    <div class="card-sub">{l.purpose} · Applied {substr(coalesce(l.createdAt, ""), 0, 10)}</div>
+                                                    <strong>{l.loan_number}</strong> · {l.config_name}
+                                                    {if l.is_appliance && l.appliance_name.is_some() { <span class="badge badge-info" style={{ "margin-left": "8px" }}>{l.appliance_name}</span> }}
+                                                    <div class="card-sub">{l.purpose} · Applied {l.created_at.chars().take(10).collect::<String>()}</div>
                                                 </div>
                                                 <div class="row-actions">
-                                                    <span class={l.status == "active" || l.status == "paid" ? "badge badge-success" : (l.status == "rejected" ? "badge badge-danger" : "badge badge-warning")}>
+                                                    <span class={if l.status == "active" || l.status == "paid" { "badge badge-success" } else if l.status == "rejected" { "badge badge-danger" } else { "badge badge-warning" }}>
                                                         {l.status}
                                                     </span>
-                                                    {len(coalesce(l.schedule, [])) > 0 ? (
+                                                    {if l.schedule.len() > 0 {
                                                         <button type="button" class="btn btn-sm" onClick={|| expanded_loan_id = if expanded_loan_id == l.id { 0 } else { l.id }}>
-                                                            {expanded_loan_id == l.id ? "Hide Schedule" : "View Schedule"}
+                                                            {if expanded_loan_id == l.id { "Hide Schedule" } else { "View Schedule" }}
                                                         </button>
-                                                    ) : null}
+                                                    }}
                                                 </div>
                                             </div>
 
                                             <div class="grid grid-4" style={{ "margin-bottom": "10px" }}>
                                                 <div><span class="card-sub">Principal</span><div><strong>₱{fmt_php(l.principal)}</strong></div></div>
-                                                <div><span class="card-sub">Monthly Due</span><div><strong>₱{fmt_php(l.monthlyPayment)}</strong></div></div>
-                                                <div><span class="card-sub">Remaining</span><div><strong>₱{fmt_php(l.remainingBalance)}</strong></div></div>
-                                                <div><span class="card-sub">Co-Makers</span><div><strong>{len(filter(cm_details, |c| c.loanId == l.id)) > 0 ? join(map(filter(cm_details, |c| c.loanId == l.id), |c| c.coMakerName + " (" + c.status + ")"), ", ") : "None"}</strong></div></div>
+                                                <div><span class="card-sub">Monthly Due</span><div><strong>₱{fmt_php(l.monthly_payment)}</strong></div></div>
+                                                <div><span class="card-sub">Remaining</span><div><strong>₱{fmt_php(l.remaining_balance)}</strong></div></div>
+                                                <div><span class="card-sub">Co-Makers</span><div><strong>{if cm_details.iter().filter(|c| c.loan_id == l.id).count() > 0 { cm_details.iter().filter(|c| c.loan_id == l.id).map(|c| format!("{} ({})", c.co_maker_name, c.status)).collect::<Vec<_>>().join(", ") } else { "None" }}</strong></div></div>
                                             </div>
 
-                                            {l.rejectionReason != null && l.rejectionReason != "" ? <div class="alert alert-danger" style={{ "margin-bottom": "10px" }}>{l.rejectionReason}</div> : null}
+                                            {if let Some(why) = &l.rejection_reason { <div class="alert alert-danger" style={{ "margin-bottom": "10px" }}>{why}</div> }}
 
-                                            {l.status == "active" ? (
+                                            {if l.status == "active" {
                                                 <div class="row-actions">
                                                     <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_repay(l.id, "savings")}>Pay Next Installment from Savings</button>
                                                     <button type="button" class="btn btn-sm" disabled={busy} onClick={|| do_repay(l.id, "cash")}>Record Cash Counter Payment</button>
                                                 </div>
-                                            ) : null}
+                                            }}
 
-                                            {expanded_loan_id == l.id && len(coalesce(l.schedule, [])) > 0 ? (
+                                            {if expanded_loan_id == l.id && l.schedule.len() > 0 {
                                                 <div class="table-wrap" style={{ "margin-top": "12px" }}>
                                                     <table>
                                                         <thead>
@@ -295,26 +299,26 @@ pub fn Loans() -> Node {
                                                             </tr>
                                                         </thead>
                                                         <tbody>
-                                                            {map(l.schedule, |row| (
+                                                            {l.schedule.iter().map(|row| (
                                                                 <tr key={row.installment}>
                                                                     <td>{row.installment}</td>
-                                                                    <td class="mono">{row.dueDate}</td>
+                                                                    <td class="mono">{row.due_date}</td>
                                                                     <td class="num">₱{fmt_php(row.principal)}</td>
                                                                     <td class="num">₱{fmt_php(row.interest)}</td>
                                                                     <td class="num">₱{fmt_php(row.total)}</td>
-                                                                    <td><span class={row.paid ? "badge badge-success" : "badge badge-warning"}>{row.paid ? "Paid" : "Due"}</span></td>
+                                                                    <td><span class={if row.paid { "badge badge-success" } else { "badge badge-warning" }}>{if row.paid { "Paid" } else { "Due" }}</span></td>
                                                                 </tr>
                                                             ))}
                                                         </tbody>
                                                     </table>
                                                 </div>
-                                            ) : null}
+                                            }}
                                         </div>
                                     ))}
                                 </div>
-                            )}
+                            }}
                         </div>
-                    ) : (
+                    } else {
                         <div class="card">
                             <div class="card-header">
                                 <div>
@@ -326,9 +330,7 @@ pub fn Loans() -> Node {
                                 <label for="cm-note">Optional Note for Response</label>
                                 <input id="cm-note" value={co_maker_note} onInput={|e| co_maker_note = e.target.value} placeholder="e.g., Confirmed borrower repayment capacity" />
                             </div>
-                            {len(incoming_cm) == 0 ? (
-                                <div class="empty-state">No co-maker requests assigned to you.</div>
-                            ) : (
+                            {if incoming_cm.len() == 0 { <div class="empty-state">No co-maker requests assigned to you.</div> } else {
                                 <div class="table-wrap">
                                     <table>
                                         <thead>
@@ -341,30 +343,28 @@ pub fn Loans() -> Node {
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {map(incoming_cm, |r| (
+                                            {incoming_cm.iter().map(|r| (
                                                 <tr key={r.id}>
-                                                    <td class="mono">{r.loanNumber}</td>
-                                                    <td>{r.borrowerName}</td>
-                                                    <td class="num">₱{fmt_php(r.guaranteedAmount)}</td>
-                                                    <td><span class={r.status == "accepted" ? "badge badge-success" : (r.status == "declined" ? "badge badge-danger" : "badge badge-warning")}>{r.status}</span></td>
+                                                    <td class="mono">{r.loan_number}</td>
+                                                    <td>{r.borrower_name}</td>
+                                                    <td class="num">₱{fmt_php(r.guaranteed_amount)}</td>
+                                                    <td><span class={if r.status == "accepted" { "badge badge-success" } else if r.status == "declined" { "badge badge-danger" } else { "badge badge-warning" }}>{r.status}</span></td>
                                                     <td>
-                                                        {r.status == "pending" ? (
+                                                        {if r.status == "pending" {
                                                             <div class="row-actions">
                                                                 <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_cm_decision(r.id, "accept")}>Accept</button>
                                                                 <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_cm_decision(r.id, "decline")}>Decline</button>
                                                             </div>
-                                                        ) : (
-                                                            <span class="muted">{coalesce(r.note, "Responded")}</span>
-                                                        )}
+                                                        } else { <span class="muted">{r.note}</span> }}
                                                     </td>
                                                 </tr>
                                             ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            )}
+                            }}
                         </div>
-                    ))}
+                    }}
                 </main>
             </div>
         </div>

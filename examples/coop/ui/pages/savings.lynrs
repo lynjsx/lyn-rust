@@ -1,8 +1,14 @@
-pub fn Savings() -> Node {
+pub fn Savings(req: &Request) -> Node {
+    if let Some(to) = turned_away(req) {
+        Page::redirect(to);
+        return Node::empty();
+    }
     Page::title("Savings & CBU — BayaniCoop");
-    let mut data = state({});
+    let me_id = id(req);
+    let mut data: SavingsData = live("coop", load_savings(req));
+    let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut tab = state("deposit");
-    let mut target_member_id = state(1);
+    let mut target_member_id = state(me_id);
     let mut dep_account = state("regular_savings");
     let mut dep_amount = state("2000");
     let mut dep_note = state("");
@@ -18,77 +24,84 @@ pub fn Savings() -> Node {
     let mut feedback = state("");
     let mut feedback_tone = state("info");
 
-    let member = coalesce(data.member, {});
-    let badges = coalesce(data.badges, {});
-    let all_members = coalesce(data.allMembers, []);
-    let txns = coalesce(data.transactions, []);
-    let can_admin = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
+    let member = &data.member;
+    let all_members = &data.all_members;
+    let txns = &data.transactions;
+    let can_admin = member.is_employee || member.is_director;
 
-    let submit_deposit = |e| {
+    let submit_deposit = |e: Event| {
         e.preventDefault();
         busy = true;
-        let res = savingsDeposit(to_int(target_member_id), dep_account, to_float(dep_amount), dep_note);
-        busy = false;
-        if coalesce(res.ok, false) {
-            dep_note = "";
-            feedback_tone = "success";
-            feedback = "Deposit recorded successfully.";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Deposit failed.");
+        match savings_deposit(target_member_id, dep_account, parse_float(&dep_amount), dep_note) {
+            Ok(now) => {
+                dep_note = "";
+                feedback_tone = "success";
+                feedback = "Deposit recorded successfully.";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let submit_withdraw = |e| {
+    let submit_withdraw = |e: Event| {
         e.preventDefault();
         busy = true;
-        let res = savingsWithdraw(wdr_account, to_float(wdr_amount), wdr_note);
-        busy = false;
-        if coalesce(res.ok, false) {
-            wdr_note = "";
-            feedback_tone = "success";
-            feedback = "Withdrawal processed.";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Withdrawal failed.");
+        match savings_withdraw(wdr_account, parse_float(&wdr_amount), wdr_note) {
+            Ok(now) => {
+                wdr_note = "";
+                feedback_tone = "success";
+                feedback = "Withdrawal processed.";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let submit_transfer = |e| {
+    let submit_transfer = |e: Event| {
         e.preventDefault();
         busy = true;
-        let res = savingsTransfer(tr_from, tr_to, to_float(tr_amount));
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Internal account transfer completed.";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Transfer failed.");
+        match savings_transfer(tr_from, tr_to, parse_float(&tr_amount)) {
+            Ok(now) => {
+                feedback_tone = "success";
+                feedback = "Internal account transfer completed.";
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
-    let submit_dividends = |e| {
+    let submit_dividends = |e: Event| {
         e.preventDefault();
         busy = true;
-        let res = savingsPostDividends(to_float(div_savings_rate), to_float(div_cbu_rate));
-        busy = false;
-        if coalesce(res.ok, false) {
-            feedback_tone = "success";
-            feedback = "Posted ₱" + fmt_php(coalesce(res.totalPosted, 0)) + " in member interest & dividends.";
-            data = res.data;
-        } else {
-            feedback_tone = "danger";
-            feedback = coalesce(res.error, "Dividend posting failed.");
+        match savings_post_dividends(parse_float(&div_savings_rate), parse_float(&div_cbu_rate)) {
+            Ok((total_posted, now)) => {
+                feedback_tone = "success";
+                feedback = format!("Posted ₱{} in member interest & dividends.", fmt_php(total_posted));
+                data = now;
+            }
+            Err(err) => {
+                feedback_tone = "danger";
+                feedback = err;
+            }
         }
+        busy = false;
     };
 
     return (
         <div class="layout">
-            <CoopSidebar activePath="/savings" member={member} badges={badges} />
+            <CoopSidebar req={req} active="/savings" />
             <div class="main-col">
                 <header class="topbar">
                     <div>
@@ -96,9 +109,9 @@ pub fn Savings() -> Node {
                         <div class="topbar-sub">Deposits, withdrawals, account transfers &amp; cooperative dividend posting</div>
                     </div>
                     <div class="topbar-actions">
-                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
-                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
-                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(member.share_capital)}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(member.regular_savings)}</span>
+                        <span class="badge">Pts: {member.reward_points}</span>
                     </div>
                 </header>
 
@@ -106,43 +119,43 @@ pub fn Savings() -> Node {
                     <div class="grid grid-3">
                         <div class="stat-card">
                             <span class="stat-label">Share Capital (CBU)</span>
-                            <span class="stat-value">₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                            <span class="stat-value">₱{fmt_php(member.share_capital)}</span>
                             <span class="stat-note">Determines maximum loan borrowing capacity</span>
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Regular Savings</span>
-                            <span class="stat-value">₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                            <span class="stat-value">₱{fmt_php(member.regular_savings)}</span>
                             <span class="stat-note">Withdrawable &amp; usable for Store / Loan payments</span>
                         </div>
                         <div class="stat-card">
                             <span class="stat-label">Time Deposit</span>
-                            <span class="stat-value">₱{fmt_php(coalesce(member.timeDeposit, 0))}</span>
+                            <span class="stat-value">₱{fmt_php(member.time_deposit)}</span>
                             <span class="stat-note">Higher-yield locked cooperative savings</span>
                         </div>
                     </div>
 
-                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+                    {if feedback != "" { <div class={format!("alert alert-{feedback_tone}")}>{feedback}</div> }}
 
                     <div class="card">
                         <div class="tabs" style={{ "margin-bottom": "16px" }}>
-                            <button type="button" class={tab == "deposit" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "deposit"}>Deposit Funds</button>
-                            <button type="button" class={tab == "withdraw" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "withdraw"}>Withdraw Funds</button>
-                            <button type="button" class={tab == "transfer" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "transfer"}>Transfer Accounts</button>
-                            {can_admin ? <button type="button" class={tab == "dividends" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "dividends"}>Post Interest &amp; Dividends</button> : null}
+                            <button type="button" class={if tab == "deposit" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "deposit"}>Deposit Funds</button>
+                            <button type="button" class={if tab == "withdraw" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "withdraw"}>Withdraw Funds</button>
+                            <button type="button" class={if tab == "transfer" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "transfer"}>Transfer Accounts</button>
+                            {if can_admin { <button type="button" class={if tab == "dividends" { "tab-btn active" } else { "tab-btn" }} onClick={|| tab = "dividends"}>Post Interest &amp; Dividends</button> }}
                         </div>
 
-                        {tab == "deposit" ? (
+                        {if tab == "deposit" {
                             <form class="form-grid" onSubmit={submit_deposit}>
-                                {can_admin ? (
+                                {if can_admin {
                                     <div class="field">
                                         <label for="dep-member">Member Account (Teller)</label>
-                                        <select id="dep-member" value={target_member_id} onChange={|e| target_member_id = to_int(e.target.value)}>
-                                            {map(all_members, |mem| (
-                                                <option key={mem.id} value={mem.id}>{mem.name} ({mem.memberCode})</option>
+                                        <select id="dep-member" value={target_member_id} onChange={|e| target_member_id = parse_int(e.target.value)}>
+                                            {all_members.iter().map(|mem| (
+                                                <option key={mem.id} value={mem.id}>{mem.name} ({mem.member_code})</option>
                                             ))}
                                         </select>
                                     </div>
-                                ) : null}
+                                }}
                                 <div class="field">
                                     <label for="dep-acct">Target Account</label>
                                     <select id="dep-acct" value={dep_account} onChange={|e| dep_account = e.target.value}>
@@ -163,13 +176,13 @@ pub fn Savings() -> Node {
                                     <button class="btn btn-primary" type="submit" disabled={busy}>Record Deposit</button>
                                 </div>
                             </form>
-                        ) : (tab == "withdraw" ? (
+                        } else if tab == "withdraw" {
                             <form class="form-grid" onSubmit={submit_withdraw}>
                                 <div class="field">
                                     <label for="wdr-acct">Source Account</label>
                                     <select id="wdr-acct" value={wdr_account} onChange={|e| wdr_account = e.target.value}>
-                                        <option value="regular_savings">Regular Savings (₱{fmt_php(coalesce(member.regularSavings, 0))})</option>
-                                        <option value="time_deposit">Time Deposit (₱{fmt_php(coalesce(member.timeDeposit, 0))})</option>
+                                        <option value="regular_savings">Regular Savings (₱{fmt_php(member.regular_savings)})</option>
+                                        <option value="time_deposit">Time Deposit (₱{fmt_php(member.time_deposit)})</option>
                                         <option value="share_capital">Share Capital (min ₱1,000 retained)</option>
                                     </select>
                                 </div>
@@ -185,7 +198,7 @@ pub fn Savings() -> Node {
                                     <button class="btn btn-primary" type="submit" disabled={busy}>Process Withdrawal</button>
                                 </div>
                             </form>
-                        ) : (tab == "transfer" ? (
+                        } else if tab == "transfer" {
                             <form class="form-grid" onSubmit={submit_transfer}>
                                 <div class="field">
                                     <label for="tr-from">From Account</label>
@@ -211,7 +224,7 @@ pub fn Savings() -> Node {
                                     <button class="btn btn-primary" type="submit" disabled={busy}>Transfer Funds</button>
                                 </div>
                             </form>
-                        ) : (
+                        } else {
                             <form class="form-grid" onSubmit={submit_dividends}>
                                 <div class="field">
                                     <label for="div-sav">Regular Savings Interest Rate (%)</label>
@@ -225,7 +238,7 @@ pub fn Savings() -> Node {
                                     <button class="btn btn-primary" type="submit" disabled={busy}>Credit Interest &amp; Dividends to All Active Members</button>
                                 </div>
                             </form>
-                        )))}
+                        }}
                     </div>
 
                     <div class="card">
@@ -247,15 +260,15 @@ pub fn Savings() -> Node {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {map(txns, |t| (
+                                    {txns.iter().map(|t| (
                                         <tr key={t.id}>
-                                            <td class="mono">{substr(coalesce(t.createdAt, ""), 0, 10)}</td>
+                                            <td class="mono">{t.created_at.chars().take(10).collect::<String>()}</td>
                                             <td class="mono">{t.reference}</td>
-                                            <td><span class="badge">{t.accountType}</span></td>
-                                            <td>{t.txnType}</td>
+                                            <td><span class="badge">{t.account_type}</span></td>
+                                            <td>{t.txn_type}</td>
                                             <td>{t.note}</td>
                                             <td class="num">₱{fmt_php(t.amount)}</td>
-                                            <td class="num"><strong>₱{fmt_php(t.balanceAfter)}</strong></td>
+                                            <td class="num"><strong>₱{fmt_php(t.balance_after)}</strong></td>
                                         </tr>
                                     ))}
                                 </tbody>

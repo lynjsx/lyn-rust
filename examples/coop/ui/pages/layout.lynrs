@@ -1,5 +1,5 @@
 pub fn Layout() -> Node {
-    return (
-        <lyn-slot></lyn-slot>
-    );
+    Page::title("BayaniCoop");
+    Page::head(<link rel="stylesheet" href="/style.css" />);
+    return (<lyn-slot></lyn-slot>);
 }

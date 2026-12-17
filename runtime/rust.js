@@ -522,7 +522,7 @@
       return (neg ? '-' : '') + head;
     },
     rs_group(v, n) {
-      const s = php.rs_fixed(Number(v), n);
+      const s = php.rs_fixed(Number(v), n).replace(/^-(?=[0.]*$)/, '');
       const [whole, rest] = s.split('.');
       return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (rest === undefined ? '' : '.' + rest);
     },
@@ -575,13 +575,14 @@
       return Math.abs(v - t) >= 0.5 ? t + Math.sign(v) : t;
     },
     rs_at(v, i, opt) {
+      if (opt) return php.rs_get(v, i);
       const r = v[i];
-      if (opt) return r === undefined ? null : r;
       if (r === undefined) throw new RangeError('index out of bounds: ' + i);
       return r;
     },
     rs_get(v, k) {
-      return v !== null && v !== undefined && Object.hasOwn(Object(v), k) ? v[k] ?? null : null;
+      if (v === null || typeof v !== 'object' || (Array.isArray(v) && typeof k !== 'number')) return null;
+      return Object.hasOwn(v, k) ? v[k] ?? null : null;
     },
     // (in the order of the keys, as a BTreeMap has them)
     rs_map_set(map, k, v) {

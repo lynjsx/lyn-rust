@@ -3,11 +3,12 @@
 use std::fs;
 use std::path::Path;
 
-use crate::compiler::jsx_parser::{loc_at, Diagnostic, DiagnosticSeverity};
+use crate::compiler::diagnostics::loc_at;
+use crate::compiler::{Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::LynConfig;
 use crate::json::{Json, JsonError};
 
-const KEYS: &[&str] = &["sources", "cache", "pages", "public", "navigation", "bootstrap", "migrations", "rpc_path", "demo"];
+const KEYS: &[&str] = &["sources", "cache", "pages", "public", "navigation", "bootstrap", "migrations", "rpc_path"];
 
 /// The settings of the project in `dir` (the defaults when it has no lyn.json), or what is wrong with them.
 pub fn load(dir: &Path) -> Result<LynConfig, Diagnostic> {
@@ -62,7 +63,7 @@ fn check(text: &str) -> Result<(), Diagnostic> {
                 Json::Str(_) => continue,
                 _ => "a text in quotes",
             },
-            _ => return Err(problem(text, at, format!("there is no setting {}: they are {}", quoted, KEYS[..KEYS.len() - 2].join(", ")))),
+            _ => return Err(problem(text, at, format!("there is no setting {}: they are {}", quoted, KEYS[..KEYS.len() - 1].join(", ")))),
         };
         return Err(problem(text, at, format!("{} must be {}", quoted, wants)));
     }

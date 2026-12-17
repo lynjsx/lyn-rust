@@ -123,6 +123,12 @@ impl From<String> for RpcError {
     }
 }
 
+impl From<std::io::Error> for RpcError {
+    fn from(e: std::io::Error) -> Self {
+        Self::internal(e.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgType {
     Any,

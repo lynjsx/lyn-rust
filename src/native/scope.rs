@@ -582,6 +582,8 @@ impl<'a> Scope<'a> {
                 let name = path.last().map_or("", String::as_str);
                 let ty = match (name, t) {
                     ("Some", Ty::Opt(x)) | ("Ok", Ty::Result(x)) => (**x).clone(),
+                    // (a server function's: its type is that of the value)
+                    ("Ok", t) => t.clone(),
                     ("Err", _) => Ty::Str,
                     _ => Ty::Unknown,
                 };
@@ -747,6 +749,10 @@ impl<'a> Scope<'a> {
                 }
             }
             Kind::Assign(_, target, v) => {
+                let t = self.ty(target);
+                if t != Ty::Unknown {
+                    self.wanted.insert(v.id, t);
+                }
                 self.expr(v);
                 self.expr(target);
                 let deps = self.reads(v);
@@ -1073,6 +1079,7 @@ impl<'a> Scope<'a> {
             "find" | "first" | "last" | "nth" | "next" | "get" | "min" | "max" | "min_by_key" | "max_by_key" if matches!(t, Ty::Iter(_) | Ty::List(_)) => Ty::Opt(b(item())),
             "get" => match t {
                 Ty::Map(v) => Ty::Opt(v),
+                Ty::Json => Ty::Opt(b(Ty::Json)),
                 _ => Ty::Opt(b(Ty::Unknown)),
             },
             "find" => Ty::Opt(b(Ty::Int(true, 64))),
@@ -1089,14 +1096,15 @@ impl<'a> Scope<'a> {
                 _ => Ty::Unknown,
             },
             "parse" => Ty::Result(b(types.map_or(Ty::Unknown, |t| self.types.parse(t)))),
-            "fold" => args.first().map_or(Ty::Unknown, |a| self.ty(a)),
+            "fold" | "map_or" => args.first().map_or(Ty::Unknown, |a| self.ty(a)),
             "abs" | "pow" | "clamp" | "signum" | "floor" | "ceil" | "round" | "trunc" | "sqrt" | "powi" | "powf"
             | "saturating_sub" | "saturating_add" | "saturating_mul" | "min" | "max" | "rem_euclid" | "wrapping_add"
-            | "wrapping_sub" | "abs_diff" | "fract" => t,
+            | "wrapping_sub" | "abs_diff" | "div_ceil" | "fract" => t,
             "as_i64" => Ty::Opt(b(INT)),
             "as_f64" => Ty::Opt(b(Ty::Float)),
             "as_bool" => Ty::Opt(b(Ty::Bool)),
             "as_str" => Ty::Opt(b(Ty::Str)),
+            "as_array" => Ty::Opt(b(Ty::List(b(Ty::Json)))),
             _ => Ty::Unknown,
         }
     }
