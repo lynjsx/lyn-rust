@@ -54,7 +54,7 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 - Users and sessions of `AuthManager` are [in memory](auth-and-middleware.md#sign-in). A restart signs everyone out.
 - No middleware for single routes. `#[rate_limit]` counts by address only.
 - Jobs run in the app itself; one that takes longer than a minute can be [started twice](queue-and-schedule.md#when-the-app-stops). Schedules are in UTC.
-- Mail goes to a server without encryption, so to one on the same machine. No names beside addresses, no `Date` header: [Mail](mail.md).
+- Mail goes to a server without encryption, so to one on the same machine: [Mail](mail.md).
 
 ## Tools
 

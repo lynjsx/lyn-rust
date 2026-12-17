@@ -74,15 +74,14 @@ Mail programs don't run scripts and drop most stylesheets: write styles inline, 
 
 | | |
 | --- | --- |
-| `Message::new(from, to, subject)` | Addresses alone: `ann@example.com`, not `Ann <ann@example.com>`, which SMTP servers refuse |
-| `.node(&component)`, `.html("<p>...</p>")`, `.text("...")` | The body |
+| `Message::new(from, to, subject)` | An address is `ann@example.com` or `Ann <ann@example.com>` |
+| `.node(&component)`, `.html("<p>...</p>")`, `.text("...")` | The body. With HTML and text, the reader's mail program shows one of them |
 | `.attach("order.pdf", "application/pdf", bytes)` | A file |
 | `mail.to`, `mail.cc`, `mail.bcc` | Lists of more addresses: `mail.cc.push("...".into())` |
 | `mail.reply_to = Some("...".into())` | |
 
-- Give either an HTML or a text body. With both, mail programs show one under the other.
-- A line break in an address or the subject is an error, so what a visitor types can't add headers.
-- Letters outside ASCII in the subject are sent as they are, which some servers refuse. Bodies can have any.
+- One address in each text, with ASCII letters only. A line break in an address or the subject is an error, so what a visitor types can't add headers.
+- Names, subjects and bodies can have any letters.
 
 ## Where mail goes
 
@@ -99,18 +98,17 @@ There is no TLS in this version. `Mailer::smtp` therefore refuses a user name fo
 `SMTP STARTTLS/SMTPS certificate verification required; refusing plaintext AUTH/downgrade (H-28)`.
 
 So hand mail to a mail server on the same machine, which takes it without a password and sends it on over TLS. Postfix, set up with your provider as its `relayhost`, does
-that. It also adds the `Date` and `Message-ID` headers that Lyn leaves out, if you set `always_add_missing_headers = yes`, and breaks up
-the single long line that a body is sent as.
+that.
 
 ### Mail services
 
 The HTTP interfaces of Resend, Postmark and Mailgun need HTTPS, which the [client](endpoints.md#calling-other-services) can't speak. With a local proxy that does, give its address as
-`endpoint`. Only sender, recipients, subject and bodies are sent; `cc`, `bcc`, `reply_to` and files are left out. An SMTP relay is the better way for now.
+`endpoint`: for Mailgun the one that ends in `/messages`. An SMTP relay is the easier way for now.
 
 ## Common mistakes
 
 | What you see | Cause |
 | --- | --- |
 | `SMTP connect failed: Connection refused` | No mail server on that port |
-| `Unexpected SMTP reply (expected 250): 501 ...` | An address with a name in it, or one the server doesn't accept |
-| `Invalid recipient address 'ann'` | There must be an `@` |
+| `Unexpected SMTP reply (expected 250): 550 ...` | The server doesn't accept that address, or not from you |
+| `Invalid recipient address 'ann'` | There must be an `@`, and only one address in each text |
