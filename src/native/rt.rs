@@ -102,7 +102,12 @@ impl ToJson for bool {
 }
 impl FromJson for bool {
     fn from_json(v: &Json) -> Result<Self, String> {
-        v.as_bool().ok_or_else(|| "must be true or false".into())
+        match v {
+            Json::Bool(b) => Ok(*b),
+            // (a bool of a database)
+            Json::Int(n @ (0 | 1)) => Ok(*n == 1),
+            _ => Err("must be true or false".into()),
+        }
     }
 }
 impl ToJson for str {
@@ -740,9 +745,10 @@ impl Page {
     pub fn title(t: impl Into<String>) {
         HERE.with(|h| h.borrow_mut().title = Some(t.into()));
     }
-    /// HTML for the page's head: trusted, so never put what someone typed in it.
-    pub fn head(html: impl Into<String>) {
-        HERE.with(|h| h.borrow_mut().head.push(html.into()));
+    /// More for the page's `<head>`: markup, `Page::head(<link rel="icon" href="/favicon.svg" />)`, or HTML as a string,
+    /// which is trusted, so never put what someone typed in it.
+    pub fn head(html: impl Into<Head>) {
+        HERE.with(|h| h.borrow_mut().head.push(html.into().0));
     }
     /// Sends the visitor to another page of this site.
     pub fn redirect(to: impl Into<String>) {
@@ -773,6 +779,24 @@ pub fn slot() -> Node {
 pub fn state<T>(first: T) -> T {
     first
 }
+pub struct Head(String);
+
+impl From<Node> for Head {
+    fn from(n: Node) -> Head {
+        Head(n.render())
+    }
+}
+impl From<&str> for Head {
+    fn from(s: &str) -> Head {
+        Head(s.to_string())
+    }
+}
+impl From<String> for Head {
+    fn from(s: String) -> Head {
+        Head(s)
+    }
+}
+
 /// `let mut cart = context("cart", 0);`: a state that all islands of the page share.
 pub fn context<T>(_name: &str, first: T) -> T {
     first
@@ -976,6 +1000,9 @@ pub trait Failure {
 }
 impl Failure for RpcError {
     fn into_rpc(self) -> RpcError {
+        if !self.user_facing {
+            eprintln!("[lyn] a server function failed: {}", self.message);
+        }
         self
     }
 }

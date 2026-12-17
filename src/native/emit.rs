@@ -18,6 +18,9 @@ use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Scope}
 use super::ty::{Ty, Types};
 use crate::runtime::FeatureFlags;
 
+/// What only a handler can do, in the browser.
+const BROWSER: &[&str] = &["navigate", "load_page", "push_url", "replace_url", "alert", "confirm"];
+
 /// What the compiler knows of the project's functions.
 #[derive(Debug, Clone, Default)]
 pub struct Known {
@@ -788,7 +791,7 @@ impl<'a> Emitter<'a> {
     fn only_browser(&self, d: usize, c: &Expr) -> bool {
         if c.any(&mut |x| match &x.kind {
             Kind::Assign(_, t, _) => root_name(t).and_then(|(n, p)| self.sc.resolve(n, p)).is_some_and(|d| self.sc.decls[d].kind == DeclKind::State),
-            Kind::Call(f, _) => f.name().is_some_and(|n| n == "navigate" || n == "alert" || n == "confirm"),
+            Kind::Call(f, _) => f.name().is_some_and(|n| BROWSER.contains(&n)),
             _ => false,
         }) {
             return true;
@@ -829,7 +832,7 @@ impl<'a> Emitter<'a> {
             Kind::Call(f, _) => match f.name() {
                 Some(n) => match self.sc.resolve(n, f.span.start) {
                     Some(x) => self.acting_closures.contains(&x),
-                    None => self.known.fns.contains_key(n) || matches!(n, "navigate" | "alert" | "confirm"),
+                    None => self.known.fns.contains_key(n) || BROWSER.contains(&n),
                 },
                 None => false,
             },
@@ -1815,6 +1818,9 @@ impl<'a> Emitter<'a> {
             ("clear", Ty::List(_)) => "[]".into(),
             ("remove", Ty::List(_)) => format!("{}({}, {})", self.helper("rs_remove"), place, a(0)),
             ("insert", Ty::List(_)) => format!("{}({}, {}, {})", self.helper("rs_insert"), place, a(0), a(1)),
+            ("clear", Ty::Map(_)) => "{}".into(),
+            ("remove", Ty::Map(_)) => format!("{}({}, {})", self.helper("rs_map_del"), place, a(0)),
+            ("insert", Ty::Map(_)) => format!("{}({}, {}, {})", self.helper("rs_map_set"), place, a(0), a(1)),
             ("retain", Ty::List(_)) => format!("{}.filter({})", place, a(0)),
             ("truncate", Ty::List(_)) => format!("{}.slice(0, {})", place, a(0)),
             ("reverse", Ty::List(_)) => format!("[...{}].reverse()", place),
@@ -3549,6 +3555,9 @@ impl<'a> Emitter<'a> {
             "cx" => format!("{}({})", self.helper("cx"), list.join(", ")),
             "is_allowed" if count(1) => format!("{}({})", self.helper("is_allowed"), a(0)),
             "navigate" if count(1) && self.handler => format!("__lyn.navigate({})", a(0)),
+            "load_page" if count(1) && self.handler => format!("__lyn.navigate({}, {{ reload: true }})", a(0)),
+            "push_url" if count(1) && self.handler => format!("__lyn.navigate({}, {{ shallow: true }})", a(0)),
+            "replace_url" if count(1) && self.handler => format!("__lyn.navigate({}, {{ shallow: true, replace: true }})", a(0)),
             "alert" if count(1) && self.handler => format!("window.alert({})", a(0)),
             "confirm" if count(1) && self.handler => format!("window.confirm({})", a(0)),
             _ => self.err(at, "LYNRS012", format!("the browser doesn't know {}(): it isn't a function of the project's .lynrs files, nor one of those Lyn has for browser code", p.join("::"))),

@@ -1,4 +1,6 @@
 pub fn Layout() -> Node {
+    Page::title("Rust TaskBoard");
+    Page::head(<link rel="stylesheet" href="/style.css" />);
     return (
         <div class="shell">
             <header class="topbar">

@@ -581,8 +581,16 @@
       return r;
     },
     rs_get(v, k) {
-      const r = v === null || v === undefined ? undefined : v[k];
-      return r === undefined ? null : r;
+      return v !== null && v !== undefined && Object.hasOwn(Object(v), k) ? v[k] ?? null : null;
+    },
+    // (in the order of the keys, as a BTreeMap has them)
+    rs_map_set(map, k, v) {
+      const n = (x) => /^-?\d+$/.test(x);
+      const sort = ([a], [b]) => (n(a) && n(b) ? a - b : a < b ? -1 : 1);
+      return Object.fromEntries([...Object.entries(map).filter(([x]) => x !== String(k)), [String(k), v]].sort(sort));
+    },
+    rs_map_del(map, k) {
+      return Object.fromEntries(Object.entries(map).filter(([x]) => x !== String(k)));
     },
     rs_as(v, type) {
       return (type === 'array' ? Array.isArray(v) : typeof v === type) ? v : null;

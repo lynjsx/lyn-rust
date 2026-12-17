@@ -108,10 +108,8 @@ impl<'a> Gen<'a> {
         out.copy(f.at, code.span.start + 1);
         if !f.directives.permissions.is_empty() {
             let all: Vec<String> = f.directives.permissions.iter().map(|p| format!("lyn::rt::is_allowed({:?})", p.key)).collect();
-            if f.ret.contains('<') {
-                self.err(f.at, "LYNRS011", format!("#[permission] is for a component that returns Node, not {}", f.ret));
-            }
-            out.push(&format!(" if !({}) {{ return lyn::rt::nothing(); }}", all.join(" && ")));
+            let none = if f.ret.starts_with("Result") { "Ok(lyn::rt::nothing())" } else { "lyn::rt::nothing()" };
+            out.push(&format!(" if !({}) {{ return {}; }}", all.join(" && "), none));
         }
         if self.plan.island {
             out.push(&format!(" let __isl = lyn::rt::Island::new(&__LYN_{});", self.name));
@@ -825,7 +823,7 @@ fn page_of<'a>(f: &'a FileItems, prefix: &str) -> Result<Option<&'a Func>, Vec<&
         return Ok(None);
     }
     let name = stem(&f.path);
-    let comps: Vec<&Func> = f.funcs.iter().filter(|x| x.is_component() && x.is_pub).collect();
+    let comps: Vec<&Func> = f.funcs.iter().filter(|x| x.returns_markup() && x.is_pub && x.name.starts_with(char::is_uppercase)).collect();
     let wanted = name.replace(['_', '-', '[', ']'], "");
     match comps.as_slice() {
         [] => Ok(None),

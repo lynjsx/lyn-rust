@@ -90,6 +90,16 @@ impl From<String> for SqlValue {
         SqlValue::Text(v)
     }
 }
+impl From<&String> for SqlValue {
+    fn from(s: &String) -> Self {
+        SqlValue::Text(s.clone())
+    }
+}
+impl<T: Into<SqlValue>> From<Option<T>> for SqlValue {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(SqlValue::Null, Into::into)
+    }
+}
 impl From<bool> for SqlValue {
     fn from(v: bool) -> Self {
         SqlValue::Int(if v { 1 } else { 0 })
@@ -385,6 +395,17 @@ impl Connection {
 
     pub fn query_one(&self, sql: &str, params: &[SqlValue]) -> Result<Option<Row>, String> {
         Ok(self.query(sql, params)?.into_iter().next())
+    }
+
+    /// The rows as values of a type: a struct of a `.lynrs` file gets the columns named as its fields.
+    /// `db.select::<Task>("SELECT id, title FROM tasks WHERE done = ?", &[false.into()])?`
+    pub fn select<T: crate::native::rt::FromJson>(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<T>, String> {
+        self.query(sql, params)?.iter().map(|r| T::from_json(&row_to_json(r))).collect()
+    }
+
+    /// The first of the rows `select` gives.
+    pub fn select_one<T: crate::native::rt::FromJson>(&self, sql: &str, params: &[SqlValue]) -> Result<Option<T>, String> {
+        Ok(self.select(sql, params)?.into_iter().next())
     }
 
     /// Runs a parameterized INSERT/UPDATE/DELETE returning `(changes, last_insert_rowid)`.

@@ -1,22 +1,36 @@
-// /products — Optional query parameters: /products?sort=price&q=tea (0 bytes of page JS!)
+// /products, /products?sort=price&q=tea: a page of the server alone, without JavaScript of its own.
 #[route("GET", "/products")]
-pub fn ProductsIndex(sort: &str, q: &str) -> Node {
+pub fn ProductsPage() -> Node {
+    let (sort, q) = (Page::query("sort", "name"), Page::query("q", ""));
+    let q = q.as_str();
+    let needle = q.to_lowercase();
+    let mut items = catalog();
+    items.retain(|p| p.name.to_lowercase().contains(&needle));
+    if sort == "price" { items.sort_by_key(|p| p.price); } else { items.sort_by(|a, b| a.name.cmp(&b.name)); }
+    Page::title(if q.is_empty() { "Products".to_string() } else { format!("Products matching {q}") });
+
+    let by = |sort: &str| {
+        let mut args = vec![];
+        if !sort.is_empty() { args.push(format!("sort={sort}")); }
+        if !q.is_empty() { args.push(format!("q={}", url_encode(q))); }
+        if args.is_empty() { "/products".to_string() } else { format!("/products?{}", args.join("&")) }
+    };
     return (
         <section>
             <h1>Products</h1>
             <div class="tabs">
-                <a href={q != "" ? ("/products?q=" + urlencode(q)) : "/products"}>By name</a>
-                <a href={q != "" ? ("/products?sort=price&q=" + urlencode(q)) : "/products?sort=price"}>By price</a>
+                <a href={by("")}>By name</a>
+                <a href={by("price")}>By price</a>
             </div>
             <ul class="products">
-                {map(items, |item| (
+                {items.iter().map(|item| (
                     <li>
-                        <a href={"/products/" + item.sku}>{item.name}</a>
+                        <a href={format!("/products/{}", item.sku)}>{item.name}</a>
                         <span>{money(item.price)}</span>
                     </li>
                 ))}
             </ul>
-            {len(items) == 0 ? <p>No products match “{q}”.</p> : null}
+            {if items.is_empty() { <p>No products match “{q}”.</p> }}
         </section>
     );
 }
