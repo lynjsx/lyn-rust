@@ -8,6 +8,17 @@ use std::collections::BTreeMap;
 use crate::http::{App, Request, Response};
 use crate::json::Json;
 
+/// The app that is tested, set up as it is when it starts: `lyn::testing::app(&crate::SPEC)`. Its folder is the nearest one above
+/// with a lyn.json. Make it once for all tests, as its setup runs each time.
+pub fn app(spec: &'static crate::native::rt::serve::Spec) -> App {
+    let here = std::env::current_dir().unwrap_or_default();
+    let dir = here.ancestors().find(|d| d.join("lyn.json").is_file()).unwrap_or(&here).to_path_buf();
+    match crate::native::rt::serve::build(spec, &dir, false, None, "") {
+        Ok((app, _)) => app,
+        Err(e) => panic!("the app doesn't start: {e}"),
+    }
+}
+
 pub struct AppTester<'a> {
     app: &'a App,
     default_host: String,

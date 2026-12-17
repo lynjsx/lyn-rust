@@ -135,15 +135,14 @@ pub fn import(list: UploadedFile) -> usize {
 #[cfg(test)]
 mod tests {
     use crate::bootstrap::sent;
-    use lyn::testing::AppTester;
+    use lyn::testing::{self, AppTester};
     use lyn::{App, Json};
-    use std::path::Path;
     use std::sync::OnceLock;
 
-    /// The app, set up once for all tests. Its folder is two above the package that Cargo tests.
+    /// The app, set up once for all tests.
     fn app() -> &'static App {
         static APP: OnceLock<App> = OnceLock::new();
-        APP.get_or_init(|| lyn::rt::serve::build(&crate::SPEC, Path::new("../.."), false, None, "").expect("the app starts"))
+        APP.get_or_init(|| testing::app(&crate::SPEC))
     }
 
     #[test]
@@ -188,7 +187,7 @@ Things to know:
 - Cargo runs tests in threads. They share the app and its database, so don't count on an empty table.
 - A path without a folder, such as `shop.db`, is in `.lyn-cache/app` during tests.
 - `lyn.json`, `public/` and `.env` are those of the app. When `.env` says `LYN_ENV=production`, so do the tests.
-- `crate::SPEC` and `lyn::rt::serve::build` are what the app's own `main` uses. They may change in a later version.
+- `crate::SPEC` is what `lynrs` writes about the app: its pages, endpoints and functions.
 
 ## Mail
 
