@@ -65,7 +65,7 @@ lynrs build
 - `#[auth]`, `#[permission]` and `#[rate_limit]` run for pages, endpoints and server functions called by a browser, and a component whose `#[permission]` the visitor doesn't have renders nothing. Where an attribute would guard nothing it is an error (`LYNRS011`). A function with `#[admin]` is called by the Admin Console alone, for who it lets in (browser code that calls one is an error); at a `#[route]` of its own it answers the same people, unless it has a guard of its own. (Your own Rust calling a function is an ordinary call: guards are for calls from outside.)
 - Your users, a database, middlewares: `"bootstrap": "setup.rs"` in `lyn.json` names a Rust file with `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`. `s.user(|req| ...)` says who is asking. Without it, whoever the Admin Console lets in is the one user.
 
-The bundled example apps are different: their server functions are part of `lynrs` (`"demo"` in their `lyn.json`), and their markup uses some shorthands that aren't Rust.
+The apps in `examples/` (a shop, a task board, a Kanban board, a shift roster and a cooperative) are built the same way: `lynrs serve examples/kanban`.
 
 ## Conditions: `if`
 
