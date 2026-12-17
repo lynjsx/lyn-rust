@@ -73,7 +73,7 @@ pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
     if !is_loopback_ip(&req.remote_addr) {
         return Some(DevRefusal::NotLoopbackPeer);
     }
-    for h in ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host"] {
+    for h in ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-server", "via", "cf-connecting-ip", "true-client-ip"] {
         if req.header(h).is_some() {
             return Some(DevRefusal::Proxied);
         }
