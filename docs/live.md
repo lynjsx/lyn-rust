@@ -39,13 +39,13 @@ pub fn messages(room: &str) -> Vec<ChatMessage> {
 pub fn say(room: &str, body: &str) -> Result<(), String> {
     if body.trim().is_empty() { return Err("Say something".into()); }
     db().execute("INSERT INTO messages (room, body) VALUES (?, ?)", &[room.into(), body.trim().into()])?;
-    publish("messages");
+    publish(&format!("room:{room}"));
     Ok(())
 }
 
 #[route("GET", "/chat/{room}")]
 pub fn Chat(room: &str) -> Node {
-    let mut list: Vec<ChatMessage> = live("messages", messages(room));
+    let mut list: Vec<ChatMessage> = live(format!("room:{room}"), messages(room));
     let mut draft = state("");
     let mut error = state("");
 
@@ -72,9 +72,7 @@ Open the page twice and say something: it appears in both.
 
 - The second argument is a call of a function of yours and nothing around it (`LYNRS015` otherwise). It returns the value itself, not a `Result`. The server calls it when it renders the page; the browser calls it again, with the same arguments, as a
   [server function](components.md#server-functions) after each event.
-- The channel is a text in quotes, the same for every visitor: `live(format!("room.{room}"), ...)` isn't possible. One channel for all rooms, as here, means that each open room asks again
-  when anyone says something.
-- The arguments can't depend on state.
+- The channel is a text in quotes, or a `format!` as here, so that only those in this room ask again. Neither the channel nor the arguments can depend on state.
 - Otherwise it is a state: a handler can give it a value too, as above, so that the writer doesn't have to wait.
 
 ## How fast it is
@@ -101,8 +99,7 @@ start otherwise, such as `WITH` or `REPLACE`.
 
 ## Who may listen
 
-**Every channel that a component names is open to anyone**: whoever knows the name can ask when something happened on it, though not what. The data comes from your function, so that is what to
-protect:
+Who may call the function may hear that there is news: its guards count for the channel too. The channel tells only that something happened, so protect the function:
 
 ```rust
 // ui/pages/orders.lynrs
@@ -118,14 +115,18 @@ pub fn OrdersPage() -> Node {
 }
 ```
 
-For values that your own code gives on a channel, there is the hub itself: `s.live.publish("jobs", json)` sends a payload, and `s.live.channel("team.*", |req, name| ...)` says who may hear it. Names that no component
-and no such rule has are closed. `GET /_lyn/live?channels=team.1&since=0` gives the events, for a program that asks:
+For a finer rule, such as who is in a room, write one in the setup file. It comes before the guards:
+
+```rust
+// in setup()
+s.live.channel("room:*", |req, channel| req.user_id.is_some() && channel != "room:staff");
+```
+
+`s.live.publish("team.1", json)` sends a value along, for programs that ask for it. Names that no component and no such rule has are closed. `GET /_lyn/live?channels=team.1&since=0` gives the events, for a program that asks:
 
 ```json
 {"cursor":4,"events":[{"seq":4,"channel":"team.1","payload":{"text":"hello"}}]}
 ```
-
-A rule with the name of a `live()` channel has no effect: the channel is open already.
 
 ## One process
 

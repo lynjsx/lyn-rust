@@ -58,14 +58,7 @@ fn split(s: &mut Setup) -> Result<(), String> {
     mesh.load_split_env(&nodes);
     s.app.rpc.set_service_forwarder(me.clone(), Arc::new(move |service, name, args, req| mesh.forward_rpc(service, name, args, req)));
 
-    let Some(me) = me else {
-        // The gateway: who is asking goes along with the call
-        s.app.pipeline.push("who", Arc::new(|req, next| {
-            req.user_id = signed_in(req);
-            next(req)
-        }));
-        return Ok(());
-    };
+    let Some(me) = me else { return Ok(()) }; // the gateway
     // A service: only signed calls come in
     let auth = ServiceAuth::new(&key)?;
     s.app.pipeline.push("signed", Arc::new(move |req, next| {
@@ -125,7 +118,7 @@ Only the setup code above reads these variables. Visitors reach the gateway only
 
 - The browser calls the gateway. The function has `#[service("reports")]`, so the gateway passes the call on, to the copies in turn. When one can't be reached, the next one gets it.
 - The call carries a token for this one request: for this service, path and body, valid for a minute, and once only. A copy of it is refused: `Replayed service token rejected (H-18)`.
-- The guards (`#[auth]`, `#[permission]`, `#[rate_limit]`) run in the service. It gets the user's id and the visitor's address, and no cookies or headers. Roles must be known there too: give them in
+- The guards (`#[auth]`, `#[permission]`, `#[rate_limit]`) run in the service. It gets the id that `s.user` gives in the gateway, as `req.user_id`, and the visitor's address; no cookies or headers. Roles must be known there too: give them in
   the same setup file, or keep them in a shared database.
 - An error of the function reaches the visitor as usual. When no copy answers, it is `This part of the site doesn't answer right now. Please try again`, with status 502; the
   addresses and the reason are in the gateway's output.
@@ -142,5 +135,4 @@ Only calls from a browser are passed on. Where your Rust calls the function, as 
 | --- | --- |
 | `LYN_SPLIT_SERVICES has no addresses for service 'reports'` in the output | The name isn't in the variable |
 | `Weak secret: expected at least 32 bytes, got 8` | `INTERNAL_SERVICE_KEY` is too short |
-| `Please sign in`, though the visitor is | The gateway didn't set `req.user_id` |
 | `Malformed service token` | Someone asked the service itself, without the gateway |

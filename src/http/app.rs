@@ -34,6 +34,9 @@ pub struct RequestProfile {
     pub remote_ip: String,
 }
 
+/// Who is asking: the id that becomes `Request::user_id`.
+pub type IdentityFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
+
 pub type ProfilerHook = Arc<dyn Fn(RequestProfile) + Send + Sync>;
 
 #[derive(Clone)]
@@ -55,6 +58,7 @@ pub struct App {
     live_handler: Arc<RwLock<Option<RouteHandler>>>,
     events_handler: Arc<RwLock<Option<RouteHandler>>>,
     not_found_handler: Arc<RwLock<Option<RouteHandler>>>,
+    identity: Arc<RwLock<Option<IdentityFn>>>,
     profiler_hook: Arc<RwLock<Option<ProfilerHook>>>,
     req_counter: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -85,6 +89,7 @@ impl App {
             live_handler: Arc::new(RwLock::new(None)),
             events_handler: Arc::new(RwLock::new(None)),
             not_found_handler: Arc::new(RwLock::new(None)),
+            identity: Arc::new(RwLock::new(None)),
             profiler_hook: Arc::new(RwLock::new(None)),
             req_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
@@ -138,6 +143,19 @@ impl App {
 
     pub fn set_not_found(&self, handler: RouteHandler) {
         *self.not_found_handler.write().unwrap() = Some(handler);
+    }
+
+    /// Asked for each request that isn't for a file, unless a middleware has set `user_id`: guards, live channels and the
+    /// app's own code all see the same user.
+    pub fn set_identity(&self, f: IdentityFn) {
+        *self.identity.write().unwrap() = Some(f);
+    }
+
+    fn identify(&self, req: &mut Request) {
+        if req.user_id.is_none() {
+            let f = self.identity.read().unwrap().clone();
+            req.user_id = f.and_then(|f| f(req));
+        }
     }
 
     pub fn set_profiler_hook(&self, hook: ProfilerHook) {
@@ -262,11 +280,13 @@ impl App {
 
         // RPC endpoint
         if req.path == self.rpc_path {
+            self.identify(req);
             return self.rpc.handle(req);
         }
 
         // Live realtime endpoint
         if req.path == "/_lyn/live" {
+            self.identify(req);
             if let Some(h) = self.live_handler.read().unwrap().clone() {
                 return h(req);
             }
@@ -275,6 +295,7 @@ impl App {
 
         // Broadcast SSE endpoint
         if req.path == "/_lyn/events" {
+            self.identify(req);
             if let Some(h) = self.events_handler.read().unwrap().clone() {
                 return h(req);
             }
@@ -301,6 +322,8 @@ impl App {
                 }
             }
         }
+
+        self.identify(req);
 
         // Parameterized router match
         if let Some((route, params)) = self.router.match_route(&req.method, &req.path) {

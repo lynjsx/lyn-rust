@@ -103,7 +103,7 @@ use lyn::mail::Message;
 #[auth]
 pub fn place_order(item: &str, req: &Request) -> Result<i64, String> {
     if item.is_empty() { return Err("What would you like?".into()); }
-    let user = req.user_id.clone().or(req.cookie("who").map(str::to_string)).unwrap_or_default();
+    let user = req.user_id.clone().unwrap_or_default();
     let (_, id) = db().execute("INSERT INTO orders (user, item) VALUES (?, ?)", &[user.into(), item.into()])?;
     mailer().send(&Message::new("shop@example.com", "orders@example.com", "New order").text(item))?;
     Ok(id)

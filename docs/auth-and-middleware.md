@@ -129,14 +129,11 @@ A guard knows who, not which. Check that the record belongs to the user in the f
 
 ```rust
 // ui/api/notes.lynrs
-use crate::bootstrap::auth;
-
 #[route("GET", "/api/notes/{id}")]
 #[auth]
 pub fn note(id: i64, req: &Request) -> Result<String, RpcError> {
-    let user = auth().user(req).ok_or_else(|| RpcError::unauthorized("Please sign in"))?;
     let (owner, text) = ("1", "Buy tea"); // from the database, by id
-    if owner != user.id { return Err(RpcError::not_found(format!("No note {id}"))); }
+    if req.user_id.as_deref() != Some(owner) { return Err(RpcError::not_found(format!("No note {id}"))); }
     Ok(text.to_string())
 }
 ```
@@ -144,7 +141,7 @@ pub fn note(id: i64, req: &Request) -> Result<String, RpcError> {
 ## Who is asking
 
 `s.user(|req| ...)` gets each request and returns the id of the user, as text. It can read a session, a token, or anything you have; everything else in this guide only knows
-that id. **Without `s.user`, the app has one user**: whoever the [admin console](admin.md) lets in, who has every permission. While you develop, that is you, on this
+that id. It is in `req.user_id` too, in pages, endpoints, server functions and live channels. **Without `s.user`, the app has one user**: whoever the [admin console](admin.md) lets in, who has every permission. While you develop, that is you, on this
 computer, so nothing is closed to you. In production it is who has signed in to the console.
 
 `#[auth("name")]` asks `s.ability`, and is closed when there is none:
@@ -333,7 +330,7 @@ s.app.pipeline.push("maintenance", Arc::new(|req, next| {
 - They run in the order in which you add them, around pages, endpoints, server functions, static files and live updates. Studio, the admin console,
   `/_lyn/health` and the browser scripts answer before them.
 - `next(req)` goes on. Without it, your response is the answer.
-- A middleware can change the request. `req.user_id = Some(...)` says who is asking before `s.user` is called.
+- A middleware can change the request. `req.user_id = Some(...)` says who is asking; `s.user` isn't called then.
 - `#[middleware("...")]` on a function is an error (`LYNRS011`): there is no middleware for single routes. Look at `req.path`, or call a function at the start of yours.
 
 `s.app.get("/ping", |_| Response::text(200, "pong"))` and `s.app.post(...)` add routes by hand.

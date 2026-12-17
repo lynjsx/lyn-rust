@@ -134,7 +134,8 @@ The page follows the job with [`live()`](live.md), on one channel for all jobs. 
 | `unique_key` | none | While a job with this key waits or runs, `dispatch` gives its id and adds none |
 | `owner_id` | none | Whose job it is. `progress_for_owner(id, Some(user))` then gives `None` to other users |
 
-Anyone can ask for any id, so give a job an owner when its result isn't for everyone, and ask with the visitor's id.
+Anyone can ask for any id, so give a job an owner when its result isn't for everyone, and ask with `req.user_id`. `s.live.channel("job.*", q.job_guard());` lets the owner alone follow the
+channel `job.7`, on which a queue with `q.attach_live(s.live.clone())` tells each step.
 
 A job's status is `pending`, `reserved` (it runs), `completed` or `failed`. `ctx.progress(50, "Half way", None)` sets the number and the text.
 

@@ -45,3 +45,23 @@ fn cookies_of_server_functions_are_secure_over_https() {
     assert!(cookie(&[("LYN_TRUSTED_PROXIES", "127.0.0.1")], &[https]));
     assert!(cookie(&[("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")], &[]));
 }
+
+/// `s.user` says who is asking, and everything goes by it: the app's own code, and who may follow a job.
+#[test]
+fn the_app_and_its_channels_know_the_user() {
+    let s = Server::start(APP, &[]);
+    let (ann, bob) = ("Cookie: who=ann", "Cookie: who=bob");
+    let get = |path: &str, who: &[&str]| { let a = s.ask("GET", path, who, ""); (a.0, a.2) };
+    assert_eq!(get("/api/me", &[ann]).1, "ann");
+    assert_eq!(get("/api/me", &[]).1, "nobody");
+    let follow = |channel: &str, who: &[&str]| get(&format!("/_lyn/live?channels={channel}&since=0"), who).0;
+    assert_eq!((follow("job.1", &[ann]), follow("job.1", &[bob]), follow("job.1", &[]), follow("job.2", &[ann])), (200, 403, 403, 403));
+}
+
+/// A channel for which the app has a rule is never open, though a component names it.
+#[test]
+fn a_rule_for_a_channel_counts() {
+    let s = Server::start(APP, &[]);
+    let follow = |who: &[&str]| s.ask("GET", "/_lyn/live?channels=payroll&since=0", who, "").0;
+    assert_eq!((follow(&["Cookie: who=ann"]), follow(&["Cookie: who=bob"]), follow(&[])), (200, 403, 403));
+}

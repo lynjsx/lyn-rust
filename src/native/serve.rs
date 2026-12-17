@@ -481,6 +481,9 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         status,
     });
 
+    let s = sh.clone();
+    app.set_identity(Arc::new(move |req| s.user(req)));
+
     // Who may call the function that live() names may hear that there is news. (What the app's setup says comes first.)
     for (channel, _) in spec.channels {
         let s = sh.clone();
