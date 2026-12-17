@@ -1112,11 +1112,13 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 }
                 extras[i].push((line_of(&f.source, p.at), format!("pub(crate) fn __page_{}(__req: &mut lyn::Request) -> ::std::result::Result<lyn::Node, lyn::Response> {{ Ok({}({})) }}", p.name, p.name, args.join(", "))));
                 let entry = format!("file{}::__page_{}", i, p.name);
-                if layout {
-                    spec.layout = Some(entry);
-                } else {
-                    spec.not_found = Some(entry);
+                let place = if layout { &mut spec.layout } else { &mut spec.not_found };
+                if place.is_some() {
+                    let first = files[..i].iter().find(|o| o.path.starts_with(&prefix) && is_special(&o.path) && (stem(&o.path) == "layout") == layout).map_or("", |o| &o.path);
+                    let (what, instead) = if layout { ("layout", "component with `children: Node`, around the content of the pages it is for") } else { ("not-found page", "component that the pages show") };
+                    probs.push(Problem { at: p.at, code: "LYNRS010", message: format!("{} is the {} of all pages already. Make this a {}", first, what, instead) });
                 }
+                *place = Some(entry);
                 problems.extend(probs.into_iter().map(|p| (i, p)));
             }
             continue;

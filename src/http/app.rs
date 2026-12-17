@@ -327,7 +327,7 @@ impl App {
         // Static files from `public/` (H-10)
         if req.method == "GET" || req.method == "HEAD" {
             if let Some(pub_dir) = &self.public_dir {
-                if let Some(static_res) = serve_static_file(pub_dir, &req.path, req.method == "HEAD") {
+                if let Some(static_res) = serve_static_file(pub_dir, &req.path) {
                     return static_res;
                 }
             }
@@ -391,7 +391,7 @@ fn called(req: &Request) -> String {
 /// Serves a static file safely under `public_dir` (H-10):
 /// blocks traversal (`..`, `%2e%2e`, `\`, NUL), hides dotfiles (except `.well-known`),
 /// and refuses symlinks that resolve outside `public_dir`.
-pub fn serve_static_file(public_dir: &Path, raw_path: &str, head_only: bool) -> Option<Response> {
+pub fn serve_static_file(public_dir: &Path, raw_path: &str) -> Option<Response> {
     if raw_path == "/" {
         return None;
     }
@@ -408,8 +408,7 @@ pub fn serve_static_file(public_dir: &Path, raw_path: &str, head_only: bool) -> 
     }
     let bytes = fs::read(&candidate).ok()?;
     let mime = mime_for_ext(candidate.extension().and_then(|s| s.to_str()).unwrap_or(""));
-    let body = if head_only { Vec::new() } else { bytes };
-    let mut res = Response::bytes(200, mime, body);
+    let mut res = Response::bytes(200, mime, bytes);
     let _ = res.set_header("Cache-Control", "public, max-age=3600");
     Some(res)
 }

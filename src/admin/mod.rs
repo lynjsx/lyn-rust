@@ -325,12 +325,7 @@ impl AdminPanel {
             if req.method != "GET" && req.method != "HEAD" {
                 return with_admin_headers(Response::json_raw(405, r#"{"error":"Method Not Allowed"}"#));
             }
-            let html = if req.method == "HEAD" {
-                String::new()
-            } else {
-                self.render_login_html(req)
-            };
-            return with_admin_headers(Response::html(200, html));
+            return with_admin_headers(Response::html(200, self.render_login_html(req)));
         }
 
         // Auth endpoints (always require X-Lyn-Admin: 1 + same-origin)
@@ -359,12 +354,7 @@ impl AdminPanel {
             if req.method != "GET" && req.method != "HEAD" {
                 return with_admin_headers(Response::json_raw(405, r#"{"error":"Method Not Allowed"}"#));
             }
-            let html = if req.method == "HEAD" {
-                String::new()
-            } else {
-                self.render_admin_html()
-            };
-            return with_admin_headers(Response::html(200, html));
+            return with_admin_headers(Response::html(200, self.render_admin_html()));
         }
 
         if let Some(action) = sub.strip_prefix("/api/") {

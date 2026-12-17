@@ -170,6 +170,24 @@ impl Node {
                 if clean_tag.is_empty() {
                     return;
                 }
+                // HTML has no value on these two: a select shows an option that says so, a textarea what is between its tags
+                let value = match attrs.iter().rev().find(|a| a.name == "value").map(|a| &a.value) {
+                    Some(AttrValue::Str(v)) if matches!(clean_tag.as_str(), "select" | "textarea") => Some(v),
+                    _ => None,
+                };
+                let mut chosen = Vec::new();
+                let children = match value {
+                    None => children,
+                    Some(v) if clean_tag == "select" => {
+                        chosen.extend(children.iter().map(|c| choose(c, v)));
+                        &chosen
+                    }
+                    Some(v) => {
+                        // (the browser leaves out a line break right after the tag)
+                        chosen.push(Node::Text(format!("{}{}", if v.starts_with('\n') { "\n" } else { "" }, v)));
+                        &chosen
+                    }
+                };
                 let mut raw_inner: Option<String> = None;
                 out.push('<');
                 out.push_str(&clean_tag);
@@ -180,7 +198,7 @@ impl Node {
                         other => other,
                     };
                     // Never leak `permission=` into HTML DOM (RBAC parity with Lyn PHP)
-                    if mapped_name == "permission" || mapped_name == "key" {
+                    if mapped_name == "permission" || mapped_name == "key" || (mapped_name == "value" && value.is_some()) {
                         continue;
                     }
                     if mapped_name == "html" {
@@ -353,6 +371,34 @@ pub fn safe_url(url: &str, attr: &str) -> String {
         }
     }
     url.to_string()
+}
+
+/// The options of a select, with the one for `value` selected.
+fn choose(node: &Node, value: &str) -> Node {
+    match node {
+        Node::Fragment(all) => Node::Fragment(all.iter().map(|n| choose(n, value)).collect()),
+        Node::Element { tag, attrs, children } if tag == "option" => {
+            let is = match attrs.iter().rev().find(|a| a.name == "value").map(|a| &a.value) {
+                Some(AttrValue::Str(v)) => v == value,
+                _ => text_of(children).split_whitespace().eq(value.split_whitespace()),
+            };
+            let mut attrs: Vec<Attr> = attrs.iter().filter(|a| a.name != "selected").cloned().collect();
+            if is {
+                attrs.push(Attr::boolean("selected", true));
+            }
+            Node::Element { tag: tag.clone(), attrs, children: children.clone() }
+        }
+        Node::Element { tag, attrs, children } => Node::Element { tag: tag.clone(), attrs: attrs.clone(), children: children.iter().map(|n| choose(n, value)).collect() },
+        other => other.clone(),
+    }
+}
+
+fn text_of(nodes: &[Node]) -> String {
+    nodes.iter().map(|n| match n {
+        Node::Text(s) => s.clone(),
+        Node::Fragment(c) | Node::Element { children: c, .. } => text_of(c),
+        _ => String::new(),
+    }).collect()
 }
 
 fn sanitize_tag_name(tag: &str) -> String {

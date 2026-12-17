@@ -45,8 +45,7 @@ pub fn Product(id: i64, req: &Request) -> Node {
 
 There is no pattern for several segments.
 
-**The first page that fits wins**, in the order of the file names and then of the code. `/products/new` in a file of its own after `/products/{id}`, or
-`ui/pages/blog/new.lynrs` beside `ui/pages/blog/[slug].lynrs`, is never reached. Put such pages in one file, with the fixed URL first.
+A fixed path comes before one with a parameter: `/products/new` is that page and not the product "new", whatever the order of the files and the code.
 
 ## Parameters
 
@@ -59,18 +58,8 @@ The parts of the URL fill the parameters of the component, by name. A value that
 | `Page::query("tab", "info")` | A value after the `?`, or the second text. Always a `String` |
 | `Page::path()` | The path, such as `/products/7` |
 
-Text parameters come as they are in the URL, with `%20` for a space. Decode them when they can have more than letters, digits and dashes:
-
-```rust
-// ui/pages/tags.lynrs
-use lyn::http::security::percent_decode;
-
-#[route("GET", "/tags/{name}")]
-pub fn Tag(name: &str) -> Node {
-    let name = percent_decode(name).unwrap_or_default();
-    return (<h1>{name}</h1>);
-}
-```
+Text parameters are decoded: in `/tags/green%20tea`, `name` is `green tea`. They can have any characters, also a `/` that was sent as `%2F`, so check
+one before you make the name of a file from it.
 
 ## The Page functions
 
@@ -148,8 +137,8 @@ pub fn Layout(children: Node) -> Node {
 - The layout can take `req: &Request` too, and no other parameters.
 - It can have state, but `children` must stay where they are: markup around them that changes with state is an error.
 
-**There is one layout.** A second `layout.lynrs` in a folder below doesn't go inside the first: one of the two is used, for all pages. For a part of
-the site with a frame of its own, write a component with `children: Node` and put it around the content of those pages.
+**There is one layout**, for all pages. A second `layout.lynrs`, in a folder below, is the error `LYNRS010`. For a part of the site with a frame of its
+own, write a component with `children: Node` and put it around the content of those pages.
 
 ## Not found
 
@@ -226,8 +215,8 @@ Line 12 is line 12 of the `.lynrs` file. Which file `file3` is stands at the top
 
 | What you see | Cause |
 | --- | --- |
-| A page shows another one's content | Another pattern came first. See [Choosing the URL yourself](#choosing-the-url-yourself) |
 | `GET /about is already About in ui/pages/about.lynrs` | Two pages with one URL |
+| `ui/pages/layout.lynrs is the layout of all pages already` | [There is one layout](#the-layout) |
 | The menu still shows the old user after signing in | The layout isn't rendered again after a `navigate`. Sign in with a form, or link with `data-reload` |
 | `` `tab` isn't in the page's address `` | A parameter of a page is a part of its URL only. Use `Page::query` |
 | `Page::redirect("https://...") leaves this site: give a path (/...)` | For another site, use an [endpoint](endpoints.md#responses) with `Response::redirect_external` |

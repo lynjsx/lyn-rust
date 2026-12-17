@@ -58,7 +58,7 @@ pub fn set_currency(code: &str) -> Result<(), String> {
 pub fn CurrencyPicker(req: &Request) -> Node {
     let mut code = context("currency", currency(req));
     return (
-        <select value={code} onMount={|el| el.value = code} onChange={|e| { code = e.target.value; set_currency(code); }}>
+        <select value={code} onChange={|e| { code = e.target.value; set_currency(code); }}>
             <option>EUR</option>
             <option>USD</option>
         </select>

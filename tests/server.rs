@@ -290,6 +290,31 @@ fn studios_page_gets_what_it_reads() {
     has(&notes["queries"][0], "q", &["jobs", "stats", "connected"]);
     assert_eq!(notes["queries"].as_array().unwrap().len(), 1);
     has(&get("ui/catalog")["components"][0], "c", &[]);
-    assert_eq!(get("diagnostics").to_json_string(), r#"{"files":4,"problems":[]}"#);
+    assert_eq!(get("diagnostics").to_json_string(), r#"{"files":6,"problems":[]}"#);
     assert_eq!((send("GET", "queue/work", "").0, s.ask("POST", "/_lyn/studio/api/queue/work", &[JSON], "{}").0), (405, 403));
+}
+
+#[test]
+fn pages_are_found_and_fill_their_forms() {
+    let s = Server::start(APP, &[]);
+    // A fixed path comes before one with a parameter, whatever the order of the files; parameters are decoded
+    assert!(s.get("/tea/green%20tea").1.contains("Kind: green tea"));
+    let page = s.get("/tea/order").1;
+    let form = page.split("<script").next().unwrap();
+    assert!(form.contains(r#"<option value="m" selected>Medium"#) && form.contains(r#"<option value="s">Small"#), "{form}");
+    assert!(form.contains(">\n\nLikes &lt;b&gt;</textarea>"), "{form}");
+    // HEAD says what GET would, without the body
+    let (status, head, body) = s.ask("HEAD", "/tea/order", &[], "");
+    let length = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).unwrap();
+    assert_eq!((status, length, body.as_str()), (200, page.len().to_string().as_str(), ""));
+}
+
+/// There is one layout, and saying so twice is an error.
+#[test]
+fn a_second_layout_is_an_error() {
+    let file = |p: &str, what: &str| (p.to_string(), format!("pub fn {what}(children: Node) -> Node {{ return (<div>{{children}}</div>); }}"));
+    let app = lyn::native::codegen::translate(vec![file("ui/pages/admin/layout.lynrs", "Admin"), file("ui/pages/layout.lynrs", "All")], "ui/pages");
+    let says: Vec<_> = app.problems.iter().map(|p| format!("{} {} {}", p.file, p.code, p.message)).collect();
+    assert_eq!(says.len(), 1, "{says:?}");
+    assert!(says[0].starts_with("ui/pages/layout.lynrs LYNRS010 ui/pages/admin/layout.lynrs is the layout of all pages already"), "{says:?}");
 }

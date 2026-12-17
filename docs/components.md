@@ -44,7 +44,7 @@ pub fn Index() -> Node {
 | `style={{ "width": format!("{}px", w) }}` | Inline styles |
 | `{if open { <p>Open</p> }}` | Markup by condition, with or without an `else`; `match` works too |
 | `{rows.iter().map(\|r\| <li key={r.id}>{r.name}</li>)}` | A list. `key` lets the browser move a row instead of rewriting it |
-| `<select value={chosen}>`, `<textarea value={text}></textarea>` | Follow state like `<input value={...}>`, but don't show the first value yet: [see below](#select-and-textarea) |
+| `<select value={chosen}>`, `<textarea value={text}></textarea>` | Follow state like `<input value={...}>`: [see below](#select-and-textarea) |
 | `{/* note */}` | A comment, left out of the page |
 | `className`, `htmlFor` | Accepted as `class` and `for` |
 
@@ -61,8 +61,7 @@ A URL attribute (`href`, `src`, `action`, ...) with a scheme like `javascript:` 
 
 ### Select and textarea
 
-In 0.1.0 a `<select>` or `<textarea>` with `value={...}` comes up with its first option, or empty, and follows the state only from the first change on. Set
-the first value with `onMount`:
+Both follow state with `value={...}`, like an `<input>`. The page arrives with the right option and text, also without JavaScript:
 
 ```rust
 // ui/pages/settings.lynrs
@@ -71,18 +70,17 @@ pub fn Settings() -> Node {
     let mut about = state("Likes tea");
     return (
         <form>
-            <select value={size} onMount={|el| el.value = size} onChange={|e| size = e.target.value}>
+            <select value={size} onChange={|e| size = e.target.value}>
                 <option value="s">Small</option>
                 <option value="m">Medium</option>
             </select>
-            <textarea value={about} onMount={|el| el.value = about} onInput={|e| about = e.target.value}></textarea>
+            <textarea value={about} onInput={|e| about = e.target.value}></textarea>
         </form>
     );
 }
 ```
 
-For a select, `selected={size == "m"}` on each option does the same, also without JavaScript. Where nothing follows state, write the text between the tags:
-`<textarea name="about">{about}</textarea>`.
+For a `<select multiple>`, put `selected={...}` on each option instead.
 
 ### Trusted HTML
 

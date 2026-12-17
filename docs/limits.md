@@ -6,7 +6,6 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 
 | | |
 | --- | --- |
-| `<select>` and `<textarea>` don't show their first value (**bug**) | [Select and textarea](components.md#select-and-textarea) |
 | Components are rendered by the server only, so their props don't follow the parent's state | [Props](components.md#props), [`context()`](context.md) |
 | A component with state can't return a `Result` | [When there is nothing to show](pages.md#when-there-is-nothing-to-show) |
 | `match` with `Ok` and `Err` on a server function without a `Result` compiles, and fails in the browser (**bug**) | [Errors](components.md#errors) |
@@ -22,9 +21,7 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 
 ## Pages
 
-- The first page that fits wins, so `/blog/new` in a file beside `/blog/[slug]` is never reached (**bug**): [Choosing the URL yourself](pages.md#choosing-the-url-yourself).
-- Text parameters aren't decoded: `%20` stays (**bug**): [Parameters](pages.md#parameters).
-- One layout for all pages. A second one replaces the first or is ignored, without a message (**bug**): [The layout](pages.md#the-layout).
+- One layout for all pages. For a part of the site with a frame of its own, use a component: [The layout](pages.md#the-layout).
 - No pattern for several segments. `<html lang="en">` is fixed.
 
 ## Requests
@@ -40,13 +37,11 @@ What version 0.1.0 doesn't do, or does differently than you may expect. Known er
 
 - Responses are sent whole: no streams, server-sent events or WebSockets. [Live updates](live.md) ask the server from time to time instead.
 - HTTP/1.1 without keep-alive, compression or ranges. A web server in front helps.
-- `HEAD` requests get a body (**bug**).
 
 ## Other services
 
 - **No TLS**: `https://` addresses can't be reached. So OAuth with the usual providers, S3 at Amazon or Cloudflare, and the mail services only work through a proxy:
   [Calling other services](endpoints.md#calling-other-services).
-- Answers in chunks aren't put together (**bug**).
 
 ## Database
 
