@@ -134,7 +134,7 @@ file's own.
 | `cache` | `.lyn-cache` | Folder for generated code and builds. Don't commit it |
 
 Other keys are ignored. **A `lyn.json` that isn't valid JSON is ignored as a whole, without a message**: the app then runs with the defaults
-and without your setup file. `lynrs list` in a deploy script doesn't notice either, so check the file with a JSON tool when something seems
+and without your setup file. `lynrs check` doesn't notice either, so check the file with a JSON tool when something seems
 off.
 
 ## The setup file
