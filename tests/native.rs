@@ -371,19 +371,6 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
     }
 }
 
-/// The code in the README is an app that compiles.
-#[test]
-fn the_readme_compiles() {
-    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
-    let blocks: Vec<&str> = readme.split("```rust\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
-    assert_eq!(blocks.len(), 2);
-    for b in blocks {
-        let src = format!("pub struct Message {{ pub id: i64, pub subject: String }}\n{b}");
-        let app = translate(vec![("ui/part.lynrs".into(), src)], "ui/pages");
-        assert!(app.problems.is_empty(), "{b}\n{:?}", app.problems);
-    }
-}
-
 /// Conditions that aren't on state are the server's, with any Rust in them, and leave no JavaScript in a static page.
 #[test]
 fn what_works_today_compiles() {

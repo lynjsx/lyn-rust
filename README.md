@@ -1,135 +1,145 @@
-# Lyn-Rust (`.lynrs`)
+# Lyn Rust (`.lynrs`)
 
-**Systems-grade Rust safety & speed meets full-stack JSX ergonomics.** A **zero-dependency** full-stack **Rust** framework for interactive web apps — no JavaScript framework, no bundler, and **no Node.js required** at runtime.
+Write a web app in Rust: pages, the parts that react in the browser, and server functions, together in `.lynrs` files. The server renders HTML. Event handlers are translated to JavaScript, and a handler that calls
+a server function makes the HTTP request for you. An app becomes one native program, with no crates besides Lyn and no Node.js.
 
-Full feature & security parity with **Lyn PHP (`phpeir`)**: reactive `.lynrs` components (0 bytes JS on static pages, fine-grained `lyn.js` hydration + tree-shaken `__pe.rust.*` helpers on islands), zero-`async`/`await` direct Server Functions (RPC), realtime `live()` subscriptions (DB write hooks, ETag 304, native SSE `?stream=1`, Redis RESP2, Mercure), durable SQLite job queue with live UI progress & owner-authorized guards, 5-field Cron Scheduler, multipart `UploadedFile` + hardened `LocalDisk` signed URLs + pure-Rust AWS SigV4 `S3Disk`, Mailer (`.lynrs` HTML emails, smuggling-hardened SMTP, Resend/Postmark/Mailgun APIs, `Mailer::fake()`), PBKDF2-HMAC-SHA256 Auth + OAuth 2.0 PKCE S256 + Fail-Closed Validation + **Granular RBAC Permission Objects** (7 `lyn_*` SQL tables), **Microservices `--split` Mode** with single-use replay-protected HMAC tokens, built-in **LSP 3.17 (`lynrs lsp`)**, `AppTester` & `BrowserSession`, **Application Admin Console (`/_lyn/admin`)** with 9 renderers & RFC-4180 CSV Import, and **Lyn Studio (`/_lyn/studio`)**.
+**Version 0.1.0 is a preview.** Some parts don't work yet. Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+
+Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
+
+## An example
 
 ```rust
-pub fn add_to_cart(sku: &str, qty: i64) -> i64 {
-    println!("{qty} of {sku}"); // on the server
-    qty
+// setup.rs
+use std::sync::OnceLock;
+use lyn::db::Connection;
+
+static DB: OnceLock<Connection> = OnceLock::new();
+
+pub fn db() -> &'static Connection {
+    DB.get().expect("setup() opens the database")
 }
 
-#[route("GET", "/shop/{sku}")]
-pub fn ProductPage(sku: &str) -> Node {
-    let mut qty = state(1);
-    let mut in_cart = state(0);
-    let hint = if qty > 9 { "That is a lot of tea" } else { "" };
+pub fn setup(s: &mut lyn::Setup) -> Result<(), String> {
+    let db = Connection::open_sqlite("notes.db", true)?;
+    db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
+    s.live.watch(&db, "notes", "notes");
+    let _ = DB.set(db);
+    Ok(())
+}
+```
+
+```rust
+// ui/pages/index.lynrs
+use crate::bootstrap::db;
+
+#[derive(Clone)]
+pub struct Note {
+    pub id: i64,
+    pub body: String,
+}
+
+pub fn list_notes() -> Vec<Note> {
+    let rows = db().query("SELECT id, body FROM notes ORDER BY id DESC LIMIT 50", &[]).unwrap_or_default();
+    rows.iter().map(|r| Note { id: r["id"].as_i64().unwrap_or(0), body: r["body"].as_str().unwrap_or("").into() }).collect()
+}
+
+#[rate_limit(max = 20, decay = 60)]
+pub fn add_note(body: &str) -> Result<Vec<Note>, String> {
+    let body = body.trim();
+    if body.len() < 2 { return Err("Write a little more".into()); }
+    db().execute("INSERT INTO notes (body) VALUES (?)", &[body.into()])?;
+    Ok(list_notes())
+}
+
+pub fn Index() -> Node {
+    Page::title("Notes");
+    let mut notes: Vec<Note> = live("notes", list_notes());
+    let mut draft = state("");
+    let mut error = state("");
 
     return (
-        <article class="card">
-            <h2>{sku}</h2>
-            <p>Quantity: {qty} {hint}</p>
-            <button onClick={|| qty = max(1, qty - 1)}>-</button>
-            <button onClick={|| qty += 1}>+</button>
-            <button onClick={|| in_cart = add_to_cart(sku, qty)}>Add to cart</button>
-            <p>{in_cart} in your cart</p>
-        </article>
+        <main>
+            <h1>Notes</h1>
+            <form onSubmit={|e| {
+                e.prevent_default();
+                match add_note(draft) {
+                    Ok(list) => { notes = list; draft = ""; error = ""; }
+                    Err(e) => error = e,
+                }
+            }}>
+                <input value={draft} onInput={|e| draft = e.target.value} />
+                <button disabled={draft.trim().is_empty()}>Add</button>
+            </form>
+            <p class="error">{error}</p>
+            <ul>{notes.iter().map(|n| <li key={n.id}>{n.body}</li>)}</ul>
+        </main>
     );
 }
 ```
+
+```json
+{ "bootstrap": "setup.rs" }
+```
+
+- `list_notes` and `add_note` are plain Rust on the server. The handler calls `add_note` as if it were local.
+- `live(...)` asks again when the table changes, so a note added in one window shows up in the others.
+- The page works as HTML before any script runs, and a page without state or handlers brings no script in production.
+- Code that the browser can't run is an error when you build, at its line of the `.lynrs` file.
 
 ## Quickstart
 
-Requires **Rust 1.85+** (zero external Cargo dependencies; links system `libsqlite3` by default, or pass `--no-default-features` for 100% pure-Rust builds).
+You need Rust 1.85 or newer, and SQLite's library (`libsqlite3-dev` on Debian and Ubuntu).
 
 ```bash
-# Build lynrs CLI & run full test suite
-cargo build --release
-cargo test
+git clone https://github.com/lynjsx/lyn-rust
+cargo install --path lyn-rust      # the command lynrs; keep the clone, apps are compiled with it
 
-# Scaffold a new app (presets: default fullstack, --minimal, --api, --saas)
-cargo run -- new my-app
-cd my-app
-
-# Static-check .lynrs templates & inspect routes/RPCs/permissions
-lynrs check
-lynrs list
-
-# Build the app, run it, and build it again on every change; with Studio (/_lyn/studio) and Admin (/_lyn/admin)
-lynrs serve --port 8080
-
-# One optimized program: dist/app
-lynrs build
+lynrs new hello && cd hello
+lynrs serve                        # http://127.0.0.1:8080, built again when you save
+lynrs build                        # one optimized program: dist/app
 ```
 
-`lynrs` compiles your app with the sources of lyn-rust, so keep the checkout (it finds the one it was built in, or `LYN_RUST_ROOT`).
+[Getting Started](docs/getting-started.md) goes on from here.
 
-## How an App Runs
+## What is in it
 
-`lynrs serve` turns each `.lynrs` file into a `.rs` file with the same line numbers (`.lyn-cache/app/src`), builds them with `cargo` as one program, and runs it. Functions, types, constants and everything else in a file are your Rust, compiled as it is; markup becomes calls of `lyn::rt`, and event handlers and what depends on state also become JavaScript. A compile error is shown at its line of the `.lynrs` file, in the terminal and on the open page, while the last build keeps running.
+| Part | | Guide |
+| --- | --- | --- |
+| Components | `state()`, derived values, `if` and `match` that follow state, `context()` | [Components](docs/components.md) |
+| Pages | Files as URLs, parameters, a layout, titles, 404, navigation in place | [Pages](docs/pages.md) |
+| Server functions | Called from handlers, with checked arguments, `#[auth]`, `#[permission]` and `#[rate_limit]` | [Components](docs/components.md#server-functions) |
+| Endpoints | `#[route]`, uploads, `validate`, CORS | [Endpoints](docs/endpoints.md) |
+| Database | SQLite without a crate: queries, transactions, migrations, models | [Database](docs/database.md) |
+| Auth | Passwords, sessions, tokens, roles, permissions in markup: `<button permission="tasks.delete">`, `is_allowed("...")` | [Auth](docs/auth-and-middleware.md) |
+| Live updates | `live()` and `publish()` | [Live Updates](docs/live.md) |
+| Background work | Jobs with progress and retries, tasks at set times | [Jobs](docs/queue-and-schedule.md) |
+| Storage, mail, cache | Local disk, MinIO, mail through a local server, memory and Redis. No TLS to other services yet | [Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Cache](docs/cache.md) |
+| Admin console | `/_lyn/admin`: functions marked `#[admin]`, roles and Permission Objects. Its page doesn't work in 0.1.0; its functions and API do | [Admin Console](docs/admin.md) |
+| Tools | Reloading that keeps state, tests beside the code, a language server, Studio, one program for production | [Hot Reloading](docs/hot-reloading.md), [Testing](docs/testing.md), [Editors](docs/editors.md), [Studio](docs/studio.md), [Deploying](docs/building-and-deploying.md) |
 
-- `pub` functions, structs, enums and constants of other `.lynrs` files are there without a `use`.
-- A function that an event handler calls is a **server function**: `onClick={|| msg = shout("hey")}` runs `shout` on the server. Only functions that browser code calls can be called from outside. Parameters and results are numbers, `bool`, `String`, `Option`, `Vec`, maps, tuples, `Json`, and structs and enums (without data) of `.lynrs` files made of these; a `&Request` parameter gets the request. `Err(String)` is a message for the visitor, which `match half(n) { Ok(v) => ..., Err(e) => ... }` in a handler can read; any other error is logged and stays on the server.
-- A page is a component with `#[route("GET", "/item/{id}")]`, or the one of a file in `ui/pages`. Its parameters are those of its address. `Page::title()`, `Page::head()`, `Page::redirect()`, `Page::path()` and `Page::query("q", "")` are about the page.
-- `#[auth]`, `#[permission]` and `#[rate_limit]` run for pages, endpoints and server functions called by a browser, and a component whose `#[permission]` the visitor doesn't have renders nothing. Where an attribute would guard nothing it is an error (`LYNRS011`). A function with `#[admin]` and no guard of its own answers only who the Admin Console lets in, also at its `#[route]`. (Your own Rust calling a function is an ordinary call: guards are for calls from outside.)
-- Your users, a database, middlewares: `"bootstrap": "setup.rs"` in `lyn.json` names a Rust file with `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`. `s.user(|req| ...)` says who is asking. Without it, whoever the Admin Console lets in is the one user.
+## Documentation
 
-The bundled example apps are different: their server functions are part of `lynrs` (`"demo"` in their `lyn.json`), and their markup uses some shorthands that aren't Rust.
+- Start: [Getting Started](docs/getting-started.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
+- Pages and components: [Components](docs/components.md), [Pages, Layouts and Navigation](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md),
+  [UI Components](docs/ui-components.md)
+- Server: [JSON Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md),
+  [Auth, Permissions and Middleware](docs/auth-and-middleware.md), [Admin Console](docs/admin.md), [Security](docs/security.md)
+- Live and background: [Live Updates](docs/live.md), [Jobs and Schedules](docs/queue-and-schedule.md), [Microservices](docs/microservices.md)
+- Working with it: [Hot Reloading](docs/hot-reloading.md), [Lyn Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md),
+  [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)
 
-## Conditions: `if`
+For AI assistants there is [llms.txt](llms.txt).
 
-An `if` that reads state works the way it reads. Locals computed from state are computed again in the browser, with the values given in branches and loops, and so is the markup the component returns, with its handlers:
-
-```rust
-pub fn Inbox(messages: &[Message]) -> Node {
-    let mut unread = state(12);
-    let mut open: Option<i64> = state(None);
-
-    let mut label = "No messages";
-    if unread > 9 { label = "Lots of messages"; } else if unread > 0 { label = "A few messages"; }
-
-    if let Some(id) = open {
-        return (<article><button onClick={|| open = None}>Back</button><p>Message {id}</p></article>);
-    }
-    return (
-        <section>
-            <h2>{label}</h2>
-            <button onClick={|| unread = 0}>Mark as read</button>
-            <ul>{messages.iter().map(|m| <li key={m.id} onClick={|| open = Some(m.id)}>{m.subject}</li>)}</ul>
-        </section>
-    );
-}
-```
-
-`if`/`else`, `if let`, `let ... else`, `match`, `for`, `while`, early returns, an `if` or `match` at the end, markup in a local, and `Page::title()` in a branch all follow state. What the browser can't follow or run is an error at its line, never a page that stays as it was:
-
-| Code that depends on state | Write instead |
-| --- | --- |
-| A function of yours on a value that changes: `let rows = search(&query);` (`LYNRS012`) | Call it in the event handler and keep the result in a state. |
-| A method or a `std` function the browser doesn't have (`LYNRS012`) | Compute it on the server: in a `let` that reads no state, or a server function. |
-| `return` in a loop, or a local changed one field at a time (`LYNRS014`) | Find what you look for first, then choose with `if`; give a local whole values with `=`. |
-| A component tag in markup that is rendered again, or given a value that changes (`LYNRS013`) | Keep the tag where it always is and put the `if` inside the component, or write its markup there. |
-| `7 / n` where the type isn't known, `{:?}`, `.collect()` without a type (`LYNRS012`) | Declare the type; use `{}`. |
-
-The types of what a handler does are checked where the compiler knows them (a string for a number is an error), not by `rustc`: handlers only exist as JavaScript. Numbers there are exact up to 2^53, and don't overflow at the end of their type.
-
-### What the Page of a Visitor Has
-
-The server decides a condition that reads no state, once, and the browser gets the answer. A page has no value that only markup, handlers and titles its visitor can't come to need: not in `if is_admin { ... }` or after `if !is_admin { return ...; }`, not with state in the same condition (`if open && is_admin`, in either order), and not through locals that hold such conditions. A value whose condition the server can't work out (it depends on an item of a list, or on a closure) is the error `LYNRS014`: compute that condition in a `let` of its own.
-
-What a page does have:
-
-- the first value of each `state()`, `context()` and `live()` that something the visitor can come to reads, whole;
-- of the server's values, what browser code reads: of a row in a list the fields it reads, but of every row. A row that is kept in a state, compared or passed to a server function is sent whole. A list whose rows are chosen by state is sent whole; choose on the server what a visitor may not have;
-- the answers to the server's conditions (`true` or `false`), and the arithmetic with state: `if limit * n > 3 { note }` sends `limit` and `note` to everyone;
-- the code of every handler and every branch, with the text and the literals in it, for everyone. Don't write a secret in markup, and check permissions again in the server functions handlers call.
-
-A server value that only a branch on state shows (`{if open { day(created) } else { "" }}`) is computed when the page is rendered, whether it is open or not.
-
-## Full-Stack Showcase Apps
+## Working on Lyn Rust
 
 ```bash
-cargo run -- serve examples/site --port 8080       # Kumo Tea & Craft storefront
-cargo run -- serve examples/taskboard --port 8080  # Rust TaskBoard (DnD, CSV Import, --split)
-cargo run -- serve examples/roster --port 8080     # ShiftGrid Hospital Roster
-cargo run -- serve examples/coop --port 8080       # BayaniCoop Member Portal
+cargo test                   # needs node for the checks of browser code
+cargo test --test docs       # compiles the code in the README, llms.txt and the guides
+npm ci && npm run build      # after a change in runtime/: writes runtime/dist
 ```
 
-Use them to look around; `tests/native_app` is an app written the way yours would be.
+`lynrs` turns each `.lynrs` file into a `.rs` file with the same line numbers, in `.lyn-cache/app`, and builds them with Cargo as one program. `src/native` has the translation and what it runs on; `tests/native_app` is an
+app that uses all of it. The apps in `examples/` are [older than that](docs/limits.md#the-bundled-examples).
 
-## Security & Hardening Baseline (H-01..H-35)
-
-Lyn-Rust implements all 35 controls from the common Lyn hardening baseline (`feedback/hardening-baseline.md`), verified by `tests/hardening_baseline.rs` and `tests/e2e_server.rs`. Report security issues privately via [`SECURITY.md`](SECURITY.md).
-
-Lyn-Rust is MIT licensed.
+Report security problems as [SECURITY.md](SECURITY.md) says. Lyn Rust is MIT licensed.

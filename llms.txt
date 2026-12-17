@@ -1,39 +1,87 @@
 # Lyn Rust (.lynrs · v0.1.0)
 
-> Version: v0.1.0 · Canonical: https://lynjsx.com/rust/llms.txt · Umbrella: https://lynjsx.com/llms.txt
-> Zero-dependency full-stack JSX-in-Rust (.lynrs) framework with complete feature & security parity with Lyn PHP (phpeir). Static components ship 0 bytes of JS; interactive islands compile to minimal fine-grained DOM reactivity on top of an embedded `lyn.js` runtime + tree-shaken `__pe.rust.*` helpers.
+> Version: v0.1.0 (preview) · Repository: https://github.com/lynjsx/lyn-rust
+> Full-stack web framework for Rust 1.85+, without crates. A `.lynrs` file is Rust with markup. A function that starts with a capital and returns `Node` is a component; others are plain Rust on the server. The server renders HTML; event handlers, derived values and changing markup are translated to JavaScript. A handler that calls a function of a `.lynrs` file calls it on the server (`POST /_lyn/rpc`), without `await`. The app is compiled to one native program.
 
-## CLI Verification Loop
+## Commands
 
 ```bash
-cargo test                                # Unit, E2E HTTP server, and H-01..H-35 security tests
-cargo run -- new my-app && cargo run -- serve my-app   # Your app: built with cargo, run, rebuilt on change
-cargo run -- build my-app                 # One optimized program: my-app/dist/app
-cargo run -- check my-app                 # What can't be followed or run, with file:line:col (rustc's own errors come with serve and build)
-cargo run -- list examples/taskboard      # List pages, RPCs, Permission Objects, and services
-cargo run -- split:plan examples/taskboard --replicas 2 --port 8080
-cargo run -- serve examples/taskboard --port 8080
+cargo install --path lyn-rust      # not on crates.io: clone the repository and keep the clone (or set LYN_RUST_ROOT)
+lynrs new my-app && cd my-app
+lynrs serve --port 8080            # builds with cargo, runs, builds again on every change
+lynrs check                        # what can't be translated or followed (LYNRS codes). Not rustc's errors: those come from serve and build
+lynrs list                         # pages, server functions, permissions, services
+lynrs build                        # dist/app; run it in the folder with lyn.json, public/ and .env
+lynrs cache && cargo test --manifest-path .lyn-cache/app/Cargo.toml   # tests in #[cfg(test)] modules of .lynrs files
 ```
 
-## Directives (Both Rust `#[...]` Attributes and `//lyn:...` Comments Supported)
+`lyn.json`: `{"navigation": "spa", "bootstrap": "setup.rs"}`. `setup.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: database, `s.user(|req| ...)`, roles, middleware (`s.app.pipeline.push`), jobs. Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
 
-- `#[route("GET", "/path/{param}")]` / `//lyn:route GET /path/{param}`
-- `#[auth("ability", redirect = "/login")]` / `//lyn:auth ability`
-- `#[permission("tasks.create", label = "Create Tasks", group = "Tasks")]` / `//lyn:permission ...`
-- `#[admin(group = "Operations", kind = "table|stats|chart|log|detail|form|import|action|custom", title = "...")]`
-- `#[rate_limit(max = 60, decay = 60, key = "api")]`
-- `#[middleware("AuditMw")]`
-- `#[service("analytics")]`
+## A page
 
-## Key Rules
+`ui/pages/index.lynrs` is `/`, `ui/pages/blog/[slug].lynrs` is `/blog/{slug}`; or put `#[route("GET", "/x/{id}")]` on a component.
 
-- Capitalized `pub fn` returning `Node` is a Component; lowercase `pub fn` called from an event handler becomes a typed RPC at `POST /_lyn/rpc` automatically (`await __lyn.callServer(...)`).
-- Event handlers are closures that become JavaScript, with Rust's meaning. Both Rust closures (`|| ...`, `|e| ...`) and JS arrows (`() => ...`, `(e) => ...`) work in event handlers.
-- Reactive hooks (`state`, `context`, `live`, `live_channel`, `call`) must be declared at component top level (`LYNRS003`).
-- `html={trusted}` cannot have children (`LYNRS002`); `srcdoc={...}` (`LYNRS005`) and lowercase `on*={...}` (`LYNRS006`) are compile errors.
-- Granular RBAC permissions (`permission="..."`, `#[permission(...)]`, `is_allowed(...)`) auto-discover into `/_lyn/admin#rbac` and enforce identically in SSR and browser JS without leaking `permission=` to DOM HTML.
-- Production mode (`LYN_ENV=production` or `APP_ENV=production`) requires `APP_SECRET` >= 32 bytes, disables Studio/HMR/debug errors, forces `Secure` cookies, and fail-closes `/_lyn/admin` unless configured.
-- An app's `.lynrs` files are Rust: `lynrs serve` writes them as a Cargo package in `.lyn-cache/app` and runs it. `pub` items of other `.lynrs` files need no `use`. In the prelude: `state`, `context`, `live`, `publish`, `Page`, `Request`, `Response`, `RpcError`, `Json`, `map`, `filter`, `max`, `min`, `len`, `cx`, `parse_int`, `parse_float`, `number_format`, `ucfirst`, `url_encode`, `is_allowed`. `"bootstrap": "setup.rs"` in lyn.json names a file with `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>` (users, database, middlewares).
-- The bundled examples (`"demo"` in lyn.json) are not a reference for syntax: they use `? :`, `try`/`catch`, `call()` and fields of `Json`, and their server functions are part of `lynrs`. Write Rust as in `tests/native_app`.
-- `if`, `if let`, `let else`, `match`, loops and early returns on state follow it in the browser. Errors: `LYNRS012` the browser can't run it, `LYNRS013` a component tag where the browser renders, `LYNRS014` it can't be followed, or the server can't decide who may have a value, `LYNRS011` a guard that would not run, `LYNRS016` a parameter that can't come from outside.
-- A condition that reads no state is the server's: values that only its other branch needs are not in the page. The text and code of every branch, and whole first values of state, are.
+```rust
+// ui/pages/index.lynrs
+#[derive(Clone)]
+pub struct Item { pub id: i64, pub title: String }         // structs and plain enums of .lynrs files travel as JSON
+
+pub fn save(title: &str) -> Result<Item, String> {          // server function, because a handler calls it: anyone can call it
+    if title.trim().is_empty() { return Err("A title, please".into()); }   // Err(String) is for the visitor
+    Ok(Item { id: 1, title: title.trim().to_string() })
+}
+
+pub fn Index() -> Node {
+    Page::title("Home");
+    let mut title = state("");                               // top of the component only; changes in handlers only
+    let mut items: Vec<Item> = state(vec![]);                // write the type when the first value doesn't say it
+    let mut error = state("");
+    let label = if items.len() > 9 { "many" } else { "few" };  // derived: computed again in the browser
+
+    return (
+        <main>
+            <input value={title} onInput={|e| title = e.target.value} />
+            <button onClick={|| match save(title) {
+                Ok(i) => { items.push(i); title = ""; error = ""; }
+                Err(e) => error = e,
+            }}>Save</button>
+            <ul>{items.iter().map(|i| <li key={i.id}>{i.title}</li>)}</ul>
+            <p>{items.len()} items, {label}</p>
+            {if error != "" { <p class="error">{error}</p> }}
+        </main>
+    );
+}
+```
+
+## Rules
+
+- **Prelude of `.lynrs` files** (no `use`): `Node`, `Page`, `state`, `context`, `live`, `publish`, `cx`, `is_allowed`, `Request`, `Response`, `RpcError`, `UploadedFile`, `Json`, `ToJson`, `FromJson`, `map`, `filter`, `max`, `min`, `len`, `parse_int`, `parse_float`, `number_format`, `ucfirst`, `url_encode`. `pub` items of other `.lynrs` files need no `use`, so their names must be unique in the app.
+- **State**: `state(x)`, `context("name", x)` (shared by the page's components), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`).
+- **Conditions on state follow it**: `if`, `if let`, `let else`, `match`, loops, early returns. A component tag can't stand in markup that is rendered again, and can't be given a value that changes or a handler (`LYNRS013`).
+- **Browser code is a subset of Rust**, and the rest is the error `LYNRS012`. Not: `?`, `{:?}`, `.sort_by`, `.split_once`, string slices by byte, `std::time`, `.unwrap_or_else(|| constant)`, `.collect()` without a type, closures that call the server inside `.map`. Move it to the server: a `let` that reads no state, or a server function.
+- **`match f(x) { Ok(..), Err(..) }` in a handler needs a server function that returns a `Result`.** Give one to every function with a guard.
+- **Handlers also know** `navigate("/x")`, `Page::redirect("/x")`, `alert`, `confirm`, `println!`, and the browser through the event: `e.prevent_default()`, `e.target.value`, `e.key`; `onMount={|el| ...}`. Give `<select>` and `<textarea>` their first value with `onMount={|el| el.value = x}`.
+- **Endpoints**: `#[route("POST", "/api/x/{id}")]` on a function that doesn't return `Node`. Parameters come by name from the path, query, form or JSON body; `req: &Request` gets the request. Returns a struct, `Vec`, `Json`, text, `Response` or a `Result` of these.
+- **Errors**: `Err(String)` is 422 and `Err(RpcError::not_found("..."))` has its status; the visitor sees the text. `Box<dyn std::error::Error>` is logged, and the visitor sees "Internal Server Error".
+- **Page parameters** come from the path only. Others: `Page::query("q", "")`. A page may return `Result<Node, RpcError>` if it has no state of its own. One `ui/pages/layout.lynrs` (`children: Node`) goes around all pages.
+- **Forms with files or a session cookie** post to an endpoint: `<form method="post" action="/login">`.
+
+## Auth and permissions
+
+- `s.user(|req| Option<String>)` says who is asking. Without it, whoever the admin console lets in is the only user.
+- `#[auth]`, `#[auth(redirect = "/login")]`, `#[auth("ability")]`, `#[permission("tasks.edit", label = "Edit tasks", group = "Tasks")]`, `#[rate_limit(max = 10, decay = 60)]` work on pages, endpoints and server functions; `#[permission]` on a component makes it render nothing. Where an attribute would guard nothing it is the error `LYNRS011`. There is no `#[middleware]`.
+- Permission Objects are collected from `#[permission]`. In markup: `permission="tasks.edit"` and `is_allowed("tasks.edit")` (only in components and handlers). Roles: `s.permissions.create_role`, `set_role_permissions`, `assign_role_to_user`, `attach_db`.
+- `lyn::auth::AuthManager` has passwords, sessions (in memory), tokens.
+- `/_lyn/admin`: functions with `#[admin(group = "Orders", kind = "table", title = "...")]`, for who the console lets in (`LYN_ADMIN_PASSWORD` in production). The console's page doesn't work in 0.1.0; its sign-in, its functions (from handlers of your own page) and its API do.
+
+## Not in this version
+
+No TLS for outgoing requests (so no `https://` calls, remote S3, OAuth providers or mail services without a local proxy), no other crates in apps, no streams, no nested layouts. `lynrs migrate`, `schedule:*`, `queue:*` and `test` do nothing useful: use `lyn::db::Migrator`, `lyn::schedule::Scheduler` and `lyn::queue::Queue` in `setup.rs`. The apps in `examples/` use an older syntax: don't copy it.
+
+## Guides
+
+- [Index](docs/README.md), [Getting Started](docs/getting-started.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
+- [Components](docs/components.md), [Pages](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md), [UI Components](docs/ui-components.md)
+- [Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Auth, Permissions and Middleware](docs/auth-and-middleware.md), [Admin Console](docs/admin.md), [Security](docs/security.md)
+- [Live Updates](docs/live.md), [Jobs and Schedules](docs/queue-and-schedule.md), [Microservices](docs/microservices.md)
+- [Hot Reloading](docs/hot-reloading.md), [Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md), [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)

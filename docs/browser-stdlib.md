@@ -101,8 +101,8 @@ their names there. Lyn knows the types of a few; compute with others only after 
 | `e.key`, `e.shiftKey`, `e.ctrlKey`, `e.metaKey`, `e.altKey` | Of the keyboard |
 | `e.prevent_default()`, `e.stop_propagation()` | Or by their own names, `e.preventDefault()` |
 
-Through the event, or the element that `onMount` gets, a handler reaches the rest of the browser. `e.view` is the window, in mouse, keyboard and
-`input` events; elsewhere, as in `onChange`, it is `e.target.ownerDocument.defaultView`:
+Through the event, or the element that `onMount` gets, a handler reaches the rest of the browser. `e.view` is the window in mouse and keyboard
+events. In others, such as `onInput`, `onChange` and `onSubmit`, take `e.target.ownerDocument.defaultView`:
 
 ```rust
 // ui/pages/notes.lynrs
