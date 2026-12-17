@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Lyn DevTools",
+  "version": "0.1.0",
+  "description": "A Lyn panel in the browser's DevTools: a page's islands and components, their state and props (state can be edited), the server functions it calls, and the errors it reports.",
+  "homepage_url": "https://github.com/lyn-framework/lyn",
+  "minimum_chrome_version": "102",
+  "devtools_page": "devtools.html",
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

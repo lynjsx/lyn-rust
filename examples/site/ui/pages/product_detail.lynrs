@@ -1,0 +1,23 @@
+// /products/{sku} — Redirects /products/tea -> /products/green-tea; 404 for unknown SKUs.
+#[route("GET", "/products/{sku}")]
+pub fn Product(sku: &str) -> Node {
+    let mut qty = state(1);
+    let mut cart = context("cart", {});
+    let in_cart = get(cart, sku, 0);
+
+    return (
+        <article>
+            <h1>{product.name}</h1>
+            <p>{product.about}</p>
+            <p>
+                <button type="button" onClick={|| qty = max(1, qty - 1)}>-</button>
+                {" "}{qty}{" "}
+                <button type="button" onClick={|| qty += 1}>+</button>
+                {" "}{money(product.price)} each
+                {" "}<button type="button" class="add" onClick={|| cart = set_key(cart, sku, get(cart, sku, 0) + qty)}>Add to cart</button>
+            </p>
+            <p class="in-cart">{in_cart > 0 ? (to_string(in_cart) + " in your cart") : ""}</p>
+            <p><a href="/products">Back to products</a></p>
+        </article>
+    );
+}

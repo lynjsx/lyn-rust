@@ -1,0 +1,26 @@
+[package]
+name = "lyn-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Zero-dependency full-stack JSX-in-Rust (.lynrs) reactive web framework with RPC, Live realtime, Studio, Admin Console, Granular RBAC, ORM, Queue, Schedule, Mail, Storage, OAuth, and Microservices mesh."
+repository = "https://github.com/lynjsx/lyn-rust"
+homepage = "https://lynjsx.com/rust"
+keywords = ["web", "jsx", "ssr", "reactive", "fullstack"]
+categories = ["web-programming::http-server", "template-engine"]
+
+[lib]
+name = "lyn"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lynrs"
+path = "src/main.rs"
+
+[features]
+default = ["sqlite"]
+sqlite = []
+
+# Zero external runtime dependencies! Uses Rust stdlib (+ optional system libsqlite3 via build.rs).
+[dependencies]

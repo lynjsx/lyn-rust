@@ -1,0 +1,712 @@
+//! Native SQLite3 C-ABI Driver (zero external crates; optional `--no-default-features` fallback).
+//! Features: WAL mode, foreign keys, busy timeout, prepared statements, nested SAVEPOINT transactions,
+//! commit-deferred table write hooks (for `live()` auto-tracking), and SQL profiler query log.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "sqlite")]
+use std::time::Instant;
+
+use crate::json::Json;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl SqlValue {
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            SqlValue::Int(i) => Some(*i),
+            SqlValue::Float(f) => Some(*f as i64),
+            SqlValue::Text(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            SqlValue::Float(f) => Some(*f),
+            SqlValue::Int(i) => Some(*i as f64),
+            SqlValue::Text(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            SqlValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        match self {
+            SqlValue::Null => Json::Null,
+            SqlValue::Int(i) => Json::Int(*i),
+            SqlValue::Float(f) => Json::Float(*f),
+            SqlValue::Text(s) => Json::Str(s.clone()),
+            SqlValue::Blob(b) => Json::Str(crate::crypto::base64_encode(b)),
+        }
+    }
+
+    pub fn from_json(v: &Json) -> Self {
+        match v {
+            Json::Null => SqlValue::Null,
+            Json::Bool(b) => SqlValue::Int(if *b { 1 } else { 0 }),
+            Json::Int(i) => SqlValue::Int(*i),
+            Json::Float(f) => SqlValue::Float(*f),
+            Json::Str(s) => SqlValue::Text(s.clone()),
+            Json::Array(_) | Json::Object(_) => SqlValue::Text(v.to_json_string()),
+        }
+    }
+}
+
+impl From<i64> for SqlValue {
+    fn from(v: i64) -> Self {
+        SqlValue::Int(v)
+    }
+}
+impl From<i32> for SqlValue {
+    fn from(v: i32) -> Self {
+        SqlValue::Int(v as i64)
+    }
+}
+impl From<f64> for SqlValue {
+    fn from(v: f64) -> Self {
+        SqlValue::Float(v)
+    }
+}
+impl From<&str> for SqlValue {
+    fn from(v: &str) -> Self {
+        SqlValue::Text(v.to_string())
+    }
+}
+impl From<String> for SqlValue {
+    fn from(v: String) -> Self {
+        SqlValue::Text(v)
+    }
+}
+impl From<bool> for SqlValue {
+    fn from(v: bool) -> Self {
+        SqlValue::Int(if v { 1 } else { 0 })
+    }
+}
+
+pub type Row = BTreeMap<String, SqlValue>;
+
+pub fn row_to_json(row: &Row) -> Json {
+    let mut obj = Json::object();
+    for (k, v) in row {
+        obj.insert(k.clone(), v.to_json());
+    }
+    obj
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryLogEntry {
+    pub sql: String,
+    pub duration_ms: f64,
+    pub row_count: usize,
+}
+
+pub type WriteHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(feature = "sqlite")]
+mod ffi {
+    use std::ffi::{c_char, c_int, c_void};
+
+    pub enum Sqlite3 {}
+    pub enum Sqlite3Stmt {}
+
+    pub const SQLITE_OK: c_int = 0;
+    pub const SQLITE_ROW: c_int = 100;
+    pub const SQLITE_DONE: c_int = 101;
+
+    pub const SQLITE_INTEGER: c_int = 1;
+    pub const SQLITE_FLOAT: c_int = 2;
+    pub const SQLITE_TEXT: c_int = 3;
+    pub const SQLITE_BLOB: c_int = 4;
+    pub const SQLITE_NULL: c_int = 5;
+
+    pub const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+    pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+    pub const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
+
+    unsafe extern "C" {
+        pub fn sqlite3_open_v2(
+            filename: *const c_char,
+            pp_db: *mut *mut Sqlite3,
+            flags: c_int,
+            z_vfs: *const c_char,
+        ) -> c_int;
+        pub fn sqlite3_close(db: *mut Sqlite3) -> c_int;
+        pub fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
+        pub fn sqlite3_exec(
+            db: *mut Sqlite3,
+            sql: *const c_char,
+            callback: Option<extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
+            arg: *mut c_void,
+            errmsg: *mut *mut c_char,
+        ) -> c_int;
+        pub fn sqlite3_free(ptr: *mut c_void);
+        pub fn sqlite3_prepare_v2(
+            db: *mut Sqlite3,
+            z_sql: *const c_char,
+            n_byte: c_int,
+            pp_stmt: *mut *mut Sqlite3Stmt,
+            pz_tail: *mut *const c_char,
+        ) -> c_int;
+        pub fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_bind_null(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
+        pub fn sqlite3_bind_int64(stmt: *mut Sqlite3Stmt, idx: c_int, val: i64) -> c_int;
+        pub fn sqlite3_bind_double(stmt: *mut Sqlite3Stmt, idx: c_int, val: f64) -> c_int;
+        pub fn sqlite3_bind_text(
+            stmt: *mut Sqlite3Stmt,
+            idx: c_int,
+            val: *const c_char,
+            n_bytes: c_int,
+            destructor: isize,
+        ) -> c_int;
+        pub fn sqlite3_bind_blob(
+            stmt: *mut Sqlite3Stmt,
+            idx: c_int,
+            val: *const c_void,
+            n_bytes: c_int,
+            destructor: isize,
+        ) -> c_int;
+        pub fn sqlite3_column_count(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_column_name(stmt: *mut Sqlite3Stmt, idx: c_int) -> *const c_char;
+        pub fn sqlite3_column_type(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
+        pub fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, idx: c_int) -> i64;
+        pub fn sqlite3_column_double(stmt: *mut Sqlite3Stmt, idx: c_int) -> f64;
+        pub fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, idx: c_int) -> *const u8;
+        pub fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, idx: c_int) -> *const c_void;
+        pub fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
+        pub fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
+        pub fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
+    }
+
+    pub const SQLITE_TRANSIENT: isize = -1;
+}
+
+struct InnerDb {
+    #[cfg(feature = "sqlite")]
+    raw: *mut ffi::Sqlite3,
+    tx_depth: usize,
+    pending_write_tables: Vec<String>,
+    write_hooks: Vec<WriteHook>,
+    query_log: Vec<QueryLogEntry>,
+}
+
+// SAFETY: InnerDb is always accessed exclusively behind a Mutex.
+unsafe impl Send for InnerDb {}
+
+impl Drop for InnerDb {
+    fn drop(&mut self) {
+        #[cfg(feature = "sqlite")]
+        if !self.raw.is_null() {
+            unsafe {
+                ffi::sqlite3_close(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Connection {
+    inner: Arc<Mutex<InnerDb>>,
+    pub path: String,
+}
+
+impl Connection {
+    pub fn open_memory() -> Result<Self, String> {
+        Self::open_sqlite(":memory:", false)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn open_sqlite(path: &str, wal: bool) -> Result<Self, String> {
+        use std::ffi::CString;
+        if path.contains('\0') {
+            return Err("Database path contains NUL byte".to_string());
+        }
+        let cpath = CString::new(path).map_err(|_| "Invalid DB path")?;
+        let mut raw: *mut ffi::Sqlite3 = std::ptr::null_mut();
+        let flags = ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_FULLMUTEX;
+        let rc = unsafe { ffi::sqlite3_open_v2(cpath.as_ptr(), &mut raw, flags, std::ptr::null()) };
+        if rc != ffi::SQLITE_OK || raw.is_null() {
+            let msg = if !raw.is_null() {
+                let s = unsafe { std::ffi::CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { ffi::sqlite3_close(raw) };
+                s
+            } else {
+                format!("sqlite3_open_v2 failed ({})", rc)
+            };
+            return Err(msg);
+        }
+
+        let conn = Self {
+            inner: Arc::new(Mutex::new(InnerDb {
+                raw,
+                tx_depth: 0,
+                pending_write_tables: Vec::new(),
+                write_hooks: Vec::new(),
+                query_log: Vec::new(),
+            })),
+            path: path.to_string(),
+        };
+
+        conn.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        if wal && path != ":memory:" {
+            let _ = conn.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        }
+        Ok(conn)
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub fn open_sqlite(path: &str, _wal: bool) -> Result<Self, String> {
+        Err(format!("SQLite feature is disabled; cannot open '{}'", path))
+    }
+
+    pub fn add_write_hook(&self, hook: WriteHook) {
+        self.inner.lock().unwrap().write_hooks.push(hook);
+    }
+
+    pub fn query_log(&self) -> Vec<QueryLogEntry> {
+        self.inner.lock().unwrap().query_log.clone()
+    }
+
+    pub fn clear_query_log(&self) {
+        self.inner.lock().unwrap().query_log.clear();
+    }
+
+    /// Executes one or more SQL statements without parameters (DDL / migrations / scripts).
+    #[cfg(feature = "sqlite")]
+    pub fn exec(&self, sql: &str) -> Result<(), String> {
+        use std::ffi::CString;
+        if sql.contains('\0') {
+            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
+        }
+        let csql = CString::new(sql).map_err(|_| "Invalid SQL string")?;
+        let start = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe { ffi::sqlite3_exec(guard.raw, csql.as_ptr(), None, std::ptr::null_mut(), &mut errmsg) };
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        record_log(&mut guard, sql, elapsed, 0);
+        if rc != ffi::SQLITE_OK {
+            let msg = if !errmsg.is_null() {
+                let s = unsafe { std::ffi::CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
+                unsafe { ffi::sqlite3_free(errmsg as *mut std::ffi::c_void) };
+                s
+            } else {
+                format!("sqlite3_exec failed ({})", rc)
+            };
+            return Err(msg);
+        }
+        notify_possible_write(&mut guard, sql);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub fn exec(&self, _sql: &str) -> Result<(), String> {
+        Err("SQLite feature disabled".to_string())
+    }
+
+    /// Runs a parameterized query returning rows (`Vec<Row>`). Rejects NUL bytes in SQL (H-22).
+    #[cfg(feature = "sqlite")]
+    pub fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, String> {
+        if sql.contains('\0') {
+            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
+        }
+        let start = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        let rows = query_locked(guard.raw, sql, params)?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        record_log(&mut guard, sql, elapsed, rows.len());
+        Ok(rows)
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Vec<Row>, String> {
+        Err("SQLite feature disabled".to_string())
+    }
+
+    pub fn query_one(&self, sql: &str, params: &[SqlValue]) -> Result<Option<Row>, String> {
+        Ok(self.query(sql, params)?.into_iter().next())
+    }
+
+    /// Runs a parameterized INSERT/UPDATE/DELETE returning `(changes, last_insert_rowid)`.
+    #[cfg(feature = "sqlite")]
+    pub fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<(usize, i64), String> {
+        if sql.contains('\0') {
+            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
+        }
+        let start = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        let _ = query_locked(guard.raw, sql, params)?;
+        let changes = unsafe { ffi::sqlite3_changes(guard.raw) } as usize;
+        let last_id = unsafe { ffi::sqlite3_last_insert_rowid(guard.raw) };
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        record_log(&mut guard, sql, elapsed, changes);
+        notify_possible_write(&mut guard, sql);
+        Ok((changes, last_id))
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub fn execute(&self, _sql: &str, _params: &[SqlValue]) -> Result<(usize, i64), String> {
+        Err("SQLite feature disabled".to_string())
+    }
+
+    pub fn scalar_int(&self, sql: &str, params: &[SqlValue]) -> Result<i64, String> {
+        let rows = self.query(sql, params)?;
+        if let Some(first) = rows.first() {
+            if let Some(val) = first.values().next() {
+                return match val {
+                    SqlValue::Int(i) => Ok(*i),
+                    SqlValue::Float(f) => Ok(*f as i64),
+                    SqlValue::Text(s) => Ok(s.parse().unwrap_or(0)),
+                    _ => Ok(0),
+                };
+            }
+        }
+        Ok(0)
+    }
+
+    pub fn scalar_string(&self, sql: &str, params: &[SqlValue]) -> Result<Option<String>, String> {
+        let rows = self.query(sql, params)?;
+        if let Some(first) = rows.first() {
+            if let Some(val) = first.values().next() {
+                return match val {
+                    SqlValue::Null => Ok(None),
+                    SqlValue::Text(s) => Ok(Some(s.clone())),
+                    SqlValue::Int(i) => Ok(Some(i.to_string())),
+                    SqlValue::Float(f) => Ok(Some(f.to_string())),
+                    SqlValue::Blob(_) => Ok(None),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    /// Race-safe transaction with `BEGIN IMMEDIATE` option and nested `SAVEPOINT` support (H-22).
+    /// DB write hooks fire ONLY after the outermost `COMMIT` and are dropped on `ROLLBACK`!
+    pub fn transaction<T, F>(&self, immediate: bool, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> Result<T, String>,
+    {
+        let depth = {
+            let mut g = self.inner.lock().unwrap();
+            let d = g.tx_depth;
+            g.tx_depth += 1;
+            d
+        };
+
+        let begin_sql = if depth == 0 {
+            if immediate { "BEGIN IMMEDIATE" } else { "BEGIN" }.to_string()
+        } else {
+            format!("SAVEPOINT lyn_sp_{}", depth)
+        };
+        if let Err(e) = self.exec(&begin_sql) {
+            self.inner.lock().unwrap().tx_depth = depth;
+            return Err(e);
+        }
+
+        match f(self) {
+            Ok(val) => {
+                let commit_sql = if depth == 0 {
+                    "COMMIT".to_string()
+                } else {
+                    format!("RELEASE SAVEPOINT lyn_sp_{}", depth)
+                };
+                if let Err(e) = self.exec(&commit_sql) {
+                    let _ = self.rollback_depth(depth);
+                    return Err(e);
+                }
+                let hooks_to_run: Vec<(Vec<WriteHook>, Vec<String>)> = {
+                    let mut g = self.inner.lock().unwrap();
+                    g.tx_depth = depth;
+                    if depth == 0 && !g.pending_write_tables.is_empty() {
+                        let tables = std::mem::take(&mut g.pending_write_tables);
+                        let hooks = g.write_hooks.clone();
+                        vec![(hooks, tables)]
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for (hooks, tables) in hooks_to_run {
+                    for t in &tables {
+                        for h in &hooks {
+                            h(t);
+                        }
+                    }
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.rollback_depth(depth);
+                Err(err)
+            }
+        }
+    }
+
+    fn rollback_depth(&self, depth: usize) -> Result<(), String> {
+        let sql = if depth == 0 {
+            "ROLLBACK".to_string()
+        } else {
+            format!("ROLLBACK TO SAVEPOINT lyn_sp_{}; RELEASE SAVEPOINT lyn_sp_{}", depth, depth)
+        };
+        let res = self.exec(&sql);
+        let mut g = self.inner.lock().unwrap();
+        g.tx_depth = depth;
+        if depth == 0 {
+            g.pending_write_tables.clear();
+        }
+        res
+    }
+
+    pub fn list_tables(&self) -> Result<Vec<String>, String> {
+        let rows = self.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            &[],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match r.get("name") {
+                Some(SqlValue::Text(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn record_log(guard: &mut InnerDb, sql: &str, duration_ms: f64, row_count: usize) {
+    if guard.query_log.len() >= 200 {
+        guard.query_log.remove(0);
+    }
+    guard.query_log.push(QueryLogEntry {
+        sql: sql.to_string(),
+        duration_ms,
+        row_count,
+    });
+}
+
+#[cfg(feature = "sqlite")]
+fn notify_possible_write(guard: &mut InnerDb, sql: &str) {
+    if let Some(table) = extract_mutated_table(sql) {
+        if guard.tx_depth > 0 {
+            if !guard.pending_write_tables.contains(&table) {
+                guard.pending_write_tables.push(table);
+            }
+        } else {
+            let hooks = guard.write_hooks.clone();
+            for h in hooks {
+                h(&table);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn extract_mutated_table(sql: &str) -> Option<String> {
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let first = tokens[0].to_ascii_uppercase();
+    let candidate = match first.as_str() {
+        "INSERT" => {
+            let idx = tokens.iter().position(|t| t.eq_ignore_ascii_case("INTO"))?;
+            tokens.get(idx + 1)?
+        }
+        "UPDATE" => {
+            if tokens.get(1)?.eq_ignore_ascii_case("OR") {
+                tokens.get(3)?
+            } else {
+                tokens.get(1)?
+            }
+        }
+        "DELETE" => {
+            let idx = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM"))?;
+            tokens.get(idx + 1)?
+        }
+        _ => return None,
+    };
+    let clean = candidate
+        .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | '('))
+        .split('(')
+        .next()
+        .unwrap_or("");
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, String> {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    let mut stmt: *mut ffi::Sqlite3Stmt = std::ptr::null_mut();
+    let rc = unsafe {
+        ffi::sqlite3_prepare_v2(
+            raw,
+            sql.as_ptr() as *const c_char,
+            sql.len() as c_int,
+            &mut stmt,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != ffi::SQLITE_OK || stmt.is_null() {
+        let msg = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(msg);
+    }
+
+    struct StmtGuard(*mut ffi::Sqlite3Stmt);
+    impl Drop for StmtGuard {
+        fn drop(&mut self) {
+            unsafe {
+                ffi::sqlite3_finalize(self.0);
+            }
+        }
+    }
+    let _guard = StmtGuard(stmt);
+
+    for (idx, val) in params.iter().enumerate() {
+        let p = (idx + 1) as c_int;
+        let brc = unsafe {
+            match val {
+                SqlValue::Null => ffi::sqlite3_bind_null(stmt, p),
+                SqlValue::Int(i) => ffi::sqlite3_bind_int64(stmt, p, *i),
+                SqlValue::Float(f) => ffi::sqlite3_bind_double(stmt, p, *f),
+                SqlValue::Text(s) => ffi::sqlite3_bind_text(
+                    stmt,
+                    p,
+                    s.as_ptr() as *const c_char,
+                    s.len() as c_int,
+                    ffi::SQLITE_TRANSIENT,
+                ),
+                SqlValue::Blob(b) => ffi::sqlite3_bind_blob(
+                    stmt,
+                    p,
+                    b.as_ptr() as *const c_void,
+                    b.len() as c_int,
+                    ffi::SQLITE_TRANSIENT,
+                ),
+            }
+        };
+        if brc != ffi::SQLITE_OK {
+            let msg = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(msg);
+        }
+    }
+
+    let col_count = unsafe { ffi::sqlite3_column_count(stmt) };
+    let mut rows = Vec::new();
+    loop {
+        let step_rc = unsafe { ffi::sqlite3_step(stmt) };
+        if step_rc == ffi::SQLITE_DONE {
+            break;
+        }
+        if step_rc != ffi::SQLITE_ROW {
+            let msg = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(msg);
+        }
+        let mut row = Row::new();
+        for c in 0..col_count {
+            let name_ptr = unsafe { ffi::sqlite3_column_name(stmt, c) };
+            let name = if name_ptr.is_null() {
+                format!("col_{}", c)
+            } else {
+                unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy().into_owned()
+            };
+            let ctype = unsafe { ffi::sqlite3_column_type(stmt, c) };
+            let val = match ctype {
+                ffi::SQLITE_NULL => SqlValue::Null,
+                ffi::SQLITE_INTEGER => SqlValue::Int(unsafe { ffi::sqlite3_column_int64(stmt, c) }),
+                ffi::SQLITE_FLOAT => SqlValue::Float(unsafe { ffi::sqlite3_column_double(stmt, c) }),
+                ffi::SQLITE_TEXT => {
+                    let ptr = unsafe { ffi::sqlite3_column_text(stmt, c) };
+                    let len = unsafe { ffi::sqlite3_column_bytes(stmt, c) } as usize;
+                    if ptr.is_null() {
+                        SqlValue::Text(String::new())
+                    } else {
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                        SqlValue::Text(String::from_utf8_lossy(slice).into_owned())
+                    }
+                }
+                ffi::SQLITE_BLOB => {
+                    let ptr = unsafe { ffi::sqlite3_column_blob(stmt, c) } as *const u8;
+                    let len = unsafe { ffi::sqlite3_column_bytes(stmt, c) } as usize;
+                    if ptr.is_null() {
+                        SqlValue::Blob(Vec::new())
+                    } else {
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                        SqlValue::Blob(slice.to_vec())
+                    }
+                }
+                _ => SqlValue::Null,
+            };
+            row.insert(name, val);
+        }
+        rows.push(row);
+    }
+
+    Ok(rows)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_transactions_savepoints_and_commit_hooks() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);")
+            .unwrap();
+
+        let fired = Arc::new(Mutex::new(Vec::<String>::new()));
+        let f_clone = Arc::clone(&fired);
+        db.add_write_hook(Arc::new(move |tbl| {
+            f_clone.lock().unwrap().push(tbl.to_string());
+        }));
+
+        // Rolled back transaction must NOT fire hooks
+        let res: Result<(), String> = db.transaction(true, |c| {
+            c.execute("INSERT INTO items (name) VALUES (?)", &[SqlValue::from("rolled")])?;
+            Err("abort".into())
+        });
+        assert!(res.is_err());
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM items", &[]).unwrap(), 0);
+        assert!(fired.lock().unwrap().is_empty());
+
+        // Committed nested savepoint transaction fires hook once on outermost COMMIT
+        db.transaction(true, |c| {
+            c.execute("INSERT INTO items (name) VALUES (?)", &[SqlValue::from("kept")])?;
+            let _: Result<(), String> = c.transaction(false, |inner| {
+                inner.execute("INSERT INTO items (name) VALUES (?)", &[SqlValue::from("inner_abort")])?;
+                Err("rollback inner".into())
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM items", &[]).unwrap(), 1);
+        assert_eq!(*fired.lock().unwrap(), vec!["items".to_string()]);
+    }
+}

@@ -1,0 +1,10 @@
+[[language]]
+name = "lynrs"
+scope = "source.lynrs"
+file-types = ["lynrs"]
+comment-token = "//"
+language-servers = ["lynrs-lsp"]
+
+[language-server.lynrs-lsp]
+command = "lynrs"
+args = ["lsp"]

@@ -1,0 +1,780 @@
+#[route("GET", "/")]
+#[permission("tasks.create", label = "Create Tasks", group = "Tasks")]
+#[permission("tasks.edit", label = "Edit Tasks", group = "Tasks")]
+#[permission("tasks.delete", label = "Delete Tasks", group = "Tasks")]
+pub fn Index() -> Node {
+    let mut board = live("kanban_board", load_kanban_board("SFL"));
+    let mut user = state(null);
+    let mut toast = context("toast", "");
+
+    let (metrics, m_status, m_err, m_load, reload_metrics) = call("/api/projects/metrics?project=" + urlencode(board.project.code));
+    let (uploaded_att, up_status, up_err, up_load, upload_attachment, up_progress) = call("/api/tasks/0/attachments", method: "POST", lazy: true);
+
+    let mut priority_filter = state("ALL");
+    let mut sprint_filter = state("ALL");
+    let mut assignee_filter = state(0);
+    let mut search = state("");
+
+    // Drag-and-drop state
+    let mut drag_id = state(0);
+    let mut drop_col_id = state(0);
+    let mut drop_before_id = state(0);
+
+    // Inline quick-add
+    let mut quick_col_id = state(0);
+    let mut quick_title = state("");
+
+    // Slide-over Task Detail Drawer
+    let mut drawer_open = state(false);
+    let mut drawer_z = state(500);
+    let mut detail_id = state(0);
+    let mut detail_code = state("");
+    let mut detail_title = state("");
+    let mut detail_desc = state("");
+    let mut detail_col_id = state(0);
+    let mut detail_sprint_id = state(0);
+    let mut detail_priority = state("medium");
+    let mut detail_type = state("feature");
+    let mut detail_pts = state(3);
+    let mut detail_assignee_id = state(0);
+    let mut detail_due = state("");
+    let mut detail_labels = state("");
+    let mut detail_checklist = state([]);
+    let mut detail_comments = state([]);
+    let mut detail_attachments = state([]);
+    let mut new_check_text = state("");
+    let mut new_comment_text = state("");
+    let mut detail_saving = state(false);
+    let mut detail_err = state("");
+
+    // Column Editor Modal
+    let mut col_modal_open = state(false);
+    let mut col_modal_z = state(500);
+    let mut col_edit_id = state(0);
+    let mut col_edit_name = state("");
+    let mut col_edit_color = state("#6366f1");
+    let mut col_edit_wip = state(0);
+    let mut col_err = state("");
+
+    let proj = board.project;
+    let proj_id = coalesce(proj.id, 1);
+    let proj_code = coalesce(proj.code, "SFL");
+    let proj_name = coalesce(proj.name, "SprintFlow Core");
+    let proj_color = coalesce(proj.color, "#6366f1");
+    let active_sprint_id = coalesce(board.activeSprintId, 0);
+    let columns = coalesce(board.columns, []);
+    let sprints = coalesce(board.sprints, []);
+    let users = coalesce(board.users, []);
+    let all_tasks = coalesce(board.tasks, []);
+    let live_metrics = coalesce(metrics, board.metrics);
+    let can_manage_columns = user != null && (user.role == "admin" || user.role == "lead");
+    let needle = lower(trim(search));
+    let visible_tasks = filter(all_tasks, |t|
+        (priority_filter == "ALL" || t.priority == priority_filter)
+        && (sprint_filter == "ALL"
+            || (sprint_filter == "backlog" && to_int(t.sprint_id) == 0)
+            || (sprint_filter == "active" && to_int(t.sprint_id) == to_int(active_sprint_id))
+            || (to_int(sprint_filter) > 0 && to_int(t.sprint_id) == to_int(sprint_filter)))
+        && (to_int(assignee_filter) == 0 || to_int(t.assignee_id) == to_int(assignee_filter))
+        && (needle == "" || contains(lower(t.code + " " + t.title + " " + t.labels_csv + " " + t.assignee_name), needle))
+    );
+
+    let sync_url = |pf, sf, af, q, replace_hist| {
+        let qs = "?project=" + urlencode(proj_code);
+        if pf != "ALL" { qs = qs + "&priority=" + urlencode(pf); }
+        if sf != "ALL" { qs = qs + "&sprint=" + urlencode(sf); }
+        if to_int(af) > 0 { qs = qs + "&assignee=" + to_string(af); }
+        if trim(q) != "" { qs = qs + "&q=" + urlencode(trim(q)); }
+        navigate("/" + qs, shallow: true, replace: replace_hist);
+    };
+
+    let execute_move = |tid, target_col, before_id| {
+        drag_id = 0;
+        drop_col_id = 0;
+        drop_before_id = 0;
+        if to_int(tid) <= 0 { return; }
+        try {
+            let res = move_kanban_task(to_int(tid), to_int(target_col), to_int(before_id));
+            board = load_kanban_board(proj_code);
+            reload_metrics("/api/projects/metrics?project=" + urlencode(proj_code));
+            if res.wipExceeded {
+                toast = "WIP limit exceeded in " + res.columnName + " (" + to_string(res.columnCount) + "/" + to_string(res.wipLimit) + ")!";
+            } else {
+                toast = "Moved card to " + res.columnName + ".";
+            }
+        } catch (err) {
+            toast = err.message;
+        }
+    };
+
+    let submit_quick_add = |e| {
+        e.preventDefault();
+        if trim(quick_title) == "" { return; }
+        try {
+            let created = quick_create_task(proj_id, quick_col_id, quick_title, active_sprint_id);
+            quick_title = "";
+            quick_col_id = 0;
+            board = load_kanban_board(proj_code);
+            reload_metrics("/api/projects/metrics?project=" + urlencode(proj_code));
+            toast = "Created " + created.code + ": " + created.title;
+        } catch (err) {
+            toast = err.message;
+        }
+    };
+
+    let open_drawer = |tid| {
+        try {
+            let d = get_task_detail(to_int(tid));
+            detail_id = d.id;
+            detail_code = d.code;
+            detail_title = d.title;
+            detail_desc = coalesce(d.description, "");
+            detail_col_id = d.column_id;
+            detail_sprint_id = coalesce(d.sprint_id, 0);
+            detail_priority = d.priority;
+            detail_type = d.type;
+            detail_pts = d.story_points;
+            detail_assignee_id = coalesce(d.assignee_id, 0);
+            detail_due = coalesce(d.due_date, "");
+            detail_labels = coalesce(d.labels, "");
+            detail_checklist = coalesce(d.checklist, []);
+            detail_comments = coalesce(d.comments, []);
+            detail_attachments = coalesce(d.attachments, []);
+            new_check_text = "";
+            new_comment_text = "";
+            detail_err = "";
+            drawer_z = z_index_next("modal");
+            drawer_open = true;
+        } catch (err) {
+            toast = err.message;
+        }
+    };
+
+    let close_drawer = || {
+        z_index_release("modal");
+        drawer_open = false;
+    };
+
+    let submit_detail = |e| {
+        e.preventDefault();
+        detail_saving = true;
+        detail_err = "";
+        try {
+            save_task_detail(
+                detail_id,
+                detail_title,
+                detail_desc,
+                to_int(detail_col_id),
+                to_int(detail_sprint_id),
+                detail_priority,
+                detail_type,
+                to_int(detail_pts),
+                to_int(detail_assignee_id),
+                detail_due,
+                detail_labels
+            );
+            board = load_kanban_board(proj_code);
+            reload_metrics("/api/projects/metrics?project=" + urlencode(proj_code));
+            toast = "Saved " + detail_code + ".";
+            close_drawer();
+        } catch (err) {
+            detail_err = err.message;
+        }
+        detail_saving = false;
+    };
+
+    let remove_task = || {
+        if detail_id <= 0 { return; }
+        try {
+            delete_kanban_task(detail_id);
+            board = load_kanban_board(proj_code);
+            reload_metrics("/api/projects/metrics?project=" + urlencode(proj_code));
+            toast = "Deleted " + detail_code + ".";
+            close_drawer();
+        } catch (err) {
+            detail_err = err.message;
+        }
+    };
+
+    let submit_checklist = |e| {
+        e.preventDefault();
+        if trim(new_check_text) == "" { return; }
+        try {
+            detail_checklist = add_checklist_item(detail_id, new_check_text);
+            new_check_text = "";
+            board = load_kanban_board(proj_code);
+        } catch (err) {
+            detail_err = err.message;
+        }
+    };
+
+    let toggle_check = |idx| {
+        try {
+            detail_checklist = toggle_checklist_item(detail_id, to_int(idx));
+            board = load_kanban_board(proj_code);
+        } catch (err) {
+            detail_err = err.message;
+        }
+    };
+
+    let submit_comment = |e| {
+        e.preventDefault();
+        if trim(new_comment_text) == "" { return; }
+        try {
+            detail_comments = add_task_comment(detail_id, new_comment_text);
+            new_comment_text = "";
+            board = load_kanban_board(proj_code);
+        } catch (err) {
+            detail_err = err.message;
+        }
+    };
+
+    let on_pick_attachment = |e| {
+        if !e.target.files || !e.target.files[0] { return; }
+        upload_attachment("/api/tasks/" + to_string(detail_id) + "/attachments", e.target.files[0]);
+        e.target.value = "";
+    };
+
+    let refresh_attachments = || {
+        if detail_id <= 0 { return; }
+        let d = get_task_detail(detail_id);
+        detail_attachments = coalesce(d.attachments, []);
+        board = load_kanban_board(proj_code);
+    };
+
+    let open_col_modal = |cid, cname, ccolor, cwip| {
+        col_edit_id = to_int(cid);
+        col_edit_name = cname;
+        col_edit_color = ccolor;
+        col_edit_wip = to_int(cwip);
+        col_err = "";
+        col_modal_z = z_index_next("modal");
+        col_modal_open = true;
+    };
+
+    let close_col_modal = || {
+        z_index_release("modal");
+        col_modal_open = false;
+    };
+
+    let submit_column = |e| {
+        e.preventDefault();
+        col_err = "";
+        try {
+            save_board_column(proj_id, col_edit_id, col_edit_name, col_edit_color, to_int(col_edit_wip));
+            board = load_kanban_board(proj_code);
+            reload_metrics("/api/projects/metrics?project=" + urlencode(proj_code));
+            toast = if col_edit_id > 0 { "Column updated." } else { "Column added to board." };
+            close_col_modal();
+        } catch (err) {
+            col_err = err.message;
+        }
+    };
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="row-gap">
+                        <span class="proj-key-badge" style={{ "background": proj_color }}>{proj_code}</span>
+                        <h1>{proj_name}</h1>
+                    </div>
+                    <p class="muted">
+                        Drag cards across columns or drop onto any card to reorder · Zero JavaScript written
+                    </p>
+                </div>
+
+                <div class="head-actions">
+                    {can_manage_columns ? (
+                        <button type="button" class="btn btn-ghost" onClick={|| open_col_modal(0, "", "#6366f1", 0)}>
+                            + Add Column
+                        </button>
+                    ) : null}
+                    <div permission="tasks.create">
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            onClick={|| {
+                                quick_col_id = coalesce(get(columns[1], "id", 0), get(columns[0], "id", 1));
+                                quick_title = "";
+                            }}
+                        >
+                            + New Task
+                        </button>
+                    </div>
+                </div>
+            </header>
+
+            <section class="kpi-strip">
+                <div class="kpi-card">
+                    <div class="kpi-label">Open Tasks</div>
+                    <div class="kpi-val">{coalesce(live_metrics.openTasks, len(visible_tasks))}</div>
+                    <div class="kpi-sub">{coalesce(live_metrics.doneTasks, 0)} completed · {coalesce(live_metrics.totalTasks, len(all_tasks))} total</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Sprint Completion{m_load ? <span class="muted"> · syncing…</span> : null}</div>
+                    <div class="kpi-val">{coalesce(live_metrics.completionPct, 0)}%</div>
+                    <div class="kpi-sub">{coalesce(live_metrics.donePoints, 0)} / {coalesce(live_metrics.totalPoints, 0)} story points</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Unassigned</div>
+                    <div class={cx("kpi-val", { "text-warn": coalesce(live_metrics.unassignedTasks, 0) > 0 })}>{coalesce(live_metrics.unassignedTasks, 0)}</div>
+                    <div class="kpi-sub">Balance on Sprints page</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Alerts (WIP / Overdue)</div>
+                    <div class={cx("kpi-val", { "text-danger": (coalesce(live_metrics.wipAlerts, 0) + coalesce(live_metrics.overdueTasks, 0)) > 0 })}>
+                        {coalesce(live_metrics.wipAlerts, 0) + coalesce(live_metrics.overdueTasks, 0)}
+                    </div>
+                    <div class="kpi-sub">{coalesce(live_metrics.wipAlerts, 0)} WIP · {coalesce(live_metrics.overdueTasks, 0)} overdue</div>
+                </div>
+            </section>
+
+            <section class="toolbar">
+                <div class="filter-group">
+                    <button
+                        type="button"
+                        class={cx("chip", { "active": priority_filter == "ALL" })}
+                        onClick={|| { priority_filter = "ALL"; sync_url("ALL", sprint_filter, assignee_filter, search, false); }}
+                    >
+                        All Priorities
+                    </button>
+                    {map(["urgent", "high", "medium", "low"], |p| (
+                        <button
+                            key={p}
+                            type="button"
+                            class={cx("chip", "prio-" + p, { "active": priority_filter == p })}
+                            onClick={|| { priority_filter = p; sync_url(p, sprint_filter, assignee_filter, search, false); }}
+                        >
+                            {ucfirst(p)}
+                        </button>
+                    ))}
+                </div>
+
+                <div class="toolbar-right">
+                    <select
+                        class="compact-select"
+                        value={sprint_filter}
+                        onChange={|e| { sprint_filter = e.target.value; sync_url(priority_filter, sprint_filter, assignee_filter, search, false); }}
+                    >
+                        <option value="ALL">All Sprints &amp; Backlog</option>
+                        <option value="active">Active Sprint Only</option>
+                        <option value="backlog">Backlog Only</option>
+                        {map(sprints, |sp| (
+                            <option key={sp.id} value={to_string(sp.id)}>{sp.name}</option>
+                        ))}
+                    </select>
+
+                    <select
+                        class="compact-select"
+                        value={to_string(assignee_filter)}
+                        onChange={|e| { assignee_filter = to_int(e.target.value); sync_url(priority_filter, sprint_filter, assignee_filter, search, false); }}
+                    >
+                        <option value="0">All Assignees</option>
+                        {map(users, |u| (
+                            <option key={u.id} value={to_string(u.id)}>{u.name}</option>
+                        ))}
+                    </select>
+
+                    <input
+                        type="search"
+                        class="search-input"
+                        placeholder="Search code, title, label..."
+                        value={search}
+                        onInput={|e| { search = e.target.value; sync_url(priority_filter, sprint_filter, assignee_filter, search, true); }}
+                    />
+                </div>
+            </section>
+
+            <section class="kanban-board">
+                {map(columns, |col| (
+                    <div
+                        key={col.id}
+                        data-col-id={col.id}
+                        class={cx("kanban-col", {
+                            "drop-target": drop_col_id == col.id && drag_id > 0,
+                            "wip-exceeded": col.wip_limit > 0 && len(tasks_for_column(visible_tasks, col.id)) > col.wip_limit
+                        })}
+                        onDragOver={|e| {
+                            e.preventDefault();
+                            if drop_col_id != col.id { drop_col_id = col.id; }
+                            if drop_before_id != 0 { drop_before_id = 0; }
+                        }}
+                        onDrop={|e| {
+                            e.preventDefault();
+                            let tid = if drag_id > 0 { drag_id } else { to_int(e.dataTransfer ? e.dataTransfer.getData("text/plain") : 0) };
+                            execute_move(tid, col.id, 0);
+                        }}
+                    >
+                        <div class="col-head">
+                            <div class="row-gap">
+                                <span class="dot" style={{ "background": col.color }}></span>
+                                <h2 class="col-title">{col.name}</h2>
+                                <span class={cx("col-count", { "wip-warn": col.wip_limit > 0 && len(tasks_for_column(visible_tasks, col.id)) > col.wip_limit })}>
+                                    {len(tasks_for_column(visible_tasks, col.id))}{col.wip_limit > 0 ? ("/" + to_string(col.wip_limit)) : ""}
+                                </span>
+                            </div>
+                            <div class="row-gap">
+                                {can_manage_columns ? (
+                                    <button
+                                        type="button"
+                                        class="icon-btn"
+                                        title="Edit column & WIP limit"
+                                        onClick={|| open_col_modal(col.id, col.name, col.color, col.wip_limit)}
+                                    >
+                                        ✎
+                                    </button>
+                                ) : null}
+                                <button
+                                    type="button"
+                                    class="icon-btn"
+                                    title="Quick-add task"
+                                    onClick={|| { quick_col_id = col.id; quick_title = ""; }}
+                                >
+                                    +
+                                </button>
+                            </div>
+                        </div>
+
+                        {quick_col_id == col.id ? (
+                            <form class="quick-form" onSubmit={submit_quick_add}>
+                                <input
+                                    type="text"
+                                    class="quick-input"
+                                    placeholder="Task title (Enter to add)..."
+                                    value={quick_title}
+                                    onInput={|e| quick_title = e.target.value}
+                                    required
+                                />
+                                <div class="row-gap">
+                                    <button type="submit" class="btn btn-sm btn-primary">Add</button>
+                                    <button type="button" class="btn btn-sm btn-ghost" onClick={|| quick_col_id = 0}>Cancel</button>
+                                </div>
+                            </form>
+                        ) : null}
+
+                        <div class="col-cards">
+                            {len(tasks_for_column(visible_tasks, col.id)) == 0 ? (
+                                <div class="empty-col">Drop task here</div>
+                            ) : null}
+
+                            {map(tasks_for_column(visible_tasks, col.id), |task| (
+                                <article
+                                    key={task.id}
+                                    data-task-id={task.id}
+                                    draggable="true"
+                                    class={cx("task-card", "prio-border-" + task.priority, {
+                                        "dragging": drag_id == task.id,
+                                        "drop-before": drop_before_id == task.id && drag_id != task.id
+                                    })}
+                                    onDragStart={|e| {
+                                        drag_id = task.id;
+                                        if e.dataTransfer {
+                                            e.dataTransfer.effectAllowed = "move";
+                                            e.dataTransfer.setData("text/plain", to_string(task.id));
+                                        }
+                                    }}
+                                    onDragOver={|e| {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        if drop_col_id != col.id { drop_col_id = col.id; }
+                                        if drop_before_id != task.id { drop_before_id = task.id; }
+                                    }}
+                                    onDrop={|e| {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        let tid = if drag_id > 0 { drag_id } else { to_int(e.dataTransfer ? e.dataTransfer.getData("text/plain") : 0) };
+                                        execute_move(tid, col.id, task.id);
+                                    }}
+                                    onDragEnd={|| {
+                                        drag_id = 0;
+                                        drop_col_id = 0;
+                                        drop_before_id = 0;
+                                    }}
+                                    onClick={|| open_drawer(task.id)}
+                                >
+                                    <div class="card-top">
+                                        <span class="task-code">{task.code}</span>
+                                        <div class="row-gap">
+                                            <span class={cx("type-pill", "type-" + task.type)}>{upper(task.type)}</span>
+                                            <span class="pts-pill">{task.story_points}pt</span>
+                                        </div>
+                                    </div>
+
+                                    <h3 class="card-title">{task.title}</h3>
+
+                                    {len(task.labels) > 0 ? (
+                                        <div class="label-row">
+                                            {map(slice(task.labels, 0, 3), |lb| (
+                                                <span key={lb} class="label-chip">{lb}</span>
+                                            ))}
+                                        </div>
+                                    ) : null}
+
+                                    <div class="card-foot">
+                                        <div class="card-meta">
+                                            <span class={cx("prio-dot", "prio-" + task.priority)} title={task.priority}></span>
+                                            {task.check_total > 0 ? (
+                                                <span class={cx("meta-tag", { "meta-done": task.check_done == task.check_total })}>
+                                                    ☑ {task.check_done}/{task.check_total}
+                                                </span>
+                                            ) : null}
+                                            {task.comments_count > 0 ? <span class="meta-tag">💬 {task.comments_count}</span> : null}
+                                            {task.attachments_count > 0 ? <span class="meta-tag">📎 {task.attachments_count}</span> : null}
+                                            {task.due_date != "" ? (
+                                                <span class={cx("meta-tag", { "meta-overdue": task.is_overdue && !col.is_done })}>
+                                                    📅 {substr(task.due_date, 5)}
+                                                </span>
+                                            ) : null}
+                                        </div>
+
+                                        <div class="card-controls">
+                                            {col.prev_col_id > 0 ? (
+                                                <button
+                                                    type="button"
+                                                    class="move-btn"
+                                                    title="Move to previous column"
+                                                    onClick={|e| {
+                                                        e.stopPropagation();
+                                                        execute_move(task.id, col.prev_col_id, 0);
+                                                    }}
+                                                >
+                                                    ←
+                                                </button>
+                                            ) : null}
+                                            {col.next_col_id > 0 ? (
+                                                <button
+                                                    type="button"
+                                                    class="move-btn"
+                                                    title="Move to next column"
+                                                    onClick={|e| {
+                                                        e.stopPropagation();
+                                                        execute_move(task.id, col.next_col_id, 0);
+                                                    }}
+                                                >
+                                                    →
+                                                </button>
+                                            ) : null}
+                                            <span class="mini-avatar" style={{ "background": task.assignee_color }} title={task.assignee_name}>
+                                                {task.assignee_initials}
+                                            </span>
+                                        </div>
+                                    </div>
+                                </article>
+                            ))}
+                        </div>
+                    </div>
+                ))}
+            </section>
+
+            {drawer_open ? (
+                <div
+                    class="drawer-backdrop"
+                    style={{ "z-index": drawer_z }}
+                    onClick={close_drawer}
+                    onKeyDown={|e| { if e.key == "Escape" { close_drawer(); } }}
+                >
+                    <div class="drawer-panel" role="dialog" aria-modal="true" onClick={|e| e.stopPropagation()}>
+                        <div class="drawer-head">
+                            <div class="row-gap">
+                                <span class="proj-key-badge" style={{ "background": proj_color }}>{detail_code}</span>
+                                <h2>Edit Task</h2>
+                            </div>
+                            <button type="button" class="icon-btn" onClick={close_drawer}>×</button>
+                        </div>
+
+                        <div class="drawer-body">
+                            <form class="stack" onSubmit={submit_detail}>
+                                <label class="field">
+                                    <span>Title</span>
+                                    <input type="text" value={detail_title} onInput={|e| detail_title = e.target.value} required />
+                                </label>
+
+                                <label class="field">
+                                    <span>Description</span>
+                                    <textarea rows="3" value={detail_desc} onInput={|e| detail_desc = e.target.value}></textarea>
+                                </label>
+
+                                <div class="form-grid-2">
+                                    <label class="field">
+                                        <span>Column</span>
+                                        <select value={to_string(detail_col_id)} onChange={|e| detail_col_id = to_int(e.target.value)}>
+                                            {map(columns, |c| <option key={c.id} value={to_string(c.id)}>{c.name}</option>)}
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Sprint</span>
+                                        <select value={to_string(detail_sprint_id)} onChange={|e| detail_sprint_id = to_int(e.target.value)}>
+                                            <option value="0">Backlog (Unscheduled)</option>
+                                            {map(sprints, |sp| <option key={sp.id} value={to_string(sp.id)}>{sp.name}</option>)}
+                                        </select>
+                                    </label>
+                                </div>
+
+                                <div class="form-grid-3">
+                                    <label class="field">
+                                        <span>Priority</span>
+                                        <select value={detail_priority} onChange={|e| detail_priority = e.target.value}>
+                                            <option value="urgent">Urgent</option>
+                                            <option value="high">High</option>
+                                            <option value="medium">Medium</option>
+                                            <option value="low">Low</option>
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Type</span>
+                                        <select value={detail_type} onChange={|e| detail_type = e.target.value}>
+                                            <option value="feature">Feature</option>
+                                            <option value="bug">Bug</option>
+                                            <option value="chore">Chore</option>
+                                            <option value="spike">Spike</option>
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Points</span>
+                                        <input type="number" min="0" max="40" value={to_string(detail_pts)} onInput={|e| detail_pts = to_int(e.target.value)} />
+                                    </label>
+                                </div>
+
+                                <div class="form-grid-2">
+                                    <label class="field">
+                                        <span>Assignee</span>
+                                        <select value={to_string(detail_assignee_id)} onChange={|e| detail_assignee_id = to_int(e.target.value)}>
+                                            <option value="0">Unassigned</option>
+                                            {map(users, |u| <option key={u.id} value={to_string(u.id)}>{u.name}</option>)}
+                                        </select>
+                                    </label>
+                                    <label class="field">
+                                        <span>Due Date</span>
+                                        <input type="date" value={detail_due} onInput={|e| detail_due = e.target.value} />
+                                    </label>
+                                </div>
+
+                                <label class="field">
+                                    <span>Labels (comma-separated)</span>
+                                    <input type="text" value={detail_labels} onInput={|e| detail_labels = e.target.value} placeholder="kanban, backend, ux" />
+                                </label>
+
+                                {detail_err != "" ? <div class="alert alert-danger">{detail_err}</div> : null}
+
+                                <div class="row-between">
+                                    {is_allowed("tasks.delete") ? (
+                                        <button type="button" class="btn btn-sm btn-danger" onClick={remove_task}>Delete Task</button>
+                                    ) : <span></span>}
+                                    <button permission="tasks.edit" type="submit" class="btn btn-primary" disabled={detail_saving}>
+                                        {detail_saving ? "Saving..." : "Save Changes"}
+                                    </button>
+                                </div>
+                            </form>
+
+                            <hr class="sep" />
+
+                            <section class="drawer-section">
+                                <h3>Subtask Checklist ({len(detail_checklist)})</h3>
+                                <div class="checklist">
+                                    {map_idx(detail_checklist, |item, idx| (
+                                        <label key={idx} class={cx("check-row", { "done": item.done })}>
+                                            <input type="checkbox" checked={item.done} onChange={|| toggle_check(idx)} />
+                                            <span>{item.text}</span>
+                                        </label>
+                                    ))}
+                                </div>
+                                <form class="inline-form" onSubmit={submit_checklist}>
+                                    <input type="text" placeholder="Add subtask..." value={new_check_text} onInput={|e| new_check_text = e.target.value} />
+                                    <button type="submit" class="btn btn-sm btn-ghost">Add</button>
+                                </form>
+                            </section>
+
+                            <hr class="sep" />
+
+                            <section class="drawer-section">
+                                <div class="row-between">
+                                    <h3>Attachments ({len(detail_attachments)})</h3>
+                                    <span class="small muted">Multipart upload + live progress</span>
+                                </div>
+                                <div class="upload-box">
+                                    <input type="file" onChange={on_pick_attachment} disabled={up_load} />
+                                    {up_load ? (
+                                        <div class="progress-track">
+                                            <div class="progress-fill" style={{ "width": to_string(up_progress) + "%" }}></div>
+                                        </div>
+                                    ) : null}
+                                    {up_status == "success" && uploaded_att != null ? (
+                                        <div class="row-between small ok-text">
+                                            <span>Uploaded {uploaded_att.file_name} (100%)</span>
+                                            <button type="button" class="btn btn-sm btn-ghost" onClick={refresh_attachments}>↻ Refresh List</button>
+                                        </div>
+                                    ) : null}
+                                    {up_err != null ? <div class="alert alert-danger">{up_err}</div> : null}
+                                </div>
+                                {len(detail_attachments) > 0 ? (
+                                    <div class="att-list">
+                                        {map(detail_attachments, |a| (
+                                            <a key={a.id} href={a.download_url} class="att-item" data-reload>
+                                                <span>📎 {a.file_name}</span>
+                                                <span class="small muted">{a.size_kb} KB</span>
+                                            </a>
+                                        ))}
+                                    </div>
+                                ) : <div class="small muted">No files attached yet.</div>}
+                            </section>
+
+                            <hr class="sep" />
+
+                            <section class="drawer-section">
+                                <h3>Discussion ({len(detail_comments)})</h3>
+                                <div class="comment-list">
+                                    {map(detail_comments, |c| (
+                                        <div key={c.id} class="comment-card">
+                                            <div class="row-between small">
+                                                <strong>{c.author}</strong>
+                                                <span class="muted">{c.at}</span>
+                                            </div>
+                                            <p>{c.body}</p>
+                                        </div>
+                                    ))}
+                                </div>
+                                <form class="inline-form" onSubmit={submit_comment}>
+                                    <input type="text" placeholder="Write a comment..." value={new_comment_text} onInput={|e| new_comment_text = e.target.value} />
+                                    <button type="submit" class="btn btn-sm btn-primary">Post</button>
+                                </form>
+                            </section>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+
+            {col_modal_open ? (
+                <div class="modal-backdrop" style={{ "z-index": col_modal_z }} onClick={close_col_modal}>
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={|e| e.stopPropagation()}>
+                        <div class="modal-head">
+                            <h2>{col_edit_id > 0 ? "Edit Column" : "Add Board Column"}</h2>
+                            <button type="button" class="icon-btn" onClick={close_col_modal}>×</button>
+                        </div>
+                        <form class="stack" onSubmit={submit_column}>
+                            <label class="field">
+                                <span>Column Name</span>
+                                <input type="text" value={col_edit_name} onInput={|e| col_edit_name = e.target.value} placeholder="e.g. QA Testing" required />
+                            </label>
+                            <div class="form-grid-2">
+                                <label class="field">
+                                    <span>Accent Color</span>
+                                    <input type="color" value={col_edit_color} onInput={|e| col_edit_color = e.target.value} />
+                                </label>
+                                <label class="field">
+                                    <span>WIP Limit (0 = unlimited)</span>
+                                    <input type="number" min="0" max="50" value={to_string(col_edit_wip)} onInput={|e| col_edit_wip = to_int(e.target.value)} />
+                                </label>
+                            </div>
+                            {col_err != "" ? <div class="alert alert-danger">{col_err}</div> : null}
+                            <div class="row-between">
+                                <button type="button" class="btn btn-ghost" onClick={close_col_modal}>Cancel</button>
+                                <button type="submit" class="btn btn-primary">{col_edit_id > 0 ? "Save Column" : "Create Column"}</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    );
+}

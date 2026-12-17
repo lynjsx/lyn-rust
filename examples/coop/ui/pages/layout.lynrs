@@ -1,0 +1,5 @@
+pub fn Layout() -> Node {
+    return (
+        <lyn-slot></lyn-slot>
+    );
+}

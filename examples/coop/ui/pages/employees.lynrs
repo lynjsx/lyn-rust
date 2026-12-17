@@ -1,0 +1,480 @@
+pub fn Employees() -> Node {
+    Page::title("Employees & Config — BayaniCoop");
+    let mut data = state({});
+    let mut tab = state("loan-config");
+    let mut busy = state(false);
+    let mut feedback = state("");
+    let mut feedback_tone = state("info");
+
+    // Loan Config form state
+    let mut cfg_id = state(0);
+    let mut cfg_code = state("EDU");
+    let mut cfg_name = state("");
+    let mut cfg_desc = state("");
+    let mut cfg_rate = state("8");
+    let mut cfg_method = state("diminishing");
+    let mut cfg_min = state("3000");
+    let mut cfg_max = state("60000");
+    let mut cfg_mint = state("3");
+    let mut cfg_maxt = state("18");
+    let mut cfg_fee = state("1");
+    let mut cfg_cm = state("1");
+    let mut cfg_cbu = state("0.2");
+    let mut cfg_brd = state("40000");
+    let mut cfg_is_app = state(false);
+    let mut cfg_active = state(true);
+
+    // Store product form state
+    let mut prod_id = state(0);
+    let mut prod_sku = state("");
+    let mut prod_name = state("");
+    let mut prod_cat = state("Groceries");
+    let mut prod_ret = state("1000");
+    let mut prod_mem = state("900");
+    let mut prod_stk = state("20");
+    let mut prod_app = state(false);
+    let mut prod_war = state("0");
+    let mut prod_desc = state("");
+
+    // Role form state
+    let mut role_member_id = state(1);
+    let mut role_is_emp = state(true);
+    let mut role_staff = state("teller");
+    let mut role_sal = state("28000");
+    let mut role_is_dir = state(false);
+    let mut role_board = state("none");
+
+    let actor = coalesce(data.actor, {});
+    let badges = coalesce(data.badges, {});
+    let loan_configs = coalesce(data.loanConfigs, []);
+    let employees = coalesce(data.employees, []);
+    let all_members = coalesce(data.allMembers, []);
+    let store_products = coalesce(data.storeProducts, []);
+    let audit_logs = coalesce(data.auditLogs, []);
+    let can_staff = coalesce(actor.isEmployee, false) || coalesce(actor.isDirector, false);
+    let can_assign_roles = coalesce(actor.isDirector, false) || coalesce(actor.staffRole, "") == "manager";
+
+    let reset_cfg = || {
+        cfg_id = 0; cfg_code = "NEW"; cfg_name = ""; cfg_desc = ""; cfg_rate = "10";
+        cfg_method = "diminishing"; cfg_min = "3000"; cfg_max = "50000"; cfg_mint = "3";
+        cfg_maxt = "12"; cfg_fee = "1"; cfg_cm = "1"; cfg_cbu = "0.2"; cfg_brd = "30000";
+        cfg_is_app = false; cfg_active = true;
+    };
+
+    let edit_cfg = |c| {
+        cfg_id = to_int(c.id); cfg_code = coalesce(c.code, ""); cfg_name = coalesce(c.name, "");
+        cfg_desc = coalesce(c.description, ""); cfg_rate = to_string(c.interestRateAnnual);
+        cfg_method = coalesce(c.interestMethod, "diminishing"); cfg_min = to_string(c.minAmount);
+        cfg_max = to_string(c.maxAmount); cfg_mint = to_string(c.minTermMonths);
+        cfg_maxt = to_string(c.maxTermMonths); cfg_fee = to_string(c.processingFeePct);
+        cfg_cm = to_string(c.requiredCoMakers); cfg_cbu = to_string(c.minShareCapitalRatio);
+        cfg_brd = to_string(c.boardApprovalAbove); cfg_is_app = coalesce(c.isAppliance, false);
+        cfg_active = coalesce(c.active, true);
+    };
+
+    let submit_cfg = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = employeesSaveLoanConfig(
+            to_int(cfg_id), cfg_code, cfg_name, cfg_desc, to_float(cfg_rate), cfg_method,
+            to_float(cfg_min), to_float(cfg_max), to_int(cfg_mint), to_int(cfg_maxt),
+            to_float(cfg_fee), to_int(cfg_cm), to_float(cfg_cbu), to_float(cfg_brd),
+            cfg_is_app, cfg_active,
+        );
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Configurable loan product saved!";
+            reset_cfg();
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Could not save loan config.");
+        }
+    };
+
+    let submit_roles = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = employeesSaveRoles(to_int(role_member_id), role_is_emp, role_staff, to_float(role_sal), role_is_dir, role_board);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Member employee / board roles updated!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Could not update roles.");
+        }
+    };
+
+    let edit_prod = |p| {
+        prod_id = to_int(p.id); prod_sku = coalesce(p.sku, ""); prod_name = coalesce(p.name, "");
+        prod_cat = coalesce(p.category, "Groceries"); prod_ret = to_string(p.retailPrice);
+        prod_mem = to_string(p.memberPrice); prod_stk = to_string(p.stock);
+        prod_app = coalesce(p.applianceEligible, false); prod_war = to_string(p.warrantyMonths);
+        prod_desc = coalesce(p.description, "");
+    };
+
+    let submit_prod = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = employeesSaveProduct(
+            to_int(prod_id), prod_sku, prod_name, prod_cat, to_float(prod_ret),
+            to_float(prod_mem), to_int(prod_stk), prod_app, to_int(prod_war), prod_desc,
+        );
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Store product saved!";
+            prod_id = 0; prod_sku = ""; prod_name = ""; prod_desc = "";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Could not save product.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/employees" member={actor} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Employees &amp; Configurable Rules</h1>
+                        <div class="topbar-sub">Configure loan products, assign employee/board roles, manage Coop Mart inventory &amp; inspect audit trail</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(actor.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(actor.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(actor.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+
+                    <div class="tabs">
+                        <button type="button" class={tab == "loan-config" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "loan-config"}>Configurable Loan Products ({len(loan_configs)})</button>
+                        <button type="button" class={tab == "staff" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "staff"}>Employees &amp; Roles ({len(employees)})</button>
+                        <button type="button" class={tab == "inventory" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "inventory"}>Store Inventory ({len(store_products)})</button>
+                        <button type="button" class={tab == "audit" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "audit"}>Audit Trail</button>
+                    </div>
+
+                    {tab == "loan-config" ? (
+                        <div class="grid grid-2">
+                            <div class="card">
+                                <div class="card-header">
+                                    <div>
+                                        <h2 class="card-title">Active Loan Configurations</h2>
+                                        <div class="card-sub">Click any product to customize rates, terms, co-makers &amp; thresholds</div>
+                                    </div>
+                                    <button type="button" class="btn btn-sm" onClick={reset_cfg}>+ New Loan Type</button>
+                                </div>
+                                <div style={{ "display": "flex", "flex-direction": "column", "gap": "10px" }}>
+                                    {map(loan_configs, |c| (
+                                        <div key={c.id} class="card" style={{ "background": "var(--surface-alt)", "padding": "12px" }}>
+                                            <div class="card-header" style={{ "margin-bottom": "6px" }}>
+                                                <div>
+                                                    <strong>{c.code} · {c.name}</strong>
+                                                    <div class="card-sub">{c.interestRateAnnual}% {c.interestMethod} · {c.requiredCoMakers} co-maker(s) · Board ≥ ₱{fmt_php(c.boardApprovalAbove)}</div>
+                                                </div>
+                                                <button type="button" class="btn btn-sm" onClick={|| edit_cfg(c)}>Edit</button>
+                                            </div>
+                                            <div class="row-actions">
+                                                <span class={c.active ? "badge badge-success" : "badge badge-danger"}>{c.active ? "Active" : "Disabled"}</span>
+                                                <span class="badge">₱{fmt_php(c.minAmount)}–₱{fmt_php(c.maxAmount)}</span>
+                                                <span class="badge">{c.minTermMonths}–{c.maxTermMonths} mos</span>
+                                                {c.isAppliance ? <span class="badge badge-info">Appliance</span> : null}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div class="card">
+                                <div class="card-header">
+                                    <h2 class="card-title">{cfg_id > 0 ? "Edit Loan Configuration" : "Create Configurable Loan Product"}</h2>
+                                </div>
+                                {!can_staff ? (
+                                    <div class="alert alert-warning">Sign in as Staff or Board Director to edit loan product rules.</div>
+                                ) : (
+                                    <form class="form-grid" onSubmit={submit_cfg}>
+                                        <div class="field">
+                                            <label for="lc-code">Code</label>
+                                            <input id="lc-code" value={cfg_code} onInput={|e| cfg_code = e.target.value} required />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-name">Product Name</label>
+                                            <input id="lc-name" value={cfg_name} onInput={|e| cfg_name = e.target.value} required placeholder="Educational Assistance Loan" />
+                                        </div>
+                                        <div class="field full">
+                                            <label for="lc-desc">Description</label>
+                                            <input id="lc-desc" value={cfg_desc} onInput={|e| cfg_desc = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-rate">Annual Interest Rate (%)</label>
+                                            <input id="lc-rate" type="number" step="0.25" value={cfg_rate} onInput={|e| cfg_rate = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-method">Interest Method</label>
+                                            <select id="lc-method" value={cfg_method} onChange={|e| cfg_method = e.target.value}>
+                                                <option value="diminishing">Diminishing Balance</option>
+                                                <option value="flat">Flat Rate</option>
+                                            </select>
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-min">Min Amount (₱)</label>
+                                            <input id="lc-min" type="number" value={cfg_min} onInput={|e| cfg_min = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-max">Max Amount (₱)</label>
+                                            <input id="lc-max" type="number" value={cfg_max} onInput={|e| cfg_max = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-mint">Min Term (mos)</label>
+                                            <input id="lc-mint" type="number" value={cfg_mint} onInput={|e| cfg_mint = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-maxt">Max Term (mos)</label>
+                                            <input id="lc-maxt" type="number" value={cfg_maxt} onInput={|e| cfg_maxt = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-fee">Processing Fee (%)</label>
+                                            <input id="lc-fee" type="number" step="0.1" value={cfg_fee} onInput={|e| cfg_fee = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-cm">Required Co-Makers</label>
+                                            <input id="lc-cm" type="number" min="0" max="4" value={cfg_cm} onInput={|e| cfg_cm = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-cbu">Min Share Capital Ratio (0–1)</label>
+                                            <input id="lc-cbu" type="number" step="0.05" min="0" max="1" value={cfg_cbu} onInput={|e| cfg_cbu = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="lc-brd">Board Approval Above (₱)</label>
+                                            <input id="lc-brd" type="number" step="1000" value={cfg_brd} onInput={|e| cfg_brd = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label><input type="checkbox" checked={cfg_is_app} onChange={|e| cfg_is_app = e.target.checked} /> Appliance Loan Product</label>
+                                        </div>
+                                        <div class="field">
+                                            <label><input type="checkbox" checked={cfg_active} onChange={|e| cfg_active = e.target.checked} /> Product Active</label>
+                                        </div>
+                                        <div class="field full">
+                                            <button class="btn btn-primary" type="submit" disabled={busy}>Save Loan Configuration</button>
+                                        </div>
+                                    </form>
+                                )}
+                            </div>
+                        </div>
+                    ) : (tab == "staff" ? (
+                        <div class="grid grid-2">
+                            <div class="card">
+                                <div class="card-header">
+                                    <h2 class="card-title">Cooperative Employees</h2>
+                                </div>
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Employee</th>
+                                                <th>Staff Role</th>
+                                                <th>Department</th>
+                                                <th class="num">Monthly Pay</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(employees, |emp| (
+                                                <tr key={emp.id}>
+                                                    <td><strong>{emp.name}</strong><div class="card-sub mono">{emp.memberCode}</div></td>
+                                                    <td><span class="badge badge-primary">{emp.staffRole}</span></td>
+                                                    <td>{emp.department}</td>
+                                                    <td class="num">₱{fmt_php(emp.monthlySalary)}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+
+                            <div class="card">
+                                <div class="card-header">
+                                    <div>
+                                        <h2 class="card-title">Assign Employee &amp; Board Roles</h2>
+                                        <div class="card-sub">Board Directors or Manager can promote/assign staff and board seats</div>
+                                    </div>
+                                </div>
+                                {!can_assign_roles ? (
+                                    <div class="alert alert-warning">Only Board Directors or Coop Manager can modify staff/board appointments.</div>
+                                ) : (
+                                    <form class="form-grid" onSubmit={submit_roles}>
+                                        <div class="field full">
+                                            <label for="rl-mem">Select Active Member</label>
+                                            <select id="rl-mem" value={role_member_id} onChange={|e| role_member_id = to_int(e.target.value)}>
+                                                {map(all_members, |mem| (
+                                                    <option key={mem.id} value={mem.id}>{mem.name} ({mem.memberCode})</option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                        <div class="field">
+                                            <label><input type="checkbox" checked={role_is_emp} onChange={|e| role_is_emp = e.target.checked} /> Cooperative Employee</label>
+                                        </div>
+                                        <div class="field">
+                                            <label for="rl-st">Staff Role</label>
+                                            <select id="rl-st" value={role_staff} onChange={|e| role_staff = e.target.value}>
+                                                <option value="teller">Teller / Cashier</option>
+                                                <option value="loan_officer">Loan Officer</option>
+                                                <option value="store_clerk">Store Clerk</option>
+                                                <option value="accountant">Accountant / Bookkeeper</option>
+                                                <option value="manager">General Manager</option>
+                                            </select>
+                                        </div>
+                                        <div class="field full">
+                                            <label for="rl-sal">Monthly Salary (₱)</label>
+                                            <input id="rl-sal" type="number" step="500" value={role_sal} onInput={|e| role_sal = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label><input type="checkbox" checked={role_is_dir} onChange={|e| role_is_dir = e.target.checked} /> Board of Directors Seat</label>
+                                        </div>
+                                        <div class="field">
+                                            <label for="rl-bd">Board Seat</label>
+                                            <select id="rl-bd" value={role_board} onChange={|e| role_board = e.target.value}>
+                                                <option value="none">None</option>
+                                                <option value="director">Director</option>
+                                                <option value="secretary">Board Secretary</option>
+                                                <option value="treasurer">Board Treasurer</option>
+                                                <option value="vice_chair">Vice Chairperson</option>
+                                                <option value="chair">Chairperson</option>
+                                            </select>
+                                        </div>
+                                        <div class="field full">
+                                            <button class="btn btn-primary" type="submit" disabled={busy}>Save Role Assignment</button>
+                                        </div>
+                                    </form>
+                                )}
+                            </div>
+                        </div>
+                    ) : (tab == "inventory" ? (
+                        <div class="grid grid-2">
+                            <div class="card">
+                                <div class="card-header">
+                                    <h2 class="card-title">Store Catalog &amp; Stock</h2>
+                                </div>
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>SKU</th>
+                                                <th>Product</th>
+                                                <th class="num">Member ₱</th>
+                                                <th class="num">Stock</th>
+                                                <th></th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(store_products, |p| (
+                                                <tr key={p.id}>
+                                                    <td class="mono">{p.sku}</td>
+                                                    <td>{p.name}</td>
+                                                    <td class="num">₱{fmt_php(p.memberPrice)}</td>
+                                                    <td class="num">{p.stock}</td>
+                                                    <td><button type="button" class="btn btn-sm" onClick={|| edit_prod(p)}>Edit</button></td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+
+                            <div class="card">
+                                <div class="card-header">
+                                    <h2 class="card-title">{prod_id > 0 ? "Update Store Item" : "Add Store Product"}</h2>
+                                </div>
+                                {!can_staff ? (
+                                    <div class="alert alert-warning">Staff authorization required to manage store inventory.</div>
+                                ) : (
+                                    <form class="form-grid" onSubmit={submit_prod}>
+                                        <div class="field">
+                                            <label for="pr-sku">SKU</label>
+                                            <input id="pr-sku" value={prod_sku} onInput={|e| prod_sku = e.target.value} required placeholder="GRO-SUG-02" />
+                                        </div>
+                                        <div class="field">
+                                            <label for="pr-cat">Category</label>
+                                            <select id="pr-cat" value={prod_cat} onChange={|e| prod_cat = e.target.value}>
+                                                <option value="Groceries">Groceries</option>
+                                                <option value="Appliances">Appliances</option>
+                                                <option value="Tech & Work">Tech &amp; Work</option>
+                                                <option value="Home & Living">Home &amp; Living</option>
+                                            </select>
+                                        </div>
+                                        <div class="field full">
+                                            <label for="pr-name">Product Name</label>
+                                            <input id="pr-name" value={prod_name} onInput={|e| prod_name = e.target.value} required />
+                                        </div>
+                                        <div class="field">
+                                            <label for="pr-ret">Retail Price (₱)</label>
+                                            <input id="pr-ret" type="number" value={prod_ret} onInput={|e| prod_ret = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="pr-mem">Member Price (₱)</label>
+                                            <input id="pr-mem" type="number" value={prod_mem} onInput={|e| prod_mem = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="pr-stk">Stock Qty</label>
+                                            <input id="pr-stk" type="number" value={prod_stk} onInput={|e| prod_stk = e.target.value} />
+                                        </div>
+                                        <div class="field">
+                                            <label for="pr-war">Warranty (mos)</label>
+                                            <input id="pr-war" type="number" value={prod_war} onInput={|e| prod_war = e.target.value} />
+                                        </div>
+                                        <div class="field full">
+                                            <label><input type="checkbox" checked={prod_app} onChange={|e| prod_app = e.target.checked} /> Eligible for Appliance Loan Financing</label>
+                                        </div>
+                                        <div class="field full">
+                                            <label for="pr-desc">Description</label>
+                                            <input id="pr-desc" value={prod_desc} onInput={|e| prod_desc = e.target.value} />
+                                        </div>
+                                        <div class="field full">
+                                            <button class="btn btn-primary" type="submit" disabled={busy}>Save Store Product</button>
+                                        </div>
+                                    </form>
+                                )}
+                            </div>
+                        </div>
+                    ) : (
+                        <div class="card">
+                            <div class="card-header">
+                                <h2 class="card-title">Cooperative System Audit Trail</h2>
+                            </div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Time</th>
+                                            <th>Actor</th>
+                                            <th>Action</th>
+                                            <th>Target</th>
+                                            <th>Detail</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(audit_logs, |a| (
+                                            <tr key={a.id}>
+                                                <td class="mono">{replace(substr(coalesce(a.createdAt, ""), 0, 16), "T", " ")}</td>
+                                                <td><strong>{a.actorName}</strong></td>
+                                                <td><span class="badge">{a.action}</span></td>
+                                                <td class="mono">{a.target}</td>
+                                                <td>{a.detail}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )))}
+                </main>
+            </div>
+        </div>
+    );
+}

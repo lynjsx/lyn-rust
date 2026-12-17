@@ -1,0 +1,31 @@
+#[route("GET", "/jobs/{jobId}")]
+pub fn Jobs(jobId: i64) -> Node {
+    let (work_res, work_status, work_err, working, run_worker) = call(|| process_kanban_jobs(3));
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Background Job Monitor</h1>
+                    <p class="muted">Real-time progress streamed via <code>live("job:{jobId}", job_progress({jobId}))</code></p>
+                </div>
+                <div class="head-actions">
+                    <a href="/" class="btn btn-ghost">← Kanban Board</a>
+                    <a href="/insights" class="btn btn-primary">Insights</a>
+                </div>
+            </header>
+
+            <JobProgressBar jobId={jobId} label="Durable Queue Job" />
+
+            <div class="panel">
+                <div class="row-between">
+                    <span class="small muted">Worker status: {working ? "Processing..." : work_status}</span>
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={run_worker} disabled={working}>
+                        ↻ Tick Dev Worker
+                    </button>
+                </div>
+                {work_err != null ? <div class="alert alert-danger">{work_err}</div> : null}
+            </div>
+        </div>
+    );
+}

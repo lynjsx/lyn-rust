@@ -1,0 +1,22 @@
+// Wraps every page. With "navigation": "spa", following a link swaps only the page inside <main>:
+// this layout stays, so the theme switch keeps its state from page to page, and the cart count
+// follows context("cart"), which the product pages change.
+pub fn Layout() -> Node {
+    Page::title("Tea shop");
+    let mut dark = state(false);
+    let mut cart = context("cart", {});
+
+    return (
+        <div class={dark ? "site dark" : "site"}>
+            <nav>
+                <a href="/">Home</a>
+                <a href="/products">Products</a>
+                <a href="/about">About</a>
+                <span class="spacer"></span>
+                <span class="cart">Cart: {sum(cart)}</span>
+                <button type="button" onClick={|| dark = !dark}>{dark ? "Light" : "Dark"}</button>
+            </nav>
+            <main><lyn-slot></lyn-slot></main>
+        </div>
+    );
+}

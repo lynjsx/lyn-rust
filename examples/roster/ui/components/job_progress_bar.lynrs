@@ -1,0 +1,31 @@
+pub fn JobProgressBar(jobId: i64, label: &str) -> Node {
+    let mut job = live("job", job_progress(jobId));
+    let pct = coalesce(job.progress, 0);
+    let state = coalesce(job.status, "pending");
+    let msg = coalesce(job.message, "Queued...");
+    let err = coalesce(job.error, "");
+    let download_url = get(job.result, "downloadUrl", "");
+    let details = get(job.result, "details", []);
+
+    return (
+        <div class={cx("job-card", "job-" + state)}>
+            <div class="job-head">
+                <strong>{label} #{jobId}</strong>
+                <span class={cx("pill", "pill-" + state)}>{upper(state)} · {pct}%</span>
+            </div>
+            <div class="progress-track">
+                <div class="progress-fill" style={{ "width": to_string(pct) + "%" }}></div>
+            </div>
+            <p class="job-msg">{msg}</p>
+            {state == "failed" && err != "" ? <p class="err-text">{err}</p> : null}
+            {download_url != "" ? (
+                <a class="btn btn-primary btn-sm" href={download_url} data-reload>Download Payroll CSV</a>
+            ) : null}
+            {len(details) > 0 ? (
+                <ul class="job-details">
+                    {map(details, |line| <li>{line}</li>)}
+                </ul>
+            ) : null}
+        </div>
+    );
+}

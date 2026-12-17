@@ -1,0 +1,33 @@
+# Lyn Rust (.lynrs · v0.1.0)
+
+> Version: v0.1.0 · Canonical: https://lynjsx.com/rust/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Zero-dependency full-stack JSX-in-Rust (.lynrs) framework with complete feature & security parity with Lyn PHP (phpeir). Static components ship 0 bytes of JS; interactive islands compile to minimal fine-grained DOM reactivity on top of an embedded `lyn.js` runtime + tree-shaken `__pe.rust.*` helpers.
+
+## CLI Verification Loop
+
+```bash
+cargo test                                # Unit, E2E HTTP server, and H-01..H-35 security tests
+cargo run -- check examples/taskboard     # Static-check .lynrs files with file:line:col diagnostics
+cargo run -- list examples/taskboard      # List pages, RPCs, Permission Objects, and services
+cargo run -- split:plan examples/taskboard --replicas 2 --port 8080
+cargo run -- serve examples/taskboard --port 8080
+```
+
+## Directives (Both Rust `#[...]` Attributes and `//lyn:...` Comments Supported)
+
+- `#[route("GET", "/path/{param}")]` / `//lyn:route GET /path/{param}`
+- `#[auth("ability", redirect = "/login")]` / `//lyn:auth ability`
+- `#[permission("tasks.create", label = "Create Tasks", group = "Tasks")]` / `//lyn:permission ...`
+- `#[admin(group = "Operations", kind = "table|stats|chart|log|detail|form|import|action|custom", title = "...")]`
+- `#[rate_limit(max = 60, decay = 60, key = "api")]`
+- `#[middleware("AuditMw")]`
+- `#[service("analytics")]`
+
+## Key Rules
+
+- Capitalized `pub fn` returning `Node` is a Component; lowercase `pub fn` called from an event handler becomes a typed RPC at `POST /_lyn/rpc` automatically (`await __lyn.callServer(...)`).
+- Both Rust closures (`|| ...`, `|e| ...`) and JS arrows (`() => ...`, `(e) => ...`) work in event handlers.
+- Reactive hooks (`state`, `context`, `live`, `live_channel`, `call`) must be declared at component top level (`LYNRS003`).
+- `html={trusted}` cannot have children (`LYNRS002`); `srcdoc={...}` (`LYNRS005`) and lowercase `on*={...}` (`LYNRS006`) are compile errors.
+- Granular RBAC permissions (`permission="..."`, `#[permission(...)]`, `is_allowed(...)`) auto-discover into `/_lyn/admin#rbac` and enforce identically in SSR and browser JS without leaking `permission=` to DOM HTML.
+- Production mode (`LYN_ENV=production` or `APP_ENV=production`) requires `APP_SECRET` >= 32 bytes, disables Studio/HMR/debug errors, forces `Secure` cookies, and fail-closes `/_lyn/admin` unless configured.

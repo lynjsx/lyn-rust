@@ -1,0 +1,498 @@
+:root {
+  --bg: #ffffff;
+  --bar: #f1f3f4;
+  --line: #d3d7dc;
+  --text: #202124;
+  --dim: #5f6368;
+  --accent: #1a73e8;
+  --hover: #eef1f5;
+  --selected: #d7e5fd;
+  --name: #881280;
+  --key: #8a2f00;
+  --string: #c5221f;
+  --number: #1a1aa6;
+  --literal: #1a1aa6;
+  --error: #c5221f;
+  --error-bg: #fdecea;
+  --flash: #ffe9a8;
+  --mono: ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #1f1f1f;
+  --bar: #282828;
+  --line: #474747;
+  --text: #e3e3e3;
+  --dim: #a0a0a0;
+  --accent: #7cacf8;
+  --hover: #2d2d2d;
+  --selected: #0b3b78;
+  --name: #7cacf8;
+  --key: #e8a17d;
+  --string: #f28b82;
+  --number: #a5a0ff;
+  --literal: #a5a0ff;
+  --error: #f28b82;
+  --error-bg: #3b1f1d;
+  --flash: #5c4a12;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font: 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+button, input, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--hover);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Tabs */
+
+.tabs {
+  display: flex;
+  flex: none;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+}
+
+.tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 6px 12px 4px;
+  color: var(--dim);
+}
+
+.tabs button[aria-selected="true"] {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.count:not(:empty) {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--line);
+  color: var(--text);
+  font-size: 11px;
+}
+
+.count.unseen {
+  background: var(--error);
+  color: #fff;
+}
+
+/* Views */
+
+.view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#components {
+  flex-direction: row;
+}
+
+.toolbar {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.toolbar input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+button.icon {
+  display: inline-flex;
+  padding: 3px;
+}
+
+button.icon[aria-pressed="true"] {
+  background: var(--selected);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tree-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 42%;
+  min-width: 180px;
+  max-width: 560px;
+  border-right: 1px solid var(--line);
+}
+
+.tree, .detail-pane, .log {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.detail-pane {
+  min-width: 0;
+}
+
+.empty {
+  max-width: 460px;
+  margin: 0;
+  padding: 16px 14px;
+  color: var(--dim);
+}
+
+.empty strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* The component tree */
+
+.tree {
+  padding: 4px 0;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.node {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 8px 2px 0;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.node:hover {
+  background: var(--hover);
+}
+
+.node.selected {
+  background: var(--selected);
+}
+
+.tw {
+  flex: none;
+  width: 12px;
+  color: var(--dim);
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+}
+
+.node .name {
+  color: var(--name);
+}
+
+.node .attr {
+  color: var(--key);
+}
+
+.node .ns, .node .kind {
+  color: var(--dim);
+}
+
+.node .kind {
+  margin-left: auto;
+  padding-left: 12px;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* The selected component */
+
+.detail-head {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.detail-head h2 {
+  margin: 0;
+  font: 600 13px var(--mono);
+  color: var(--name);
+  overflow-wrap: anywhere;
+}
+
+.detail-head p {
+  margin: 2px 0 6px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.section h3 {
+  margin: 0;
+  padding: 4px 10px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.section h3 span {
+  margin-left: 6px;
+  color: var(--dim);
+  font-weight: 400;
+}
+
+.section .none {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--dim);
+}
+
+.values {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-height: 18px;
+  padding: 1px 10px 1px 0;
+}
+
+.row:hover {
+  background: var(--hover);
+}
+
+.row .k {
+  flex: none;
+  color: var(--key);
+}
+
+.row .v {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.row .v.summary, .row .v.special {
+  color: var(--dim);
+}
+
+.row .v.special {
+  font-style: italic;
+}
+
+.v.string {
+  color: var(--string);
+}
+
+.v.number {
+  color: var(--number);
+}
+
+.v.literal {
+  color: var(--literal);
+}
+
+.row.flash .v {
+  animation: flash 1.2s ease-out;
+}
+
+@keyframes flash {
+  from {
+    background: var(--flash);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row.flash .v {
+    animation: none;
+  }
+}
+
+.row input[type="checkbox"] {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  margin: 0 2px 0 0;
+  align-self: center;
+}
+
+.row .edit {
+  flex: none;
+  visibility: hidden;
+  padding: 0 4px;
+  border: 0;
+  color: var(--dim);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 11px;
+}
+
+.row:hover .edit, .row .edit:focus-visible {
+  visibility: visible;
+}
+
+.editor {
+  flex: 1;
+  min-width: 0;
+}
+
+.editor input, .editor textarea {
+  width: 100%;
+  padding: 1px 4px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  font: 11px var(--mono);
+}
+
+.editor textarea {
+  display: block;
+  resize: vertical;
+}
+
+.editor .buttons {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 4px;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--dim);
+}
+
+.editor .problem {
+  margin: 3px 0 0;
+  color: var(--error);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* Server calls and errors */
+
+.entry {
+  border-bottom: 1px solid var(--line);
+}
+
+.entry > .line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 10px 3px 4px;
+  cursor: default;
+}
+
+.entry > .line:hover {
+  background: var(--hover);
+}
+
+.entry.failed > .line {
+  background: var(--error-bg);
+}
+
+.entry .time, .entry .meta {
+  flex: none;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.entry .what {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entry .what .name {
+  color: var(--name);
+}
+
+.entry .what .result {
+  color: var(--dim);
+}
+
+.entry.failed .what .result {
+  color: var(--error);
+}
+
+.entry .body {
+  padding: 0 0 4px 16px;
+}
+
+.entry .body h4 {
+  margin: 4px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+}
+
+.entry .body .values {
+  border: 0;
+  padding: 0;
+}
+
+.entry .body pre {
+  margin: 4px 10px 4px 0;
+  font: 11px var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.divider {
+  padding: 3px 10px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

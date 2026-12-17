@@ -1,0 +1,66 @@
+#[route("GET", "/login")]
+pub fn Login() -> Node {
+    let mut accounts = state([]);
+    let mut email = state("maya@sprintflow.io");
+    let mut password = state("demo1234");
+    let mut error = state("");
+    let mut busy = state(false);
+
+    let submit = |e| {
+        e.preventDefault();
+        busy = true;
+        error = "";
+        try {
+            sign_in_user(email, password);
+            navigate("/", reload: true);
+        } catch (err) {
+            error = err.message;
+        }
+        busy = false;
+    };
+
+    return (
+        <div class="login-card">
+            <div class="brand" style="margin-bottom: 18px">
+                <span class="brand-mark">SF</span>
+                <div>
+                    <div class="brand-name">SprintFlow</div>
+                    <div class="brand-sub">Zero-JS Drag-and-Drop Kanban</div>
+                </div>
+            </div>
+
+            <form class="stack" onSubmit={submit}>
+                <label class="field">
+                    <span>Email</span>
+                    <input type="email" value={email} onInput={|e| email = e.target.value} required />
+                </label>
+                <label class="field">
+                    <span>Password (demo1234)</span>
+                    <input type="password" value={password} onInput={|e| password = e.target.value} required />
+                </label>
+                {error != "" ? <div class="alert alert-danger">{error}</div> : null}
+                <button type="submit" class="btn btn-primary btn-block" disabled={busy}>
+                    {busy ? "Signing in..." : "Sign In"}
+                </button>
+            </form>
+
+            <div class="divider">Or instant demo persona</div>
+            <div class="demo-grid">
+                {map(accounts, |u| (
+                    <button
+                        key={u.id}
+                        type="button"
+                        class="demo-btn"
+                        onClick={|| {
+                            switch_user(u.id);
+                            navigate("/", reload: true);
+                        }}
+                    >
+                        <strong>{u.name}</strong>
+                        <span class="small muted">{upper(u.role)} · {u.title}</span>
+                    </button>
+                ))}
+            </div>
+        </div>
+    );
+}

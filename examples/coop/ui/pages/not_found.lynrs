@@ -1,0 +1,12 @@
+pub fn NotFound() -> Node {
+    Page::title("Not Found — BayaniCoop");
+    return (
+        <div class="auth-page">
+            <div class="auth-card">
+                <h2>404 · Page Not Found</h2>
+                <p class="muted">No BayaniCoop route matches <code>{Page::path()}</code>.</p>
+                <a class="btn btn-primary" href="/">Return to Dashboard</a>
+            </div>
+        </div>
+    );
+}

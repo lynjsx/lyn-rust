@@ -1,0 +1,250 @@
+{
+ "params": "{php,global,raw,isPlainObject,isArrayLike,valuesOf,entriesOf,keysOf,utf8Length}",
+ "helpers": {
+  "padStr": "function padStr(t,n,e,r){if(!n||t.length>=n)return t;const u=e.repeat(n-t.length);return r?t+u:u+t}",
+  "zState": "function zState(){return global.__lynZ||(global.__lynZ={layers:{base:0,sticky:100,dropdown:200,overlay:300,drawer:400,modal:500,popover:600,toast:700,tooltip:800},stacks:{}}),global.__lynZ}",
+  "permList": "function permList(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(\"undefined\"!=typeof document&&\"function\"==typeof document.querySelector){const r=document.querySelector('meta[name=\"lyn-permissions\"]'),e=r&&r.getAttribute(\"content\")||\"\";if(global.__lyn_perm_raw===e&&Array.isArray(global.__lyn_perm_cache))return global.__lyn_perm_cache;global.__lyn_perm_raw=e;try{const r=e?JSON.parse(e):[];return global.__lyn_perm_cache=Array.isArray(r)?r:[],global.__lyn_perm_cache}catch(r){return global.__lyn_perm_cache=[],[]}}return[]}",
+  "permMatch": "function permMatch(t,n){if(\"*\"===t||t===n)return!0;if(t.endsWith(\".*\")||t.endsWith(\":*\")){const r=t.slice(0,-1);return n.startsWith(r)}return!1}"
+ },
+ "functions": {
+  "len": "len(r){if(null==r)return 0;if(\"string\"==typeof r)return utf8Length(r);const t=raw(r);return Array.isArray(t)?t.length:isPlainObject(t)?Object.keys(t).length:0}",
+  "is_empty": "is_empty:p=>0===php.len(p)",
+  "eq": "eq(r,t){const e=raw(r),n=raw(t);if(e===n)return!0;if(\"string\"==typeof e&&\"string\"==typeof n)return e===n;if(Array.isArray(e)&&Array.isArray(n)){if(e.length!==n.length)return!1;for(let r=0;r<e.length;r++)if(!php.eq(e[r],n[r]))return!1;return!0}return JSON.stringify(e)===JSON.stringify(n)}",
+  "push": "push(r,...s){const a=raw(r),u=Array.isArray(a)?a.slice():[];return u.push(...s),u}",
+  "append": "append:(p,...a)=>php.push(p,...a)",
+  "pop": "pop(r){const a=raw(r);return Array.isArray(a)?a.slice(0,-1):[]}",
+  "slice": "slice(r,e,i){if(\"string\"==typeof r)return r.slice(e,i);const s=raw(r);return Array.isArray(s)?s.slice(e,i):[]}",
+  "concat": "concat(r,a){const n=raw(r),t=raw(a);return Array.isArray(n)?n.concat(Array.isArray(t)?t:[t]):String(n??\"\")+String(t??\"\")}",
+  "filter": "filter:(e,l)=>valuesOf(e).filter((e,a)=>Boolean(l(e,a)))",
+  "map": "map:(a,m)=>valuesOf(a).map((a,p)=>m(a,p))",
+  "find": "find(n,o){const l=valuesOf(n).find((n,l)=>Boolean(o(n,l)));return void 0===l?null:l}",
+  "any": "any:(a,o)=>valuesOf(a).some((a,e)=>Boolean(o(a,e)))",
+  "all": "all:(a,e)=>valuesOf(a).every((a,l)=>Boolean(e(a,l)))",
+  "count": "count(t,e){const n=valuesOf(t);if(\"function\"!=typeof e)return n.length;let o=0;for(let t=0;t<n.length;t++)e(n[t],t)&&o++;return o}",
+  "sum": "sum(r){let e=0;for(const o of valuesOf(r))e+=Number(o)||0;return e}",
+  "sum_by": "sum_by(o,e){let f=0;for(const r of valuesOf(o))f+=Number(\"function\"==typeof e?e(r):r&&r[e])||0;return f}",
+  "sort": "sort(o,r){const t=valuesOf(o).slice();return\"function\"==typeof r?t.sort(r):t.sort((o,r)=>\"number\"==typeof o&&\"number\"==typeof r?o-r:String(o).localeCompare(String(r)))}",
+  "reverse": "reverse:e=>valuesOf(e).slice().reverse()",
+  "unique": "unique(n){const t=[],o=new Set;for(const e of valuesOf(n)){const n=\"object\"==typeof e&&null!==e?JSON.stringify(raw(e)):String(e);o.has(n)||(o.add(n),t.push(e))}return t}",
+  "range": "range(e,r,f){const o=f||1,s=[];if(o>0)for(let f=e;f<r;f+=o)s.push(f);else if(o<0)for(let f=e;f>r;f+=o)s.push(f);return s}",
+  "keys": "keys:e=>keysOf(e)",
+  "values": "values:a=>valuesOf(a)",
+  "entries": "entries:e=>entriesOf(e)",
+  "remove_at": "remove_at(e,l){const r=valuesOf(e).slice();return l>=0&&l<r.length&&r.splice(l,1),r}",
+  "trim": "trim(r,t){const n=String(r??\"\");if(void 0===t)return n.trim();const e=new Set(String(t));let i=0,o=n.length;for(;i<o&&e.has(n[i]);)i++;for(;o>i&&e.has(n[o-1]);)o--;return n.slice(i,o)}",
+  "trim_start": "trim_start(t,r){const n=String(t??\"\");if(void 0===r)return n.trimStart();const e=new Set(String(r));let i=0;for(;i<n.length&&e.has(n[i]);)i++;return n.slice(i)}",
+  "trim_end": "trim_end(t,n){const r=String(t??\"\");if(void 0===n)return r.trimEnd();const e=new Set(String(n));let i=r.length;for(;i>0&&e.has(r[i-1]);)i--;return r.slice(0,i)}",
+  "to_lowercase": "to_lowercase:o=>String(o??\"\").toLowerCase()",
+  "to_uppercase": "to_uppercase:e=>String(e??\"\").toUpperCase()",
+  "capitalize": "capitalize(e){const t=String(e??\"\");return t.length?t[0].toUpperCase()+t.slice(1):\"\"}",
+  "starts_with": "starts_with:(t,r)=>String(t??\"\").startsWith(String(r??\"\"))",
+  "ends_with": "ends_with:(i,n)=>String(i??\"\").endsWith(String(n??\"\"))",
+  "contains": "contains(r,n){const a=raw(r);return Array.isArray(a)?a.some(r=>php.eq(r,n)):String(a??\"\").includes(String(n??\"\"))}",
+  "find_index": "find_index(n,r){const i=raw(n);if(Array.isArray(i)){const n=i.findIndex(n=>php.eq(n,r));return-1===n?null:n}const t=String(i??\"\").indexOf(String(r??\"\"));return-1===t?null:t}",
+  "split": "split:(i,t)=>String(i??\"\").split(String(t??\"\"))",
+  "join": "join:(i,n)=>valuesOf(i).map(i=>String(i??\"\")).join(String(n??\"\"))",
+  "replace": "replace:(i,r,n)=>String(i??\"\").split(String(r??\"\")).join(String(n??\"\"))",
+  "repeat": "repeat:(a,r)=>String(a??\"\").repeat(Math.max(0,Math.trunc(Number(r)||0)))",
+  "chars": "chars:r=>Array.from(String(r??\"\"))",
+  "substr": "substr(t,a,r){const s=String(t??\"\"),e=a<0?Math.max(0,s.length+a):a;return void 0===r?s.slice(e):s.slice(e,e+Math.max(0,r))}",
+  "pad_start": "pad_start:(a,r,t)=>padStr(String(a??\"\"),r,t||\" \",!1)",
+  "pad_end": "pad_end:(a,d,r)=>padStr(String(a??\"\"),d,r||\" \",!0)",
+  "slugify": "slugify:e=>String(e??\"\").toLowerCase().trim().replace(/[^a-z0-9]+/g,\"-\").replace(/^-+|-+$/g,\"\")",
+  "fmt": "fmt(r,...t){let e=0;return String(r??\"\").replace(/\\{([^}]*)\\}/g,(r,n)=>{if(e>=t.length)return r;const u=t[e++];if(\"\"===n||\"?\"===n||\":?\"===n)return\"object\"==typeof u&&null!==u?JSON.stringify(raw(u)):String(u??\"\");if(\":x\"===n||\"x\"===n)return(Math.trunc(Number(u)||0)>>>0).toString(16);if(\":X\"===n||\"X\"===n)return(Math.trunc(Number(u)||0)>>>0).toString(16).toUpperCase();const i=/^:?\\.(\\d+)$/.exec(n);return i?(Number(u)||0).toFixed(Number(i[1])):String(u??\"\")})}",
+  "number_format": "number_format(r,t){const a=Number(r)||0,e=void 0===t?0:Math.max(0,Math.trunc(t)),o=a.toFixed(e).split(\".\");return o[0]=o[0].replace(/\\B(?=(\\d{3})+(?!\\d))/g,\",\"),o.join(\".\")}",
+  "format_number": "format_number:(r,m)=>php.number_format(r,m)",
+  "parse_int": "parse_int(r,t){const e=Number.parseInt(String(r??\"\").trim(),t||10);return Number.isNaN(e)?0:e}",
+  "parse_float": "parse_float(r){const a=Number.parseFloat(String(r??\"\").trim());return Number.isNaN(a)?0:a}",
+  "to_string": "to_string:r=>String(r??\"\")",
+  "to_int": "to_int:t=>Math.trunc(Number(t)||0)",
+  "to_float": "to_float:o=>Number(o)||0",
+  "coalesce": "coalesce:(a,c)=>a??c",
+  "min": "min:(...m)=>m.length?Math.min(...m.map(Number)):0",
+  "max": "max:(...a)=>a.length?Math.max(...a.map(Number)):0",
+  "abs": "abs:a=>Math.abs(Number(a)||0)",
+  "floor": "floor:o=>Math.floor(Number(o)||0)",
+  "ceil": "ceil:e=>Math.ceil(Number(e)||0)",
+  "round": "round(r,n){const o=Number(r)||0;if(!n)return Math.round(o);const t=Math.pow(10,n);return Math.round(o*t)/t}",
+  "sqrt": "sqrt:r=>Math.sqrt(Number(r)||0)",
+  "pow": "pow:(o,r)=>Math.pow(Number(o)||0,Number(r)||0)",
+  "clamp": "clamp:(m,a,r)=>Math.min(Number(r),Math.max(Number(a),Number(m)||0))",
+  "json_encode": "json_encode:n=>JSON.stringify(raw(n))",
+  "json_decode": "json_decode(r){try{return JSON.parse(String(r??\"null\"))}catch(r){return null}}",
+  "url_encode": "url_encode:e=>encodeURIComponent(String(e??\"\"))",
+  "url_decode": "url_decode(r){try{return decodeURIComponent(String(r??\"\").replace(/\\+/g,\" \"))}catch(e){return String(r??\"\")}}",
+  "z_index": "z_index:(e,a)=>(zState().layers[String(e||\"base\").toLowerCase()]??0)+(Number(a)||0)",
+  "z_index_next": "z_index_next(t){const a=zState(),e=String(t||\"modal\").toLowerCase(),s=a.layers[e]??500,r=a.stacks[e]||0;return a.stacks[e]=r+1,s+r+1}",
+  "z_index_current": "z_index_current(r){const t=zState(),e=String(r||\"modal\").toLowerCase();return(t.layers[e]??500)+(t.stacks[e]||0)}",
+  "z_index_release": "z_index_release(s){const a=zState(),e=String(s||\"modal\").toLowerCase();return a.stacks[e]>0&&a.stacks[e]--,(a.layers[e]??500)+(a.stacks[e]||0)}",
+  "zIndex": "zIndex:(d,e)=>php.z_index(d,e)",
+  "zIndexNext": "zIndexNext:e=>php.z_index_next(e)",
+  "zIndexCurrent": "zIndexCurrent:r=>php.z_index_current(r)",
+  "zIndexRelease": "zIndexRelease:e=>php.z_index_release(e)",
+  "is_allowed": "is_allowed(r){const t=String(r??\"\").split(/[|,]/).map(r=>r.trim()).filter(Boolean);if(0===t.length)return!1;const n=permList();if(0===n.length)return!1;for(const r of t)for(const t of n)if(permMatch(String(t),r))return!0;return!1}",
+  "isAllowed": "isAllowed:l=>php.is_allowed(l)",
+  "page_path": "page_path:()=>void 0!==global.location&&global.location.pathname||\"/\"",
+  "page_query": "page_query(a,e){if(void 0===global.location||\"undefined\"==typeof URLSearchParams)return void 0===e?\"\":e;const o=new URLSearchParams(global.location.search||\"\").get(String(a));return null===o?void 0===e?\"\":e:o}",
+  "cx": "cx(...o){const r=[];for(const t of o)if(t)if(\"string\"==typeof t)t.trim()&&r.push(t.trim());else if(Array.isArray(t))for(const o of t)o&&\"string\"==typeof o&&r.push(o);else if(\"object\"==typeof t){const o=raw(t);for(const[t,s]of Object.entries(o))s&&r.push(t)}return r.join(\" \")}",
+  "ucfirst": "ucfirst:a=>php.capitalize(a)",
+  "upper": "upper:p=>php.to_uppercase(p)",
+  "lower": "lower:o=>php.to_lowercase(o)",
+  "urlencode": "urlencode:e=>php.url_encode(e)",
+  "fmt_php": "fmt_php:p=>php.number_format(p,2)",
+  "fmt_usd": "fmt_usd:m=>\"$\"+php.number_format((Number(m)||0)/100,2)",
+  "in_array": "in_array:(a,n)=>php.contains(n,a)",
+  "get": "get(r,l,o){if(null==r)return void 0===o?null:o;const t=raw(r);return(Object.prototype.hasOwnProperty.call(t,l)?t[l]:void 0)??(void 0===o?null:o)}",
+  "set_key": "set_key(e,t,o){const r=e&&\"object\"==typeof e?Object.assign({},raw(e)):{};return r[t]=o,r}",
+  "merge": "merge(r,a){const y=raw(r),e=raw(a);return Array.isArray(y)||Array.isArray(e)?(Array.isArray(y)?y:[]).concat(Array.isArray(e)?e:[]):Object.assign({},y&&\"object\"==typeof y?y:{},e&&\"object\"==typeof e?e:{})}",
+  "column": "column:(a,l)=>valuesOf(a).map(a=>a&&\"object\"==typeof a?raw(a)[l]:null)",
+  "map_idx": "map_idx:(a,m)=>valuesOf(a).map((a,p)=>m(a,p))",
+  "tasks_for_column": "tasks_for_column(r,u){const e=Number(u);return valuesOf(r).filter(r=>r&&Number(r.column_id)===e)}",
+  "holiday_for_date": "holiday_for_date(r,l){if(!r)return null;for(const n of valuesOf(r))if(n&&String(n.date||\"\")===String(l||\"\"))return n.localName||n.name||null;return null}"
+ },
+ "needs": {
+  "padStr": [],
+  "zState": [],
+  "permList": [],
+  "permMatch": [],
+  "len": [],
+  "is_empty": [
+   "len"
+  ],
+  "eq": [],
+  "push": [],
+  "append": [
+   "push"
+  ],
+  "pop": [],
+  "slice": [],
+  "concat": [],
+  "filter": [],
+  "map": [],
+  "find": [],
+  "any": [],
+  "all": [],
+  "count": [],
+  "sum": [],
+  "sum_by": [],
+  "sort": [],
+  "reverse": [],
+  "unique": [],
+  "range": [],
+  "keys": [],
+  "values": [],
+  "entries": [],
+  "remove_at": [],
+  "trim": [],
+  "trim_start": [],
+  "trim_end": [],
+  "to_lowercase": [],
+  "to_uppercase": [],
+  "capitalize": [],
+  "starts_with": [],
+  "ends_with": [],
+  "contains": [
+   "eq"
+  ],
+  "find_index": [
+   "eq"
+  ],
+  "split": [],
+  "join": [],
+  "replace": [],
+  "repeat": [],
+  "chars": [],
+  "substr": [],
+  "pad_start": [
+   "padStr"
+  ],
+  "pad_end": [
+   "padStr"
+  ],
+  "slugify": [],
+  "fmt": [],
+  "number_format": [],
+  "format_number": [
+   "number_format"
+  ],
+  "parse_int": [],
+  "parse_float": [],
+  "to_string": [],
+  "to_int": [],
+  "to_float": [],
+  "coalesce": [],
+  "min": [],
+  "max": [],
+  "abs": [],
+  "floor": [],
+  "ceil": [],
+  "round": [],
+  "sqrt": [],
+  "pow": [],
+  "clamp": [],
+  "json_encode": [],
+  "json_decode": [],
+  "url_encode": [],
+  "url_decode": [],
+  "z_index": [
+   "zState"
+  ],
+  "z_index_next": [
+   "zState"
+  ],
+  "z_index_current": [
+   "zState"
+  ],
+  "z_index_release": [
+   "zState"
+  ],
+  "zIndex": [
+   "z_index"
+  ],
+  "zIndexNext": [
+   "z_index_next"
+  ],
+  "zIndexCurrent": [
+   "z_index_current"
+  ],
+  "zIndexRelease": [
+   "z_index_release"
+  ],
+  "is_allowed": [
+   "permList",
+   "permMatch"
+  ],
+  "isAllowed": [
+   "is_allowed"
+  ],
+  "page_path": [],
+  "page_query": [],
+  "cx": [],
+  "ucfirst": [
+   "capitalize"
+  ],
+  "upper": [
+   "to_uppercase"
+  ],
+  "lower": [
+   "to_lowercase"
+  ],
+  "urlencode": [
+   "url_encode"
+  ],
+  "fmt_php": [
+   "number_format"
+  ],
+  "fmt_usd": [
+   "number_format"
+  ],
+  "in_array": [
+   "contains"
+  ],
+  "get": [],
+  "set_key": [],
+  "merge": [],
+  "column": [],
+  "map_idx": [],
+  "tasks_for_column": [],
+  "holiday_for_date": []
+ }
+}

@@ -1,0 +1,22 @@
+// /products — Optional query parameters: /products?sort=price&q=tea (0 bytes of page JS!)
+#[route("GET", "/products")]
+pub fn ProductsIndex(sort: &str, q: &str) -> Node {
+    return (
+        <section>
+            <h1>Products</h1>
+            <div class="tabs">
+                <a href={q != "" ? ("/products?q=" + urlencode(q)) : "/products"}>By name</a>
+                <a href={q != "" ? ("/products?sort=price&q=" + urlencode(q)) : "/products?sort=price"}>By price</a>
+            </div>
+            <ul class="products">
+                {map(items, |item| (
+                    <li>
+                        <a href={"/products/" + item.sku}>{item.name}</a>
+                        <span>{money(item.price)}</span>
+                    </li>
+                ))}
+            </ul>
+            {len(items) == 0 ? <p>No products match “{q}”.</p> : null}
+        </section>
+    );
+}

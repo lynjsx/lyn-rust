@@ -1,0 +1,10 @@
+pub fn NotFound() -> Node {
+    Page::title("Not Found — ShiftGrid");
+    return (
+        <section class="empty-page">
+            <h1>404 · Page Not Found</h1>
+            <p class="muted">No roster route matches <code>{Page::path()}</code>.</p>
+            <a href="/" class="btn btn-primary">Return to Weekly Roster</a>
+        </section>
+    );
+}

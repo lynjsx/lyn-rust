@@ -1,0 +1,227 @@
+pub fn Appliances() -> Node {
+    Page::title("Appliance Loans — BayaniCoop");
+    let mut data = state({});
+    let mut selected_prod_id = state(1);
+    let mut down_payment = state("2500");
+    let mut term_months = state("12");
+    let mut selected_co_makers = state([]);
+    let mut busy = state(false);
+    let mut feedback = state("");
+    let mut feedback_tone = state("info");
+    let mut quote = state(null);
+
+    let member = coalesce(data.member, {});
+    let badges = coalesce(data.badges, {});
+    let app_cfg = coalesce(data.appCfg, {});
+    let appliances = coalesce(data.appliances, []);
+    let peers = coalesce(data.peers, []);
+    let my_app_loans = filter(coalesce(data.myLoans, []), |l| l.isAppliance);
+    let can_staff = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
+
+    let selected_prod = coalesce(find(appliances, |a| a.id == selected_prod_id), if len(appliances) > 0 { appliances[0] } else { null });
+    let cash_price = if selected_prod != null { coalesce(selected_prod.memberPrice, 0) } else { 0 };
+    let financed_principal = max(1000, cash_price - to_float(down_payment));
+
+    let toggle_cm = |pid| {
+        selected_co_makers = if in_array(pid, selected_co_makers) {
+            filter(selected_co_makers, |x| x != pid)
+        } else {
+            push(selected_co_makers, pid)
+        };
+    };
+
+    let submit_app = |e| {
+        e.preventDefault();
+        if selected_prod != null {
+            busy = true;
+            let res = submitApplianceLoan(to_int(app_cfg.id), to_int(selected_prod.id), financed_principal, to_int(term_months), to_float(down_payment), selected_co_makers);
+            busy = false;
+            if coalesce(res.ok, false) {
+                selected_co_makers = [];
+                feedback_tone = "success";
+                feedback = "Appliance Loan " + coalesce(res.loanNumber, "") + " submitted!";
+                data = res.data;
+            } else {
+                feedback_tone = "danger";
+                feedback = coalesce(res.error, "Appliance loan submission failed.");
+            }
+        }
+    };
+
+    let do_deliver = |loan_id| {
+        busy = true;
+        let res = submitApplianceDelivery(loan_id);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Appliance marked as delivered & released!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Update failed.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/appliances" member={member} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Appliance &amp; Gadget Loans</h1>
+                        <div class="topbar-sub">Finance Coop Mart appliances &amp; laptops with transparent member installments</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+
+                    <div class="grid grid-2">
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Appliance Loan Configurator</h2>
+                                    <div class="card-sub">{coalesce(app_cfg.name, "Appliance Loan")} · {coalesce(app_cfg.interestRateAnnual, 10)}% {coalesce(app_cfg.interestMethod, "flat")} p.a.</div>
+                                </div>
+                                <a class="btn btn-sm" href="/store">Browse Store</a>
+                            </div>
+
+                            <form class="form-grid" onSubmit={submit_app}>
+                                <div class="field full">
+                                    <label for="app-prod">Select Appliance / Gadget</label>
+                                    <select id="app-prod" value={selected_prod_id} onChange={|e| {
+                                        selected_prod_id = to_int(e.target.value);
+                                        let p = find(appliances, |a| a.id == selected_prod_id);
+                                        let fp = max(1000, (if p != null { p.memberPrice } else { cash_price }) - to_float(down_payment));
+                                        quote = getApplianceQuote(to_int(app_cfg.id), fp, to_int(term_months), to_float(down_payment));
+                                    }}>
+                                        {map(appliances, |a| (
+                                            <option key={a.id} value={a.id}>{a.name} — Member ₱{fmt_php(a.memberPrice)} ({a.stock} left)</option>
+                                        ))}
+                                    </select>
+                                </div>
+
+                                {selected_prod != null ? (
+                                    <div class="field full">
+                                        <div class="alert alert-info">
+                                            <strong>{selected_prod.sku}</strong> · Warranty: {selected_prod.warrantyMonths} months · Member Price: <strong>₱{fmt_php(selected_prod.memberPrice)}</strong> (Retail ₱{fmt_php(selected_prod.retailPrice)})
+                                        </div>
+                                    </div>
+                                ) : null}
+
+                                <div class="field">
+                                    <label for="app-dp">Down Payment (₱)</label>
+                                    <input id="app-dp" type="number" min="0" step="500" value={down_payment} onInput={|e| {
+                                        down_payment = e.target.value;
+                                        quote = getApplianceQuote(to_int(app_cfg.id), max(1000, cash_price - to_float(down_payment)), to_int(term_months), to_float(down_payment));
+                                    }} />
+                                </div>
+
+                                <div class="field">
+                                    <label for="app-term">Installment Term (Months)</label>
+                                    <input id="app-term" type="number" min={coalesce(app_cfg.minTermMonths, 6)} max={coalesce(app_cfg.maxTermMonths, 24)} value={term_months} onInput={|e| {
+                                        term_months = e.target.value;
+                                        quote = getApplianceQuote(to_int(app_cfg.id), financed_principal, to_int(term_months), to_float(down_payment));
+                                    }} />
+                                </div>
+
+                                <div class="field full">
+                                    <label>Co-Maker Selection (Need {coalesce(app_cfg.requiredCoMakers, 1)})</label>
+                                    <div style={{ "display": "flex", "flex-wrap": "wrap", "gap": "8px", "margin-top": "4px" }}>
+                                        {map(peers, |p| (
+                                            <button key={p.id} type="button" class={in_array(p.id, selected_co_makers) ? "btn btn-primary btn-sm" : "btn btn-sm"} onClick={|| toggle_cm(p.id)}>
+                                                {in_array(p.id, selected_co_makers) ? "✓ " : "+ "}{p.name}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                <div class="field full">
+                                    <button class="btn btn-primary" type="submit" disabled={busy || selected_prod == null}>Apply for Appliance Loan (₱{fmt_php(financed_principal)})</button>
+                                </div>
+                            </form>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-header">
+                                <h2 class="card-title">Financing Breakdown</h2>
+                            </div>
+                            {quote == null ? (
+                                <div class="empty-state">Calculating installment plan...</div>
+                            ) : (
+                                <div style={{ "display": "flex", "flex-direction": "column", "gap": "12px" }}>
+                                    <div class="grid grid-2">
+                                        <div class="stat-card">
+                                            <span class="stat-label">Financed Amount</span>
+                                            <span class="stat-value">₱{fmt_php(quote.quote.principal)}</span>
+                                        </div>
+                                        <div class="stat-card">
+                                            <span class="stat-label">Monthly Amortization</span>
+                                            <span class="stat-value">₱{fmt_php(quote.quote.monthlyPayment)}</span>
+                                        </div>
+                                    </div>
+                                    <table>
+                                        <tbody>
+                                            <tr><td>Member Cash Price</td><td class="num">₱{fmt_php(cash_price)}</td></tr>
+                                            <tr><td>Less: Down Payment</td><td class="num">-₱{fmt_php(to_float(down_payment))}</td></tr>
+                                            <tr><td>Processing Fee</td><td class="num">₱{fmt_php(quote.quote.processingFee)}</td></tr>
+                                            <tr><td>Total Interest ({quote.quote.termMonths} mos)</td><td class="num">₱{fmt_php(quote.quote.totalInterest)}</td></tr>
+                                            <tr><td><strong>Total Financed Payable</strong></td><td class="num"><strong>₱{fmt_php(quote.quote.totalPayable)}</strong></td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h2 class="card-title">My Appliance Loan Applications &amp; Delivery Status</h2>
+                        </div>
+                        {len(my_app_loans) == 0 ? (
+                            <div class="empty-state">No appliance loans yet.</div>
+                        ) : (
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Loan #</th>
+                                            <th>Appliance</th>
+                                            <th class="num">Financed</th>
+                                            <th class="num">Monthly</th>
+                                            <th>Loan Status</th>
+                                            <th>Delivery</th>
+                                            <th>Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(my_app_loans, |l| (
+                                            <tr key={l.id}>
+                                                <td class="mono">{l.loanNumber}</td>
+                                                <td>{coalesce(l.applianceName, l.purpose)}</td>
+                                                <td class="num">₱{fmt_php(l.principal)}</td>
+                                                <td class="num">₱{fmt_php(l.monthlyPayment)}</td>
+                                                <td><span class="badge">{l.status}</span></td>
+                                                <td><span class="badge badge-info">{coalesce(l.deliveryStatus, "pending")}</span></td>
+                                                <td>
+                                                    {can_staff && coalesce(l.deliveryStatus, "") == "approved_for_release" ? (
+                                                        <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_deliver(l.id)}>Mark Delivered</button>
+                                                    ) : null}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+                </main>
+            </div>
+        </div>
+    );
+}

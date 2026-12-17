@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign In — __ADMIN_TITLE__</title>
+<script>(()=>{try{const t=localStorage.getItem('lyn_studio_theme')||(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark');document.documentElement.dataset.theme=t;}catch{}})();</script>
+<style>
+  :root{--bg:#262626;--panel:#303030;--panel2:#3a3a3a;--code-bg:#1c1c1c;--border:#444444;--border-hover:#5c6385;--th-bg:rgba(255,255,255,.04);--text:#e6e6e6;--muted:#a6a6a6;--accent:#8892bf;--accent2:#4f5b93;--btn-text:#ffffff;--link:#99a7e0;--err:#f43f5e;--err-text:#fda4af;--tb-bg:#4f5b93;--tb-border:#353d66;--tb-text:#eef0fa;--tb-pill-bg:rgba(0,0,0,.22);--tb-pill-border:rgba(255,255,255,.22);--topbar-h:52px;color-scheme:dark}
+  :root[data-theme="light"]{--bg:#f2f2f2;--panel:#ffffff;--panel2:#e6e8f2;--code-bg:#f7f7f7;--border:#cccccc;--border-hover:#8892bf;--th-bg:#eceef6;--text:#333333;--muted:#666666;--accent:#4f5b93;--accent2:#8892bf;--btn-text:#ffffff;--link:#336699;--err:#cc2244;--err-text:#b91c1c;--tb-bg:#8892bf;--tb-border:#4f5b93;--tb-text:#ffffff;--tb-pill-bg:rgba(53,61,102,.32);--tb-pill-border:rgba(255,255,255,.28);color-scheme:light}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Fira Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column}
+  .ico{display:inline-block;vertical-align:middle;flex-shrink:0}
+  .topbar{height:var(--topbar-h);background:var(--tb-bg);border-bottom:4px solid var(--tb-border);display:flex;align-items:center;justify-content:space-between;padding:0 14px;color:var(--tb-text);box-shadow:0 2px 6px rgba(0,0,0,.18)}
+  .tb-left,.tb-right{display:flex;align-items:center;gap:8px}
+  .tb-brand{display:flex;align-items:center;gap:7px;font-weight:700;font-size:15px;color:#ffffff}
+  .php-mark{display:inline-flex;align-items:center;justify-content:center;padding:2px 12px 4px;border-radius:999px;background:#4f5b93;border:2px solid rgba(255,255,255,.8);color:#ffffff;font:italic 800 20px/1.05 ui-sans-serif,system-ui,sans-serif;letter-spacing:-.02em;text-shadow:0 1px 2px rgba(0,0,0,.35)}
+  .icon-btn,.pill{height:28px;border-radius:3px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:5px;background:var(--tb-pill-bg);border:1px solid var(--tb-pill-border);color:#ffffff;text-decoration:none;font-size:12px}
+  .icon-btn{width:28px;padding:0}
+  .pill{padding:0 10px}
+  .icon-btn:hover,.pill:hover{background:rgba(0,0,0,.34)}
+  .wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:28px 16px}
+  .card{width:100%;max-width:420px;background:var(--panel);border:1px solid var(--border);border-top:3px solid var(--accent);border-radius:3px;box-shadow:0 10px 28px rgba(0,0,0,.22);overflow:hidden}
+  .card-head{padding:12px 18px;border-bottom:1px solid var(--border);background:var(--th-bg);display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+  .card-head-left{display:inline-flex;align-items:center;gap:6px}
+  .pad{padding:20px 22px 22px}
+  h1{margin:0 0 6px;font-size:19px;font-weight:600}
+  .sub{margin:0 0 18px;font-size:13px;color:var(--muted)}
+  .field{display:flex;flex-direction:column;gap:5px;margin-bottom:14px}
+  label{font-size:12px;font-weight:600;color:var(--text)}
+  .pw-wrap{position:relative;display:flex}
+  input{width:100%;background:var(--code-bg);border:1px solid var(--border);color:var(--text);border-radius:3px;padding:9px 11px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}
+  input:focus{outline:none;border-color:var(--accent)}
+  .pw-toggle{position:absolute;right:6px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;padding:4px 6px}
+  .pw-toggle:hover{color:var(--text)}
+  .btn{width:100%;background:var(--accent);color:var(--btn-text);border:none;padding:10px 14px;border-radius:3px;font:600 13px/1 "Fira Sans",ui-sans-serif,system-ui;cursor:pointer;margin-top:4px;display:inline-flex;align-items:center;justify-content:center;gap:7px}
+  .btn:hover{filter:brightness(1.08)}
+  .btn:disabled{opacity:.55;cursor:not-allowed}
+  .err{display:none;padding:10px 12px;border-radius:3px;margin-bottom:14px;background:rgba(244,63,94,.14);border:1px solid rgba(244,63,94,.4);color:var(--err-text);font-size:13px}
+  .err.show{display:block}
+  .foot{margin-top:16px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)}
+  .dev-box{margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+  .dev-head{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:8px}
+  .dev-list{display:flex;flex-direction:column;gap:6px}
+  .dev-acc{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;background:var(--code-bg);border:1px solid var(--border);border-radius:3px;color:var(--text);cursor:pointer;text-align:left;font:inherit}
+  .dev-acc:hover{border-color:var(--accent);background:var(--panel2)}
+  .dev-acc-info{display:flex;flex-direction:column;min-width:0}
+  .dev-acc-info strong{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dev-acc-mail{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
+  .dev-acc-right{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
+  .badge-admin{padding:2px 6px;border-radius:3px;font:600 10px/1 ui-monospace,monospace;background:rgba(16,185,129,.15);color:#6ee7b7;text-transform:uppercase}
+  :root[data-theme="light"] .badge-admin{color:#047857}
+  .dev-go{font-size:12px;font-weight:600;color:var(--link)}
+  a{color:var(--link);text-decoration:none;display:inline-flex;align-items:center;gap:4px}
+  a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="tb-left">
+    <div class="tb-brand"><span class="php-mark">lyn</span> __ADMIN_TITLE__</div>
+  </div>
+  <div class="tb-right">
+    __STUDIO_LINK__
+    <button class="icon-btn" id="toggle-theme" title="Switch theme" aria-label="Switch theme"></button>
+    <a class="pill" href="/">
+      <span>App</span>
+      <svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+    </a>
+  </div>
+</header>
+<main class="wrap">
+  <div class="card">
+    <div class="card-head">
+      <span class="card-head-left">
+        <svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>Admin Authentication</span>
+      </span>
+      <span>__ADMIN_PREFIX__</span>
+    </div>
+    <div class="pad">
+      <h1>Sign in to __ADMIN_TITLE__</h1>
+      <p class="sub">Enter your administrator credentials to access grouped endpoints and RPC actions.</p>
+      <div id="login-error" class="err" role="alert"></div>
+      <form id="admin-login-form" autocomplete="on">
+        <div class="field">
+          <label for="admin-email">Email or Username</label>
+          <input id="admin-email" name="email" type="text" autocomplete="username" placeholder="admin@example.com" required autofocus>
+        </div>
+        <div class="field">
+          <label for="admin-password">Password</label>
+          <div class="pw-wrap">
+            <input id="admin-password" name="password" type="password" autocomplete="current-password" placeholder="Password" required style="padding-right:38px">
+            <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Show password"></button>
+          </div>
+        </div>
+        <button type="submit" class="btn" id="login-submit">
+          <svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+          <span id="login-submit-text">Sign In</span>
+        </button>
+      </form>
+      __DEV_PICKER__
+      <div class="foot">
+        <span>Protected by Lyn Admin</span>
+        <a href="/">
+          <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          <span>Back to App</span>
+        </a>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+const BASE = __BASE_JSON__;
+const SUN_SVG = '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
+const MOON_SVG = '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+const EYE_SVG = '<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYEOFF_SVG = '<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+function syncThemeBtn() {
+  const isLight = document.documentElement.dataset.theme === 'light';
+  const btn = document.getElementById('toggle-theme');
+  btn.innerHTML = isLight ? MOON_SVG : SUN_SVG;
+  btn.title = isLight ? 'Switch to dark theme' : 'Switch to light theme';
+}
+document.getElementById('toggle-theme').onclick = () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('lyn_studio_theme', next); } catch {}
+  syncThemeBtn();
+};
+syncThemeBtn();
+
+const pwToggle = document.getElementById('pw-toggle');
+pwToggle.innerHTML = EYE_SVG;
+pwToggle.onclick = () => {
+  const pw = document.getElementById('admin-password');
+  const show = pw.type === 'password';
+  pw.type = show ? 'text' : 'password';
+  pwToggle.innerHTML = show ? EYEOFF_SVG : EYE_SVG;
+  pwToggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+};
+
+document.getElementById('admin-login-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('login-error');
+  const submitBtn = document.getElementById('login-submit');
+  const submitText = document.getElementById('login-submit-text');
+  errEl.classList.remove('show');
+  submitBtn.disabled = true;
+  submitText.textContent = 'Signing in...';
+  try {
+    const email = document.getElementById('admin-email').value.trim();
+    const password = document.getElementById('admin-password').value;
+    const res = await fetch(BASE + '/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Lyn-Admin': '1' },
+      body: JSON.stringify({ email, password })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      errEl.textContent = data.error || ('Sign-in failed (HTTP ' + res.status + ')');
+      errEl.classList.add('show');
+      return;
+    }
+    window.location.href = BASE;
+  } catch (err) {
+    errEl.textContent = err.message || 'Network error while signing in.';
+    errEl.classList.add('show');
+  } finally {
+    submitBtn.disabled = false;
+    submitText.textContent = 'Sign In';
+  }
+};
+
+document.querySelectorAll('[data-dev-id]').forEach(btn => {
+  btn.onclick = async () => {
+    const errEl = document.getElementById('login-error');
+    errEl.classList.remove('show');
+    btn.disabled = true;
+    try {
+      const res = await fetch(BASE + '/api/dev-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Lyn-Admin': '1' },
+        body: JSON.stringify({ id: btn.dataset.devId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        errEl.textContent = data.error || ('Quick sign-in failed (HTTP ' + res.status + ')');
+        errEl.classList.add('show');
+        return;
+      }
+      window.location.href = BASE;
+    } catch (err) {
+      errEl.textContent = err.message || 'Network error while signing in.';
+      errEl.classList.add('show');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+});
+</script>
+</body>
+</html>

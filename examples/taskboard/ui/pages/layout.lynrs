@@ -1,0 +1,16 @@
+pub fn Layout() -> Node {
+    return (
+        <div class="shell">
+            <header class="topbar">
+                <a href="/" class="brand">Rust TaskBoard (.lynrs)</a>
+                <nav>
+                    <a href="/">Board</a>
+                    <a href="/about">About (0 JS)</a>
+                    <a href="/_lyn/studio">Studio</a>
+                    <a href="/_lyn/admin">Admin</a>
+                </nav>
+            </header>
+            <main class="container"><lyn-slot></lyn-slot></main>
+        </div>
+    );
+}

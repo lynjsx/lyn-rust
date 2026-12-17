@@ -1,0 +1,99 @@
+// Server RPC declarations for BayaniCoop (backed by native Rust CoopEngine).
+
+pub fn switchDemo(email: &str) -> String { "/".to_string() }
+pub fn signIn(email: &str, password: &str) -> String { "/".to_string() }
+pub fn signUp(
+    name: &str,
+    email: &str,
+    phone: &str,
+    department: &str,
+    address: &str,
+    pledgedShareCapital: f64,
+    password: &str,
+) -> String { "/pending".to_string() }
+pub fn signOut() -> String { "/login".to_string() }
+
+pub fn respondDashCoMaker(requestId: i64, decision: &str) -> Json { Json::object() }
+
+pub fn savingsDeposit(targetMemberId: i64, accountType: &str, amount: f64, note: &str) -> Json { Json::object() }
+pub fn savingsWithdraw(accountType: &str, amount: f64, note: &str) -> Json { Json::object() }
+pub fn savingsTransfer(fromAccount: &str, toAccount: &str, amount: f64) -> Json { Json::object() }
+pub fn savingsPostDividends(savingsPct: f64, cbuPct: f64) -> Json { Json::object() }
+
+pub fn loansQuote(configId: i64, principal: f64, termMonths: i64) -> Json { Json::Null }
+pub fn loansApply(configId: i64, principal: f64, termMonths: i64, purpose: &str, coMakerIds: Json) -> Json { Json::object() }
+pub fn loansCoMakerDecision(requestId: i64, decision: &str, note: &str) -> Json { Json::object() }
+pub fn loansRepay(loanId: i64, source: &str) -> Json { Json::object() }
+
+pub fn getApplianceQuote(configId: i64, principal: f64, termMonths: i64, downPayment: f64) -> Json { Json::Null }
+pub fn submitApplianceLoan(configId: i64, applianceProductId: i64, principal: f64, termMonths: i64, downPayment: f64, coMakerIds: Json) -> Json { Json::object() }
+pub fn submitApplianceDelivery(loanId: i64) -> Json { Json::object() }
+
+pub fn submitStoreOrder(
+    items: Json,
+    paymentMethod: &str,
+    fulfillmentType: &str,
+    deliveryAddress: &str,
+    loanTermMonths: i64,
+    downPayment: f64,
+    coMakerIds: Json,
+) -> Json { Json::object() }
+pub fn submitStoreOrderStatus(orderId: i64, status: &str) -> Json { Json::object() }
+
+pub fn submitNewRaffleCampaign(title: &str, description: &str, drawDate: &str, prizesText: &str) -> Json { Json::object() }
+pub fn submitRaffleTickets(campaignId: i64, targetMemberId: i64, count: i64, reason: &str) -> Json { Json::object() }
+pub fn submitRaffleBulkTickets(campaignId: i64, amountPerTicket: f64) -> Json { Json::object() }
+pub fn submitRaffleDraw(campaignId: i64, prizeIndex: i64) -> Json { Json::object() }
+
+pub fn submitMemberDecision(targetId: i64, decision: &str) -> Json { Json::object() }
+pub fn submitStaffLoanDecision(loanId: i64, decision: &str, note: &str) -> Json { Json::object() }
+pub fn submitBoardLoanDecision(loanId: i64, vote: &str, note: &str) -> Json { Json::object() }
+pub fn submitDisburseLoan(loanId: i64) -> Json { Json::object() }
+pub fn submitPettyCashAction(voucherId: i64, action: &str) -> Json { Json::object() }
+
+pub fn employeesSaveLoanConfig(
+    id: i64,
+    code: &str,
+    name: &str,
+    description: &str,
+    interestRateAnnual: f64,
+    interestMethod: &str,
+    minAmount: f64,
+    maxAmount: f64,
+    minTermMonths: i64,
+    maxTermMonths: i64,
+    processingFeePct: f64,
+    requiredCoMakers: i64,
+    minShareCapitalRatio: f64,
+    boardApprovalAbove: f64,
+    isAppliance: bool,
+    active: bool,
+) -> Json { Json::object() }
+pub fn employeesSaveProduct(
+    id: i64,
+    sku: &str,
+    name: &str,
+    category: &str,
+    retailPrice: f64,
+    memberPrice: f64,
+    stock: i64,
+    applianceEligible: bool,
+    warrantyMonths: i64,
+    description: &str,
+) -> Json { Json::object() }
+pub fn employeesSaveRoles(
+    targetMemberId: i64,
+    isEmployee: bool,
+    staffRole: &str,
+    monthlySalary: f64,
+    isDirector: bool,
+    boardRole: &str,
+) -> Json { Json::object() }
+
+pub fn submitResolution(title: &str, category: &str, summary: &str) -> Json { Json::object() }
+pub fn submitResolutionVote(resolutionId: i64, vote: &str, remark: &str) -> Json { Json::object() }
+pub fn submitBoardLoanVote(loanId: i64, vote: &str, note: &str) -> Json { Json::object() }
+
+pub fn submitPettyVoucher(payee: &str, category: &str, amount: f64, purpose: &str, receiptRef: &str) -> Json { Json::object() }
+pub fn submitVoucherStep(voucherId: i64, action: &str, actualSpent: f64, receiptRef: &str) -> Json { Json::object() }
+pub fn submitReplenish(amount: f64, note: &str) -> Json { Json::object() }

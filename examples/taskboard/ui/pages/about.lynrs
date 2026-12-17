@@ -1,0 +1,10 @@
+#[route("GET", "/about")]
+pub fn About() -> Node {
+    return (
+        <article class="card">
+            <h1>About Rust TaskBoard</h1>
+            <p>Zero-JS static page built with Lyn-Rust (.lynrs).</p>
+            <a href="/">Back to Board</a>
+        </article>
+    );
+}

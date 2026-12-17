@@ -1,0 +1,275 @@
+pub fn Raffles() -> Node {
+    Page::title("Raffle Draws — BayaniCoop");
+    let mut data = state({});
+    let mut selected_campaign_id = state(1);
+    let mut target_member_id = state(1);
+    let mut ticket_count = state("2");
+    let mut ticket_reason = state("Store Promo Bonus");
+    let mut new_title = state("");
+    let mut new_date = state("2026-12-30");
+    let mut new_desc = state("");
+    let mut new_prizes = state("Grand Prize: Smart Inverter TV\n2nd Prize: ₱10,000 Savings Credit\n3rd Prize: Rice Cooker & Grocery Pack");
+    let mut drawing_label = state("");
+    let mut busy = state(false);
+    let mut feedback = state("");
+    let mut feedback_tone = state("info");
+
+    let actor = coalesce(data.actor, {});
+    let badges = coalesce(data.badges, {});
+    let raffles = coalesce(data.raffles, []);
+    let active_members = coalesce(data.activeMembers, []);
+    let can_manage = coalesce(actor.isEmployee, false) || coalesce(actor.isDirector, false);
+    let actor_id = coalesce(actor.id, 1);
+    let bulk_threshold = 10000;
+
+    let campaign = coalesce(find(raffles, |r| r.id == selected_campaign_id), if len(raffles) > 0 { raffles[0] } else { null });
+    let camp_tickets = if campaign != null { coalesce(campaign.tickets, []) } else { [] };
+    let camp_prizes = if campaign != null { coalesce(campaign.prizes, []) } else { [] };
+    let my_tickets = filter(camp_tickets, |t| t.memberId == actor_id);
+
+    let do_draw = |cid, idx, tier_name| {
+        busy = true;
+        drawing_label = "Spinning the raffle drum for " + tier_name + "...";
+        let res = submitRaffleDraw(cid, idx);
+        busy = false;
+        drawing_label = "";
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            let w = coalesce(res.winner, {});
+            feedback = "Winner Drawn! Ticket " + coalesce(w.winnerTicketNo, "") + " — " + coalesce(w.winnerName, "") + " won " + coalesce(w.prizeName, "") + "!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Draw failed.");
+        }
+    };
+
+    let do_bulk = |cid| {
+        busy = true;
+        let res = submitRaffleBulkTickets(cid, bulk_threshold);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Bulk-issued " + to_string(coalesce(res.totalIssued, 0)) + " tickets based on member savings!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Bulk issue failed.");
+        }
+    };
+
+    let submit_tickets = |e| {
+        e.preventDefault();
+        if campaign == null { return; }
+        busy = true;
+        let res = submitRaffleTickets(to_int(campaign.id), to_int(target_member_id), to_int(ticket_count), ticket_reason);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Issued " + to_string(coalesce(res.issued, 0)) + " ticket(s)!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Could not issue tickets.");
+        }
+    };
+
+    let submit_campaign = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = submitNewRaffleCampaign(new_title, new_desc, new_date, new_prizes);
+        busy = false;
+        if coalesce(res.ok, false) {
+            new_title = "";
+            new_desc = "";
+            feedback_tone = "success";
+            feedback = "New raffle campaign created!";
+            if get(res, "campaignId", 0) > 0 { selected_campaign_id = res.campaignId; }
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Could not create campaign.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/raffles" member={actor} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Raffle Draws</h1>
+                        <div class="topbar-sub">Verified cooperative raffle stubs, CSPRNG live prize draws &amp; loyalty promos</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(actor.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(actor.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(actor.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    {drawing_label != "" ? <div class="alert alert-info"><strong>{drawing_label}</strong></div> : null}
+                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+
+                    <div class="tabs">
+                        {map(raffles, |r| (
+                            <button key={r.id} type="button" class={campaign != null && campaign.id == r.id ? "tab-btn active" : "tab-btn"} onClick={|| selected_campaign_id = r.id}>
+                                {r.title} ({r.status})
+                            </button>
+                        ))}
+                    </div>
+
+                    {campaign != null ? (
+                        <div style={{ "display": "flex", "flex-direction": "column", "gap": "20px" }}>
+                            <div class="grid grid-3">
+                                <div class="stat-card">
+                                    <span class="stat-label">Draw Date</span>
+                                    <span class="stat-value" style={{ "font-size": "1.25rem" }}>{campaign.drawDate}</span>
+                                    <span class="stat-note">{campaign.description}</span>
+                                </div>
+                                <div class="stat-card">
+                                    <span class="stat-label">Total Drum Entries</span>
+                                    <span class="stat-value">{len(camp_tickets)}</span>
+                                    <span class="stat-note">Unique verified raffle stubs</span>
+                                </div>
+                                <div class="stat-card">
+                                    <span class="stat-label">Your Active Stubs</span>
+                                    <span class="stat-value">{len(my_tickets)}</span>
+                                    <span class="stat-note">{len(my_tickets) > 0 ? join(column(my_tickets, "ticketNo"), ", ") : "No stubs yet"}</span>
+                                </div>
+                            </div>
+
+                            <div class="card">
+                                <div class="card-header">
+                                    <div>
+                                        <h2 class="card-title">Prize Tiers &amp; Live Raffle Draw</h2>
+                                        <div class="card-sub">Cryptographically random selection using server-side Rust CSPRNG</div>
+                                    </div>
+                                    <span class={campaign.status == "completed" ? "badge badge-success" : "badge badge-info"}>{campaign.status}</span>
+                                </div>
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Tier</th>
+                                                <th>Prize</th>
+                                                <th>Winning Ticket</th>
+                                                <th>Winner</th>
+                                                <th>Draw</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map_idx(camp_prizes, |p, idx| (
+                                                <tr key={idx}>
+                                                    <td><strong>{p.tier}</strong></td>
+                                                    <td>{p.prizeName}</td>
+                                                    <td class="mono">{coalesce(p.winnerTicketNo, "—")}</td>
+                                                    <td>{coalesce(p.winnerName, "") != "" ? <strong>{p.winnerName}</strong> : <span class="muted">Awaiting draw</span>}</td>
+                                                    <td>
+                                                        {can_manage && coalesce(p.winnerTicketNo, "") == "" ? (
+                                                            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_draw(campaign.id, idx, p.tier)}>Draw Winner</button>
+                                                        ) : (coalesce(p.winnerTicketNo, "") != "" ? <span class="badge badge-success">Awarded</span> : null)}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+
+                            {can_manage && campaign.status == "open" ? (
+                                <div class="grid grid-2">
+                                    <div class="card">
+                                        <div class="card-header">
+                                            <h2 class="card-title">Issue Raffle Tickets</h2>
+                                            <button type="button" class="btn btn-sm" disabled={busy} onClick={|| do_bulk(campaign.id)}>
+                                                Bulk Issue (1 per ₱{fmt_php(bulk_threshold)})
+                                            </button>
+                                        </div>
+                                        <form class="form-grid" onSubmit={submit_tickets}>
+                                            <div class="field">
+                                                <label for="rf-mem">Member</label>
+                                                <select id="rf-mem" value={target_member_id} onChange={|e| target_member_id = to_int(e.target.value)}>
+                                                    {map(active_members, |am| (
+                                                        <option key={am.id} value={am.id}>{am.name} ({am.memberCode})</option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                            <div class="field">
+                                                <label for="rf-qty">Ticket Count</label>
+                                                <input id="rf-qty" type="number" min="1" max="25" value={ticket_count} onInput={|e| ticket_count = e.target.value} />
+                                            </div>
+                                            <div class="field full">
+                                                <label for="rf-rsn">Reason</label>
+                                                <input id="rf-rsn" value={ticket_reason} onInput={|e| ticket_reason = e.target.value} />
+                                            </div>
+                                            <div class="field full">
+                                                <button class="btn btn-primary" type="submit" disabled={busy}>Issue Tickets</button>
+                                            </div>
+                                        </form>
+                                    </div>
+
+                                    <div class="card">
+                                        <div class="card-header">
+                                            <h2 class="card-title">Create New Raffle Campaign</h2>
+                                        </div>
+                                        <form class="form-grid" onSubmit={submit_campaign}>
+                                            <div class="field">
+                                                <label for="nc-title">Campaign Title</label>
+                                                <input id="nc-title" value={new_title} onInput={|e| new_title = e.target.value} required placeholder="Q1 Coop Bonanza" />
+                                            </div>
+                                            <div class="field">
+                                                <label for="nc-date">Draw Date</label>
+                                                <input id="nc-date" type="date" value={new_date} onInput={|e| new_date = e.target.value} required />
+                                            </div>
+                                            <div class="field full">
+                                                <label for="nc-desc">Eligibility Rule</label>
+                                                <input id="nc-desc" value={new_desc} onInput={|e| new_desc = e.target.value} placeholder="1 ticket per ₱5,000 savings deposit" />
+                                            </div>
+                                            <div class="field full">
+                                                <label for="nc-pr">Prizes (One per line)</label>
+                                                <textarea id="nc-pr" rows="3" value={new_prizes} onInput={|e| new_prizes = e.target.value}></textarea>
+                                            </div>
+                                            <div class="field full">
+                                                <button class="btn btn-primary" type="submit" disabled={busy}>Launch Campaign</button>
+                                            </div>
+                                        </form>
+                                    </div>
+                                </div>
+                            ) : null}
+
+                            <div class="card">
+                                <div class="card-header">
+                                    <h2 class="card-title">Issued Ticket Drum ({len(camp_tickets)})</h2>
+                                </div>
+                                <div class="table-wrap" style={{ "max-height": "260px", "overflow-y": "auto" }}>
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Ticket #</th>
+                                                <th>Member</th>
+                                                <th>Qualification</th>
+                                                <th>Issued</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(camp_tickets, |t| (
+                                                <tr key={t.id}>
+                                                    <td class="mono"><strong>{t.ticketNo}</strong></td>
+                                                    <td>{t.memberName}</td>
+                                                    <td>{t.reason}</td>
+                                                    <td class="mono">{substr(coalesce(t.issuedAt, ""), 0, 10)}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    ) : null}
+                </main>
+            </div>
+        </div>
+    );
+}

@@ -1,0 +1,12 @@
+// /about — No interactive state, ships 0 bytes of JavaScript of its own.
+#[route("GET", "/about")]
+pub fn About() -> Node {
+    Page::title("About us");
+    return (
+        <section>
+            <h1>About us</h1>
+            <p>A small shop. This page has no interactive parts, so it ships no JavaScript of its own.</p>
+            <p><a href="/nowhere">A broken link</a> shows the NotFound page.</p>
+        </section>
+    );
+}

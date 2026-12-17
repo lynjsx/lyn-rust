@@ -1,0 +1,383 @@
+//! Full-stack `App` front controller wiring all Lyn-Rust subsystems with common hardening baseline (H-01..H-31).
+//!
+//! Request dispatch order (security-critical):
+//! 1. `/_lyn/studio` and `/_lyn/hmr` are handled BEFORE global middleware & CORS (H-01) and off in production (H-02).
+//! 2. `/_lyn/admin` (fail-closed in production, strips CORS, enforces X-Frame-Options: DENY).
+//! 3. `/_lyn/health` (never discloses framework/Rust versions — H-04).
+//! 4. Embedded browser runtime scripts (`/_lyn/lyn.js`, `/_lyn/nav.js`, `/_lyn/hmr.js`).
+//! 5. `/_lyn/rpc` (`ServerRegistry`), `/_lyn/live` (`LiveHub`), `/_lyn/events` (`BroadcastHub`).
+//! 6. Static files from `public/` (traversal, double-decoding, dotfiles except `.well-known`, symlink-escape blocked — H-10).
+//! 7. Global middleware pipeline + CORS + parameterized `Router` (pages & JSON/multipart endpoints) + custom 404.
+//! 8. Default `SecurityHeaders` applied to every response unless disabled/overridden (H-05).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use crate::http::middleware::{verify_same_origin, Cors, Pipeline, SecurityHeaders};
+use crate::http::request::{Request, MAX_UPLOAD_BYTES_DEFAULT};
+use crate::http::response::Response;
+use crate::http::router::{Route, RouteHandler, Router};
+use crate::http::rpc::ServerRegistry;
+use crate::http::security::{is_dev_request_allowed, path_within_root, sanitize_static_rel_path};
+use crate::json::Json;
+use crate::runtime::{etag_for, module_script};
+
+#[derive(Debug, Clone)]
+pub struct RequestProfile {
+    pub id: u64,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub duration_ms: f64,
+    pub remote_ip: String,
+}
+
+pub type ProfilerHook = Arc<dyn Fn(RequestProfile) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct App {
+    pub router: Router,
+    pub rpc: ServerRegistry,
+    pub pipeline: Pipeline,
+    pub security_headers: Option<SecurityHeaders>,
+    pub cors: Option<Cors>,
+    pub public_dir: Option<PathBuf>,
+    pub production: bool,
+    pub max_upload_bytes: usize,
+    pub trusted_proxies: Vec<String>,
+    pub trusted_origins: Vec<String>,
+    pub rpc_path: String,
+    studio_handler: Arc<RwLock<Option<RouteHandler>>>,
+    admin_handler: Arc<RwLock<Option<(String, RouteHandler)>>>,
+    hmr_handler: Arc<RwLock<Option<RouteHandler>>>,
+    live_handler: Arc<RwLock<Option<RouteHandler>>>,
+    events_handler: Arc<RwLock<Option<RouteHandler>>>,
+    not_found_handler: Arc<RwLock<Option<RouteHandler>>>,
+    profiler_hook: Arc<RwLock<Option<ProfilerHook>>>,
+    req_counter: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            router: Router::new(),
+            rpc: ServerRegistry::new(),
+            pipeline: Pipeline::new(),
+            security_headers: Some(SecurityHeaders::default()),
+            cors: None,
+            public_dir: None,
+            production: false,
+            max_upload_bytes: MAX_UPLOAD_BYTES_DEFAULT,
+            trusted_proxies: Vec::new(),
+            trusted_origins: Vec::new(),
+            rpc_path: "/_lyn/rpc".to_string(),
+            studio_handler: Arc::new(RwLock::new(None)),
+            admin_handler: Arc::new(RwLock::new(None)),
+            hmr_handler: Arc::new(RwLock::new(None)),
+            live_handler: Arc::new(RwLock::new(None)),
+            events_handler: Arc::new(RwLock::new(None)),
+            not_found_handler: Arc::new(RwLock::new(None)),
+            profiler_hook: Arc::new(RwLock::new(None)),
+            req_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
+
+    pub fn set_production(&mut self, prod: bool) {
+        self.production = prod;
+        self.rpc.production = prod;
+    }
+
+    pub fn without_security_headers(&mut self) -> &mut Self {
+        self.security_headers = None;
+        self
+    }
+
+    pub fn with_security_headers(&mut self, sh: SecurityHeaders) -> &mut Self {
+        self.security_headers = Some(sh);
+        self
+    }
+
+    pub fn with_cors(&mut self, cors: Cors) -> &mut Self {
+        self.cors = Some(cors);
+        self
+    }
+
+    pub fn set_public_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.public_dir = Some(dir.into());
+    }
+
+    pub fn mount_studio(&self, handler: RouteHandler) {
+        *self.studio_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn mount_admin(&self, prefix: impl Into<String>, handler: RouteHandler) {
+        let p = prefix.into();
+        let clean = format!("/{}", p.trim_matches('/'));
+        *self.admin_handler.write().unwrap() = Some((clean, handler));
+    }
+
+    pub fn mount_hmr(&self, handler: RouteHandler) {
+        *self.hmr_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn mount_live(&self, handler: RouteHandler) {
+        *self.live_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn mount_events(&self, handler: RouteHandler) {
+        *self.events_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn set_not_found(&self, handler: RouteHandler) {
+        *self.not_found_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn set_profiler_hook(&self, hook: ProfilerHook) {
+        *self.profiler_hook.write().unwrap() = Some(hook);
+    }
+
+    pub fn get(&mut self, pattern: impl Into<String>, handler: impl Fn(&mut Request) -> Response + Send + Sync + 'static) {
+        self.router.get(pattern, handler);
+    }
+
+    pub fn post(&mut self, pattern: impl Into<String>, handler: impl Fn(&mut Request) -> Response + Send + Sync + 'static) {
+        self.router.post(pattern, handler);
+    }
+
+    pub fn add_route(&mut self, route: Route) {
+        self.router.add(route);
+    }
+
+    pub fn handle(&self, req: &mut Request) -> Response {
+        let started = Instant::now();
+        let path = req.path.clone();
+
+        // H-01: Studio & HMR are answered BEFORE global middleware and CORS, and disabled in production
+        if path == "/_lyn/studio" || path.starts_with("/_lyn/studio/") {
+            if self.production {
+                return self.finalize(req, Response::json_raw(404, r#"{"error":"Not Found"}"#), started, false);
+            }
+            if !is_dev_request_allowed(req) {
+                return self.finalize(
+                    req,
+                    Response::json_raw(403, r#"{"error":"Lyn Studio is restricted to localhost in development mode"}"#),
+                    started,
+                    false,
+                );
+            }
+            let h = self.studio_handler.read().unwrap().clone();
+            let res = match h {
+                Some(handler) => handler(req),
+                None => Response::json_raw(404, r#"{"error":"Studio not mounted"}"#),
+            };
+            return self.finalize(req, res, started, false);
+        }
+
+        if path == "/_lyn/hmr" || path.starts_with("/_lyn/hmr/") {
+            if self.production {
+                return self.finalize(req, Response::json_raw(404, r#"{"error":"Not Found"}"#), started, false);
+            }
+            if !is_dev_request_allowed(req) {
+                return self.finalize(
+                    req,
+                    Response::json_raw(403, r#"{"error":"HMR is restricted to localhost in development mode"}"#),
+                    started,
+                    false,
+                );
+            }
+            let h = self.hmr_handler.read().unwrap().clone();
+            let res = match h {
+                Some(handler) => handler(req),
+                None => Response::json_raw(404, r#"{"error":"HMR disabled"}"#),
+            };
+            return self.finalize(req, res, started, false);
+        }
+
+        // Admin Console (strips CORS, enforces own Host/auth/CSRF security)
+        if let Some((prefix, handler)) = self.admin_handler.read().unwrap().clone() {
+            if path == prefix || path.starts_with(&format!("{}/", prefix)) {
+                let mut res = handler(req);
+                res.remove_header("Access-Control-Allow-Origin");
+                res.remove_header("Access-Control-Allow-Credentials");
+                return self.finalize(req, res, started, false);
+            }
+        }
+
+        // H-04: Health endpoint NEVER discloses framework or Rust version
+        if path == "/_lyn/health" {
+            let mut body = Json::object();
+            body.insert("ok", Json::Bool(true));
+            body.insert("status", Json::from("healthy"));
+            return self.finalize(req, Response::json(200, &body), started, true);
+        }
+
+        // Embedded browser runtime scripts (`/_lyn/lyn.js`, `/_lyn/nav.js`, `/_lyn/hmr.js`)
+        if let Some(script_name) = path.strip_prefix("/_lyn/") {
+            if matches!(script_name, "lyn.js" | "nav.js" | "hmr.js") {
+                if let Some(code) = module_script(script_name) {
+                    let etag = etag_for(code);
+                    if req.header("if-none-match") == Some(etag.as_str()) {
+                        let mut r = Response::new(304, Vec::new());
+                        let _ = r.set_header("ETag", &etag);
+                        return self.finalize(req, r, started, true);
+                    }
+                    let mut r = Response::bytes(200, "application/javascript; charset=utf-8", code.as_bytes().to_vec());
+                    let _ = r.set_header("ETag", &etag);
+                    let _ = r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+                    return self.finalize(req, r, started, true);
+                }
+            }
+        }
+
+        // Run remaining routes through global Middleware Pipeline (+ optional CORS)
+        let mut res = self.pipeline.run(req, &|r| self.dispatch_app(r));
+        if let Some(cors) = &self.cors {
+            cors.apply(req, &mut res);
+        }
+        self.finalize(req, res, started, true)
+    }
+
+    fn dispatch_app(&self, req: &mut Request) -> Response {
+        // CORS preflight
+        if req.method == "OPTIONS" && self.cors.is_some() {
+            return Response::new(204, Vec::new());
+        }
+
+        // Payload limit check (H-06)
+        if req.body.len() > self.max_upload_bytes {
+            return Response::json_raw(413, r#"{"error":"Payload Too Large"}"#);
+        }
+
+        // RPC endpoint
+        if req.path == self.rpc_path {
+            return self.rpc.handle(req);
+        }
+
+        // Live realtime endpoint
+        if req.path == "/_lyn/live" {
+            if let Some(h) = self.live_handler.read().unwrap().clone() {
+                return h(req);
+            }
+            return Response::json_raw(404, r#"{"error":"Live hub not enabled"}"#);
+        }
+
+        // Broadcast SSE endpoint
+        if req.path == "/_lyn/events" {
+            if let Some(h) = self.events_handler.read().unwrap().clone() {
+                return h(req);
+            }
+            return Response::json_raw(404, r#"{"error":"Broadcast hub not enabled"}"#);
+        }
+
+        // H-07: Cross-site CSRF check on state-changing endpoint requests
+        if !req.is_safe_method() {
+            let has_bearer = req
+                .header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(|t| t.trim().len() >= 16)
+                .unwrap_or(false);
+            if !has_bearer && !verify_same_origin(req, &self.trusted_origins) {
+                return Response::json_raw(403, r#"{"error":"Cross-site state-changing request refused"}"#);
+            }
+        }
+
+        // Static files from `public/` (H-10)
+        if req.method == "GET" || req.method == "HEAD" {
+            if let Some(pub_dir) = &self.public_dir {
+                if let Some(static_res) = serve_static_file(pub_dir, &req.path, req.method == "HEAD") {
+                    return static_res;
+                }
+            }
+        }
+
+        // Parameterized router match
+        if let Some((route, params)) = self.router.match_route(&req.method, &req.path) {
+            req.params = params;
+            req.parse_body_fields();
+            let handler = route.handler.clone();
+            return handler(req);
+        }
+
+        // Custom NotFound page/handler or default 404
+        if let Some(nf) = self.not_found_handler.read().unwrap().clone() {
+            let mut r = nf(req);
+            r.status = 404;
+            return r;
+        }
+        Response::text(404, "Not Found")
+    }
+
+    fn finalize(&self, req: &Request, mut res: Response, started: Instant, record_profile: bool) -> Response {
+        if let Some(sh) = &self.security_headers {
+            sh.apply(&mut res, req.is_https_effective(&self.trusted_proxies));
+        }
+        if record_profile {
+            if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
+                let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                hook(RequestProfile {
+                    id,
+                    method: req.method.clone(),
+                    path: req.path.clone(),
+                    status: res.status,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    remote_ip: req.client_ip(&self.trusted_proxies).to_string(),
+                });
+            }
+        }
+        res
+    }
+}
+
+/// Serves a static file safely under `public_dir` (H-10):
+/// blocks traversal (`..`, `%2e%2e`, `\`, NUL), hides dotfiles (except `.well-known`),
+/// and refuses symlinks that resolve outside `public_dir`.
+pub fn serve_static_file(public_dir: &Path, raw_path: &str, head_only: bool) -> Option<Response> {
+    if raw_path == "/" {
+        return None;
+    }
+    let rel = sanitize_static_rel_path(raw_path)?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = public_dir.join(&rel);
+    if !candidate.is_file() {
+        return None;
+    }
+    if !path_within_root(public_dir, &candidate) {
+        return None;
+    }
+    let bytes = fs::read(&candidate).ok()?;
+    let mime = mime_for_ext(candidate.extension().and_then(|s| s.to_str()).unwrap_or(""));
+    let body = if head_only { Vec::new() } else { bytes };
+    let mut res = Response::bytes(200, mime, body);
+    let _ = res.set_header("Cache-Control", "public, max-age=3600");
+    Some(res)
+}
+
+fn mime_for_ext(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}

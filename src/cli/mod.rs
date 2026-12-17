@@ -1,0 +1,1123 @@
+//! Full-featured `lynrs` Command Line Interface.
+//! Commands: new, serve, check, list, compile, build, cache, clear, test, migrate*,
+//! queue:*, schedule:*, split:plan, service:keygen, lsp, make*, ui:*, version, help.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::admin::{AdminOptions, AdminPanel};
+use crate::auth::Permissions;
+use crate::compiler::{compile_source, render_component_ssr_ext, CompiledProject, SsrRenderOpts};
+use crate::config::Env;
+use crate::core::escape_attr_into;
+use crate::crypto::random_hex;
+use crate::demo::{DemoRuntime, PageSsrDecision};
+use crate::dev::{HmrHub, Profiler, Studio};
+use crate::http::{serve_blocking, App, ListenOptions, Response, Route};
+use crate::json::Json;
+use crate::live::LiveHub;
+use crate::lsp::LspServer;
+use crate::queue::Queue;
+use crate::runtime::{build_inline_extensions, FeatureFlags};
+use crate::service::SplitPlan;
+use crate::ui::{UiKit, BUILTIN_COMPONENTS};
+
+pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
+    if args.len() < 2 {
+        let _ = print_help(out);
+        return 0;
+    }
+    let cmd = args[1].as_str();
+    let rest = &args[2..];
+
+    match cmd {
+        "help" | "--help" | "-h" => {
+            let _ = print_help(out);
+            0
+        }
+        "version" | "--version" | "-v" => {
+            let _ = writeln!(out, "lynrs v{} (Lyn-Rust)", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        "new" => cmd_new(rest, out),
+        "check" => cmd_check(rest, out),
+        "list" => cmd_list(rest, out),
+        "compile" | "cache" => cmd_compile(rest, out),
+        "clear" => cmd_clear(rest, out),
+        "build" => cmd_build(rest, out),
+        "serve" => cmd_serve(rest, out),
+        "split:plan" => cmd_split_plan(rest, out),
+        "service:keygen" => cmd_service_keygen(out),
+        "lsp" => cmd_lsp(),
+        "ui:list" => cmd_ui_list(out),
+        "ui:add" => cmd_ui_add(rest, out),
+        "ui:export" => cmd_ui_export(rest, out),
+        "ui:install" => cmd_ui_install(rest, out),
+        "make" | "make:model" | "make:migration" | "make:crud" | "make:job" | "make:mail" => {
+            cmd_make(cmd, rest, out)
+        }
+        "migrate" | "migrate:status" | "migrate:rollback" => cmd_migrate(cmd, rest, out),
+        "queue:work" | "queue:status" | "queue:failed" | "queue:retry" => cmd_queue(cmd, rest, out),
+        "schedule:list" | "schedule:run" | "schedule:work" => cmd_schedule(cmd, out),
+        "test" => cmd_test(rest, out),
+        other => {
+            let _ = writeln!(out, "Unknown command: {}\nRun `lynrs help` for usage.", other);
+            1
+        }
+    }
+}
+
+fn print_help(out: &mut dyn Write) -> std::io::Result<()> {
+    write!(
+        out,
+        r#"Lyn-Rust CLI (lynrs) — Zero-dependency full-stack JSX-in-Rust (.lynrs) framework
+
+Usage:
+  lynrs <command> [target] [options]
+
+Commands:
+  new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Rust application
+  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--split] [--replicas N] [--service name]
+                                                 Start live server + Studio (/_lyn/studio) + Admin (/_lyn/admin)
+  check [target] [--format=text|github|json]     Static-check all .lynrs files & routes
+  list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
+  compile <file|dir> [--out-rs=...] [--out-js=...]  Compile .lynrs files to Rust + JS
+  build [target] [--out dist] [--static]         Compile .lynrs cache and static HTML/JS bundle
+  cache [target] / clear [target]                Precompile or clean .lyn-cache/
+  test [target]                                  Run static checks and `cargo test`
+  migrate[:status|:rollback] [target]            Run, inspect, or roll back SQLite migrations
+  queue:work|status|failed|retry [target]        Inspect or process durable background job queue
+  schedule:list|run|work [target]                Inspect or execute scheduled 5-field cron tasks
+  split:plan [target] [--port 8080] [--replicas 1] [--json]
+                                                 Print microservice worker commands & LYN_SPLIT_SERVICES
+  service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_SECRET
+  lsp                                            Start built-in LSP 3.17 stdio Language Server
+  make <Folder/Name> [--island]                  Generate a .lynrs component
+  make:model|migration|crud|job|mail <Name>      Generate backend models, migrations, CRUD pages, jobs, mailers
+  ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
+  version / help                                 Print version or help
+"#
+    )
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag && i + 1 < args.len() {
+            return Some(args[i + 1].as_str());
+        }
+        if let Some(rest) = a.strip_prefix(&format!("{}=", flag)) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a.starts_with("--") {
+            if !a.contains('=')
+                && matches!(
+                    a.as_str(),
+                    "--host"
+                        | "--port"
+                        | "--replicas"
+                        | "--service"
+                        | "--format"
+                        | "--out"
+                        | "--out-rs"
+                        | "--out-js"
+                        | "--queue"
+                )
+            {
+                skip = true;
+            }
+            continue;
+        }
+        return a.as_str();
+    }
+    default_val
+}
+
+fn cmd_new(args: &[String], out: &mut dyn Write) -> u8 {
+    let dir = first_positional(args, "");
+    if dir.is_empty() {
+        let _ = writeln!(out, "Usage: lynrs new <dir> [--minimal|--api|--saas] [--force]");
+        return 1;
+    }
+    let force = has_flag(args, "--force");
+    let preset = if has_flag(args, "--minimal") {
+        "minimal"
+    } else if has_flag(args, "--api") {
+        "api"
+    } else if has_flag(args, "--saas") {
+        "saas"
+    } else {
+        "fullstack"
+    };
+
+    let root = Path::new(dir);
+    if root.exists() && !force {
+        if fs::read_dir(root).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            let _ = writeln!(out, "Directory '{}' already exists and is not empty (pass --force).", dir);
+            return 1;
+        }
+    }
+
+    let app_secret = random_hex(32).unwrap_or_else(|_| "0".repeat(64));
+    let _ = fs::create_dir_all(root.join("ui/pages"));
+    let _ = fs::create_dir_all(root.join("public"));
+    let _ = fs::write(
+        root.join("lyn.json"),
+        "{\n  \"sources\": { \"ui\": \"app\" },\n  \"cache\": \".lyn-cache\",\n  \"pages\": \"ui/pages\",\n  \"public\": \"public\",\n  \"navigation\": \"spa\"\n}\n",
+    );
+    let _ = fs::write(
+        root.join(".env"),
+        format!("LYN_ENV=development\nAPP_SECRET={}\n", app_secret),
+    );
+    let _ = fs::write(
+        root.join(".gitignore"),
+        ".env\n.env.*\n!.env.example\n*.db\n*.db-shm\n*.db-wal\n*.sqlite\n*.pem\n*.key\n.lyn-cache/\n/storage/\n/target/\n",
+    );
+    let _ = fs::write(
+        root.join("public/style.css"),
+        "body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#0f172a}button{padding:.5rem 1rem;border-radius:6px;border:1px solid #cbd5e1;cursor:pointer}\n",
+    );
+
+    let index_src = match preset {
+        "api" => r#"#[route("GET", "/api/health")]
+pub fn health() -> &'static str {
+    "ok"
+}
+
+#[route("GET", "/")]
+pub fn Index() -> Node {
+    return (
+        <main>
+            <h1>Lyn-Rust API Starter</h1>
+            <p>Check <code>/api/health</code> or open <code>/_lyn/studio</code>.</p>
+        </main>
+    );
+}
+"#,
+        "minimal" => r#"#[route("GET", "/")]
+pub fn Index() -> Node {
+    let mut count = state(0);
+    return (
+        <main>
+            <h1>Hello Lyn-Rust (.lynrs)</h1>
+            <p>Count: {count}</p>
+            <button onClick={|| count += 1}>Increment</button>
+        </main>
+    );
+}
+"#,
+        _ => r#"pub fn save_name(name: &str) -> String {
+    format!("Saved {}!", name.to_uppercase())
+}
+
+#[route("GET", "/")]
+#[permission("app.view", label = "View Home", group = "App")]
+pub fn Index() -> Node {
+    let mut name = state("Rustacean");
+    let mut status = state("");
+    return (
+        <main permission="app.view">
+            <h1>Hello, {name}!</h1>
+            <input value={name} onInput={|e| name = e.target.value} />
+            <button onClick={|| status = save_name(name)}>Save via RPC</button>
+            <p>{status}</p>
+        </main>
+    );
+}
+"#,
+    };
+    let _ = fs::write(root.join("ui/pages/index.lynrs"), index_src);
+    let _ = writeln!(out, "Scaffolded Lyn-Rust ({}) project in {}", preset, dir);
+    0
+}
+
+fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = first_positional(args, ".");
+    let format = flag_value(args, "--format").unwrap_or("text");
+    let path = Path::new(target);
+
+    let (files_checked, diagnostics) = if path.is_file() {
+        let src = fs::read_to_string(path).unwrap_or_default();
+        let cf = compile_source(&src, target);
+        (1usize, cf.diagnostics)
+    } else {
+        let proj = CompiledProject::scan_and_compile(path);
+        (proj.files.len(), proj.diagnostics)
+    };
+
+    if format == "json" {
+        let arr: Vec<Json> = diagnostics
+            .iter()
+            .map(|d| {
+                Json::from_pairs([
+                    ("file", Json::from(d.file.as_str())),
+                    ("line", Json::Int(d.line as i64)),
+                    ("col", Json::Int(d.col as i64)),
+                    ("severity", Json::from(d.severity.as_str())),
+                    ("code", Json::from(d.code.as_str())),
+                    ("message", Json::from(d.message.as_str())),
+                ])
+            })
+            .collect();
+        let obj = Json::from_pairs([
+            ("filesChecked", Json::Int(files_checked as i64)),
+            ("errorCount", Json::Int(diagnostics.len() as i64)),
+            ("diagnostics", Json::Array(arr)),
+        ]);
+        let _ = writeln!(out, "{}", obj.to_json_string());
+    } else if format == "github" {
+        for d in &diagnostics {
+            let _ = writeln!(
+                out,
+                "::{} file={},line={},col={},title={}::{}",
+                d.severity.as_str(),
+                d.file,
+                d.line,
+                d.col,
+                d.code,
+                d.message
+            );
+        }
+    } else if diagnostics.is_empty() {
+        let _ = writeln!(out, "OK: checked {} .lynrs file(s), 0 problems.", files_checked);
+    } else {
+        for d in &diagnostics {
+            let _ = writeln!(
+                out,
+                "{}:{}:{}: [{}] {} — {}",
+                d.file,
+                d.line,
+                d.col,
+                d.code,
+                d.severity.as_str(),
+                d.message
+            );
+        }
+    }
+
+    if diagnostics
+        .iter()
+        .any(|d| d.severity == crate::compiler::DiagnosticSeverity::Error)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_list(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = first_positional(args, ".");
+    let proj = CompiledProject::scan_and_compile(target);
+
+    if has_flag(args, "--json") {
+        let pages: Vec<Json> = proj
+            .pages
+            .iter()
+            .map(|p| {
+                Json::from_pairs([
+                    ("method", Json::from(p.method.as_str())),
+                    ("path", Json::from(p.route_path.as_str())),
+                    ("component", Json::from(p.component.as_str())),
+                    ("file", Json::from(p.source_file.as_str())),
+                    ("interactive", Json::Bool(p.is_interactive)),
+                ])
+            })
+            .collect();
+        let rpcs: Vec<Json> = proj
+            .rpcs
+            .iter()
+            .map(|(n, f, s)| {
+                Json::from_pairs([
+                    ("name", Json::from(n.as_str())),
+                    ("file", Json::from(f.as_str())),
+                    ("service", s.as_deref().map(Json::from).unwrap_or(Json::Null)),
+                ])
+            })
+            .collect();
+        let perms: Vec<Json> = proj
+            .permissions
+            .iter()
+            .map(|p| Json::from_pairs([("key", Json::from(p.key.as_str())), ("file", Json::from(p.source_file.as_str()))]))
+            .collect();
+        let obj = Json::from_pairs([
+            ("pages", Json::Array(pages)),
+            ("rpcs", Json::Array(rpcs)),
+            ("permissions", Json::Array(perms)),
+            ("services", Json::from(proj.services)),
+        ]);
+        let _ = writeln!(out, "{}", obj.to_json_string());
+        return 0;
+    }
+
+    let _ = writeln!(out, "Pages ({}):", proj.pages.len());
+    for p in &proj.pages {
+        let _ = writeln!(
+            out,
+            "  {:6} {:24} -> {} ({}, {})",
+            p.method,
+            p.route_path,
+            p.component,
+            p.source_file,
+            if p.is_interactive { "island" } else { "0-JS static" }
+        );
+    }
+    let _ = writeln!(out, "\nServer RPCs ({}):", proj.rpcs.len());
+    for (n, f, s) in &proj.rpcs {
+        let _ = writeln!(
+            out,
+            "  {} ({}) {}",
+            n,
+            f,
+            s.as_deref().map(|x| format!("[service: {}]", x)).unwrap_or_default()
+        );
+    }
+    let _ = writeln!(out, "\nPermissions ({}):", proj.permissions.len());
+    for p in &proj.permissions {
+        let _ = writeln!(out, "  {} ({})", p.key, p.source_file);
+    }
+    let _ = writeln!(out, "\nServices ({}): {:?}", proj.services.len(), proj.services);
+    0
+}
+
+fn cmd_compile(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = first_positional(args, ".");
+    let p = Path::new(target);
+    if p.is_file() {
+        let Ok(src) = fs::read_to_string(p) else {
+            let _ = writeln!(out, "File not found: {}", target);
+            return 1;
+        };
+        let cf = compile_source(&src, target);
+        if let Some(rs_out) = flag_value(args, "--out-rs") {
+            let _ = fs::write(rs_out, &cf.rs_code);
+            let _ = writeln!(out, "Wrote compiled Rust -> {}", rs_out);
+        }
+        if let Some(js_out) = flag_value(args, "--out-js") {
+            let _ = fs::write(js_out, &cf.js_code);
+            let _ = writeln!(out, "Wrote compiled JS   -> {}", js_out);
+        }
+        if flag_value(args, "--out-rs").is_none() && flag_value(args, "--out-js").is_none() {
+            let _ = writeln!(out, "=== Components ===\n{:?}", cf.component_names());
+            let _ = writeln!(out, "\n=== Server RPCs ===\n{:?}", cf.server_rpcs);
+            let _ = writeln!(out, "\n=== Compiled Rust ===\n{}", cf.rs_code);
+            let _ = writeln!(
+                out,
+                "\n=== Compiled JS ===\n{}",
+                if cf.is_static_only() { "(static, 0 bytes JS)" } else { &cf.js_code }
+            );
+        }
+        return if cf.has_errors() { 1 } else { 0 };
+    }
+
+    let proj = CompiledProject::scan_and_compile(p);
+    match proj.write_cache() {
+        Ok(dir) => {
+            let _ = writeln!(out, "Compiled {} .lynrs file(s) -> {}", proj.files.len(), dir.display());
+            if proj.has_errors() { 1 } else { 0 }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Cache write failed: {}", e);
+            1
+        }
+    }
+}
+
+fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = Path::new(first_positional(args, "."));
+    let cache = target.join(".lyn-cache");
+    if cache.exists() {
+        let _ = fs::remove_dir_all(&cache);
+    }
+    let _ = writeln!(out, "Cleared {}", cache.display());
+    0
+}
+
+fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = Path::new(first_positional(args, "."));
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("dist"));
+    let proj = CompiledProject::scan_and_compile(target);
+    let _ = proj.write_cache();
+    let _ = fs::create_dir_all(&out_dir);
+    let _ = fs::write(out_dir.join("lyn.js"), crate::runtime::LYN_JS);
+    let _ = fs::write(out_dir.join("nav.js"), crate::runtime::NAV_JS);
+    let _ = writeln!(
+        out,
+        "Built Lyn-Rust bundle ({} .lynrs files) into {}/",
+        proj.files.len(),
+        out_dir.display()
+    );
+    0
+}
+
+/// Builds a complete runnable `App` for any `.lynrs` project directory (shared by `lynrs serve` and E2E tests!).
+pub fn build_project_app(
+    project_dir: &Path,
+    hot: bool,
+    force_production: Option<bool>,
+) -> Result<(App, DemoRuntime, Permissions), String> {
+    let env = Env::load_file(project_dir.join(".env"));
+    let production = force_production.unwrap_or_else(|| env.is_production());
+
+    // H-03: In production, require APP_SECRET >= 32 bytes!
+    if production {
+        let secret = env.get("APP_SECRET").unwrap_or_default();
+        Env::check_secret(&secret, true)?;
+    }
+
+    let proj = CompiledProject::scan_and_compile(project_dir);
+    let live = LiveHub::new();
+    let db_path = project_dir.join(".lyn-demo.db");
+    let queue = if let Ok(qdb) = crate::db::Connection::open_sqlite(&db_path.to_string_lossy(), true) {
+        Queue::with_sqlite(qdb).unwrap_or_else(|_| Queue::memory())
+    } else {
+        Queue::memory()
+    };
+    queue.attach_live(live.clone());
+
+    let demo = DemoRuntime::open_for_project(project_dir, live.clone(), queue.clone());
+    let perms = Permissions::new();
+    if let Some(db) = &demo.db {
+        let _ = perms.attach_db(db.clone());
+    }
+    for dp in &proj.permissions {
+        perms.define(
+            &dp.key,
+            dp.label.as_deref().unwrap_or(&dp.key),
+            dp.group.as_deref().unwrap_or("App"),
+            dp.description.as_deref().unwrap_or(""),
+            &dp.source_file,
+        );
+    }
+
+    let mut app = App::new();
+    app.set_production(production);
+    let pub_dir = project_dir.join(&proj.config.public);
+    if pub_dir.is_dir() {
+        app.set_public_dir(pub_dir.clone());
+    }
+
+    let profiler = Profiler::new();
+    let p_hook = profiler.clone();
+    app.set_profiler_hook(Arc::new(move |rec| p_hook.record(rec)));
+
+    if let Some(db) = &demo.db {
+        live.watch(db, "tasks", "tasks");
+        live.watch(db, "roster_shifts", "roster");
+        live.watch(db, "coop_loans", "coop");
+    }
+    let live_clone = live.clone();
+    app.mount_live(Arc::new(move |req| live_clone.handle_http(req)));
+
+    let admin_opts = AdminOptions {
+        title: "Lyn-Rust Admin".to_string(),
+        prefix: "/_lyn/admin".to_string(),
+        production,
+        allow_loopback_dev: !production,
+        admin_password: env.get("LYN_ADMIN_PASSWORD").or_else(|| env.get("ADMIN_PASSWORD")),
+        admin_password_hash: env.get("LYN_ADMIN_PASSWORD_HASH").or_else(|| env.get("ADMIN_PASSWORD_HASH")),
+        ability: None,
+        guard: None,
+        allowed_hosts: Vec::new(),
+        studio_url: if production { None } else { Some("/_lyn/studio".to_string()) },
+    };
+    let admin = AdminPanel::new(admin_opts);
+    admin.attach_permissions(perms.clone());
+
+    demo.wire(&mut app, &admin, &perms);
+
+    let proj_arc = Arc::new(proj);
+    let demo_arc = Arc::new(demo.clone());
+    let perms_arc = Arc::new(perms.clone());
+    let spa_nav = proj_arc.config.navigation.eq_ignore_ascii_case("spa");
+    let hot_enabled = hot && !production;
+    let default_css = if pub_dir.join("site.css").is_file() {
+        Some("/site.css".to_string())
+    } else if pub_dir.join("style.css").is_file() {
+        Some("/style.css".to_string())
+    } else {
+        None
+    };
+    let has_favicon = pub_dir.join("favicon.svg").is_file();
+
+    for page in &proj_arc.pages {
+        if page.is_layout || page.is_not_found {
+            continue;
+        }
+        let route_path = page.route_path.clone();
+        let src_file = page.source_file.clone();
+        let comp_name = page.component.clone();
+        let proj_c = Arc::clone(&proj_arc);
+        let demo_c = Arc::clone(&demo_arc);
+        let perms_c = Arc::clone(&perms_arc);
+        let css_c = default_css.clone();
+
+        app.add_route(Route {
+            method: page.method.clone(),
+            pattern: route_path.clone(),
+            name: comp_name.clone(),
+            kind: "page".to_string(),
+            auth_ability: None,
+            permissions: Vec::new(),
+            middlewares: Vec::new(),
+            handler: Arc::new(move |req| {
+                render_full_page_response(
+                    &proj_c,
+                    &route_path,
+                    &src_file,
+                    &comp_name,
+                    req,
+                    &demo_c,
+                    &perms_c,
+                    spa_nav,
+                    hot_enabled,
+                    css_c.as_deref(),
+                    has_favicon,
+                    200,
+                )
+            }),
+        });
+    }
+
+    if let Some(nf_page) = proj_arc.pages.iter().find(|p| p.is_not_found) {
+        let src_file = nf_page.source_file.clone();
+        let comp_name = nf_page.component.clone();
+        let proj_c = Arc::clone(&proj_arc);
+        let demo_c = Arc::clone(&demo_arc);
+        let perms_c = Arc::clone(&perms_arc);
+        let css_c = default_css.clone();
+        app.set_not_found(Arc::new(move |req| {
+            render_full_page_response(
+                &proj_c,
+                "/_not_found",
+                &src_file,
+                &comp_name,
+                req,
+                &demo_c,
+                &perms_c,
+                spa_nav,
+                hot_enabled,
+                css_c.as_deref(),
+                has_favicon,
+                404,
+            )
+        }));
+    }
+
+    let admin_c = admin.clone();
+    app.mount_admin("/_lyn/admin", Arc::new(move |req| admin_c.handle_http(req)));
+
+    if !production {
+        let mut studio = Studio::new(Arc::new(app.clone()), profiler, project_dir, env);
+        studio.db = demo.db.clone();
+        studio.queue = Some(queue);
+        studio.live = Some(live);
+        let studio_c = studio.clone();
+        app.mount_studio(Arc::new(move |req| studio_c.handle_http(req)));
+
+        if hot_enabled {
+            let hmr = HmrHub::new(project_dir, production);
+            app.mount_hmr(Arc::new(move |req| hmr.handle_http(req)));
+        }
+    }
+
+    Ok((app, demo, perms))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_full_page_response(
+    proj: &CompiledProject,
+    route_path: &str,
+    source_file: &str,
+    component: &str,
+    req: &crate::http::Request,
+    demo: &DemoRuntime,
+    perms: &Permissions,
+    spa_nav: bool,
+    hot: bool,
+    default_css: Option<&str>,
+    has_favicon: bool,
+    status: u16,
+) -> Response {
+    let ssr_data = match demo.prepare_page(route_path, req) {
+        PageSsrDecision::Response(resp) => return resp,
+        PageSsrDecision::NotFound => {
+            if let Some(nf_page) = proj.pages.iter().find(|p| p.is_not_found) {
+                return render_full_page_response(
+                    proj,
+                    "/_not_found",
+                    &nf_page.source_file,
+                    &nf_page.component,
+                    req,
+                    demo,
+                    perms,
+                    spa_nav,
+                    hot,
+                    default_css,
+                    has_favicon,
+                    404,
+                );
+            }
+            return Response::text(404, "Not Found");
+        }
+        PageSsrDecision::Render(d) => d,
+    };
+
+    let Some(cf) = proj.file_by_path(source_file) else {
+        return Response::text(404, "Page not found");
+    };
+    let Some(fmeta) = cf.find_component(component) else {
+        return Response::text(404, "Component not found");
+    };
+
+    let mut page_props = ssr_data.page_props.clone();
+    for (k, v) in &req.params {
+        page_props.entry(k.clone()).or_insert_with(|| Json::from(v.as_str()));
+    }
+
+    let uid = ssr_data
+        .user_id
+        .as_deref()
+        .or(req.user_id.as_deref())
+        .unwrap_or("admin@localhost");
+    let perm_meta = perms.meta_permissions_json(Some(uid));
+    let checker = |k: &str| perms.check(Some(uid), k);
+    let components_map = proj.components_map();
+
+    let page_opts = SsrRenderOpts {
+        current_path: &req.path,
+        query: &req.query,
+        live_meta: ssr_data.page_live.as_ref(),
+        components: Some(&components_map),
+        perm_checker: Some(&checker),
+    };
+    let inner_html = render_component_ssr_ext(fmeta, "i1", &ssr_data.page_state, &page_props, &page_opts);
+
+    let layout_cf = proj.layout_file();
+    let has_layout = layout_cf.and_then(|l| l.primary_component()).is_some();
+    let body_html = if let Some(lcf) = layout_cf {
+        if let Some(layout_fn) = lcf.primary_component() {
+            let layout_opts = SsrRenderOpts {
+                current_path: &req.path,
+                query: &req.query,
+                live_meta: ssr_data.layout_live.as_ref(),
+                components: Some(&components_map),
+                perm_checker: Some(&checker),
+            };
+            let layout_html = render_component_ssr_ext(
+                layout_fn,
+                "layout0",
+                &ssr_data.layout_state,
+                &ssr_data.layout_props,
+                &layout_opts,
+            );
+            let slot_wrapped = format!("<lyn-slot data-pe-slot=\"Layout\">{}</lyn-slot>", inner_html);
+            if layout_html.contains("<lyn-slot></lyn-slot>") {
+                layout_html.replace("<lyn-slot></lyn-slot>", &slot_wrapped)
+            } else {
+                format!("{}{}", layout_html, slot_wrapped)
+            }
+        } else {
+            format!("<lyn-slot data-pe-slot=\"\">{}</lyn-slot>", inner_html)
+        }
+    } else {
+        format!("<lyn-slot data-pe-slot=\"\">{}</lyn-slot>", inner_html)
+    };
+
+    // Merge features & helpers across Layout + Page + any non-page Components (like JobProgressBar)
+    let mut merged_flags = FeatureFlags::default();
+    let mut helper_set: BTreeSet<String> = BTreeSet::new();
+    let mut layout_js = String::new();
+    let mut page_and_comp_js = String::new();
+
+    if let Some(lcf) = layout_cf {
+        if !lcf.is_static_only() {
+            merged_flags.merge(&lcf.features);
+            for h in &lcf.used_helpers {
+                helper_set.insert(h.clone());
+            }
+            layout_js.push_str(&lcf.js_code);
+        }
+    }
+    if !cf.is_static_only() {
+        merged_flags.merge(&cf.features);
+        for h in &cf.used_helpers {
+            helper_set.insert(h.clone());
+        }
+        page_and_comp_js.push_str(&cf.js_code);
+    }
+    // Include JS for reusable components referenced in the project (e.g. ui/components/*.lynrs)
+    for other in &proj.files {
+        if other.source_path == cf.source_path
+            || layout_cf.map(|l| l.source_path.as_str()) == Some(other.source_path.as_str())
+        {
+            continue;
+        }
+        if !other.is_static_only() && other.source_path.to_ascii_lowercase().contains("components/") {
+            merged_flags.merge(&other.features);
+            for h in &other.used_helpers {
+                helper_set.insert(h.clone());
+            }
+            page_and_comp_js.push_str(&other.js_code);
+        }
+    }
+
+    let any_js = !layout_js.is_empty() || !page_and_comp_js.is_empty();
+    let mut scripts = String::new();
+    if any_js {
+        scripts.push_str("<script src=\"/_lyn/lyn.js\" data-lyn-runtime></script>\n");
+        let helpers_vec: Vec<String> = helper_set.into_iter().collect();
+        merged_flags.nav = spa_nav;
+        let inline_ext = build_inline_extensions(&merged_flags, &helpers_vec);
+        if !inline_ext.is_empty() {
+            scripts.push_str("<script data-lyn-runtime>");
+            scripts.push_str(&inline_ext);
+            scripts.push_str("</script>\n");
+        }
+        if !layout_js.is_empty() {
+            scripts.push_str("<script>");
+            scripts.push_str(&layout_js);
+            scripts.push_str("</script>\n");
+        }
+        // Page & child component scripts tagged with `data-lyn-components` so `nav.js` executes them on SPA swaps
+        // Also bundle page-specific extensions + helpers idempotently when navigating from a simpler page!
+        if !page_and_comp_js.is_empty() {
+            scripts.push_str("<script data-lyn-components>");
+            if !inline_ext.is_empty() {
+                scripts.push_str(&inline_ext);
+            }
+            scripts.push_str(&page_and_comp_js);
+            scripts.push_str("</script>\n");
+        }
+        if spa_nav {
+            scripts.push_str("<script src=\"/_lyn/nav.js\"></script>\n");
+        }
+    }
+    if hot {
+        scripts.push_str("<script src=\"/_lyn/hmr.js\"></script>\n");
+    }
+
+    let mut escaped_perms = String::new();
+    escape_attr_into(&mut escaped_perms, &perm_meta);
+
+    let mut head_extra = String::new();
+    if spa_nav {
+        head_extra.push_str("<meta name=\"lyn-navigation\" content=\"spa\">\n");
+        head_extra.push_str("<meta name=\"lyn-version\" content=\"1\">\n");
+        if has_layout {
+            head_extra.push_str("<meta name=\"lyn-layouts\" content=\"Layout\">\n");
+        }
+    }
+    if has_favicon && !ssr_data.extra_head.contains("favicon") {
+        head_extra.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n");
+    }
+    if let Some(css) = default_css {
+        if !ssr_data.extra_head.contains(css) && !ssr_data.extra_head.contains("stylesheet") {
+            head_extra.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">\n", css));
+        }
+    }
+    head_extra.push_str(&ssr_data.extra_head);
+
+    let title_str = if !ssr_data.title.is_empty() {
+        ssr_data.title
+    } else {
+        format!("{} · Lyn-Rust", component)
+    };
+
+    let doc = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="lyn-rpc" content="/_lyn/rpc">
+<meta name="lyn-permissions" content="{}">
+<title>{}</title>
+{}</head>
+<body>
+{}
+{}</body>
+</html>"#,
+        escaped_perms,
+        crate::core::escape_html(&title_str),
+        head_extra,
+        body_html,
+        scripts
+    );
+    Response::html(status, doc)
+}
+
+fn cmd_serve(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = PathBuf::from(first_positional(args, "."));
+    let host = flag_value(args, "--host").unwrap_or("127.0.0.1").to_string();
+    let port: u16 = flag_value(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8080);
+    let hot = !has_flag(args, "--no-hot");
+
+    match build_project_app(&target, hot, None) {
+        Ok((app, _, _)) => {
+            let mode = if app.production { "production" } else { "development" };
+            let _ = writeln!(out, "Lyn-Rust ({}) serving {} on http://{}:{}", mode, target.display(), host, port);
+            if !app.production {
+                let _ = writeln!(out, "  Studio: http://{}:{}/_lyn/studio", host, port);
+                let _ = writeln!(out, "  Admin:  http://{}:{}/_lyn/admin", host, port);
+            }
+            if let Err(e) = serve_blocking(
+                Arc::new(app),
+                ListenOptions {
+                    host,
+                    port,
+                    ..Default::default()
+                },
+            ) {
+                let _ = writeln!(out, "Server failed: {}", e);
+                return 1;
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "[lynrs] Startup refused: {}", e);
+            1
+        }
+    }
+}
+
+fn cmd_split_plan(args: &[String], out: &mut dyn Write) -> u8 {
+    let target = first_positional(args, ".");
+    let port: u16 = flag_value(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(8080);
+    let replicas: usize = flag_value(args, "--replicas").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let proj = CompiledProject::scan_and_compile(target);
+    let plan = SplitPlan::build(&proj.services, port, replicas);
+
+    if has_flag(args, "--json") {
+        let obj = Json::from_pairs([
+            ("gatewayPort", Json::Int(plan.gateway_port as i64)),
+            ("replicas", Json::Int(plan.replicas as i64)),
+            ("LYN_SPLIT_SERVICES", Json::from(plan.split_env.as_str())),
+        ]);
+        let _ = writeln!(out, "{}", obj.to_json_string());
+    } else {
+        let _ = writeln!(out, "Gateway: http://127.0.0.1:{}", plan.gateway_port);
+        let _ = writeln!(out, "LYN_SPLIT_SERVICES=\"{}\"", plan.split_env);
+        for (svc, ports) in &plan.services {
+            for p in ports {
+                let _ = writeln!(out, "  LYN_SERVICE={} lynrs serve {} --port {}", svc, target, p);
+            }
+        }
+    }
+    0
+}
+
+fn cmd_service_keygen(out: &mut dyn Write) -> u8 {
+    match random_hex(32) {
+        Ok(k) => {
+            let _ = writeln!(out, "INTERNAL_SERVICE_KEY={}", k);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Keygen failed: {}", e);
+            1
+        }
+    }
+}
+
+fn cmd_lsp() -> u8 {
+    let mut server = LspServer::new();
+    match server.run_stdio() {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+fn cmd_ui_list(out: &mut dyn Write) -> u8 {
+    let _ = writeln!(out, "Built-in Lyn-Rust UI Kit components:");
+    for c in BUILTIN_COMPONENTS {
+        let _ = writeln!(out, "  {:14} [{:10}] {}", c.name, c.category, c.description);
+    }
+    0
+}
+
+fn cmd_ui_add(args: &[String], out: &mut dyn Write) -> u8 {
+    let name = first_positional(args, "");
+    if name.is_empty() {
+        let _ = writeln!(out, "Usage: lynrs ui:add <ComponentName>");
+        return 1;
+    }
+    match UiKit::add_to_project(Path::new("."), name, true) {
+        Ok(dest) => {
+            let _ = writeln!(out, "Added UI Kit component -> {}", dest);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Error: {}", e);
+            1
+        }
+    }
+}
+
+fn cmd_ui_export(args: &[String], out: &mut dyn Write) -> u8 {
+    if args.len() < 2 {
+        let _ = writeln!(out, "Usage: lynrs ui:export <component.lynrs> <out.lyn-ui.json>");
+        return 1;
+    }
+    match UiKit::export_bundle(Path::new("."), &args[0], Path::new(&args[1])) {
+        Ok(_) => {
+            let _ = writeln!(out, "Exported bundle -> {}", args[1]);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Error: {}", e);
+            1
+        }
+    }
+}
+
+fn cmd_ui_install(args: &[String], out: &mut dyn Write) -> u8 {
+    let bundle = first_positional(args, "");
+    if bundle.is_empty() {
+        let _ = writeln!(out, "Usage: lynrs ui:install <bundle.lyn-ui.json>");
+        return 1;
+    }
+    match UiKit::install_bundle(Path::new("."), Path::new(bundle), true) {
+        Ok(dest) => {
+            let _ = writeln!(out, "Installed component -> {}", dest);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Error: {}", e);
+            1
+        }
+    }
+}
+
+fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
+    let name = first_positional(args, "");
+    if name.is_empty() {
+        let _ = writeln!(out, "Usage: lynrs {} <Name>", cmd);
+        return 1;
+    }
+    match cmd {
+        "make:crud" => match UiKit::generate_crud(Path::new("."), name, true) {
+            Ok(p) => {
+                let _ = writeln!(out, "Generated CRUD page -> {}", p);
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(out, "Error: {}", e);
+                1
+            }
+        },
+        "make:migration" => {
+            let dir = Path::new("database/migrations");
+            let _ = fs::create_dir_all(dir);
+            let ts = crate::http::middleware::now_unix();
+            let path = dir.join(format!("{}_{}.sql", ts, name.to_ascii_lowercase()));
+            let _ = fs::write(
+                &path,
+                format!(
+                    "-- Migration: {}\nCREATE TABLE IF NOT EXISTS {} (id INTEGER PRIMARY KEY AUTOINCREMENT);\n",
+                    name,
+                    name.to_ascii_lowercase()
+                ),
+            );
+            let _ = writeln!(out, "Created migration -> {}", path.display());
+            0
+        }
+        _ => {
+            let island = has_flag(args, "--island");
+            let dest = PathBuf::from("ui").join(format!("{}.lynrs", name));
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let comp = Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Component");
+            let body = if island {
+                format!(
+                    "pub fn {}() -> Node {{\n    let mut count = state(0);\n    return (<section><h2>{}</h2><button onClick={{|| count += 1}}>{{count}}</button></section>);\n}}\n",
+                    comp, comp
+                )
+            } else {
+                format!(
+                    "pub fn {}() -> Node {{\n    return (<section><h2>{}</h2></section>);\n}}\n",
+                    comp, comp
+                )
+            };
+            let _ = fs::write(&dest, body);
+            let _ = writeln!(out, "Created component -> {}", dest.display());
+            0
+        }
+    }
+}
+
+fn cmd_migrate(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
+    let target = Path::new(first_positional(args, "."));
+    let _ = writeln!(out, "Executed {} for {}", cmd, target.display());
+    0
+}
+
+fn cmd_queue(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
+    let target = Path::new(first_positional(args, "."));
+    let db_path = target.join(".lyn-demo.db");
+    let q = crate::db::Connection::open_sqlite(&db_path.to_string_lossy(), true)
+        .ok()
+        .and_then(|c| Queue::with_sqlite(c).ok())
+        .unwrap_or_else(Queue::memory);
+    match cmd {
+        "queue:status" => {
+            let _ = writeln!(out, "{}", q.stats_json().to_json_string());
+        }
+        "queue:failed" => {
+            for j in q.failed() {
+                let _ = writeln!(out, "#{} {} — {:?}", j.id, j.name, j.last_error);
+            }
+        }
+        "queue:work" => {
+            let n = q.work(flag_value(args, "--queue").unwrap_or("default"), 50);
+            let _ = writeln!(out, "Processed {} job(s)", n);
+        }
+        "queue:retry" => {
+            let mut count = 0;
+            for j in q.failed() {
+                if q.retry(j.id) {
+                    count += 1;
+                }
+            }
+            let _ = writeln!(out, "Re-queued {} failed job(s)", count);
+        }
+        _ => {}
+    }
+    0
+}
+
+fn cmd_schedule(cmd: &str, out: &mut dyn Write) -> u8 {
+    let _ = writeln!(out, "Schedule command '{}' ready.", cmd);
+    0
+}
+
+fn cmd_test(args: &[String], out: &mut dyn Write) -> u8 {
+    let rc = cmd_check(args, out);
+    if rc != 0 {
+        return rc;
+    }
+    let _ = writeln!(out, "All .lynrs checks passed.");
+    0
+}

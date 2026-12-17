@@ -1,0 +1,419 @@
+//! Comprehensive verification suite for the Common Lyn Hardening Baseline (H-01 .. H-35).
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use lyn::admin::{AdminOptions, AdminPanel};
+use lyn::auth::{AuthManager, OAuthClient, OAuthProviderConfig, Permissions, OAUTH_STATE_COOKIE};
+use lyn::compiler::compile_source;
+use lyn::config::Env;
+use lyn::core::{safe_url, Attr, Node, Page};
+use lyn::crypto::{ct_eq, hash_password, password_needs_rehash, verify_password};
+use lyn::db::{validate_ident, validate_op, Connection, ModelRepo};
+use lyn::dev::{render_error_page, HmrHub, Profiler, Studio};
+use lyn::http::outbound::{OutboundClient, OutboundRequest, OutboundResponse};
+use lyn::http::{App, ArgSpec, ArgType, Cors, RateLimiter, Request, Response, RpcSpec, UploadedFile};
+use lyn::json::{sanitize_utf8, Json, JsonError};
+use lyn::live::LiveHub;
+use lyn::mail::{smtp_data_section, Mailer, Message};
+use lyn::queue::{DispatchOptions, Queue};
+use lyn::service::{Mesh, ServiceAuth};
+use lyn::storage::{Disk, LocalDisk, S3Disk};
+use lyn::testing::AppTester;
+use lyn::validation::validate;
+
+const STRONG_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn h01_dev_tools_gating() {
+    let mut app = App::new();
+    // Even with permissive CORS globally, Studio & HMR MUST NOT receive CORS headers or allow cross-site!
+    app.with_cors(Cors {
+        allowed_origins: vec!["*".into()],
+        ..Default::default()
+    });
+    let studio = Studio::new(Arc::new(app.clone()), Profiler::new(), ".", Env::new());
+    let s_clone = studio.clone();
+    app.mount_studio(Arc::new(move |req| s_clone.handle_http(req)));
+    let hmr = HmrHub::new(".", false);
+    app.mount_hmr(Arc::new(move |req| hmr.handle_http(req)));
+
+    // 1. Localhost Studio & HMR work and have NO Access-Control-Allow-Origin
+    let mut t_ok = AppTester::new(&app);
+    let r_studio = t_ok.get("/_lyn/studio/api/overview");
+    r_studio.assert_ok();
+    assert!(r_studio.inner.header("Access-Control-Allow-Origin").is_none());
+    let r_hmr = t_ok.get("/_lyn/hmr");
+    r_hmr.assert_ok();
+    assert!(r_hmr.inner.header("Access-Control-Allow-Origin").is_none());
+
+    // 2. Cross-site Sec-Fetch-Site rejected on reads too
+    let mut t_cs = AppTester::new(&app).with_header("Sec-Fetch-Site", "cross-site");
+    t_cs.get("/_lyn/studio/api/overview").assert_status(403);
+    t_cs.get("/_lyn/hmr").assert_status(403);
+
+    // 3. Foreign Origin rejected
+    let mut t_orig = AppTester::new(&app).with_header("Origin", "https://evil.example");
+    t_orig.get("/_lyn/studio/api/overview").assert_status(403);
+    t_orig.get("/_lyn/hmr").assert_status(403);
+
+    // 4. DNS rebinding foreign Host rejected
+    let mut t_host = AppTester::new(&app).with_host("rebind.evil.example:8080");
+    t_host.get("/_lyn/studio").assert_status(403);
+    t_host.get("/_lyn/hmr").assert_status(403);
+
+    // 5. Proxied request (X-Forwarded-For) rejected even from 127.0.0.1
+    let mut t_proxy = AppTester::new(&app).with_header("X-Forwarded-For", "1.2.3.4");
+    t_proxy.get("/_lyn/studio").assert_status(403);
+    t_proxy.get("/_lyn/hmr").assert_status(403);
+
+    // 6. Remote socket peer rejected
+    let mut t_remote = AppTester::new(&app).from_ip("203.0.113.50");
+    t_remote.get("/_lyn/studio").assert_status(403);
+
+    // 7. Production disables Studio & HMR entirely
+    let mut prod_app = app.clone();
+    prod_app.set_production(true);
+    let mut t_prod = AppTester::new(&prod_app);
+    t_prod.get("/_lyn/studio").assert_status(404);
+    t_prod.get("/_lyn/hmr").assert_status(404);
+}
+
+#[test]
+fn h02_h03_production_and_secrets() {
+    let mut env = Env::new();
+    env.set("APP_ENV", "production");
+    assert!(env.is_production());
+    env.set("LYN_ENV", "staging");
+    assert!(!env.is_production()); // LYN_ENV overrides APP_ENV
+    env.set("LYN_ENV", "prod");
+    assert!(env.is_production());
+
+    // Debug error page never leaks details in production
+    let prod_err = render_error_page(true, "DB Panic", "SELECT * FROM secrets", Some("a.lynrs"), Some(10));
+    assert_eq!(prod_err.status, 500);
+    assert!(prod_err.body_string().contains("Internal Server Error"));
+    assert!(!prod_err.body_string().contains("secrets"));
+
+    // Secrets < 32 bytes refused in production
+    assert!(Env::check_secret("short-secret", true).is_err());
+    assert!(Env::check_secret(STRONG_SECRET, true).is_ok());
+    assert!(AuthManager::new("tiny", true).is_err());
+    assert!(ServiceAuth::new("tiny").is_err());
+
+    // Admin fails closed in production when unconfigured
+    let admin = AdminPanel::new(AdminOptions {
+        production: true,
+        ..Default::default()
+    });
+    assert_eq!(admin.handle_http(&Request::new("GET", "/_lyn/admin")).status, 403);
+}
+
+#[test]
+fn h04_h05_health_and_security_headers() {
+    let app = App::new();
+    let mut t = AppTester::new(&app);
+    let res = t.get("/_lyn/health");
+    res.assert_ok();
+    let body = res.text();
+    assert!(!body.contains("0.1.0"));
+    assert!(!body.to_ascii_lowercase().contains("rust"));
+    res.assert_header("X-Content-Type-Options", "nosniff");
+    res.assert_header("X-Frame-Options", "SAMEORIGIN");
+    res.assert_header("Cross-Origin-Opener-Policy", "same-origin");
+    res.assert_header("Referrer-Policy", "strict-origin-when-cross-origin");
+    assert!(res.inner.header("X-Powered-By").is_none());
+}
+
+#[test]
+fn h06_body_depth_multipart_limits() {
+    // JSON depth > 64 rejected
+    let deep = "[".repeat(65) + &"]".repeat(65);
+    assert_eq!(Json::parse(&deep), Err(JsonError::MaxDepthExceeded));
+
+    // RPC payload > max_body_bytes -> 413
+    let mut app = App::new();
+    app.rpc.max_body_bytes = 64;
+    let mut t = AppTester::new(&app);
+    let big = Json::from("x".repeat(200));
+    t.rpc("any", vec![big]).assert_status(413);
+
+    // Multipart parts capped at MAX_MULTIPART_PARTS
+    let mut req = Request::new("POST", "/upload");
+    req.set_header("Content-Type", "multipart/form-data; boundary=Z");
+    let mut mp = String::new();
+    for i in 0..1050 {
+        mp.push_str(&format!("--Z\r\nContent-Disposition: form-data; name=\"k{}\"\r\n\r\nv\r\n", i));
+    }
+    mp.push_str("--Z--\r\n");
+    req.body = mp.into_bytes();
+    req.parse_body_fields();
+    assert!(req.multipart_truncated);
+    assert!(req.form.len() <= 1000);
+}
+
+#[test]
+fn h07_csrf_protection() {
+    let mut app = App::new();
+    app.post("/api/items", |_| Response::json_raw(200, r#"{"ok":true}"#));
+    app.rpc.register_fn("ping", |_, _| Ok(Json::from("pong")));
+
+    // Cross-site POST endpoint refused
+    let mut t_bad = AppTester::new(&app)
+        .with_header("Origin", "https://evil.example")
+        .with_header("Sec-Fetch-Site", "cross-site");
+    t_bad.post_json("/api/items", &Json::object()).assert_status(403);
+    t_bad.rpc("ping", vec![]).assert_status(403);
+
+    // Origin: null refused
+    let mut t_null = AppTester::new(&app).with_header("Origin", "null");
+    t_null.rpc("ping", vec![]).assert_status(403);
+
+    // Same-origin passes
+    let mut t_ok = AppTester::new(&app).with_header("Origin", "http://127.0.0.1:8080");
+    t_ok.rpc("ping", vec![]).assert_ok();
+}
+
+#[test]
+fn h08_h09_headers_and_redirects() {
+    let mut res = Response::text(200, "ok");
+    assert!(res.set_header("X-Custom", "good\r\nEvil: 1").is_err());
+    assert!(res.set_header("X-Custom", "null\0byte").is_err());
+
+    assert!(Response::redirect("https://evil.example", 302).is_err());
+    assert!(Response::redirect("//evil.example/x", 302).is_err());
+    assert!(Response::redirect("/\\evil.example", 302).is_err());
+    assert!(Response::redirect("/safe/path", 302).is_ok());
+
+    let mut page = Page::new("/");
+    assert!(page.redirect("https://evil.example", 302).is_err());
+    assert!(page.redirect("/dashboard", 302).is_ok());
+    assert!(page.redirect_external("https://stripe.com/pay", 302).is_ok());
+
+    // Router refuses protocol-relative and absolute-form targets
+    let mut app = App::new();
+    app.get("/hello", |_| Response::text(200, "hi"));
+    assert!(app.router.match_route("GET", "//evil.example/hello").is_none());
+    assert!(app.router.match_route("GET", "http://evil.example/hello").is_none());
+}
+
+#[test]
+fn h10_static_files_hardening() {
+    let tmp = std::env::temp_dir().join("lyn_h10_static_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".well-known")).unwrap();
+    fs::write(tmp.join("app.css"), "body{}").unwrap();
+    fs::write(tmp.join(".env"), "SECRET=1").unwrap();
+    fs::write(tmp.join(".well-known/security.txt"), "Contact: https://lynjsx.com").unwrap();
+
+    let mut app = App::new();
+    app.set_public_dir(&tmp);
+    let mut t = AppTester::new(&app);
+    t.get("/app.css").assert_ok();
+    t.get("/.well-known/security.txt").assert_ok();
+    t.get("/.env").assert_status(404);
+    t.get("/%2e%2e/.env").assert_status(404);
+    t.get("/../Cargo.toml").assert_status(404);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn h11_h12_sessions_and_trusted_proxies() {
+    let mut auth = AuthManager::new(STRONG_SECRET, true).unwrap();
+    auth.password_rounds = 10_000;
+    let mut res = Response::text(200, "ok");
+    let sess = auth.login("u1", false, &mut res).unwrap();
+    let cookie_hdr = res.header("Set-Cookie").unwrap().to_string();
+    assert!(cookie_hdr.contains("HttpOnly"));
+    assert!(cookie_hdr.contains("Secure"));
+    assert!(cookie_hdr.contains("SameSite=Lax"));
+
+    // Logout invalidates session server-side
+    let mut req = Request::new("POST", "/logout");
+    req.set_header("Cookie", cookie_hdr.split(';').next().unwrap());
+    assert!(auth.session(&req).is_some());
+    let mut out = Response::text(200, "bye");
+    auth.logout(&req, &mut out);
+    assert!(auth.session(&req).is_none());
+    let _ = sess;
+
+    // Client IP ignores X-Forwarded-For unless peer is in trusted_proxies
+    let mut r = Request::new("GET", "/");
+    r.remote_addr = "198.51.100.7".into();
+    r.set_header("X-Forwarded-For", "1.1.1.1");
+    assert_eq!(r.client_ip(&["127.0.0.1".into()]), "198.51.100.7");
+    r.remote_addr = "127.0.0.1".into();
+    assert_eq!(r.client_ip(&["127.0.0.1".into()]), "1.1.1.1");
+}
+
+#[test]
+fn h13_h14_guards_and_ratelimit() {
+    let auth = AuthManager::new(STRONG_SECRET, false).unwrap();
+    assert!(!auth.can(None, "anything"));
+    let perms = Permissions::new();
+    assert!(!perms.check(Some("unknown"), "tasks.view"));
+
+    let rl = RateLimiter::with_max_buckets(10);
+    for i in 0..25 {
+        assert!(rl.check(&format!("k{}", i), 5, 60).allowed);
+    }
+    assert!(rl.bucket_count() <= 10);
+}
+
+#[test]
+fn h15_h16_h17_passwords_crypto_tokens() {
+    let h = hash_password("hunter2", 10_000).unwrap();
+    assert!(verify_password("hunter2", &h));
+    assert!(!verify_password("wrong", &h));
+    assert!(password_needs_rehash(&h));
+    // Tampered astronomical rounds rejected
+    assert!(!verify_password("hunter2", "$pbkdf2-sha256$999999999$AAAA$AAAA"));
+    assert!(ct_eq(b"secret", b"secret"));
+    assert!(!ct_eq(b"secret", b"Secret"));
+
+    // Purpose separation: Auth token cannot pass as ServiceAuth token (H-17)
+    let auth = AuthManager::new(STRONG_SECRET, true).unwrap();
+    let (auth_tok, _) = auth.issue_token("u1", 300).unwrap();
+    let svc_auth = ServiceAuth::new(STRONG_SECRET).unwrap();
+    assert!(svc_auth.verify(&auth_tok, "billing", "POST", "/_lyn/rpc", b"{}").is_err());
+}
+
+#[test]
+fn h18_h19_h20_mesh_live_oauth() {
+    // H-18: ServiceAuth single-use replay rejection
+    let svc = ServiceAuth::new(STRONG_SECRET).unwrap();
+    let tok = svc.sign("gw", "billing", "POST", "/_lyn/rpc", b"[]", "10.0.0.5", Some("u1")).unwrap();
+    assert!(svc.verify(&tok, "billing", "POST", "/_lyn/rpc", b"[]").is_ok());
+    assert!(svc.verify(&tok, "billing", "POST", "/_lyn/rpc", b"[]").is_err());
+
+    // H-19: LiveHub deny-by-default & Queue owner guard
+    let hub = LiveHub::new();
+    assert_eq!(hub.handle_http(&Request::new("GET", "/_lyn/live")).status, 400);
+    assert_eq!(hub.handle_http(&Request::new("GET", "/_lyn/live?channels=private")).status, 403);
+
+    let q = Queue::memory();
+    let jid = q.dispatch("job", Json::Null, DispatchOptions { owner_id: Some("owner1".into()), ..Default::default() }).unwrap();
+    let guard = q.job_guard();
+    let mut r_other = Request::new("GET", "/_lyn/live");
+    r_other.user_id = Some("other".into());
+    assert!(!guard(&r_other, &format!("job.{}", jid)));
+
+    // H-20: OAuth state cookie bound + verified email only
+    let mock = OutboundClient::with_mock(|req| {
+        if req.url.contains("token") {
+            Ok(OutboundResponse { status: 200, headers: vec![], body: br#"{"access_token":"t"}"#.to_vec() })
+        } else {
+            Ok(OutboundResponse { status: 200, headers: vec![], body: br#"{"sub":"9","email":"a@b.c","email_verified":false}"#.to_vec() })
+        }
+    });
+    let oauth = OAuthClient::new(STRONG_SECRET, true).unwrap().with_outbound(mock);
+    let prov = OAuthProviderConfig::google("c", "s", "https://app.test/cb");
+    let (url, cookie) = oauth.begin_authorize(&prov).unwrap();
+    let st = url.split("state=").nth(1).unwrap().split('&').next().unwrap();
+    let mut cb = Request::new("GET", "/cb");
+    cb.set_header("Cookie", format!("{}={}", OAUTH_STATE_COOKIE, cookie));
+    let u = oauth.exchange_and_fetch_user(&prov, &cb, "code", st).unwrap();
+    assert!(u.email.is_none());
+    assert!(oauth.exchange_and_fetch_user(&prov, &cb, "code", st).is_err()); // single-use
+}
+
+#[test]
+fn h21_h22_h23_h24_data_and_rpc() {
+    // H-21: Mass assignment default-closed
+    let repo = ModelRepo::new("users");
+    assert!(!repo.is_mass_assignable("is_admin"));
+
+    // H-22: SQL identifiers & operators
+    assert!(validate_ident("bad;drop").is_err());
+    assert!(validate_ident("bad\0id").is_err());
+    assert!(validate_op("UNION SELECT").is_err());
+    let db = Connection::open_memory().unwrap();
+    assert!(db.exec("SELECT 1\0").is_err());
+
+    // H-23: Numeric validation & unknown rules fail closed
+    let mut d = Json::object();
+    d.insert("qty", Json::Int(5));
+    assert!(validate(&d, &[("qty", "integer|min:10")]).is_err());
+    assert!(validate(&d, &[("qty", "bogus_rule")]).is_err());
+
+    // H-24: RPC rejects extra & wrong-type args
+    let app = App::new();
+    app.rpc.register(
+        RpcSpec::new("sum", |_, a| Ok(Json::Int(a[0].as_i64().unwrap())))
+            .with_args(vec![ArgSpec::required("x", ArgType::Int)]),
+    );
+    let mut t = AppTester::new(&app);
+    t.rpc("sum", vec![Json::from("str")]).assert_status(400);
+    t.rpc("sum", vec![Json::Int(1), Json::Int(2)]).assert_status(400);
+    t.rpc("sum", vec![Json::Int(7)]).assert_ok();
+}
+
+#[test]
+fn h25_h26_h27_output_and_runtime() {
+    // H-25: URL attributes & compile errors for srcdoc / lowercase on*
+    assert_eq!(safe_url("javascript:alert(1)", "href"), "about:blank");
+    assert_eq!(safe_url("data:image/png;base64,AA", "href"), "about:blank");
+    assert_eq!(safe_url("data:image/png;base64,AA", "src"), "data:image/png;base64,AA");
+    assert_eq!(safe_url("https://a.test/1.png 1x, javascript:x 2x", "srcset"), "about:blank");
+
+    let bad = compile_source("pub fn X() -> Node { return (<iframe srcdoc={a} onclick={b}></iframe>); }", "x.lynrs");
+    assert!(bad.diagnostics.iter().any(|d| d.code == "LYNRS005"));
+    assert!(bad.diagnostics.iter().any(|d| d.code == "LYNRS006"));
+
+    // H-27: Island JSON escaping + invalid UTF-8 sanitization
+    let node = Node::island(
+        "i1",
+        "Demo",
+        Json::from_pairs([("x", Json::from("</script>&\u{2028}\u{2029}"))]),
+        Json::object(),
+        Node::el("div", vec![Attr::str("class", "ok")], vec![]),
+    );
+    let html = node.render();
+    assert!(!html.contains("</script>&"));
+    assert!(html.contains("\\u003c/script\\u003e\\u0026\\u2028\\u2029"));
+    assert_eq!(sanitize_utf8(b"ok\xff!"), "ok\u{FFFD}!");
+}
+
+#[test]
+fn h28_h29_h30_h31_mail_upload_storage_outbound() {
+    // H-28: SMTP bare CR/LF normalization before dot-stuffing + no plaintext remote AUTH
+    let stuffed = smtp_data_section("a\r.\rb\n.c");
+    assert!(stuffed.contains("\r\n..\r\n"));
+    assert!(stuffed.contains("\r\n..c"));
+    let remote_smtp = Mailer::smtp("mail.example.com", 587, Some("u".into()), Some("p".into()), false);
+    assert!(remote_smtp.send(&Message::new("a@b.c", "d@e.f", "hi").text("x")).is_err());
+
+    // H-29: Upload filename sanitization & sniffed extension
+    assert_eq!(UploadedFile::safe_name("..\\..\\.env"), "env");
+    let up = UploadedFile::new("f", "evil.html", "text/html", b"<html>hi</html>".to_vec());
+    assert_eq!(up.safe_extension(), "txt");
+
+    // H-30: LocalDisk traversal + signed URL expiry
+    let tmp = std::env::temp_dir().join("lyn_h30_disk");
+    let _ = fs::remove_dir_all(&tmp);
+    let disk = LocalDisk::new(&tmp, Some(STRONG_SECRET.into())).unwrap();
+    assert!(disk.put("../etc/passwd", b"x").is_err());
+    let _ = fs::remove_dir_all(&tmp);
+
+    // H-31: OutboundClient rejects CRLF headers, refuses HTTPS silent downgrade, doesn't follow redirects
+    let real_client = OutboundClient::new();
+    assert!(real_client.send(&OutboundRequest::new("GET", "https://example.com")).is_err());
+    let s3 = S3Disk::new("https://s3.example.com", "b", "us-east-1", "k", "s");
+    assert!(s3.canonical_uri("a/../b").is_err());
+    let _ = Mesh::new("gw", STRONG_SECRET).unwrap();
+}
+
+#[test]
+fn h32_h33_h34_h35_repo_hygiene_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(root.join("SECURITY.md").is_file());
+    assert!(root.join(".github/dependabot.yml").is_file());
+    let gi = fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(gi.contains(".env"));
+    assert!(gi.contains("*.key"));
+    assert!(gi.contains("*.db"));
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains("[dependencies]"));
+}

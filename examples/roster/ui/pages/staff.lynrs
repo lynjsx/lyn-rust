@@ -1,0 +1,256 @@
+pub fn Staff() -> Node {
+    let mut dir = live("roster", list_staff_directory());
+    let mut user = state(null);
+    let mut toast = context("toast", "");
+
+    let is_manager = user != null && in_array(coalesce(user.role, ""), ["manager", "lead"]);
+    let departments = coalesce(dir.departments, []);
+    let employees = coalesce(dir.employees, []);
+    let week_label = coalesce(dir.weekLabel, "");
+
+    let mut dept_filter = state("ALL");
+    let mut search = state("");
+
+    Page::title("Staff & Departments (" + to_string(len(employees)) + ") — ShiftGrid");
+
+    let needle = lower(trim(search));
+    let filtered = filter(employees, |e| {
+        let dept_ok = dept_filter == "ALL" || e.dept_code == dept_filter;
+        let hay = lower(coalesce(e.name, "") + " " + coalesce(e.title, "") + " " + coalesce(e.skills, ""));
+        let q_ok = needle == "" || contains(hay, needle);
+        return dept_ok && q_ok;
+    });
+
+    let mut modal_open = state(false);
+    let mut modal_z = state(z_index("modal"));
+    let mut e_id = state(0);
+    let mut e_name = state("");
+    let mut e_email = state("");
+    let mut e_dept_id = state(1);
+    let mut e_role = state("staff");
+    let mut e_title = state("");
+    let mut e_rate = state(32.0);
+    let mut e_max = state(40);
+    let mut e_skills = state("");
+    let mut e_err = state("");
+    let mut e_busy = state(false);
+
+    let open_add = || {
+        e_id = 0;
+        e_name = "";
+        e_email = "";
+        e_dept_id = 1;
+        e_role = "staff";
+        e_title = "";
+        e_rate = 32.0;
+        e_max = 40;
+        e_skills = "";
+        e_err = "";
+        modal_z = z_index_next("modal");
+        modal_open = true;
+    };
+
+    let open_edit = |emp| {
+        e_id = to_int(emp.id);
+        e_name = coalesce(emp.name, "");
+        e_email = coalesce(emp.email, "");
+        e_dept_id = to_int(coalesce(emp.department_id, 1));
+        e_role = coalesce(emp.role, "staff");
+        e_title = coalesce(emp.title, "");
+        e_rate = to_float(coalesce(emp.hourly_rate, 32.0));
+        e_max = to_int(coalesce(emp.max_hours_week, 40));
+        e_skills = coalesce(emp.skills, "");
+        e_err = "";
+        modal_z = z_index_next("modal");
+        modal_open = true;
+    };
+
+    let close_modal = || {
+        z_index_release("modal");
+        modal_open = false;
+    };
+
+    let submit_emp = |e| {
+        e.preventDefault();
+        e_busy = true;
+        e_err = "";
+        try {
+            save_employee(e_id, e_name, e_email, e_dept_id, e_role, e_title, e_rate, e_max, e_skills);
+            dir = list_staff_directory();
+            toast = if e_id > 0 { "Updated " + e_name + "." } else { "Added " + e_name + " to roster." };
+            close_modal();
+        } catch (err) {
+            e_err = err.message;
+        }
+        e_busy = false;
+    };
+
+    let toggle_emp = |id| {
+        try {
+            let active = toggle_employee_active(id);
+            dir = list_staff_directory();
+            toast = if active { "Employee reactivated." } else { "Employee deactivated." };
+        } catch (err) {
+            toast = err.message;
+        }
+    };
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Staff &amp; Departments</h1>
+                    <p class="muted">Utilization for week of {week_label} · Skills, pay rates &amp; weekly hour caps</p>
+                </div>
+                {is_manager ? (
+                    <button type="button" class="btn btn-primary" onClick={open_add}>+ Add Employee</button>
+                ) : null}
+            </header>
+
+            <section class="dept-cards">
+                {map(departments, |d| (
+                    <button
+                        key={d.id}
+                        type="button"
+                        class={cx("dept-card", { "active": dept_filter == d.code })}
+                        onClick={|| {
+                            dept_filter = if dept_filter == d.code { "ALL" } else { d.code };
+                            navigate("/staff" + (if dept_filter != "ALL" { "?dept=" + urlencode(dept_filter) } else { "" }), shallow: true);
+                        }}
+                    >
+                        <div class="row-between">
+                            <strong><span class="dot" style={{ "background": d.color }}></span>{d.name}</strong>
+                            <span class="pill pill-subtle">{d.code}</span>
+                        </div>
+                        <div class="small muted">Min {d.min_daily_staff}/day · Budget ${number_format(d.weekly_budget, 0)}/wk</div>
+                    </button>
+                ))}
+            </section>
+
+            <div class="toolbar">
+                <input
+                    type="search"
+                    class="search-input"
+                    placeholder="Search staff by name, title, or skill (e.g. ACLS)..."
+                    value={search}
+                    onInput={|e| search = e.target.value}
+                />
+                {dept_filter != "ALL" ? (
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={|| { dept_filter = "ALL"; navigate("/staff", shallow: true); }}>
+                        Clear {dept_filter} Filter
+                    </button>
+                ) : null}
+            </div>
+
+            <div class="staff-grid">
+                {map(filtered, |emp| (
+                    <article key={emp.id} class={cx("staff-card", { "inactive": !emp.active })}>
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <div class="avatar" style={{ "background": emp.dept_color }}>
+                                    {upper(substr(emp.name, 0, 2))}
+                                </div>
+                                <div>
+                                    <strong>{emp.name}</strong>
+                                    <div class="small muted">{emp.title} · {emp.dept_code}</div>
+                                </div>
+                            </div>
+                            <span class={cx("pill", emp.active ? "pill-ok" : "pill-subtle")}>
+                                {emp.active ? upper(emp.role) : "INACTIVE"}
+                            </span>
+                        </div>
+
+                        <div class="staff-stats">
+                            <div><span class="muted">Rate</span><strong>${number_format(emp.hourly_rate, 2)}/h</strong></div>
+                            <div><span class="muted">Cap</span><strong>{emp.max_hours_week}h/wk</strong></div>
+                            <div><span class="muted">Scheduled</span><strong>{emp.week_hours}h ({emp.util_pct}%)</strong></div>
+                        </div>
+
+                        <div class="progress-track">
+                            <div
+                                class={cx("progress-fill", { "fill-danger": emp.util_pct > 100 })}
+                                style={{ "width": to_string(min(100, emp.util_pct)) + "%" }}
+                            ></div>
+                        </div>
+
+                        <div class="skill-row">
+                            {map(coalesce(emp.skill_list, []), |sk| <span key={sk} class="pill pill-subtle">{sk}</span>)}
+                        </div>
+
+                        {is_manager ? (
+                            <div class="row-between" style={{ "margin-top": "10px" }}>
+                                <button type="button" class="btn btn-sm btn-ghost" onClick={|| open_edit(emp)}>Edit Profile</button>
+                                <button type="button" class="btn btn-sm btn-ghost" onClick={|| toggle_emp(emp.id)}>
+                                    {emp.active ? "Deactivate" : "Reactivate"}
+                                </button>
+                            </div>
+                        ) : null}
+                    </article>
+                ))}
+            </div>
+
+            {modal_open ? (
+                <div class="modal-backdrop" style={{ "z-index": modal_z }} onClick={close_modal}>
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={|e| e.stopPropagation()}>
+                        <div class="modal-head">
+                            <h2>{e_id > 0 ? "Edit Employee" : "Add Employee"}</h2>
+                            <button type="button" class="btn btn-sm btn-ghost" onClick={close_modal}>×</button>
+                        </div>
+                        <form onSubmit={submit_emp} class="stack">
+                            <div class="form-grid">
+                                <label class="field">
+                                    <span>Full Name</span>
+                                    <input type="text" value={e_name} onInput={|e| e_name = e.target.value} required />
+                                </label>
+                                <label class="field">
+                                    <span>Work Email</span>
+                                    <input type="email" value={e_email} onInput={|e| e_email = e.target.value} required />
+                                </label>
+                                <label class="field">
+                                    <span>Department</span>
+                                    <select value={e_dept_id} onChange={|e| e_dept_id = to_int(e.target.value)}>
+                                        {map(departments, |d| <option key={d.id} value={d.id}>{d.name}</option>)}
+                                    </select>
+                                </label>
+                                <label class="field">
+                                    <span>Role</span>
+                                    <select value={e_role} onChange={|e| e_role = e.target.value}>
+                                        <option value="staff">Staff</option>
+                                        <option value="lead">Lead</option>
+                                        <option value="manager">Manager</option>
+                                    </select>
+                                </label>
+                                <label class="field">
+                                    <span>Job Title</span>
+                                    <input type="text" value={e_title} onInput={|e| e_title = e.target.value} required />
+                                </label>
+                                <label class="field">
+                                    <span>Hourly Rate (USD)</span>
+                                    <input type="number" step="0.5" min="10" value={e_rate} onInput={|e| e_rate = to_float(e.target.value)} required />
+                                </label>
+                                <label class="field">
+                                    <span>Max Hours / Week</span>
+                                    <input type="number" min="8" max="72" value={e_max} onInput={|e| e_max = to_int(e.target.value)} required />
+                                </label>
+                                <label class="field">
+                                    <span>Skills (comma-separated)</span>
+                                    <input type="text" value={e_skills} onInput={|e| e_skills = e.target.value} placeholder="ACLS,Triage,EHR" />
+                                </label>
+                            </div>
+                            {e_err != "" ? <div class="alert alert-danger">{e_err}</div> : null}
+                            <div class="modal-foot">
+                                <span></span>
+                                <div class="row-gap">
+                                    <button type="button" class="btn btn-ghost" onClick={close_modal}>Cancel</button>
+                                    <button type="submit" class="btn btn-primary" disabled={e_busy}>
+                                        {e_busy ? "Saving..." : "Save Employee"}
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    );
+}

@@ -1,0 +1,261 @@
+pub fn Board() -> Node {
+    Page::title("Board of Directors — BayaniCoop");
+    let mut data = state({});
+    let mut res_title = state("");
+    let mut res_category = state("Loan Policy");
+    let mut res_summary = state("");
+    let mut vote_remark = state("");
+    let mut busy = state(false);
+    let mut feedback = state("");
+    let mut feedback_tone = state("info");
+
+    let actor = coalesce(data.actor, {});
+    let badges = coalesce(data.badges, {});
+    let directors = coalesce(data.directors, []);
+    let bs = coalesce(data.balanceSheet, {});
+    let board_loans = coalesce(data.boardLoans, []);
+    let resolutions = coalesce(data.resolutions, []);
+    let is_director = coalesce(actor.isDirector, false);
+    let quorum = max(2, ceil(len(directors) / 2));
+
+    let submit_res = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = submitResolution(res_title, res_category, res_summary);
+        busy = false;
+        if coalesce(res.ok, false) {
+            res_title = "";
+            res_summary = "";
+            feedback_tone = "success";
+            feedback = "Board resolution filed and open for Director votes!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Could not file resolution.");
+        }
+    };
+
+    let do_loan_vote = |lid, vote| {
+        busy = true;
+        let res = submitBoardLoanVote(lid, vote, vote_remark);
+        busy = false;
+        if coalesce(res.ok, false) {
+            vote_remark = "";
+            feedback_tone = "success";
+            feedback = "Board loan vote recorded.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Vote failed.");
+        }
+    };
+
+    let do_res_vote = |rid, vote| {
+        busy = true;
+        let res = submitResolutionVote(rid, vote, vote_remark);
+        busy = false;
+        if coalesce(res.ok, false) {
+            vote_remark = "";
+            feedback_tone = "success";
+            feedback = "Director vote recorded on resolution.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Vote failed.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/board" member={actor} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Board of Directors</h1>
+                        <div class="topbar-sub">Cooperative governance, resolutions, quorum voting &amp; high-value loan approvals</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(actor.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(actor.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(actor.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    {!is_director ? (
+                        <div class="alert alert-warning">
+                            Only elected Board of Directors members (Elena, David, Ramon) can file resolutions or cast votes.
+                        </div>
+                    ) : null}
+
+                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+
+                    <div class="grid grid-4">
+                        <div class="stat-card">
+                            <span class="stat-label">Directors Seated</span>
+                            <span class="stat-value">{len(directors)}</span>
+                            <span class="stat-note">Quorum: {quorum} votes</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Total Coop Assets</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(bs.totalAssets, 0))}</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Loans Receivable</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(bs.loansReceivable, 0))}</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Net Surplus</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(bs.netSurplus, 0))}</span>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-2">
+                        <div class="card">
+                            <div class="card-header">
+                                <h2 class="card-title">Board of Directors Roster</h2>
+                            </div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Director</th>
+                                            <th>Seat</th>
+                                            <th class="num">Share Capital</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(directors, |d| (
+                                            <tr key={d.id}>
+                                                <td><strong>{d.name}</strong><div class="card-sub">{d.department}</div></td>
+                                                <td><span class="badge badge-primary">{d.boardRole}</span></td>
+                                                <td class="num">₱{fmt_php(d.shareCapital)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-header">
+                                <h2 class="card-title">File New Board Resolution</h2>
+                            </div>
+                            {!is_director ? (
+                                <div class="empty-state">Switch to a Director account to propose a resolution.</div>
+                            ) : (
+                                <form class="form-grid" onSubmit={submit_res}>
+                                    <div class="field full">
+                                        <label for="br-title">Resolution Title</label>
+                                        <input id="br-title" value={res_title} onInput={|e| res_title = e.target.value} required placeholder="e.g., Lower Appliance Loan Rate to 8%" />
+                                    </div>
+                                    <div class="field full">
+                                        <label for="br-cat">Category</label>
+                                        <select id="br-cat" value={res_category} onChange={|e| res_category = e.target.value}>
+                                            <option value="Loan Policy">Loan Policy</option>
+                                            <option value="Dividends & Savings">Dividends &amp; Savings</option>
+                                            <option value="Treasury & Petty Cash">Treasury &amp; Petty Cash</option>
+                                            <option value="Member Engagement">Member Engagement</option>
+                                        </select>
+                                    </div>
+                                    <div class="field full">
+                                        <label for="br-sum">Summary / Motion</label>
+                                        <textarea id="br-sum" rows="3" value={res_summary} onInput={|e| res_summary = e.target.value} required placeholder="Detail the policy change or budget authorization..."></textarea>
+                                    </div>
+                                    <div class="field full">
+                                        <button class="btn btn-primary" type="submit" disabled={busy}>Submit Resolution for Vote</button>
+                                    </div>
+                                </form>
+                            )}
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">High-Value Loans Requiring Board Vote</h2>
+                                <div class="card-sub">Loans exceeding each product's board approval threshold</div>
+                            </div>
+                        </div>
+                        {len(board_loans) == 0 ? (
+                            <div class="empty-state">No board-level loans recorded.</div>
+                        ) : (
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Loan #</th>
+                                            <th>Borrower</th>
+                                            <th>Product</th>
+                                            <th class="num">Amount</th>
+                                            <th>Status</th>
+                                            <th>Votes</th>
+                                            <th>Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(board_loans, |l| (
+                                            <tr key={l.id}>
+                                                <td class="mono">{l.loanNumber}</td>
+                                                <td>{l.memberName}</td>
+                                                <td>{l.configName}</td>
+                                                <td class="num">₱{fmt_php(l.principal)}</td>
+                                                <td><span class={l.status == "approved" || l.status == "active" ? "badge badge-success" : (l.status == "rejected" ? "badge badge-danger" : "badge badge-warning")}>{l.status}</span></td>
+                                                <td>{len(coalesce(l.boardVotes, [])) > 0 ? join(map(l.boardVotes, |v| v.memberName + " (" + v.vote + ")"), ", ") : "None"}</td>
+                                                <td>
+                                                    {is_director && l.status == "pending_board" ? (
+                                                        <div class="row-actions">
+                                                            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_loan_vote(l.id, "approve")}>Approve</button>
+                                                            <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_loan_vote(l.id, "reject")}>Reject</button>
+                                                        </div>
+                                                    ) : null}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Board Resolutions &amp; Voting Ledger</h2>
+                                <div class="card-sub">Majority quorum automatically passes or rejects open motions</div>
+                            </div>
+                        </div>
+                        <div class="field" style={{ "max-width": "420px", "margin-bottom": "14px" }}>
+                            <label for="bd-remark">Vote Remark (Optional)</label>
+                            <input id="bd-remark" value={vote_remark} onInput={|e| vote_remark = e.target.value} placeholder="Optional comment recorded with your vote" />
+                        </div>
+                        <div style={{ "display": "flex", "flex-direction": "column", "gap": "12px" }}>
+                            {map(resolutions, |r| (
+                                <div key={r.id} class="card" style={{ "background": "var(--surface-alt)" }}>
+                                    <div class="card-header">
+                                        <div>
+                                            <span class="mono">{r.code}</span> · <strong>{r.title}</strong>
+                                            <div class="card-sub">{r.category} · Proposed by {r.proposedBy}</div>
+                                        </div>
+                                        <span class={r.status == "passed" ? "badge badge-success" : (r.status == "rejected" ? "badge badge-danger" : "badge badge-warning")}>{r.status}</span>
+                                    </div>
+                                    <p style={{ "margin": "0 0 10px", "font-size": "0.9rem" }}>{r.summary}</p>
+                                    <div class="card-sub" style={{ "margin-bottom": "10px" }}>
+                                        Votes: {join(map(coalesce(r.votes, []), |v| v.memberName + " [" + v.vote + "]"), " · ")}
+                                    </div>
+                                    {is_director && r.status == "open" ? (
+                                        <div class="row-actions">
+                                            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_res_vote(r.id, "approve")}>Vote Approve</button>
+                                            <button type="button" class="btn btn-sm" disabled={busy} onClick={|| do_res_vote(r.id, "abstain")}>Abstain</button>
+                                            <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_res_vote(r.id, "reject")}>Vote Reject</button>
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </main>
+            </div>
+        </div>
+    );
+}

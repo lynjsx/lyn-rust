@@ -1,0 +1,39 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Lyn caches & local databases
+.lyn-cache/
+**/.lyn-cache/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+.lyn-demo.db*
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local storage & logs
+/storage/
+/data/
+*.log
+
+# Node tooling (dev-only minifier)
+node_modules/
+
+# Coverage & OS junk
+*.profraw
+*.profdata
+/coverage/
+.DS_Store

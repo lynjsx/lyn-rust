@@ -1,0 +1,221 @@
+pub fn Index() -> Node {
+    Page::title("Cooperative Dashboard — BayaniCoop");
+    let mut data = state({});
+    let mut busy = state(false);
+    let mut msg = state("");
+
+    let member = coalesce(data.member, {});
+    let badges = coalesce(data.badges, {});
+    let total_savings = coalesce(member.shareCapital, 0) + coalesce(member.regularSavings, 0) + coalesce(member.timeDeposit, 0);
+    let loan_balance = coalesce(data.loanBalance, 0);
+    let net_equity = total_savings - loan_balance;
+    let pending_cm = coalesce(data.pendingCoMakerList, []);
+    let open_res = coalesce(data.openResolutions, []);
+    let recent_txns = coalesce(data.recentTxns, []);
+    let recent_audit = coalesce(data.recentAudit, []);
+
+    let do_switch = |email| {
+        busy = true;
+        let dest = switchDemo(email);
+        navigate(dest, reload: true);
+    };
+
+    let do_cm = |req_id, decision| {
+        let res = respondDashCoMaker(req_id, decision);
+        if coalesce(res.ok, false) {
+            data = res.data;
+            msg = if decision == "accept" { "Co-maker guarantee accepted." } else { "Co-maker request declined." };
+        } else {
+            msg = coalesce(res.error, "Unable to respond.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/" member={member} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Cooperative Dashboard</h1>
+                        <div class="topbar-sub">Welcome back to BayaniCoop Multi-Purpose Cooperative</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    <div class="grid grid-4">
+                        <div class="stat-card">
+                            <span class="stat-label">Total Savings &amp; CBU</span>
+                            <span class="stat-value">₱{fmt_php(total_savings)}</span>
+                            <span class="stat-note">CBU ₱{fmt_php(coalesce(member.shareCapital, 0))} · Reg ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Active Loan Balance</span>
+                            <span class="stat-value">₱{fmt_php(loan_balance)}</span>
+                            <span class="stat-note">Net Member Equity: ₱{fmt_php(net_equity)}</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Co-Maker Exposure</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(data.coMakerExposure, 0))}</span>
+                            <span class="stat-note">{coalesce(data.pendingCoMakerCount, 0)} pending invitation(s)</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Raffle &amp; Rewards</span>
+                            <span class="stat-value">{coalesce(data.myTicketCount, 0)} Tickets</span>
+                            <span class="stat-note">{coalesce(member.rewardPoints, 0)} Coop Mart points</span>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Quick Role Switcher (Demo)</h2>
+                                <div class="card-sub">Switch perspectives across Member, Loan Officer, Store Clerk, Treasurer, and Board Chair</div>
+                            </div>
+                        </div>
+                        <div class="row-actions">
+                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("elena@coop.local")}>Elena (Board Chair)</button>
+                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("marco@coop.local")}>Marco (Loan Officer)</button>
+                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("carla@coop.local")}>Carla (Member)</button>
+                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("sofia@coop.local")}>Sofia (Store &amp; Petty Cash)</button>
+                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("david@coop.local")}>David (Treasurer)</button>
+                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("ramon@coop.local")}>Ramon (Director)</button>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-2">
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Co-Maker Guarantee Requests</h2>
+                                    <div class="card-sub">Members asking you to co-guarantee their loan application</div>
+                                </div>
+                                <a class="btn btn-sm" href="/loans">Open Loans Portal</a>
+                            </div>
+                            {msg != "" ? <div class="alert alert-info" style={{ "margin-bottom": "12px" }}>{msg}</div> : null}
+                            {len(pending_cm) == 0 ? (
+                                <div class="empty-state">No pending co-maker invitations right now.</div>
+                            ) : (
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Loan #</th>
+                                                <th>Borrower</th>
+                                                <th class="num">Guaranteed Share</th>
+                                                <th>Action</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(pending_cm, |r| (
+                                                <tr key={r.id}>
+                                                    <td class="mono">{r.loanNumber}</td>
+                                                    <td>{r.borrowerName}</td>
+                                                    <td class="num">₱{fmt_php(r.guaranteedAmount)}</td>
+                                                    <td>
+                                                        <div class="row-actions">
+                                                            <button type="button" class="btn btn-primary btn-sm" onClick={|| do_cm(r.id, "accept")}>Accept</button>
+                                                            <button type="button" class="btn btn-danger btn-sm" onClick={|| do_cm(r.id, "decline")}>Decline</button>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Open Board Resolutions</h2>
+                                    <div class="card-sub">Active cooperative governance items</div>
+                                </div>
+                                <a class="btn btn-sm" href="/board">Board Portal</a>
+                            </div>
+                            {len(open_res) == 0 ? (
+                                <div class="empty-state">No open board resolutions.</div>
+                            ) : (
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr><th>Code</th><th>Title</th><th>Votes</th></tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(open_res, |res| (
+                                                <tr key={res.id}>
+                                                    <td class="mono">{res.code}</td>
+                                                    <td>{res.title}</td>
+                                                    <td><span class="badge badge-info">{len(coalesce(res.votes, []))} cast</span></td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div class="grid grid-2">
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Recent Account Transactions</h2>
+                                    <div class="card-sub">Latest movements in your cooperative ledger</div>
+                                </div>
+                                <a class="btn btn-sm" href="/balances">Full Balance View</a>
+                            </div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr><th>Ref</th><th>Account</th><th>Description</th><th class="num">Amount</th></tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(recent_txns, |t| (
+                                            <tr key={t.id}>
+                                                <td class="mono">{t.reference}</td>
+                                                <td>{t.accountType}</td>
+                                                <td>{t.note}</td>
+                                                <td class="num">₱{fmt_php(t.amount)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Cooperative Activity Feed</h2>
+                                    <div class="card-sub">Recent approvals, disbursements, and store orders</div>
+                                </div>
+                            </div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr><th>Actor</th><th>Action</th><th>Detail</th></tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(recent_audit, |a| (
+                                            <tr key={a.id}>
+                                                <td><strong>{a.actorName}</strong></td>
+                                                <td><span class="badge">{a.action}</span></td>
+                                                <td>{a.detail}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </main>
+            </div>
+        </div>
+    );
+}

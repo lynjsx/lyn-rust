@@ -1,0 +1,250 @@
+//! HTTP Response builder with header/cookie CR/LF/NUL validation (H-08), local-only redirects (H-09),
+//! Secure/HttpOnly/SameSite cookie defaults (H-11), and zero version disclosure (H-04).
+
+use crate::http::security::{is_local_redirect, is_safe_header_value, is_token};
+use crate::json::Json;
+
+#[derive(Debug, Clone)]
+pub struct CookieOptions {
+    pub path: String,
+    pub max_age: Option<i64>,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: String,
+}
+
+impl Default for CookieOptions {
+    fn default() -> Self {
+        Self {
+            path: "/".to_string(),
+            max_age: None,
+            http_only: true,
+            secure: false,
+            same_site: "Lax".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        let mut r = Self::new(status, body.into().into_bytes());
+        let _ = r.set_header("Content-Type", "text/plain; charset=utf-8");
+        r
+    }
+
+    pub fn html(status: u16, body: impl Into<String>) -> Self {
+        let mut r = Self::new(status, body.into().into_bytes());
+        let _ = r.set_header("Content-Type", "text/html; charset=utf-8");
+        r
+    }
+
+    pub fn json(status: u16, value: &Json) -> Self {
+        let mut r = Self::new(status, value.to_json_string().into_bytes());
+        let _ = r.set_header("Content-Type", "application/json; charset=utf-8");
+        r
+    }
+
+    pub fn json_raw(status: u16, raw: impl Into<String>) -> Self {
+        let mut r = Self::new(status, raw.into().into_bytes());
+        let _ = r.set_header("Content-Type", "application/json; charset=utf-8");
+        r
+    }
+
+    pub fn bytes(status: u16, content_type: &str, data: Vec<u8>) -> Self {
+        let mut r = Self::new(status, data);
+        let _ = r.set_header("Content-Type", content_type);
+        r
+    }
+
+    /// Local-only redirect (H-08 & H-09). Refuses cross-origin URLs and control chars.
+    pub fn redirect(location: &str, status: u16) -> Result<Self, String> {
+        if !is_safe_header_value(location) {
+            return Err("Redirect location contains forbidden CR/LF/NUL characters".to_string());
+        }
+        if !is_local_redirect(location) {
+            return Err(format!(
+                "Cross-origin redirect '{}' refused; use Response::redirect_external()",
+                location
+            ));
+        }
+        let mut r = Self::new(status, Vec::new());
+        r.set_header("Location", location)?;
+        Ok(r)
+    }
+
+    /// Explicit external redirect (still checks CR/LF/NUL and dangerous URL schemes).
+    pub fn redirect_external(location: &str, status: u16) -> Result<Self, String> {
+        if !is_safe_header_value(location) {
+            return Err("Redirect location contains forbidden CR/LF/NUL characters".to_string());
+        }
+        if crate::core::safe_url(location, "href") != location {
+            return Err("Unsafe redirect URL scheme".to_string());
+        }
+        let mut r = Self::new(status, Vec::new());
+        r.set_header("Location", location)?;
+        Ok(r)
+    }
+
+    /// Sets (replaces) a header after validating name and value against CR/LF/NUL splitting (H-08).
+    pub fn set_header(&mut self, name: &str, value: &str) -> Result<&mut Self, String> {
+        if !is_token(name) {
+            return Err(format!("Invalid header name: '{}'", name));
+        }
+        if !is_safe_header_value(value) {
+            return Err(format!("Unsafe control characters in header '{}'", name));
+        }
+        // Never allow X-Powered-By version disclosure (H-04)
+        if name.eq_ignore_ascii_case("x-powered-by") {
+            return Ok(self);
+        }
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        self.headers.push((name.to_string(), value.to_string()));
+        Ok(self)
+    }
+
+    /// Appends a header (e.g., multiple `Set-Cookie` headers) with CR/LF/NUL checks (H-08).
+    pub fn append_header(&mut self, name: &str, value: &str) -> Result<&mut Self, String> {
+        if !is_token(name) {
+            return Err(format!("Invalid header name: '{}'", name));
+        }
+        if !is_safe_header_value(value) {
+            return Err(format!("Unsafe control characters in header '{}'", name));
+        }
+        self.headers.push((name.to_string(), value.to_string()));
+        Ok(self)
+    }
+
+    pub fn remove_header(&mut self, name: &str) {
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_cookie(&mut self, name: &str, value: &str, opts: &CookieOptions) -> Result<&mut Self, String> {
+        if !is_token(name) {
+            return Err(format!("Invalid cookie name: '{}'", name));
+        }
+        if !is_safe_header_value(value) || value.contains(';') {
+            return Err("Invalid cookie value".to_string());
+        }
+        if !is_safe_header_value(&opts.path) || !is_safe_header_value(&opts.same_site) {
+            return Err("Invalid cookie attributes".to_string());
+        }
+        let mut val = format!("{}={}; Path={}", name, value, opts.path);
+        if let Some(age) = opts.max_age {
+            val.push_str(&format!("; Max-Age={}", age));
+        }
+        if opts.http_only {
+            val.push_str("; HttpOnly");
+        }
+        if opts.secure {
+            val.push_str("; Secure");
+        }
+        if !opts.same_site.is_empty() {
+            val.push_str(&format!("; SameSite={}", opts.same_site));
+        }
+        self.append_header("Set-Cookie", &val)
+    }
+
+    pub fn body_string(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            201 => "Created",
+            202 => "Accepted",
+            204 => "No Content",
+            301 => "Moved Permanently",
+            302 => "Found",
+            303 => "See Other",
+            304 => "Not Modified",
+            307 => "Temporary Redirect",
+            308 => "Permanent Redirect",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            413 => "Payload Too Large",
+            415 => "Unsupported Media Type",
+            422 => "Unprocessable Entity",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            508 => "Loop Detected",
+            _ => "OK",
+        }
+    }
+
+    pub fn to_http1_bytes(&self) -> Vec<u8> {
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            self.status,
+            Self::reason_phrase(self.status)
+        );
+        let mut has_cl = false;
+        let mut has_conn = false;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                has_cl = true;
+            }
+            if k.eq_ignore_ascii_case("connection") {
+                has_conn = true;
+            }
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        if !has_cl {
+            head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
+        }
+        if !has_conn {
+            head.push_str("Connection: close\r\n");
+        }
+        head.push_str("\r\n");
+        let mut out = head.into_bytes();
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_header_splitting_and_cross_origin_redirect() {
+        let mut res = Response::text(200, "ok");
+        assert!(res.set_header("X-Test", "bad\r\nInjected: 1").is_err());
+        assert!(Response::redirect("https://evil.test", 302).is_err());
+        assert!(Response::redirect("//evil.test", 302).is_err());
+        assert!(Response::redirect("/login", 302).is_ok());
+        assert!(Response::redirect_external("https://checkout.stripe.com/pay", 302).is_ok());
+    }
+}

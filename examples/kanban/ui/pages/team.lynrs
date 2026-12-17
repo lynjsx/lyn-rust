@@ -1,0 +1,108 @@
+#[route("GET", "/team")]
+pub fn Team() -> Node {
+    let mut team = live("kanban_board", load_team_workload());
+    let mut user = state(null);
+    let mut toast = context("toast", "");
+    let mut recipient = state("maya@sprintflow.io");
+    let mut sending = state(false);
+    let mut mail_err = state("");
+    let is_lead = user != null && (user.role == "admin" || user.role == "lead");
+
+    let send_digest = |e| {
+        e.preventDefault();
+        sending = true;
+        mail_err = "";
+        try {
+            let res = send_sprint_digest(recipient);
+            team = load_team_workload();
+            toast = "Queued & delivered Sprint Digest email (#" + to_string(res.jobId) + ") to " + res.to + "!";
+        } catch (err) {
+            mail_err = err.message;
+        }
+        sending = false;
+    };
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Team Capacity &amp; Digest</h1>
+                    <p class="muted">
+                        Live story-point utilization · {team.unassignedCount} unassigned task(s) ({team.unassignedPts} pts)
+                    </p>
+                </div>
+            </header>
+
+            <section class="team-grid">
+                {map(team.members, |m| (
+                    <article key={m.id} class="panel">
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <div class="avatar" style={{ "background": m.avatar_color }}>
+                                    {upper(substr(m.name, 0, 2))}
+                                </div>
+                                <div>
+                                    <strong>{m.name}</strong>
+                                    <div class="small muted">{m.title}</div>
+                                </div>
+                            </div>
+                            <span class={cx("pill", "pill-" + m.status)}>{upper(m.status)}</span>
+                        </div>
+
+                        <div class="util-bar-wrap">
+                            <div class="row-between small">
+                                <span>Active Load</span>
+                                <strong>{m.open_pts} / {m.capacity_pts} pts ({m.utilization_pct}%)</strong>
+                            </div>
+                            <div class="progress-track">
+                                <div
+                                    class={cx("progress-fill", { "fill-danger": m.utilization_pct > 100 })}
+                                    style={{ "width": to_string(min(100, m.utilization_pct)) + "%" }}
+                                ></div>
+                            </div>
+                        </div>
+
+                        <div class="row-between small muted">
+                            <span>{m.open_tasks} open · {m.done_pts} pts done</span>
+                            <span>{m.urgent} urgent · {m.bugs} bugs</span>
+                        </div>
+                    </article>
+                ))}
+            </section>
+
+            <section class="panel">
+                <div class="row-between">
+                    <div>
+                        <h2>Queueable Email Digest (Lyn Mailer + Queue)</h2>
+                        <p class="small muted">
+                            Dispatches an HTML + plain-text workload digest via <code>Mailer::queue()</code> ({team.sentDigestsCount} sent to dev mail log)
+                        </p>
+                    </div>
+                </div>
+
+                {is_lead ? (
+                    <form class="inline-form" onSubmit={send_digest}>
+                        <input
+                            type="email"
+                            value={recipient}
+                            onInput={|e| recipient = e.target.value}
+                            placeholder="recipient@sprintflow.io"
+                            required
+                        />
+                        <button type="submit" class="btn btn-primary" disabled={sending}>
+                            {sending ? "Sending..." : "✉ Send Digest Email"}
+                        </button>
+                    </form>
+                ) : (
+                    <p class="small muted">Switch to Admin or Lead role in the sidebar to trigger team digest emails.</p>
+                )}
+
+                {mail_err != "" ? <div class="alert alert-danger">{mail_err}</div> : null}
+
+                {team.lastDigest != "" ? (
+                    <pre class="mail-preview">{team.lastDigest}</pre>
+                ) : null}
+            </section>
+        </div>
+    );
+}

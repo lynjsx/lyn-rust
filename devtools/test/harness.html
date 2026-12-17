@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lyn DevTools: the panel beside a page</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; }
+  iframe { flex: 1; width: 100%; min-height: 0; border: 0; }
+  #panel { border-top: 2px solid #8a8f98; }
+</style>
+</head>
+<body>
+<iframe id="app" title="The page"></iframe>
+<iframe id="panel" title="The Lyn panel"></iframe>
+<script src="harness.js"></script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lyn</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<nav class="tabs" role="tablist">
+  <button role="tab" data-view="components" aria-selected="true">Components</button>
+  <button role="tab" data-view="calls" aria-selected="false">Server calls<span class="count" id="calls-count"></span></button>
+  <button role="tab" data-view="errors" aria-selected="false">Errors<span class="count" id="errors-count"></span></button>
+</nav>
+
+<section class="view" id="components" role="tabpanel">
+  <div class="tree-pane">
+    <div class="toolbar">
+      <button id="pick" class="icon" title="Select a component on the page (Esc to cancel)" aria-pressed="false">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" d="M8 1v4M8 11v4M1 8h4M11 8h4"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/></svg>
+      </button>
+      <input id="filter" type="search" placeholder="Filter components" spellcheck="false" autocomplete="off">
+    </div>
+    <div id="tree" class="tree" tabindex="0" role="tree" aria-label="Components"></div>
+  </div>
+  <div class="detail-pane" id="detail"></div>
+</section>
+
+<section class="view" id="calls" role="tabpanel" hidden>
+  <div class="toolbar"><button id="calls-clear">Clear</button></div>
+  <div class="log" id="calls-list"></div>
+</section>
+
+<section class="view" id="errors" role="tabpanel" hidden>
+  <div class="toolbar"><button id="errors-clear">Clear</button></div>
+  <div class="log" id="errors-list"></div>
+</section>
+
+<script src="panel.js"></script>
+</body>
+</html>

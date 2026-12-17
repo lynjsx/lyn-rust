@@ -1,0 +1,208 @@
+pub fn Balances() -> Node {
+    Page::title("Balance View — BayaniCoop");
+    let mut data = state({});
+    let mut account_filter = state("all");
+    let mut search = state("");
+
+    let member = coalesce(data.member, {});
+    let badges = coalesce(data.badges, {});
+    let sheet = coalesce(data.sheet, {});
+    let active_loans = coalesce(data.activeLoans, []);
+    let txns = coalesce(data.transactions, []);
+    let can_see_sheet = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
+
+    let q = lower(trim(search));
+    let filtered = filter(txns, |t| {
+        let acct_ok = account_filter == "all" || t.accountType == account_filter;
+        let hay = lower(coalesce(t.note, "") + " " + coalesce(t.reference, "") + " " + coalesce(t.txnType, ""));
+        return acct_ok && (q == "" || contains(hay, q));
+    });
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/balances" member={member} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Balance View</h1>
+                        <div class="topbar-sub">Member Equity, Loan Obligations, Co-Maker Liability &amp; Cooperative Balance Sheet</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    <div class="grid grid-4">
+                        <div class="stat-card">
+                            <span class="stat-label">Share Capital (CBU)</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                            <span class="stat-note">Minimum ₱1,000 locked equity</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Regular + Time Savings</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(member.regularSavings, 0) + coalesce(member.timeDeposit, 0))}</span>
+                            <span class="stat-note">Reg ₱{fmt_php(coalesce(member.regularSavings, 0))} · TD ₱{fmt_php(coalesce(member.timeDeposit, 0))}</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Outstanding Loans</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(data.totalLoanBalance, 0))}</span>
+                            <span class="stat-note">{len(active_loans)} active/approved loan(s)</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Net Equity Position</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(data.netEquity, 0))}</span>
+                            <span class="stat-note">Co-maker contingent: ₱{fmt_php(coalesce(data.coMakerLiability, 0))}</span>
+                        </div>
+                    </div>
+
+                    {len(active_loans) > 0 ? (
+                        <div class="card">
+                            <div class="card-header">
+                                <h2 class="card-title">Active Loan Obligations</h2>
+                                <a class="btn btn-sm" href="/loans">Manage Repayments</a>
+                            </div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Loan #</th>
+                                            <th>Product</th>
+                                            <th>Status</th>
+                                            <th class="num">Principal</th>
+                                            <th class="num">Monthly Due</th>
+                                            <th class="num">Remaining Payable</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(active_loans, |l| (
+                                            <tr key={l.id}>
+                                                <td class="mono">{l.loanNumber}</td>
+                                                <td>{l.configName}</td>
+                                                <td><span class="badge badge-info">{l.status}</span></td>
+                                                <td class="num">₱{fmt_php(l.principal)}</td>
+                                                <td class="num">₱{fmt_php(l.monthlyPayment)}</td>
+                                                <td class="num"><strong>₱{fmt_php(l.remainingBalance)}</strong></td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    ) : null}
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">Personal Statement of Account</h2>
+                                <div class="card-sub">Filterable ledger across Share Capital, Regular Savings, Time Deposit, Loans, and Store</div>
+                            </div>
+                            <a class="btn btn-sm" href="/export/ledger.csv" data-reload>Download CSV</a>
+                        </div>
+
+                        <div class="form-grid" style={{ "margin-bottom": "14px" }}>
+                            <div class="field">
+                                <label for="bal-acct">Account Filter</label>
+                                <select id="bal-acct" value={account_filter} onChange={|e| account_filter = e.target.value}>
+                                    <option value="all">All Accounts</option>
+                                    <option value="share_capital">Share Capital (CBU)</option>
+                                    <option value="regular_savings">Regular Savings</option>
+                                    <option value="time_deposit">Time Deposit</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label for="bal-search">Search Reference / Note</label>
+                                <input id="bal-search" value={search} onInput={|e| search = e.target.value} placeholder="Filter by reference, loan #, or note..." />
+                            </div>
+                        </div>
+
+                        {len(filtered) == 0 ? (
+                            <div class="empty-state">No matching ledger entries found.</div>
+                        ) : (
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Date</th>
+                                            <th>Reference</th>
+                                            <th>Account</th>
+                                            <th>Type</th>
+                                            <th>Details</th>
+                                            <th class="num">Amount</th>
+                                            <th class="num">Balance After</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(filtered, |t| (
+                                            <tr key={t.id}>
+                                                <td class="mono">{substr(coalesce(t.createdAt, ""), 0, 10)}</td>
+                                                <td class="mono">{t.reference}</td>
+                                                <td><span class="badge">{t.accountType}</span></td>
+                                                <td>{t.txnType}</td>
+                                                <td>{t.note}</td>
+                                                <td class="num">₱{fmt_php(t.amount)}</td>
+                                                <td class="num"><strong>₱{fmt_php(t.balanceAfter)}</strong></td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+
+                    {can_see_sheet ? (
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Cooperative Balance Sheet &amp; Treasury View</h2>
+                                    <div class="card-sub">Visible to Employees and Board of Directors ({coalesce(sheet.activeMemberCount, 0)} active members, {coalesce(sheet.activeLoanCount, 0)} active loans)</div>
+                                </div>
+                                <span class="badge badge-primary">Net Surplus: ₱{fmt_php(coalesce(sheet.netSurplus, 0))}</span>
+                            </div>
+                            <div class="grid grid-3">
+                                <div class="card" style={{ "background": "var(--surface-alt)" }}>
+                                    <h3 class="card-title" style={{ "margin-bottom": "10px" }}>Assets</h3>
+                                    <table>
+                                        <tbody>
+                                            <tr><td>Treasury Cash on Hand</td><td class="num">₱{fmt_php(coalesce(sheet.cashOnHand, 0))}</td></tr>
+                                            <tr><td>Petty Cash Fund</td><td class="num">₱{fmt_php(coalesce(sheet.pettyCashBalance, 0))}</td></tr>
+                                            <tr><td>Loans Receivable</td><td class="num">₱{fmt_php(coalesce(sheet.loansReceivable, 0))}</td></tr>
+                                            <tr><td>Coop Mart Inventory</td><td class="num">₱{fmt_php(coalesce(sheet.storeInventoryValue, 0))}</td></tr>
+                                            <tr><td><strong>Total Assets</strong></td><td class="num"><strong>₱{fmt_php(coalesce(sheet.totalAssets, 0))}</strong></td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <div class="card" style={{ "background": "var(--surface-alt)" }}>
+                                    <h3 class="card-title" style={{ "margin-bottom": "10px" }}>Member Liabilities &amp; Capital</h3>
+                                    <table>
+                                        <tbody>
+                                            <tr><td>Member Share Capital</td><td class="num">₱{fmt_php(coalesce(sheet.memberShareCapital, 0))}</td></tr>
+                                            <tr><td>Regular Savings Deposits</td><td class="num">₱{fmt_php(coalesce(sheet.memberRegularSavings, 0))}</td></tr>
+                                            <tr><td>Time Deposits</td><td class="num">₱{fmt_php(coalesce(sheet.memberTimeDeposits, 0))}</td></tr>
+                                            <tr><td><strong>Total Member Equity/Liab.</strong></td><td class="num"><strong>₱{fmt_php(coalesce(sheet.totalLiabilities, 0))}</strong></td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <div class="card" style={{ "background": "var(--surface-alt)" }}>
+                                    <h3 class="card-title" style={{ "margin-bottom": "10px" }}>Income &amp; Expenses</h3>
+                                    <table>
+                                        <tbody>
+                                            <tr><td>Loan Interest Earned</td><td class="num">₱{fmt_php(coalesce(sheet.interestEarned, 0))}</td></tr>
+                                            <tr><td>Processing Fees</td><td class="num">₱{fmt_php(coalesce(sheet.feesEarned, 0))}</td></tr>
+                                            <tr><td>Coop Mart Revenue</td><td class="num">₱{fmt_php(coalesce(sheet.storeRevenue, 0))}</td></tr>
+                                            <tr><td>Petty Cash Disbursed</td><td class="num">-₱{fmt_php(coalesce(sheet.pettyCashSpent, 0))}</td></tr>
+                                            <tr><td>Dividends &amp; Interest Paid</td><td class="num">-₱{fmt_php(coalesce(sheet.dividendsPaid, 0))}</td></tr>
+                                            <tr><td><strong>Net Operating Surplus</strong></td><td class="num"><strong>₱{fmt_php(coalesce(sheet.netSurplus, 0))}</strong></td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    ) : null}
+                </main>
+            </div>
+        </div>
+    );
+}

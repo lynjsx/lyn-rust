@@ -1,0 +1,84 @@
+pub fn Login() -> Node {
+    Page::title("Sign In — BayaniCoop");
+    let mut email = state("");
+    let mut password = state("");
+    let mut error = state("");
+    let mut busy = state(false);
+
+    let submit = |e| {
+        e.preventDefault();
+        busy = true;
+        error = "";
+        try {
+            let dest = signIn(email, password);
+            navigate(dest, reload: true);
+        } catch (ex) {
+            error = ex.message;
+            busy = false;
+        }
+    };
+
+    return (
+        <div class="auth-page">
+            <div class="auth-card">
+                <div class="brand" style={{ "padding": "0", "margin-bottom": "16px" }}>
+                    <div class="brand-mark">BC</div>
+                    <div>
+                        <div class="brand-title">BayaniCoop Portal</div>
+                        <div class="brand-sub">Sign in to Savings, Loans, Store &amp; Governance</div>
+                    </div>
+                </div>
+
+                {error != "" ? <div class="alert alert-danger" style={{ "margin-bottom": "14px" }}>{error}</div> : null}
+
+                <form class="form-grid" onSubmit={submit}>
+                    <div class="field full">
+                        <label for="login-email">Email Address</label>
+                        <input id="login-email" type="email" name="email" value={email} onInput={|e| email = e.target.value} required placeholder="elena@coop.local" />
+                    </div>
+                    <div class="field full">
+                        <label for="login-pw">Password</label>
+                        <input id="login-pw" type="password" name="password" value={password} onInput={|e| password = e.target.value} required placeholder="coop1234" />
+                    </div>
+                    <div class="field full">
+                        <button class="btn btn-primary" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign In"}</button>
+                    </div>
+                </form>
+
+                <div style={{ "margin-top": "18px", "border-top": "1px solid var(--border)", "padding-top": "14px" }}>
+                    <div class="card-sub" style={{ "font-weight": "600" }}>Quick Demo Accounts (password: <span class="mono">coop1234</span>)</div>
+                    <div class="demo-grid">
+                        <button type="button" class="demo-btn" onClick={|| { email = "elena@coop.local"; password = "coop1234"; }}>
+                            <span class="demo-name">Elena Santos</span>
+                            <span class="demo-role">Board Chairperson</span>
+                        </button>
+                        <button type="button" class="demo-btn" onClick={|| { email = "marco@coop.local"; password = "coop1234"; }}>
+                            <span class="demo-name">Marco Reyes</span>
+                            <span class="demo-role">Employee · Loan Officer</span>
+                        </button>
+                        <button type="button" class="demo-btn" onClick={|| { email = "carla@coop.local"; password = "coop1234"; }}>
+                            <span class="demo-name">Carla Mendoza</span>
+                            <span class="demo-role">Regular Member</span>
+                        </button>
+                        <button type="button" class="demo-btn" onClick={|| { email = "sofia@coop.local"; password = "coop1234"; }}>
+                            <span class="demo-name">Sofia Cruz</span>
+                            <span class="demo-role">Store Clerk &amp; Petty Cash</span>
+                        </button>
+                        <button type="button" class="demo-btn" onClick={|| { email = "david@coop.local"; password = "coop1234"; }}>
+                            <span class="demo-name">David Lim</span>
+                            <span class="demo-role">Board Treasurer &amp; Accountant</span>
+                        </button>
+                        <button type="button" class="demo-btn" onClick={|| { email = "ramon@coop.local"; password = "coop1234"; }}>
+                            <span class="demo-name">Ramon Torres</span>
+                            <span class="demo-role">Board Director</span>
+                        </button>
+                    </div>
+                </div>
+
+                <p style={{ "margin-top": "16px", "font-size": "0.88rem", "text-align": "center" }}>
+                    Not a member yet? <a href="/signup">Apply for Coop Membership</a>
+                </p>
+            </div>
+        </div>
+    );
+}

@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "description": "Only for working on Lyn-Rust itself: minifies the browser runtime (runtime/*.js) into runtime/dist. Apps that use Lyn-Rust don't need Node.",
+  "scripts": {
+    "build": "node runtime/build.mjs",
+    "watch": "node runtime/build.mjs --watch"
+  },
+  "devDependencies": {
+    "terser": "5.51.4"
+  }
+}

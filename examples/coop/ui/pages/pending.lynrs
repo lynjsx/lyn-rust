@@ -1,0 +1,29 @@
+pub fn Pending() -> Node {
+    Page::title("Application Pending — BayaniCoop");
+    let mut member = state({});
+    let mut busy = state(false);
+
+    let do_sign_out = || {
+        busy = true;
+        let dest = signOut();
+        navigate(dest, reload: true);
+    };
+
+    return (
+        <div class="auth-page">
+            <div class="auth-card">
+                <h2>Membership Application Pending Approval</h2>
+                <p class="muted">
+                    Welcome, <strong>{coalesce(member.name, "Applicant")}</strong> ({coalesce(member.memberCode, "")}). Your membership application with an initial Share Capital pledge of <strong>₱{fmt_php(coalesce(member.pledgedShareCapital, 0))}</strong> is currently queued for review by Cooperative Staff or the Board of Directors.
+                </p>
+                <div class="alert alert-info" style={{ "margin": "16px 0" }}>
+                    Tip: You can sign out and log in as <strong>Marco Reyes</strong> (Staff) or <strong>Elena Santos</strong> (Board Chair) to approve this application in the Approvals Queue!
+                </div>
+                <div class="row-actions">
+                    <a class="btn btn-primary" href="/pending">Refresh Status</a>
+                    <button class="btn" type="button" disabled={busy} onClick={do_sign_out}>Sign Out</button>
+                </div>
+            </div>
+        </div>
+    );
+}

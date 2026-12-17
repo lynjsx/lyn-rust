@@ -1,0 +1,354 @@
+pub fn Approvals() -> Node {
+    Page::title("Approvals Queue — BayaniCoop");
+    let mut data = state({});
+    let mut review_note = state("");
+    let mut busy = state(false);
+    let mut feedback = state("");
+    let mut feedback_tone = state("info");
+
+    let actor = coalesce(data.actor, {});
+    let badges = coalesce(data.badges, {});
+    let can_staff = coalesce(actor.isEmployee, false) || coalesce(actor.isDirector, false);
+    let can_board = coalesce(actor.isDirector, false);
+
+    let pending_members = coalesce(data.pendingMembers, []);
+    let staff_loan_queue = coalesce(data.staffLoanQueue, []);
+    let board_loan_queue = coalesce(data.boardLoanQueue, []);
+    let petty_cash_queue = coalesce(data.pettyCashQueue, []);
+    let awaiting_cm = coalesce(data.awaitingCoMakerLoans, []);
+    let cm_reqs = coalesce(data.coMakerRequests, []);
+
+    let do_member = |tid, dec| {
+        busy = true;
+        let res = submitMemberDecision(tid, dec);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = if dec == "approve" { "Member approved & initial CBU credited!" } else { "Membership application rejected." };
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Action failed.");
+        }
+    };
+
+    let do_staff_loan = |lid, dec| {
+        busy = true;
+        let res = submitStaffLoanDecision(lid, dec, review_note);
+        busy = false;
+        if coalesce(res.ok, false) {
+            review_note = "";
+            feedback_tone = "success";
+            feedback = if dec == "approve" { "Loan reviewed and forwarded!" } else { "Loan rejected." };
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Review failed.");
+        }
+    };
+
+    let do_disburse = |lid| {
+        busy = true;
+        let res = submitDisburseLoan(lid);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Loan disbursed and amortization schedule generated!";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Disbursement failed.");
+        }
+    };
+
+    let do_board_loan = |lid, vote| {
+        busy = true;
+        let res = submitBoardLoanDecision(lid, vote, review_note);
+        busy = false;
+        if coalesce(res.ok, false) {
+            review_note = "";
+            feedback_tone = "success";
+            feedback = "Board vote recorded.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Board vote failed.");
+        }
+    };
+
+    let do_pc = |vid, act| {
+        busy = true;
+        let res = submitPettyCashAction(vid, act);
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Petty cash voucher updated (" + act + ").";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Petty cash action failed.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/approvals" member={actor} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Approvals Queue</h1>
+                        <div class="topbar-sub">Membership signups, loan reviews, disbursements &amp; petty cash approvals</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(actor.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(actor.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(actor.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    {!can_staff ? (
+                        <div class="alert alert-warning">
+                            You are viewing the Approvals Queue in read-only mode. Switch to an Employee (Marco / Sofia / David) or Board Director (Elena / Ramon) to approve items.
+                        </div>
+                    ) : null}
+
+                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+
+                    <div class="card">
+                        <div class="field" style={{ "max-width": "460px" }}>
+                            <label for="app-note">Reviewer Remarks (Optional for loan approvals/rejections)</label>
+                            <input id="app-note" value={review_note} onInput={|e| review_note = e.target.value} placeholder="e.g., CBU verified, approved for release" />
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">1. Pending Membership Signups ({len(pending_members)})</h2>
+                                <div class="card-sub">New member applications awaiting approval before activation</div>
+                            </div>
+                        </div>
+                        {len(pending_members) == 0 ? (
+                            <div class="empty-state">No pending membership applications.</div>
+                        ) : (
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Code</th>
+                                            <th>Applicant</th>
+                                            <th>Email / Dept</th>
+                                            <th class="num">CBU Pledge</th>
+                                            <th>Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(pending_members, |pm| (
+                                            <tr key={pm.id}>
+                                                <td class="mono">{pm.memberCode}</td>
+                                                <td><strong>{pm.name}</strong></td>
+                                                <td>{pm.email} · {pm.department}</td>
+                                                <td class="num">₱{fmt_php(pm.pledgedShareCapital)}</td>
+                                                <td>
+                                                    {can_staff ? (
+                                                        <div class="row-actions">
+                                                            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_member(pm.id, "approve")}>Approve &amp; Activate</button>
+                                                            <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_member(pm.id, "reject")}>Reject</button>
+                                                        </div>
+                                                    ) : (
+                                                        <span class="badge badge-warning">Pending Staff</span>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <div>
+                                <h2 class="card-title">2. Staff Loan Review &amp; Disbursement ({len(staff_loan_queue)})</h2>
+                                <div class="card-sub">Loans that passed co-maker consent and await Credit Officer approval or disbursement</div>
+                            </div>
+                        </div>
+                        {len(staff_loan_queue) == 0 ? (
+                            <div class="empty-state">No loans awaiting staff review or disbursement.</div>
+                        ) : (
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Loan #</th>
+                                            <th>Borrower</th>
+                                            <th>Type</th>
+                                            <th class="num">Amount</th>
+                                            <th>Status</th>
+                                            <th>Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(staff_loan_queue, |l| (
+                                            <tr key={l.id}>
+                                                <td class="mono">{l.loanNumber}</td>
+                                                <td>{l.memberName}</td>
+                                                <td>{l.configName}</td>
+                                                <td class="num">₱{fmt_php(l.principal)}</td>
+                                                <td><span class="badge badge-info">{l.status}</span></td>
+                                                <td>
+                                                    {can_staff && l.status == "pending_staff" ? (
+                                                        <div class="row-actions">
+                                                            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_staff_loan(l.id, "approve")}>Approve</button>
+                                                            <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_staff_loan(l.id, "reject")}>Reject</button>
+                                                        </div>
+                                                    ) : (can_staff && l.status == "approved" ? (
+                                                        <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_disburse(l.id)}>Disburse Funds / Release</button>
+                                                    ) : (
+                                                        <span class="muted">Staff required</span>
+                                                    ))}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+
+                    <div class="grid grid-2">
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">3. Board Loan Queue ({len(board_loan_queue)})</h2>
+                                    <div class="card-sub">High-value loans requiring Board of Directors quorum</div>
+                                </div>
+                                <a class="btn btn-sm" href="/board">Board Portal</a>
+                            </div>
+                            {len(board_loan_queue) == 0 ? (
+                                <div class="empty-state">No loans currently awaiting Board vote.</div>
+                            ) : (
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Loan #</th>
+                                                <th>Borrower</th>
+                                                <th class="num">Amount</th>
+                                                <th>Votes</th>
+                                                <th>Action</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(board_loan_queue, |l| (
+                                                <tr key={l.id}>
+                                                    <td class="mono">{l.loanNumber}</td>
+                                                    <td>{l.memberName}</td>
+                                                    <td class="num">₱{fmt_php(l.principal)}</td>
+                                                    <td><span class="badge">{len(coalesce(l.boardVotes, []))} cast</span></td>
+                                                    <td>
+                                                        {can_board ? (
+                                                            <div class="row-actions">
+                                                                <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_board_loan(l.id, "approve")}>Vote Approve</button>
+                                                                <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_board_loan(l.id, "reject")}>Vote Reject</button>
+                                                            </div>
+                                                        ) : (
+                                                            <span class="muted">Directors only</span>
+                                                        )}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">4. Petty Cash Approvals ({len(petty_cash_queue)})</h2>
+                                    <div class="card-sub">Vouchers awaiting approval or cash release</div>
+                                </div>
+                                <a class="btn btn-sm" href="/petty-cash">Petty Cash</a>
+                            </div>
+                            {len(petty_cash_queue) == 0 ? (
+                                <div class="empty-state">No pending petty cash vouchers.</div>
+                            ) : (
+                                <div class="table-wrap">
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Voucher</th>
+                                                <th>Payee</th>
+                                                <th class="num">Amount</th>
+                                                <th>Status</th>
+                                                <th>Action</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {map(petty_cash_queue, |v| (
+                                                <tr key={v.id}>
+                                                    <td class="mono">{v.voucherNo}</td>
+                                                    <td>{v.payee}</td>
+                                                    <td class="num">₱{fmt_php(v.amount)}</td>
+                                                    <td><span class="badge badge-warning">{v.status}</span></td>
+                                                    <td>
+                                                        {can_staff && v.status == "requested" ? (
+                                                            <div class="row-actions">
+                                                                <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={|| do_pc(v.id, "approve")}>Approve</button>
+                                                                <button type="button" class="btn btn-danger btn-sm" disabled={busy} onClick={|| do_pc(v.id, "reject")}>Reject</button>
+                                                            </div>
+                                                        ) : (can_staff && v.status == "approved" ? (
+                                                            <button type="button" class="btn btn-accent btn-sm" disabled={busy} onClick={|| do_pc(v.id, "disburse")}>Disburse</button>
+                                                        ) : null)}
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h2 class="card-title">5. Loans Awaiting Co-Maker Acceptance ({len(awaiting_cm)})</h2>
+                        </div>
+                        {len(awaiting_cm) == 0 ? (
+                            <div class="empty-state">No loans blocked on co-makers.</div>
+                        ) : (
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Loan #</th>
+                                            <th>Borrower</th>
+                                            <th>Product</th>
+                                            <th class="num">Amount</th>
+                                            <th>Co-Maker Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {map(awaiting_cm, |l| (
+                                            <tr key={l.id}>
+                                                <td class="mono">{l.loanNumber}</td>
+                                                <td>{l.memberName}</td>
+                                                <td>{l.configName}</td>
+                                                <td class="num">₱{fmt_php(l.principal)}</td>
+                                                <td>{join(map(filter(cm_reqs, |c| c.loanId == l.id), |c| c.coMakerName + ": " + c.status), " · ")}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+                </main>
+            </div>
+        </div>
+    );
+}

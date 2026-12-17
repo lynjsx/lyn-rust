@@ -1,0 +1,13 @@
+pub fn NotFound() -> Node {
+    return (
+        <div class="page">
+            <div class="panel">
+                <h1>404 · Page Not Found</h1>
+                <p class="muted">No SprintFlow route exists at <code>{Page::path()}</code>.</p>
+                <div class="row-gap">
+                    <a href="/" class="btn btn-primary">← Return to Kanban Board</a>
+                </div>
+            </div>
+        </div>
+    );
+}

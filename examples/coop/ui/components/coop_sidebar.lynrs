@@ -1,0 +1,86 @@
+pub fn CoopSidebar(activePath: &str, member: Json, badges: Json) -> Node {
+    let mut busy = state(false);
+    let is_staff = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
+    let pending_cm = coalesce(badges.pendingCoMaker, 0);
+    let pending_ord = if is_staff { coalesce(badges.pendingOrders, 0) } else { 0 };
+    let pending_app = coalesce(badges.pendingApprovals, 0);
+    let pending_brd = coalesce(badges.pendingBoard, 0);
+
+    let do_sign_out = || {
+        busy = true;
+        let next_url = signOut();
+        navigate(next_url, reload: true);
+    };
+
+    return (
+        <aside class="sidebar">
+            <div class="brand">
+                <div class="brand-mark">BC</div>
+                <div>
+                    <div class="brand-title">BayaniCoop</div>
+                    <div class="brand-sub">Member &amp; Treasury Portal</div>
+                </div>
+            </div>
+
+            <div>
+                <div class="nav-section-label">Member Services</div>
+                <nav class="nav-list">
+                    <a class={activePath == "/" ? "nav-link active" : "nav-link"} href="/">
+                        <span>Dashboard</span>
+                    </a>
+                    <a class={activePath == "/balances" ? "nav-link active" : "nav-link"} href="/balances">
+                        <span>Balance View</span>
+                    </a>
+                    <a class={activePath == "/savings" ? "nav-link active" : "nav-link"} href="/savings">
+                        <span>Savings &amp; CBU</span>
+                    </a>
+                    <a class={activePath == "/loans" ? "nav-link active" : "nav-link"} href="/loans">
+                        <span>Loans &amp; Co-Makers</span>
+                        {pending_cm > 0 ? <span class="nav-pill">{pending_cm}</span> : null}
+                    </a>
+                    <a class={activePath == "/appliances" ? "nav-link active" : "nav-link"} href="/appliances">
+                        <span>Appliance Loans</span>
+                    </a>
+                    <a class={activePath == "/store" ? "nav-link active" : "nav-link"} href="/store">
+                        <span>Online Store</span>
+                        {pending_ord > 0 ? <span class="nav-pill">{pending_ord}</span> : null}
+                    </a>
+                    <a class={activePath == "/raffles" ? "nav-link active" : "nav-link"} href="/raffles">
+                        <span>Raffle Draws</span>
+                    </a>
+                </nav>
+            </div>
+
+            <div>
+                <div class="nav-section-label">Operations &amp; Governance</div>
+                <nav class="nav-list">
+                    <a class={activePath == "/approvals" ? "nav-link active" : "nav-link"} href="/approvals">
+                        <span>Approvals Queue</span>
+                        {pending_app > 0 ? <span class="nav-pill">{pending_app}</span> : null}
+                    </a>
+                    <a class={activePath == "/employees" ? "nav-link active" : "nav-link"} href="/employees">
+                        <span>Employees &amp; Config</span>
+                    </a>
+                    <a class={activePath == "/board" ? "nav-link active" : "nav-link"} href="/board">
+                        <span>Board of Directors</span>
+                        {pending_brd > 0 ? <span class="nav-pill">{pending_brd}</span> : null}
+                    </a>
+                    <a class={activePath == "/petty-cash" ? "nav-link active" : "nav-link"} href="/petty-cash">
+                        <span>Petty Cash</span>
+                    </a>
+                </nav>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="user-chip">
+                    <div class="user-chip-name">{coalesce(member.name, "Member")}</div>
+                    <div class="user-chip-role">{coalesce(member.memberCode, "")}</div>
+                    <div class="user-chip-role">{coalesce(member.roleLabel, "Active Member")}</div>
+                </div>
+                <button class="btn btn-sm" style={{ "width": "100%" }} type="button" disabled={busy} onClick={do_sign_out}>
+                    Sign Out
+                </button>
+            </div>
+        </aside>
+    );
+}

@@ -1,0 +1,79 @@
+pub fn Signup() -> Node {
+    Page::title("Member Signup — BayaniCoop");
+    let mut name = state("");
+    let mut email = state("");
+    let mut phone = state("");
+    let mut department = state("");
+    let mut address = state("");
+    let mut pledged = state("5000");
+    let mut password = state("");
+    let mut error = state("");
+    let mut busy = state(false);
+
+    let submit = |e| {
+        e.preventDefault();
+        busy = true;
+        error = "";
+        try {
+            let dest = signUp(name, email, phone, department, address, to_float(pledged), password);
+            navigate(dest, reload: true);
+        } catch (ex) {
+            error = ex.message;
+            busy = false;
+        }
+    };
+
+    return (
+        <div class="auth-page">
+            <div class="auth-card">
+                <div class="brand" style={{ "padding": "0", "margin-bottom": "16px" }}>
+                    <div class="brand-mark">BC</div>
+                    <div>
+                        <div class="brand-title">New Member Signup</div>
+                        <div class="brand-sub">Submit membership application for Staff / Board approval</div>
+                    </div>
+                </div>
+
+                {error != "" ? <div class="alert alert-danger" style={{ "margin-bottom": "14px" }}>{error}</div> : null}
+
+                <form class="form-grid" onSubmit={submit}>
+                    <div class="field">
+                        <label for="su-name">Full Name</label>
+                        <input id="su-name" name="name" required placeholder="Juan Dela Cruz" value={name} onInput={|e| name = e.target.value} />
+                    </div>
+                    <div class="field">
+                        <label for="su-email">Email</label>
+                        <input id="su-email" type="email" name="email" required placeholder="juan@coop.local" value={email} onInput={|e| email = e.target.value} />
+                    </div>
+                    <div class="field">
+                        <label for="su-phone">Mobile Number</label>
+                        <input id="su-phone" name="phone" placeholder="0917-123-4567" value={phone} onInput={|e| phone = e.target.value} />
+                    </div>
+                    <div class="field">
+                        <label for="su-dept">Department / Group</label>
+                        <input id="su-dept" name="department" placeholder="Logistics / Engineering" value={department} onInput={|e| department = e.target.value} />
+                    </div>
+                    <div class="field full">
+                        <label for="su-addr">Residential Address</label>
+                        <input id="su-addr" name="address" placeholder="Street, Barangay, City" value={address} onInput={|e| address = e.target.value} />
+                    </div>
+                    <div class="field">
+                        <label for="su-pledge">Initial Share Capital Pledge (₱)</label>
+                        <input id="su-pledge" type="number" name="pledgedShareCapital" min="500" step="500" required value={pledged} onInput={|e| pledged = e.target.value} />
+                    </div>
+                    <div class="field">
+                        <label for="su-pw">Password (min 4 chars)</label>
+                        <input id="su-pw" type="password" name="password" required minlength="4" value={password} onInput={|e| password = e.target.value} />
+                    </div>
+                    <div class="field full">
+                        <button class="btn btn-primary" type="submit" disabled={busy}>Submit Membership Application</button>
+                    </div>
+                </form>
+
+                <p style={{ "margin-top": "16px", "font-size": "0.88rem", "text-align": "center" }}>
+                    Already registered? <a href="/login">Sign In</a>
+                </p>
+            </div>
+        </div>
+    );
+}

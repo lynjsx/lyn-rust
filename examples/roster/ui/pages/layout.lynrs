@@ -1,0 +1,131 @@
+pub fn Layout() -> Node {
+    let mut user = state(null);
+    let mut accounts = state([]);
+    let mut theme = context("theme", "light");
+    let mut toast = context("toast", "");
+    let mut pending = live("roster", pending_approvals_count());
+    let mut switcher_open = state(false);
+
+    Page::head(if theme == "dark" {
+        "<style>:root{--bg:#0b1120;--surface:#111827;--surface-2:#1e293b;--border:#263248;--text:#f1f5f9;--muted:#94a3b8;--accent:#6366f1;--accent-soft:rgba(99,102,241,.18);--shadow:0 10px 30px rgba(0,0,0,.45)}</style>"
+    } else {
+        ""
+    });
+
+    let cur_path = Page::path();
+    let is_login = cur_path == "/login";
+    let toast_z = z_index("toast");
+
+    let toggle_theme = || {
+        theme = if theme == "dark" { "light" } else { "dark" };
+    };
+
+    let do_sign_out = || {
+        sign_out_employee();
+        navigate("/login", reload: true);
+    };
+
+    return (
+        <div class={cx("app-shell", { "auth-shell": is_login })}>
+            {!is_login ? (
+                <aside class="sidebar">
+                    <div class="brand">
+                        <span class="brand-mark">SG</span>
+                        <div>
+                            <div class="brand-name">ShiftGrid</div>
+                            <div class="brand-sub">Zero-JS Lyn-Rust Roster</div>
+                        </div>
+                    </div>
+
+                    <nav class="nav-list">
+                        <a href="/" class={cx("nav-item", { "active": cur_path == "/" })}>
+                            <span class="nav-ic">▦</span>
+                            <span>Weekly Roster</span>
+                        </a>
+                        <a href="/requests" class={cx("nav-item", { "active": cur_path == "/requests" })}>
+                            <span class="nav-ic">⇄</span>
+                            <span>Swaps &amp; Time Off</span>
+                            {pending > 0 ? <span class="nav-badge">{pending}</span> : null}
+                        </a>
+                        <a href="/staff" class={cx("nav-item", { "active": cur_path == "/staff" })}>
+                            <span class="nav-ic">◎</span>
+                            <span>Staff &amp; Depts</span>
+                        </a>
+                        <a href="/analytics" class={cx("nav-item", { "active": cur_path == "/analytics" })}>
+                            <span class="nav-ic">◩</span>
+                            <span>Budget &amp; Payroll</span>
+                        </a>
+                    </nav>
+
+                    <div class="sidebar-spacer"></div>
+
+                    <div class="sidebar-tools">
+                        <button type="button" class="btn btn-ghost btn-block" onClick={toggle_theme}>
+                            {theme == "dark" ? "☀ Switch to Light" : "☾ Switch to Dark"}
+                        </button>
+                        <a href="/_lyn/studio" class="btn btn-ghost btn-block" data-reload>
+                            ⚙ Lyn Studio
+                        </a>
+                        <a href="/_lyn/admin" class="btn btn-ghost btn-block" data-reload>
+                            🛡 Admin Console
+                        </a>
+                    </div>
+
+                    <div class="persona-box">
+                        {user != null ? (
+                            <div>
+                                <div class="persona-row">
+                                    <div class="avatar">{upper(substr(user.name, 0, 2))}</div>
+                                    <div class="persona-meta">
+                                        <div class="persona-name">{user.name}</div>
+                                        <div class="persona-role">{upper(user.role)} · {user.title}</div>
+                                    </div>
+                                </div>
+                                <div class="persona-actions">
+                                    <button type="button" class="btn btn-sm btn-ghost" onClick={|| switcher_open = !switcher_open}>
+                                        {switcher_open ? "Hide Switcher" : "Switch Role"}
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-ghost" onClick={do_sign_out}>
+                                        Sign Out
+                                    </button>
+                                </div>
+                                {switcher_open ? (
+                                    <div class="persona-list">
+                                        {map(slice(accounts, 0, 5), |acc| (
+                                            <button
+                                                key={acc.id}
+                                                type="button"
+                                                class={cx("persona-opt", { "current": acc.id == user.id })}
+                                                onClick={|| {
+                                                    switch_persona(acc.id);
+                                                    switcher_open = false;
+                                                    navigate(Page::path(), reload: true);
+                                                }}
+                                            >
+                                                <span>{acc.name}</span>
+                                                <span class="pill pill-subtle">{acc.role}</span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                ) : null}
+                            </div>
+                        ) : (
+                            <a href="/login" class="btn btn-primary btn-block">Sign In</a>
+                        )}
+                    </div>
+                </aside>
+            ) : null}
+
+            <main class={cx("main-area", { "auth-main": is_login })}>
+                <lyn-slot></lyn-slot>
+            </main>
+
+            {toast != "" ? (
+                <div class="toast" style={{ "z-index": toast_z }}>
+                    <span>{toast}</span>
+                    <button type="button" class="toast-close" onClick={|| toast = ""}>×</button>
+                </div>
+            ) : null}
+        </div>
+    );
+}

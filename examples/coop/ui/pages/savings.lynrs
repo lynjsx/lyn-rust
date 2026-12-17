@@ -1,0 +1,269 @@
+pub fn Savings() -> Node {
+    Page::title("Savings & CBU — BayaniCoop");
+    let mut data = state({});
+    let mut tab = state("deposit");
+    let mut target_member_id = state(1);
+    let mut dep_account = state("regular_savings");
+    let mut dep_amount = state("2000");
+    let mut dep_note = state("");
+    let mut wdr_account = state("regular_savings");
+    let mut wdr_amount = state("1000");
+    let mut wdr_note = state("");
+    let mut tr_from = state("regular_savings");
+    let mut tr_to = state("share_capital");
+    let mut tr_amount = state("1500");
+    let mut div_savings_rate = state("1.5");
+    let mut div_cbu_rate = state("4");
+    let mut busy = state(false);
+    let mut feedback = state("");
+    let mut feedback_tone = state("info");
+
+    let member = coalesce(data.member, {});
+    let badges = coalesce(data.badges, {});
+    let all_members = coalesce(data.allMembers, []);
+    let txns = coalesce(data.transactions, []);
+    let can_admin = coalesce(member.isEmployee, false) || coalesce(member.isDirector, false);
+
+    let submit_deposit = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = savingsDeposit(to_int(target_member_id), dep_account, to_float(dep_amount), dep_note);
+        busy = false;
+        if coalesce(res.ok, false) {
+            dep_note = "";
+            feedback_tone = "success";
+            feedback = "Deposit recorded successfully.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Deposit failed.");
+        }
+    };
+
+    let submit_withdraw = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = savingsWithdraw(wdr_account, to_float(wdr_amount), wdr_note);
+        busy = false;
+        if coalesce(res.ok, false) {
+            wdr_note = "";
+            feedback_tone = "success";
+            feedback = "Withdrawal processed.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Withdrawal failed.");
+        }
+    };
+
+    let submit_transfer = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = savingsTransfer(tr_from, tr_to, to_float(tr_amount));
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Internal account transfer completed.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Transfer failed.");
+        }
+    };
+
+    let submit_dividends = |e| {
+        e.preventDefault();
+        busy = true;
+        let res = savingsPostDividends(to_float(div_savings_rate), to_float(div_cbu_rate));
+        busy = false;
+        if coalesce(res.ok, false) {
+            feedback_tone = "success";
+            feedback = "Posted ₱" + fmt_php(coalesce(res.totalPosted, 0)) + " in member interest & dividends.";
+            data = res.data;
+        } else {
+            feedback_tone = "danger";
+            feedback = coalesce(res.error, "Dividend posting failed.");
+        }
+    };
+
+    return (
+        <div class="layout">
+            <CoopSidebar activePath="/savings" member={member} badges={badges} />
+            <div class="main-col">
+                <header class="topbar">
+                    <div>
+                        <h1>Savings &amp; Share Capital (CBU)</h1>
+                        <div class="topbar-sub">Deposits, withdrawals, account transfers &amp; cooperative dividend posting</div>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: ₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                        <span class="badge badge-success">Savings: ₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                        <span class="badge">Pts: {coalesce(member.rewardPoints, 0)}</span>
+                    </div>
+                </header>
+
+                <main class="content">
+                    <div class="grid grid-3">
+                        <div class="stat-card">
+                            <span class="stat-label">Share Capital (CBU)</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(member.shareCapital, 0))}</span>
+                            <span class="stat-note">Determines maximum loan borrowing capacity</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Regular Savings</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(member.regularSavings, 0))}</span>
+                            <span class="stat-note">Withdrawable &amp; usable for Store / Loan payments</span>
+                        </div>
+                        <div class="stat-card">
+                            <span class="stat-label">Time Deposit</span>
+                            <span class="stat-value">₱{fmt_php(coalesce(member.timeDeposit, 0))}</span>
+                            <span class="stat-note">Higher-yield locked cooperative savings</span>
+                        </div>
+                    </div>
+
+                    {feedback != "" ? <div class={"alert alert-" + feedback_tone}>{feedback}</div> : null}
+
+                    <div class="card">
+                        <div class="tabs" style={{ "margin-bottom": "16px" }}>
+                            <button type="button" class={tab == "deposit" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "deposit"}>Deposit Funds</button>
+                            <button type="button" class={tab == "withdraw" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "withdraw"}>Withdraw Funds</button>
+                            <button type="button" class={tab == "transfer" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "transfer"}>Transfer Accounts</button>
+                            {can_admin ? <button type="button" class={tab == "dividends" ? "tab-btn active" : "tab-btn"} onClick={|| tab = "dividends"}>Post Interest &amp; Dividends</button> : null}
+                        </div>
+
+                        {tab == "deposit" ? (
+                            <form class="form-grid" onSubmit={submit_deposit}>
+                                {can_admin ? (
+                                    <div class="field">
+                                        <label for="dep-member">Member Account (Teller)</label>
+                                        <select id="dep-member" value={target_member_id} onChange={|e| target_member_id = to_int(e.target.value)}>
+                                            {map(all_members, |mem| (
+                                                <option key={mem.id} value={mem.id}>{mem.name} ({mem.memberCode})</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                ) : null}
+                                <div class="field">
+                                    <label for="dep-acct">Target Account</label>
+                                    <select id="dep-acct" value={dep_account} onChange={|e| dep_account = e.target.value}>
+                                        <option value="regular_savings">Regular Savings</option>
+                                        <option value="share_capital">Share Capital (CBU)</option>
+                                        <option value="time_deposit">Time Deposit</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label for="dep-amt">Amount (₱)</label>
+                                    <input id="dep-amt" type="number" min="100" step="100" value={dep_amount} onInput={|e| dep_amount = e.target.value} required />
+                                </div>
+                                <div class="field">
+                                    <label for="dep-note">Reference / Note</label>
+                                    <input id="dep-note" value={dep_note} onInput={|e| dep_note = e.target.value} placeholder="Payroll deduction / Cash deposit" />
+                                </div>
+                                <div class="field full">
+                                    <button class="btn btn-primary" type="submit" disabled={busy}>Record Deposit</button>
+                                </div>
+                            </form>
+                        ) : (tab == "withdraw" ? (
+                            <form class="form-grid" onSubmit={submit_withdraw}>
+                                <div class="field">
+                                    <label for="wdr-acct">Source Account</label>
+                                    <select id="wdr-acct" value={wdr_account} onChange={|e| wdr_account = e.target.value}>
+                                        <option value="regular_savings">Regular Savings (₱{fmt_php(coalesce(member.regularSavings, 0))})</option>
+                                        <option value="time_deposit">Time Deposit (₱{fmt_php(coalesce(member.timeDeposit, 0))})</option>
+                                        <option value="share_capital">Share Capital (min ₱1,000 retained)</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label for="wdr-amt">Amount (₱)</label>
+                                    <input id="wdr-amt" type="number" min="100" step="100" value={wdr_amount} onInput={|e| wdr_amount = e.target.value} required />
+                                </div>
+                                <div class="field full">
+                                    <label for="wdr-note">Purpose / Note</label>
+                                    <input id="wdr-note" value={wdr_note} onInput={|e| wdr_note = e.target.value} placeholder="Personal withdrawal" />
+                                </div>
+                                <div class="field full">
+                                    <button class="btn btn-primary" type="submit" disabled={busy}>Process Withdrawal</button>
+                                </div>
+                            </form>
+                        ) : (tab == "transfer" ? (
+                            <form class="form-grid" onSubmit={submit_transfer}>
+                                <div class="field">
+                                    <label for="tr-from">From Account</label>
+                                    <select id="tr-from" value={tr_from} onChange={|e| tr_from = e.target.value}>
+                                        <option value="regular_savings">Regular Savings</option>
+                                        <option value="time_deposit">Time Deposit</option>
+                                        <option value="share_capital">Share Capital (CBU)</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label for="tr-to">To Account</label>
+                                    <select id="tr-to" value={tr_to} onChange={|e| tr_to = e.target.value}>
+                                        <option value="share_capital">Share Capital (CBU)</option>
+                                        <option value="regular_savings">Regular Savings</option>
+                                        <option value="time_deposit">Time Deposit</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label for="tr-amt">Transfer Amount (₱)</label>
+                                    <input id="tr-amt" type="number" min="100" step="100" value={tr_amount} onInput={|e| tr_amount = e.target.value} required />
+                                </div>
+                                <div class="field full">
+                                    <button class="btn btn-primary" type="submit" disabled={busy}>Transfer Funds</button>
+                                </div>
+                            </form>
+                        ) : (
+                            <form class="form-grid" onSubmit={submit_dividends}>
+                                <div class="field">
+                                    <label for="div-sav">Regular Savings Interest Rate (%)</label>
+                                    <input id="div-sav" type="number" step="0.1" min="0" value={div_savings_rate} onInput={|e| div_savings_rate = e.target.value} required />
+                                </div>
+                                <div class="field">
+                                    <label for="div-cbu">Share Capital Dividend Rate (%)</label>
+                                    <input id="div-cbu" type="number" step="0.1" min="0" value={div_cbu_rate} onInput={|e| div_cbu_rate = e.target.value} required />
+                                </div>
+                                <div class="field full">
+                                    <button class="btn btn-primary" type="submit" disabled={busy}>Credit Interest &amp; Dividends to All Active Members</button>
+                                </div>
+                            </form>
+                        )))}
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h2 class="card-title">Recent Savings &amp; CBU Ledger</h2>
+                            <a class="btn btn-sm" href="/balances">Full Balance View</a>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Date</th>
+                                        <th>Ref</th>
+                                        <th>Account</th>
+                                        <th>Type</th>
+                                        <th>Note</th>
+                                        <th class="num">Amount</th>
+                                        <th class="num">Balance</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {map(txns, |t| (
+                                        <tr key={t.id}>
+                                            <td class="mono">{substr(coalesce(t.createdAt, ""), 0, 10)}</td>
+                                            <td class="mono">{t.reference}</td>
+                                            <td><span class="badge">{t.accountType}</span></td>
+                                            <td>{t.txnType}</td>
+                                            <td>{t.note}</td>
+                                            <td class="num">₱{fmt_php(t.amount)}</td>
+                                            <td class="num"><strong>₱{fmt_php(t.balanceAfter)}</strong></td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </main>
+            </div>
+        </div>
+    );
+}

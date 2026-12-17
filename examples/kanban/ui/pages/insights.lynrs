@@ -1,0 +1,145 @@
+#[route("GET", "/insights")]
+#[permission("insights.view", label = "View Sprint Insights", group = "Insights")]
+#[permission("insights.export_csv", label = "Export Project CSV", group = "Insights")]
+#[permission("insights.run_cron", label = "Run Scheduled Cron Tasks", group = "Insights")]
+pub fn Insights() -> Node {
+    let mut data = live("kanban_board", load_insights("SFL"));
+    let mut user = state(null);
+    let mut toast = context("toast", "");
+
+    let proj = data.project;
+    let proj_id = coalesce(proj.id, 1);
+    let proj_code = coalesce(proj.code, "SFL");
+    let proj_color = coalesce(proj.color, "#6366f1");
+    let total = max(1, coalesce(data.totalTasks, 1));
+
+    let (exp_job, exp_status, exp_err, exp_load, run_export) = call(|| {
+        let d = dispatch_project_export(proj_id);
+        process_kanban_jobs(3);
+        return d;
+    }, lazy: true);
+
+    let do_run_cron = || {
+        try {
+            let r = trigger_scheduled_tasks();
+            data = load_insights(proj_code);
+            toast = "Ran scheduled tasks: " + join(r.ran, ", ");
+        } catch (err) {
+            toast = err.message;
+        }
+    };
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="row-gap">
+                        <span class="proj-key-badge" style={{ "background": proj_color }}>{proj_code}</span>
+                        <h1>Insights, Queue Exports &amp; Cron</h1>
+                    </div>
+                    <p class="muted">Live task distribution, durable CSV exports, scheduled cron tasks &amp; audit stream</p>
+                </div>
+                <div class="head-actions">
+                    {map(data.projects, |p| (
+                        <a key={p.id} href={"/insights?project=" + urlencode(p.code)} class={cx("chip", { "active": p.code == proj_code })}>
+                            {p.code}
+                        </a>
+                    ))}
+                    <div permission="insights.export_csv">
+                        <button type="button" class="btn btn-primary" onClick={run_export} disabled={exp_load}>
+                            {exp_load ? "Exporting CSV..." : "⤓ Export Project CSV (Queue)"}
+                        </button>
+                    </div>
+                </div>
+            </header>
+
+            {exp_status == "success" && exp_job != null && exp_job.jobId ? (
+                <div class="alert alert-ok row-between">
+                    <span>CSV export job <strong>#{exp_job.jobId}</strong> completed!</span>
+                    <div class="row-gap">
+                        <a href={"/api/exports/" + to_string(exp_job.jobId) + "/download"} class="btn btn-sm btn-primary" data-reload>Download CSV</a>
+                        <a href={"/jobs/" + to_string(exp_job.jobId)} class="btn btn-sm btn-ghost">Job Monitor →</a>
+                    </div>
+                </div>
+            ) : null}
+            {exp_err != null ? <div class="alert alert-danger">{exp_err}</div> : null}
+
+            <div class="two-col">
+                <section class="panel">
+                    <h2>Priority Breakdown</h2>
+                    <div class="bar-list">
+                        {map(["urgent", "high", "medium", "low"], |prio| (
+                            <div key={prio} class="bar-row">
+                                <div class="row-between small">
+                                    <strong>{ucfirst(prio)}</strong>
+                                    <span>{get(data.priorities, prio, 0)}</span>
+                                </div>
+                                <div class="progress-track">
+                                    <div
+                                        class={cx("progress-fill", "prio-bg-" + prio)}
+                                        style={{ "width": to_string(round((get(data.priorities, prio, 0) / total) * 100)) + "%" }}
+                                    ></div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <div class="row-between">
+                        <h2>Scheduled Cron Tasks</h2>
+                        {is_allowed("insights.run_cron") ? (
+                            <button type="button" class="btn btn-sm btn-ghost" onClick={do_run_cron}>▶ Run Now</button>
+                        ) : null}
+                    </div>
+                    <p class="small muted">Registered via <code>lyn::schedule::Schedule</code> (<code>lynrs schedule:list</code> / <code>lynrs schedule:run</code>)</p>
+                    <div class="cron-list">
+                        {map(data.scheduledTasks, |c| (
+                            <div key={c.name} class="cron-row">
+                                <div class="row-between">
+                                    <strong>{c.name}</strong>
+                                    <code class="cron-expr">{c.expression}</code>
+                                </div>
+                                <div class="small muted">{c.description} · Next: {c.nextRun}</div>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+            </div>
+
+            <div class="two-col">
+                <section class="panel">
+                    <h2>Live Activity Stream</h2>
+                    <div class="activity-list">
+                        {map(data.activities, |a| (
+                            <div key={a.id} class="activity-row">
+                                <div>
+                                    <strong>{a.actor}</strong> · {a.summary}
+                                </div>
+                                <span class="small muted">{a.at}</span>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <h2>Recent Background Jobs</h2>
+                    {len(data.recentJobs) == 0 ? (
+                        <p class="small muted">No background jobs dispatched yet. Click "Export Project CSV" above or "Auto-Balance" on Sprints.</p>
+                    ) : (
+                        <div class="activity-list">
+                            {map(data.recentJobs, |j| (
+                                <div key={j.jobId} class="activity-row">
+                                    <div>
+                                        <strong>#{j.jobId}</strong> · {coalesce(j.step, j.status)} ({j.progress}%)
+                                    </div>
+                                    <a href={"/jobs/" + to_string(j.jobId)} class="btn btn-sm btn-ghost">Inspect</a>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </section>
+            </div>
+        </div>
+    );
+}

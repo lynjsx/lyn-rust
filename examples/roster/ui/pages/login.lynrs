@@ -1,0 +1,69 @@
+pub fn Login() -> Node {
+    Page::title("Sign In — ShiftGrid");
+    let mut accounts = state([]);
+    let mut email = state("elena@shiftgrid.io");
+    let mut password = state("demo1234");
+    let mut error = state("");
+    let mut busy = state(false);
+
+    let submit = |e| {
+        e.preventDefault();
+        busy = true;
+        error = "";
+        try {
+            sign_in_employee(email, password);
+            navigate("/", reload: true);
+        } catch (err) {
+            error = err.message;
+        }
+        busy = false;
+    };
+
+    return (
+        <div class="login-card">
+            <div class="brand" style={{ "margin-bottom": "20px" }}>
+                <span class="brand-mark">SG</span>
+                <div>
+                    <div class="brand-name">ShiftGrid</div>
+                    <div class="brand-sub">Employee Shift Roster · Pure Rust Lyn</div>
+                </div>
+            </div>
+
+            <h1>Sign in to workspace</h1>
+            <p class="muted">Demo password for every account is <code>demo1234</code>.</p>
+
+            <form onSubmit={submit} class="stack">
+                <label class="field">
+                    <span>Work Email</span>
+                    <input type="email" value={email} onInput={|e| email = e.target.value} required />
+                </label>
+                <label class="field">
+                    <span>Password</span>
+                    <input type="password" value={password} onInput={|e| password = e.target.value} required />
+                </label>
+                {error != "" ? <div class="alert alert-danger">{error}</div> : null}
+                <button type="submit" class="btn btn-primary btn-block" disabled={busy}>
+                    {busy ? "Signing in..." : "Sign In"}
+                </button>
+            </form>
+
+            <div class="divider">Or 1-click demo persona</div>
+            <div class="demo-grid">
+                {map(slice(accounts, 0, 4), |a| (
+                    <button
+                        key={a.id}
+                        type="button"
+                        class="demo-btn"
+                        onClick={|| {
+                            switch_persona(a.id);
+                            navigate("/", reload: true);
+                        }}
+                    >
+                        <strong>{a.name}</strong>
+                        <span class="muted">{upper(a.role)} · {a.title}</span>
+                    </button>
+                ))}
+            </div>
+        </div>
+    );
+}

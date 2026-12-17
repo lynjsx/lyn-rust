@@ -1,0 +1,40 @@
+// Server RPC declarations for SprintFlow Kanban (backed by native Rust SQLite engine).
+
+pub fn list_projects() -> Json { Json::array() }
+pub fn switch_user(user_id: i64) -> Json { Json::Null }
+pub fn sign_in_user(email: &str, password: &str) -> Json { Json::Null }
+pub fn sign_out_user() -> bool { true }
+pub fn load_kanban_board(project_code: &str) -> Json { Json::object() }
+pub fn move_kanban_task(task_id: i64, target_col_id: i64, before_task_id: i64) -> Json { Json::object() }
+pub fn quick_create_task(project_id: i64, col_id: i64, title: &str, sprint_id: i64) -> Json { Json::object() }
+pub fn get_task_detail(task_id: i64) -> Json { Json::object() }
+pub fn save_task_detail(
+    task_id: i64,
+    title: &str,
+    desc: &str,
+    col_id: i64,
+    sprint_id: i64,
+    priority: &str,
+    task_type: &str,
+    pts: i64,
+    assignee_id: i64,
+    due_date: &str,
+    labels: &str,
+) -> Json { Json::object() }
+pub fn delete_kanban_task(task_id: i64) -> bool { true }
+pub fn add_checklist_item(task_id: i64, text: &str) -> Json { Json::array() }
+pub fn toggle_checklist_item(task_id: i64, idx: i64) -> Json { Json::array() }
+pub fn add_task_comment(task_id: i64, body: &str) -> Json { Json::array() }
+pub fn save_board_column(project_id: i64, col_id: i64, name: &str, color: &str, wip_limit: i64) -> i64 { 0 }
+pub fn load_sprints_overview(project_code: &str) -> Json { Json::object() }
+pub fn assign_task_sprint(task_id: i64, sprint_id: i64) -> bool { true }
+pub fn create_sprint(project_id: i64, name: &str, goal: &str, start_date: &str, end_date: &str) -> i64 { 0 }
+pub fn transition_sprint(sprint_id: i64, status: &str) -> Json { Json::object() }
+pub fn load_team_workload() -> Json { Json::object() }
+pub fn send_sprint_digest(recipient_email: &str) -> Json { Json::object() }
+pub fn load_insights(project_code: &str) -> Json { Json::object() }
+pub fn dispatch_auto_balance(project_id: i64) -> Json { Json::object() }
+pub fn dispatch_project_export(project_id: i64) -> Json { Json::object() }
+pub fn process_kanban_jobs(max: i64) -> Json { Json::object() }
+pub fn job_progress(job_id: i64) -> Json { Json::object() }
+pub fn trigger_scheduled_tasks() -> Json { Json::object() }

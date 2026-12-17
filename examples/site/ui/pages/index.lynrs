@@ -1,0 +1,15 @@
+// Home page: /
+#[route("GET", "/")]
+pub fn Index() -> Node {
+    Page::title("Tea shop");
+    let mut query = state("");
+
+    return (
+        <section>
+            <h1>Welcome</h1>
+            <p>Tea, and things to make it in.</p>
+            <input value={query} onInput={|e| query = e.target.value} placeholder="Search products" />
+            {" "}<button type="button" onClick={|| navigate("/products?q=" + urlencode(query))}>Search</button>
+        </section>
+    );
+}

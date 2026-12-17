@@ -1,0 +1,7 @@
+{
+  "sources": { "ui": "roster" },
+  "cache": ".lyn-cache",
+  "pages": "ui/pages",
+  "public": "public",
+  "navigation": "spa"
+}

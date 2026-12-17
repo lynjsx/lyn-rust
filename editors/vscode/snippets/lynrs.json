@@ -1,0 +1,25 @@
+{
+  "Lyn-Rust Page Component": {
+    "prefix": "lynpage",
+    "body": [
+      "#[route(\"GET\", \"/${1:path}\")]",
+      "pub fn ${2:PageName}() -> Node {",
+      "    let mut ${3:count} = state(${4:0});",
+      "    return (",
+      "        <main>",
+      "            <h1>${2:PageName}</h1>",
+      "            <button onClick={|| ${3:count} += 1}>Count: {${3:count}}</button>",
+      "        </main>",
+      "    );",
+      "}"
+    ]
+  },
+  "Lyn-Rust Permission Attribute": {
+    "prefix": "lynperm",
+    "body": ["#[permission(\"${1:resource.action}\", label = \"${2:Label}\", group = \"${3:Group}\")]"]
+  },
+  "Lyn-Rust Admin Panel": {
+    "prefix": "lynadmin",
+    "body": ["#[admin(group = \"${1:Operations}\", kind = \"${2|table,stats,chart,log,detail,form,import,action,custom|}\", title = \"${3:Panel Title}\")]"]
+  }
+}

@@ -1,0 +1,54 @@
+// Server RPC declarations for ShiftGrid Roster (backed by native Rust SQLite engine).
+
+pub fn switch_persona(employee_id: i64) -> Json { Json::Null }
+pub fn sign_in_employee(email: &str, password: &str) -> Json { Json::Null }
+pub fn sign_out_employee() -> bool { true }
+pub fn pending_approvals_count() -> i64 { 0 }
+pub fn list_week_roster(week: &str) -> Json { Json::object() }
+pub fn preview_shift_conflicts(
+    emp_id: i64,
+    work_date: &str,
+    start_time: &str,
+    end_time: &str,
+    break_mins: i64,
+    ignore_shift_id: i64,
+) -> Json { Json::object() }
+pub fn save_shift(
+    shift_id: i64,
+    emp_id: i64,
+    dept_id: i64,
+    work_date: &str,
+    start_time: &str,
+    end_time: &str,
+    break_mins: i64,
+    shift_type: &str,
+    status: &str,
+    notes: &str,
+) -> Json { Json::object() }
+pub fn delete_shift(shift_id: i64) -> bool { true }
+pub fn publish_week(week: &str) -> i64 { 0 }
+pub fn copy_previous_week(week: &str) -> Json { Json::object() }
+pub fn claim_open_shift(shift_id: i64) -> bool { true }
+pub fn list_requests() -> Json { Json::object() }
+pub fn create_swap_request(shift_id: i64, target_id: i64, reason: &str) -> i64 { 0 }
+pub fn review_swap(swap_id: i64, decision: &str) -> bool { true }
+pub fn create_time_off(start_date: &str, end_date: &str, leave_type: &str, reason: &str) -> i64 { 0 }
+pub fn review_time_off(off_id: i64, decision: &str) -> bool { true }
+pub fn list_staff_directory() -> Json { Json::object() }
+pub fn save_employee(
+    emp_id: i64,
+    name: &str,
+    email: &str,
+    dept_id: i64,
+    role: &str,
+    title: &str,
+    hourly_rate: f64,
+    max_hours_week: i64,
+    skills: &str,
+) -> bool { true }
+pub fn toggle_employee_active(emp_id: i64) -> bool { true }
+pub fn get_analytics(week: &str) -> Json { Json::object() }
+pub fn dispatch_auto_schedule(week: &str) -> Json { Json::object() }
+pub fn dispatch_payroll_export(week: &str) -> Json { Json::object() }
+pub fn process_queued_jobs(max: i64) -> Json { Json::object() }
+pub fn job_progress(job_id: i64) -> Json { Json::object() }

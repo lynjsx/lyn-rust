@@ -1,0 +1,10 @@
+// Shown with HTTP 404 for unmatched URLs and unknown product SKUs.
+pub fn NotFound() -> Node {
+    Page::title("Not found");
+    return (
+        <section>
+            <h1>Nothing here</h1>
+            <p>There is no page at {Page::path()}. <a href="/">Go home</a></p>
+        </section>
+    );
+}

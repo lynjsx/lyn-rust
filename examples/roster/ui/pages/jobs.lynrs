@@ -1,0 +1,27 @@
+#[route("GET", "/jobs/{jobId}")]
+pub fn Jobs(jobId: i64) -> Node {
+    Page::title("Background Job Monitor — ShiftGrid");
+    let (work_res, work_status, work_err, working, run_worker) = call(|| process_queued_jobs(3));
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Background Job Monitor</h1>
+                    <p class="muted">Live progress pushed over Lyn Queue + <code>live("job:{jobId}")</code>.</p>
+                </div>
+                <div class="head-actions">
+                    <button type="button" class="btn btn-ghost" onClick={run_worker} disabled={working}>
+                        {working ? "Running Worker..." : "↻ Run Queue Worker"}
+                    </button>
+                    <a href="/" class="btn btn-ghost">← Back to Roster</a>
+                    <a href="/analytics" class="btn btn-primary">Budget &amp; Payroll</a>
+                </div>
+            </header>
+
+            {work_err != null ? <div class="alert alert-danger">{work_err}</div> : null}
+
+            <JobProgressBar jobId={jobId} label="ShiftGrid Job" />
+        </div>
+    );
+}
