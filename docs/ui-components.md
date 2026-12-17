@@ -19,7 +19,7 @@ These are small starting points, not finished parts:
 | `<VirtualList label="Rows" />` | A button that counts up by 25. No rows yet |
 | `<CrudPanel resource="Orders" />` | A field and a button, for visitors with the permission `records.manage`. It saves nothing yet |
 
-`ui:add` writes over a component of that name without asking, so commit your changes first.
+`ui:add` leaves a file that is there already alone, unless you add `--force`.
 
 `lynrs make:crud product` writes a page `/product` with a form, server functions and permissions, to fill in: see [make](cli.md#make).
 
@@ -186,4 +186,4 @@ lynrs ui:install pagination.lyn-ui.json
 ```
 
 The bundle is a JSON file with the source of one component from `ui/components/`. Read the source before you install one from someone else: it becomes part of your app, with all that Rust can do.
-`ui:install` writes over a component of the same name.
+`ui:install` doesn't write over a component of the same name, unless you add `--force`.
