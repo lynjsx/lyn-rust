@@ -21,9 +21,11 @@ use crate::runtime::{build_inline_extensions, runtime_version, script_url, Featu
 
 pub type Render = fn(&mut Request) -> Result<Node, Response>;
 
-/// `#[auth]`, `#[permission]` and `#[rate_limit]` of a function.
+/// `#[auth]`, `#[permission]`, `#[rate_limit]` and `#[admin]` of a function.
 #[derive(Debug, Clone, Copy)]
 pub struct Guard {
+    /// Only for who the Admin Console lets in
+    pub admin: bool,
     pub auth: bool,
     pub ability: Option<&'static str>,
     pub redirect: Option<&'static str>,
@@ -73,6 +75,7 @@ pub struct Admin {
     pub submit: &'static str,
     pub auto_load: bool,
     pub call: fn(&Request, &Json) -> Result<Json, RpcError>,
+    pub guard: Guard,
 }
 
 pub struct Spec {
@@ -157,6 +160,9 @@ impl Shared {
             if !r.allowed {
                 return Err(Refused { status: 429, message: "Too Many Requests", retry: r.retry_after });
             }
+        }
+        if g.admin && self.admin.identity(req).is_none() {
+            return Err(Refused { status: 401, message: "Only for the Admin Console", retry: 0 });
         }
         if !g.auth && g.permissions.is_empty() {
             return Ok(());
@@ -398,38 +404,6 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
-    let mut groups = BTreeSet::new();
-    for a in spec.admin {
-        if groups.insert(a.group) {
-            admin.register_group(AdminGroupMeta { name: a.group.into(), icon: "table".into(), order: 10, description: String::new() });
-        }
-        let (call, name) = (a.call, a.name);
-        admin.register(AdminItem {
-            id: a.name.into(),
-            group: a.group.into(),
-            panel_type: AdminPanelType::from_str(a.kind),
-            title: a.title.into(),
-            description: a.description.into(),
-            icon: a.icon.into(),
-            order: a.order,
-            columns: a.columns.iter().map(|c| c.to_string()).collect(),
-            confirm: a.confirm.map(Into::into),
-            danger: a.danger,
-            ability: a.ability.map(Into::into),
-            submit_label: a.submit.into(),
-            auto_load: a.auto_load,
-            kind: "admin_rpc".into(),
-            method: "POST".into(),
-            path: None,
-            fn_name: a.name.into(),
-            source: a.file.into(),
-            handler: Arc::new(move |req, args| match catch_unwind(AssertUnwindSafe(|| call(req, args))) {
-                Ok(r) => r.map_err(|e| if e.user_facing || !production { e.message } else { "Internal Server Error".into() }),
-                Err(_) => Err(format!("{}() panicked: the server's log says where", name)),
-            }),
-        });
-    }
-
     let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, user: None, ability: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
@@ -452,6 +426,41 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         limits: RateLimiter::new(),
         status,
     });
+
+    let mut groups = BTreeSet::new();
+    for a in spec.admin {
+        if groups.insert(a.group) {
+            admin.register_group(AdminGroupMeta { name: a.group.into(), icon: "table".into(), order: 10, description: String::new() });
+        }
+        let (call, name, s) = (a.call, a.name, sh.clone());
+        admin.register(AdminItem {
+            id: a.name.into(),
+            group: a.group.into(),
+            panel_type: AdminPanelType::from_str(a.kind),
+            title: a.title.into(),
+            description: a.description.into(),
+            icon: a.icon.into(),
+            order: a.order,
+            columns: a.columns.iter().map(|c| c.to_string()).collect(),
+            confirm: a.confirm.map(Into::into),
+            danger: a.danger,
+            ability: a.ability.map(Into::into),
+            submit_label: a.submit.into(),
+            auto_load: a.auto_load,
+            kind: "admin_rpc".into(),
+            method: "POST".into(),
+            path: None,
+            fn_name: a.name.into(),
+            source: a.file.into(),
+            handler: Arc::new(move |req, args| match catch_unwind(AssertUnwindSafe(|| {
+                s.check(&a.guard, name, req).map_err(|r| RpcError::new(r.status, r.message))?;
+                call(req, args)
+            })) {
+                Ok(r) => r.map_err(|e| if e.user_facing || !production { e.message } else { "Internal Server Error".into() }),
+                Err(_) => Err(format!("{}() panicked: the server's log says where", name)),
+            }),
+        });
+    }
 
     for p in spec.pages {
         let s = sh.clone();

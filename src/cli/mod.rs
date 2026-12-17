@@ -230,12 +230,11 @@ pub fn Index() -> Node {
 }
 
 #[route("GET", "/")]
-#[permission("app.view", label = "View Home", group = "App")]
 pub fn Index() -> Node {
     let mut name = state("Rustacean");
     let mut status = state("");
     return (
-        <main permission="app.view">
+        <main>
             <h1>Hello, {name}!</h1>
             <input value={name} onInput={|e| name = e.target.value} />
             <button onClick={|| status = save_name(name)}>Save via RPC</button>

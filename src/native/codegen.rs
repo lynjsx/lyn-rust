@@ -667,13 +667,46 @@ fn guard_text(d: &FunctionDirectives, file: &str) -> String {
     let rate = d.rate_limit.as_ref().map_or("None".into(), |r| format!("Some(({}, {}))", r.max, r.decay_seconds));
     let _ = file;
     format!(
-        "lyn::rt::serve::Guard {{ auth: {}, ability: {}, redirect: {}, permissions: &[{}], rate: {} }}",
+        "lyn::rt::serve::Guard {{ admin: {}, auth: {}, ability: {}, redirect: {}, permissions: &[{}], rate: {} }}",
+        // What is made for the Admin Console is for those it lets in, unless it says itself who may
+        d.admin.is_some() && d.auth.is_none() && d.permissions.is_empty(),
         d.auth.is_some(),
         opt(&d.auth.as_ref().and_then(|a| a.ability.clone())),
         opt(&d.auth.as_ref().and_then(|a| a.redirect.clone())),
         perms.join(", "),
         rate
     )
+}
+
+/// Attributes that would guard nothing: code must not look safer than it is.
+fn idle_guards(f: &Func, exposed: bool) -> Vec<Problem> {
+    let d = &f.directives;
+    let mut out = Vec::new();
+    let mut say = |message: String| out.push(Problem { at: f.at, code: "LYNRS011", message });
+    if let Some(m) = d.middlewares.first() {
+        say(format!("#[middleware({:?})] doesn't run: add middlewares in the app's setup (\"bootstrap\" in lyn.json), for every request", m));
+    }
+    if d.admin.is_some() && f.code.is_some() {
+        say(format!("#[admin] is for functions that return data: {} returns markup", f.name));
+    }
+    if exposed {
+        return out;
+    }
+    let guard = if d.auth.is_some() {
+        "#[auth]"
+    } else if !d.permissions.is_empty() {
+        "#[permission]"
+    } else if d.rate_limit.is_some() {
+        "#[rate_limit]"
+    } else {
+        return out;
+    };
+    if f.code.is_some() {
+        say(format!("{} guards a page, an endpoint or a server function, and {} is a component: put it on the page, or permission=\"...\" on the markup", guard, f.name));
+    } else {
+        say(format!("no browser calls {}(), so {} guards nothing: remove it, or put it on what is called", f.name, guard));
+    }
+    out
 }
 
 fn known_of(files: &[FileItems], problems: &mut Vec<(usize, Problem)>) -> Known {
@@ -871,7 +904,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
         }
         if in_pages && !routed && is_special(&f.path) {
             if let Some(p) = page {
-                let mut probs = Vec::new();
+                let mut probs = idle_guards(p, false);
                 let layout = name == "layout";
                 let mut args = Vec::new();
                 for a in &p.params {
@@ -903,15 +936,10 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 None => None,
             };
             let mut probs = Vec::new();
-            if here.is_some() || rpcs.contains(&func.name) || d.admin.is_some() {
-                if !d.middlewares.is_empty() {
-                    probs.push(Problem { at: func.at, code: "LYNRS011", message: format!("#[middleware({:?})] doesn't run: add middlewares in the app's setup (\"bootstrap\" in lyn.json), for every request", d.middlewares[0]) });
-                }
-                if func.is_async || func.generic {
-                    probs.push(Problem { at: func.at, code: "LYNRS016", message: format!("{}() can't be {}: the server calls it with plain values", func.name, if func.is_async { "async" } else { "generic" }) });
-                }
-            } else if d.auth.is_some() || d.rate_limit.is_some() {
-                probs.push(Problem { at: func.at, code: "LYNRS011", message: format!("nothing calls {}() from outside, so its #[auth] or #[rate_limit] guards nothing: remove it, or check in the function that does", func.name) });
+            let exposed = here.is_some() || (func.code.is_none() && (rpcs.contains(&func.name) || d.admin.is_some()));
+            probs.extend(idle_guards(func, exposed));
+            if exposed && (func.is_async || func.generic) {
+                probs.push(Problem { at: func.at, code: "LYNRS016", message: format!("{}() can't be {}: the server calls it with plain values", func.name, if func.is_async { "async" } else { "generic" }) });
             }
             for p in &d.permissions {
                 spec.permissions.push(format!("({:?}, {:?}, {:?}, {:?}, {:?})", p.key, p.label.clone().unwrap_or_else(|| p.key.clone()), p.group.clone().unwrap_or_else(|| "App".into()), p.description.clone().unwrap_or_default(), f.path));
@@ -966,11 +994,11 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 extras[i].push((line, format!("pub(crate) fn __admin_{}(__req: &lyn::Request, __args: &lyn::Json) -> ::std::result::Result<lyn::Json, lyn::RpcError> {{ {}{} }}", func.name, lets, reply(&func.ret, &call))));
                 let cols: Vec<String> = a.columns.iter().flat_map(|c| c.split(',')).map(|c| format!("{:?}", c.trim())).collect();
                 spec.admin.push(format!(
-                    "lyn::rt::serve::Admin {{ name: {:?}, file: {:?}, group: {:?}, kind: {:?}, title: {:?}, description: {:?}, icon: {:?}, order: {}, columns: &[{}], confirm: {}, danger: {}, ability: {}, submit: {:?}, auto_load: {}, call: file{}::__admin_{} }}",
+                    "lyn::rt::serve::Admin {{ name: {:?}, file: {:?}, group: {:?}, kind: {:?}, title: {:?}, description: {:?}, icon: {:?}, order: {}, columns: &[{}], confirm: {}, danger: {}, ability: {}, submit: {:?}, auto_load: {}, call: file{}::__admin_{}, guard: {} }}",
                     func.name, f.path, a.group, a.panel_type.unwrap_or(crate::compiler::AdminPanelType::Table).as_str(),
                     a.title.clone().unwrap_or_else(|| func.name.clone()), a.description.clone().unwrap_or_default(), a.icon.clone().unwrap_or_else(|| "table".into()),
                     a.order, cols.join(", "), a.confirm.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.danger,
-                    a.ability.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.submit_label.clone().unwrap_or_default(), a.auto_load.unwrap_or(true), i, func.name
+                    a.ability.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.submit_label.clone().unwrap_or_default(), a.auto_load.unwrap_or(true), i, func.name, guard_text(d, &f.path)
                 ));
             }
             problems.extend(probs.into_iter().map(|p| (i, p)));
