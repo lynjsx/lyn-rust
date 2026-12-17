@@ -528,7 +528,7 @@ impl<'a> Emitter<'a> {
                 }
                 let f = em.facts.bdd.project(f);
                 let text = if f == TRUE { String::new() } else {
-                    format!("{} && ", em.facts.bdd.write(f, &|v, y, n| if (y.as_str(), n.as_str()) == ("true", "false") { format!("__p.c{}", v) } else { format!("(__p.c{} ? {} : {})", v, y, n) }))
+                    format!("{} && ", em.answer_js(f))
                 };
                 js = js.replace(&mark, &text);
             }
@@ -2466,9 +2466,21 @@ impl<'a> Emitter<'a> {
     fn cond(&mut self, e: &'a Expr) -> (String, F) {
         self.apart = false;
         self.from = None;
-        let r = self.cond_in(e);
+        let before = self.facts.reads.len();
+        let (js, f) = self.cond_in(e);
         self.whole();
-        r
+        // One that only looks at state's locals, and comes to what the server knows: its answer is enough
+        let decided = self.facts.bdd.vars(f).iter().all(|v| self.facts.bdd.server[*v]);
+        if decided && !self.handler && self.facts.reads.len() > before && !e.any(&mut |x| matches!(x.kind, Kind::Let(..) | Kind::Match(..) | Kind::Matches(..))) {
+            self.facts.reads.truncate(before);
+            return (self.answer_js(f), f);
+        }
+        (js, f)
+    }
+
+    /// A formula of the server's answers in JavaScript.
+    fn answer_js(&self, f: F) -> String {
+        self.facts.bdd.write(f, &answer)
     }
 
     fn cond_in(&mut self, e: &'a Expr) -> (String, F) {
@@ -3901,6 +3913,14 @@ fn has_literal(p: &Pat) -> bool {
 
 fn declare(temps: &[String]) -> String {
     if temps.is_empty() { String::new() } else { format!("let {}; ", temps.join(", ")) }
+}
+
+fn answer(v: usize, yes: String, no: String) -> String {
+    match (yes.as_str(), no.as_str()) {
+        ("true", "false") => format!("__p.c{}", v),
+        ("false", "true") => format!("!__p.c{}", v),
+        _ => format!("(__p.c{} ? {} : {})", v, yes, no),
+    }
 }
 
 fn guard_mark(ids: &[usize]) -> String {

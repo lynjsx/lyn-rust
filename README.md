@@ -46,9 +46,76 @@ cd my-app
 lynrs check
 lynrs list
 
-# Start live dev server + Studio (/_lyn/studio) + Admin (/_lyn/admin)
+# Build the app, run it, and build it again on every change; with Studio (/_lyn/studio) and Admin (/_lyn/admin)
 lynrs serve --port 8080
+
+# One optimized program: dist/app
+lynrs build
 ```
+
+`lynrs` compiles your app with the sources of lyn-rust, so keep the checkout (it finds the one it was built in, or `LYN_RUST_ROOT`).
+
+## How an App Runs
+
+`lynrs serve` turns each `.lynrs` file into a `.rs` file with the same line numbers (`.lyn-cache/app/src`), builds them with `cargo` as one program, and runs it. Functions, types, constants and everything else in a file are your Rust, compiled as it is; markup becomes calls of `lyn::rt`, and event handlers and what depends on state also become JavaScript. A compile error is shown at its line of the `.lynrs` file, in the terminal and on the open page, while the last build keeps running.
+
+- `pub` functions, structs, enums and constants of other `.lynrs` files are there without a `use`.
+- A function that an event handler calls is a **server function**: `onClick={|| msg = shout("hey")}` runs `shout` on the server. Only functions that browser code calls can be called from outside. Parameters and results are numbers, `bool`, `String`, `Option`, `Vec`, maps, tuples, `Json`, and structs and enums (without data) of `.lynrs` files made of these; a `&Request` parameter gets the request. `Err(String)` is a message for the visitor, which `match half(n) { Ok(v) => ..., Err(e) => ... }` in a handler can read; any other error is logged and stays on the server.
+- A page is a component with `#[route("GET", "/item/{id}")]`, or the one of a file in `ui/pages`. Its parameters are those of its address. `Page::title()`, `Page::head()`, `Page::redirect()`, `Page::path()` and `Page::query("q", "")` are about the page.
+- `#[auth]`, `#[permission]` and `#[rate_limit]` run for pages, endpoints and server functions called by a browser, and a component whose `#[permission]` the visitor doesn't have renders nothing. Where an attribute would guard nothing it is an error (`LYNRS011`). A function with `#[admin]` and no guard of its own answers only who the Admin Console lets in, also at its `#[route]`. (Your own Rust calling a function is an ordinary call: guards are for calls from outside.)
+- Your users, a database, middlewares: `"bootstrap": "setup.rs"` in `lyn.json` names a Rust file with `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`. `s.user(|req| ...)` says who is asking. Without it, whoever the Admin Console lets in is the one user.
+
+The bundled example apps are different: their server functions are part of `lynrs` (`"demo"` in their `lyn.json`), and their markup uses some shorthands that aren't Rust.
+
+## Conditions: `if`
+
+An `if` that reads state works the way it reads. Locals computed from state are computed again in the browser, with the values given in branches and loops, and so is the markup the component returns, with its handlers:
+
+```rust
+pub fn Inbox(messages: &[Message]) -> Node {
+    let mut unread = state(12);
+    let mut open: Option<i64> = state(None);
+
+    let mut label = "No messages";
+    if unread > 9 { label = "Lots of messages"; } else if unread > 0 { label = "A few messages"; }
+
+    if let Some(id) = open {
+        return (<article><button onClick={|| open = None}>Back</button><p>Message {id}</p></article>);
+    }
+    return (
+        <section>
+            <h2>{label}</h2>
+            <button onClick={|| unread = 0}>Mark as read</button>
+            <ul>{messages.iter().map(|m| <li key={m.id} onClick={|| open = Some(m.id)}>{m.subject}</li>)}</ul>
+        </section>
+    );
+}
+```
+
+`if`/`else`, `if let`, `let ... else`, `match`, `for`, `while`, early returns, an `if` or `match` at the end, markup in a local, and `Page::title()` in a branch all follow state. What the browser can't follow or run is an error at its line, never a page that stays as it was:
+
+| Code that depends on state | Write instead |
+| --- | --- |
+| A function of yours on a value that changes: `let rows = search(&query);` (`LYNRS012`) | Call it in the event handler and keep the result in a state. |
+| A method or a `std` function the browser doesn't have (`LYNRS012`) | Compute it on the server: in a `let` that reads no state, or a server function. |
+| `return` in a loop, or a local changed one field at a time (`LYNRS014`) | Find what you look for first, then choose with `if`; give a local whole values with `=`. |
+| A component tag in markup that is rendered again, or given a value that changes (`LYNRS013`) | Keep the tag where it always is and put the `if` inside the component, or write its markup there. |
+| `7 / n` where the type isn't known, `{:?}`, `.collect()` without a type (`LYNRS012`) | Declare the type; use `{}`. |
+
+The types of what a handler does are checked where the compiler knows them (a string for a number is an error), not by `rustc`: handlers only exist as JavaScript. Numbers there are exact up to 2^53, and don't overflow at the end of their type.
+
+### What the Page of a Visitor Has
+
+The server decides a condition that reads no state, once, and the browser gets the answer. A page has no value that only markup, handlers and titles its visitor can't come to need: not in `if is_admin { ... }` or after `if !is_admin { return ...; }`, not with state in the same condition (`if open && is_admin`, in either order), and not through locals that hold such conditions. A value whose condition the server can't work out (it depends on an item of a list, or on a closure) is the error `LYNRS014`: compute that condition in a `let` of its own.
+
+What a page does have:
+
+- the first value of each `state()`, `context()` and `live()` that something the visitor can come to reads, whole;
+- of the server's values, what browser code reads: of a row in a list the fields it reads, but of every row. A row that is kept in a state, compared or passed to a server function is sent whole. A list whose rows are chosen by state is sent whole; choose on the server what a visitor may not have;
+- the answers to the server's conditions (`true` or `false`), and the arithmetic with state: `if limit * n > 3 { note }` sends `limit` and `note` to everyone;
+- the code of every handler and every branch, with the text and the literals in it, for everyone. Don't write a secret in markup, and check permissions again in the server functions handlers call.
+
+A server value that only a branch on state shows (`{if open { day(created) } else { "" }}`) is computed when the page is rendered, whether it is open or not.
 
 ## Full-Stack Showcase Apps
 
@@ -58,6 +125,8 @@ cargo run -- serve examples/taskboard --port 8080  # Rust TaskBoard (DnD, CSV Im
 cargo run -- serve examples/roster --port 8080     # ShiftGrid Hospital Roster
 cargo run -- serve examples/coop --port 8080       # BayaniCoop Member Portal
 ```
+
+Use them to look around; `tests/native_app` is an app written the way yours would be.
 
 ## Security & Hardening Baseline (H-01..H-35)
 
