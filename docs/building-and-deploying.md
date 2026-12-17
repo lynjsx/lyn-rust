@@ -100,15 +100,14 @@ location / {
 
 The `Host` must be the one the browser sent. With another one, server functions and forms answer `Cross-site RPC request refused`.
 
-Then tell the app to believe the proxy's headers, in the setup file. Without this, all visitors have the proxy's address, so they share every
-[rate limit](auth-and-middleware.md#rate-limits):
+Then tell the app to believe the proxy's headers, with a variable in `.env` or the service. Without it, all visitors have the proxy's address, so they share every
+[rate limit](auth-and-middleware.md#rate-limits), and the app doesn't know that they use HTTPS:
 
-```rust
-// in setup()
-if s.production {
-    s.app.trusted_proxies = vec!["127.0.0.1".into()];
-}
+```text
+LYN_TRUSTED_PROXIES=127.0.0.1
 ```
+
+Several are separated by commas, and a range is written as `10.0.0.0/8`. In the setup file, `s.app.trusted_proxies` is the same list.
 
 ## What production mode changes
 

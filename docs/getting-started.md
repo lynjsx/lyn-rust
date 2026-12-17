@@ -243,6 +243,7 @@ Lines may start with `export`, values may be quoted, `#` starts a comment, and `
 | `APP_SECRET` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it |
 | `APP_NAME` | The title of pages that don't call `Page::title()`, and of the admin console |
 | `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too |
+| `LYN_TRUSTED_PROXIES` | Whose word is taken for the [visitor's address](building-and-deploying.md#https-and-the-proxy) |
 | `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH` | [Admin console](admin.md#signing-in) |
 | `LYN_RUST_ROOT` | Where `lynrs` finds the framework's sources. From the process only |
 

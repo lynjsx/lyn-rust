@@ -337,7 +337,7 @@ impl Mesh {
                     "POST",
                     rpc_path,
                     &body,
-                    &incoming.remote_addr,
+                    incoming.visitor(),
                     incoming.user_id.as_deref(),
                 )
                 .map_err(|e| RpcError::internal(e))?;

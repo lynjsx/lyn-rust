@@ -14,7 +14,7 @@ use crate::config::Env;
 use crate::core::{escape_html, Node};
 use crate::db::{Connection, Migrator};
 use crate::dev::{render_error_page, Profiler, Studio};
-use crate::http::security::{is_dev_request_allowed, is_local_redirect};
+use crate::http::security::{is_dev_request_allowed, is_local_redirect, trusted_proxies};
 use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
@@ -189,7 +189,6 @@ struct Shared {
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
     limits: RateLimiter,
-    proxies: Vec<String>,
     /// Where `lynrs serve` says how the last build went
     status: Option<PathBuf>,
 }
@@ -207,7 +206,7 @@ impl Shared {
 
     fn check(&self, g: &Guard, name: &str, req: &Request) -> Result<(), Refused> {
         if let Some((max, secs)) = g.rate {
-            let r = self.limits.check(&format!("{}:{}", name, req.client_ip(&self.proxies)), max, secs);
+            let r = self.limits.check(&format!("{}:{}", name, req.visitor()), max, secs);
             if !r.allowed {
                 return Err(Refused { status: 429, message: "Too Many Requests", retry: r.retry_after });
             }
@@ -434,6 +433,9 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let mut app = App::new();
     app.set_production(production);
     app.rpc.debug = !production;
+    if let Some(list) = env.get("LYN_TRUSTED_PROXIES") {
+        app.trusted_proxies = trusted_proxies(&list)?;
+    }
     let public = dir.join(&config.public);
     if public.is_dir() {
         app.set_public_dir(public.clone());
@@ -476,7 +478,6 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         user,
         ability,
         limits: RateLimiter::new(),
-        proxies: app.trusted_proxies.clone(),
         status,
     });
 

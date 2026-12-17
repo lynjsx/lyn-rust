@@ -124,7 +124,7 @@ A response is sent in one piece. Streams and server-sent events aren't possible.
 | `req.param("id")`, `req.query_param("q")`, `req.header("accept")`, `req.cookie("who")` | `Option<&str>` |
 | `req.form`, `req.files` | The fields and files of a form |
 | `req.body`, `req.body_str()`, `req.json()` | The body: bytes, text, parsed |
-| `req.client_ip(&proxies)` | The visitor's address, with the [proxies](building-and-deploying.md#https-and-the-proxy) whose `X-Forwarded-For` you believe |
+| `req.visitor()`, `req.is_https` | The visitor's address, and whether they use HTTPS, as a [trusted proxy](building-and-deploying.md#https-and-the-proxy) says |
 
 A body can be 10 MB (a 413 otherwise); `s.app.max_upload_bytes = 50 * 1024 * 1024;` in the [setup file](getting-started.md#the-setup-file) allows more. It is read
 into memory.

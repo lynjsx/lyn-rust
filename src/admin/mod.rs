@@ -307,7 +307,7 @@ impl AdminPanel {
         if req.method != "POST" {
             return Response::json_raw(405, r#"{"ok":false,"error":"Method Not Allowed"}"#);
         }
-        let rl = self.login_limiter.check(&format!("admin_login:{}", req.remote_addr), 10, 60);
+        let rl = self.login_limiter.check(&format!("admin_login:{}", req.visitor()), 10, 60);
         if !rl.allowed {
             return Response::json_raw(429, r#"{"ok":false,"error":"Too many login attempts; please wait"}"#);
         }

@@ -105,7 +105,7 @@ the item.
 
 There is one password for the console, and no list of users: what you type as email is only a name to show. The button "Sign in as Local Dev Admin" on the sign-in page doesn't work in
 0.1.0. A session lasts eight hours, and ends when the app restarts. After ten attempts in a minute from one address, the next
-get a 429; behind a proxy that is one count for all visitors.
+get a 429.
 
 A hash keeps the password itself out of your files. Make one with Python, and put it in single quotes in `.env`:
 

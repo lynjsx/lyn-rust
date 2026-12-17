@@ -159,6 +159,8 @@ impl App {
     pub fn handle(&self, req: &mut Request) -> Response {
         let started = Instant::now();
         let path = req.path.clone();
+        req.is_https = req.is_https_effective(&self.trusted_proxies);
+        req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
 
         // H-01: Studio & HMR are answered BEFORE global middleware and CORS, and disabled in production
         if path == "/_lyn/studio" || path.starts_with("/_lyn/studio/") {
@@ -319,7 +321,7 @@ impl App {
 
     fn finalize(&self, req: &Request, mut res: Response, started: Instant, record_profile: bool) -> Response {
         if let Some(sh) = &self.security_headers {
-            sh.apply(&mut res, req.is_https_effective(&self.trusted_proxies));
+            sh.apply(&mut res, req.is_https);
         }
         if record_profile {
             if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
@@ -330,7 +332,7 @@ impl App {
                     path: req.path.clone(),
                     status: res.status,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    remote_ip: req.client_ip(&self.trusted_proxies).to_string(),
+                    remote_ip: req.visitor().to_string(),
                 });
             }
         }
