@@ -11,7 +11,6 @@ What Lyn Rust does by itself, and what you must do.
 5. Return `RpcError`, or a `String` that you wrote for the visitor. The text of a SQL error as a `String` is shown to everyone.
 6. Keep secrets out of states, and out of markup and handlers: [what the page has](components.md#what-the-visitors-page-has).
 7. Behind a proxy, set [`LYN_TRUSTED_PROXIES`](building-and-deploying.md#https-and-the-proxy), or rate limits count all visitors as one.
-8. After a change to `lyn.json`, look whether the setup file still runs: a file with a typo is [ignored](getting-started.md#configuration-lynjson).
 
 ## Output
 

@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use super::{object, Comp, Here, HERE};
 use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
 use crate::auth::Permissions;
-use crate::compiler::{AdminPanelType, LynConfig};
+use crate::compiler::AdminPanelType;
 use crate::config::Env;
 use crate::core::{escape_html, Node};
 use crate::db::{Connection, Migrator};
@@ -18,6 +18,7 @@ use crate::http::security::{is_dev_request_allowed, is_local_redirect, trusted_p
 use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
+use crate::native::settings::load_or_say;
 use crate::queue::Queue;
 use crate::schedule::{unix_to_cron_time, Scheduler};
 use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
@@ -443,7 +444,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     if production {
         Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
     }
-    let config = LynConfig::load(dir);
+    let config = load_or_say(dir)?;
 
     let live = LiveHub::new();
     *HUB.get_or_init(Default::default).write().unwrap() = Some(live.clone());

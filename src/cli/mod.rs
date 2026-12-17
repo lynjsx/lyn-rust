@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::admin::{AdminOptions, AdminPanel};
 use crate::auth::Permissions;
 use crate::compiler::{compile_source, render_component_ssr_ext, CompiledProject, LynConfig, SsrRenderOpts};
-use crate::native::run as native_run;
+use crate::native::{run as native_run, settings};
 use crate::config::Env;
 use crate::core::escape_attr_into;
 use crate::crypto::random_hex;
@@ -33,6 +33,13 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
     }
     let cmd = args[1].as_str();
     let rest = &args[2..];
+
+    if matches!(cmd, "list" | "compile" | "cache" | "build" | "split:plan") {
+        if let Some(d) = broken_settings(first_positional(rest, ".")) {
+            let _ = writeln!(out, "{}", native_run::show(&d));
+            return 1;
+        }
+    }
 
     match cmd {
         "help" | "--help" | "-h" => {
@@ -105,6 +112,13 @@ Commands:
   version / help                                 Print version or help
 "#
     )
+}
+
+/// What is wrong with the lyn.json of a project, or of the project a file is in.
+fn broken_settings(target: &str) -> Option<crate::compiler::jsx_parser::Diagnostic> {
+    let p = Path::new(target);
+    let dir = if p.is_file() { native_run::project_of(&fs::canonicalize(p).ok()?)? } else { p.to_path_buf() };
+    settings::load(&dir).err()
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -271,6 +285,8 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
     let (files_checked, diagnostics) = if path.is_file() {
         let src = fs::read_to_string(path).unwrap_or_default();
         (1usize, native_run::check_file(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), &src))
+    } else if let Some(d) = broken_settings(target) {
+        (0, vec![d])
     } else {
         let proj = CompiledProject::scan_and_compile(path);
         let mut found = proj.diagnostics;

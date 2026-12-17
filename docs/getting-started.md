@@ -131,11 +131,11 @@ file's own.
 | `public` | `public` | Folder with static files |
 | `navigation` | `spa` | `spa`: links swap the page in place. `ssr`: they load it normally. See [Navigation](pages.md#navigation) |
 | `bootstrap` | none | A Rust file with `pub fn setup(...)`, for example `setup.rs` |
+| `migrations` | `database/migrations` | Folder with [migrations](database.md#migrations) |
 | `cache` | `.lyn-cache` | Folder for generated code and builds. Don't commit it |
 
-Other keys are ignored. **A `lyn.json` that isn't valid JSON is ignored as a whole, without a message**: the app then runs with the defaults
-and without your setup file. `lynrs check` doesn't notice either, so check the file with a JSON tool when something seems
-off.
+Another key, or a file that isn't valid JSON, is an error: `lyn.json:2:26: this isn't valid JSON: there must be no comma before }`. The built app doesn't start with one
+either. Without a `lyn.json`, the defaults count.
 
 ## The setup file
 

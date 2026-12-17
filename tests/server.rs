@@ -134,3 +134,39 @@ fn an_account_of_the_app_is_not_an_admin() {
     let (status, _, body) = s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], r#"{"email":"bob@example.com","password":"coffee"}"#);
     assert_eq!(status, 401, "{body}");
 }
+
+fn lynrs(args: &[&str]) -> (u8, String) {
+    let args: Vec<String> = std::iter::once("lynrs").chain(args.iter().copied()).map(str::to_string).collect();
+    let mut out = Vec::new();
+    let code = lyn::cli::run(&args, &mut out);
+    (code, String::from_utf8(out).unwrap())
+}
+
+/// An empty folder of a test.
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A comma too many in lyn.json is an error with its place, not an app without its setup.
+#[test]
+fn a_broken_lyn_json_stops_everything() {
+    let dir = folder("broken");
+    let at = dir.to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+    std::fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node { return (<p>hello</p>); }").unwrap();
+    std::fs::write(dir.join("lyn.json"), "{\n  \"bootstrap\": \"setup.rs\",\n}\n").unwrap();
+    for command in ["check", "list", "build", "cache", "split:plan", "migrate"] {
+        let (code, says) = lynrs(&[command, &at]);
+        assert!(code == 1 && says.contains("lyn.json:2:26") && says.contains("no comma before }"), "{command}: {code} {says}");
+    }
+    let (code, says) = lynrs(&["check", &format!("{at}/ui/pages/index.lynrs")]);
+    assert!(code == 1 && says.contains("lyn.json:2"), "{says}");
+    // Also the built program, which reads it on the server
+    let (_, exe) = common::program(APP);
+    let done = std::process::Command::new(exe).current_dir(&dir).args(["--port", "1"]).output().unwrap();
+    let says = String::from_utf8_lossy(&done.stderr);
+    assert!(!done.status.success() && says.contains("the app doesn't start: lyn.json:2:26"), "{says}");
+}

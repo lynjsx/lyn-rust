@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use super::codegen::{translate, App};
+use super::settings;
 use crate::compiler::jsx_parser::Diagnostic;
 use crate::compiler::project::{collect_lynrs_files, LynConfig};
 use crate::config::Env;
@@ -49,7 +50,10 @@ pub fn check_file(file: &Path, text: &str) -> Vec<Diagnostic> {
     let Some(dir) = project_of(file) else {
         return translate(vec![(file.to_string_lossy().into_owned(), text.to_string())], "").problems;
     };
-    let config = LynConfig::load(&dir);
+    let config = match settings::load(&dir) {
+        Ok(c) => c,
+        Err(d) => return vec![Diagnostic { line: 1, col: 1, message: format!("lyn.json:{}: {}", d.line, d.message), file: file.to_string_lossy().into_owned(), ..d }],
+    };
     if config.demo.is_some() {
         return crate::compiler::compile_source(text, &file.to_string_lossy()).diagnostics;
     }
@@ -359,15 +363,20 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
     let mut app = Running(None);
     let mut last = String::new();
     let mut first = true;
+    // (while lyn.json can't be read, the app that runs goes on with the one it has)
+    let mut config = LynConfig::default();
     loop {
-        let config = LynConfig::load(&builder.dir);
+        let read = settings::load_or_say(&builder.dir);
+        if let Ok(c) = &read {
+            config = c.clone();
+        }
         let now = fingerprint(&builder.dir, &config);
         if now != last {
             let status = builder.app_dir(&config).join("status/build.txt");
             let _ = writeln!(out, "[lynrs] building {}{}", dir.display(), if first { " (the first build compiles lyn-rust too)" } else { "" });
             let _ = out.flush();
             first = false;
-            match builder.build(&config) {
+            match read.and_then(|c| builder.build(&c)) {
                 Ok(exe) => {
                     app.stop();
                     write(&status, &format!("ok {}\n", now))?;
@@ -413,7 +422,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
 /// `lynrs build`: one optimized program.
 pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let builder = Builder::new(dir, true)?;
-    let config = LynConfig::load(&builder.dir);
+    let config = settings::load_or_say(&builder.dir)?;
     let _ = writeln!(out, "[lynrs] building {} (optimized: this takes a while)", dir.display());
     let _ = out.flush();
     let exe = match builder.build(&config) {
@@ -436,7 +445,7 @@ pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
 pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, String> {
     let env = Env::load_file(dir.join(".env"));
     let builder = Builder::new(dir, env.is_production())?;
-    let config = LynConfig::load(&builder.dir);
+    let config = settings::load_or_say(&builder.dir)?;
     let exe = match builder.build(&config) {
         Ok(e) => e,
         Err(e) => {
@@ -459,7 +468,7 @@ pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, S
 /// `lynrs migrate`, `migrate:status` and `migrate:rollback`.
 pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String> {
     let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
-    let config = LynConfig::load(&dir);
+    let config = settings::load_or_say(&dir)?;
     let folder = dir.join(&config.migrations);
     let m = Migrator::from_dir(&folder)?;
     if m.is_empty() {
