@@ -267,6 +267,20 @@ fn a_page_has_only_the_fields_it_reads() {
     assert!(s.get("/p/whole").1.contains("H1DDEN"));
 }
 
+/// `live()` and `publish()`: the channels of the app's components are open, and no others.
+#[test]
+fn live_values() {
+    let s = Server::start(&[]);
+    let page = s.get("/live").1;
+    assert!(page.contains(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10]}}"#), "{page}");
+    assert_eq!(s.rpc("tick", "[]", &[]).1, r#"{"ok":true,"result":1}"#);
+    let (status, body) = s.get("/_lyn/live?channels=ticks&since=0");
+    assert!(status == 200 && body.contains(r#""channel":"ticks""#), "{body}");
+    assert!(!s.get("/_lyn/live?channels=ticks&since=1").1.contains(r#""channel":"ticks""#));
+    assert_eq!(s.get("/_lyn/live?channels=other").0, 403);
+    assert_eq!(s.rpc("ticks", "[10]", &[]).1, r#"{"ok":true,"result":10}"#);
+}
+
 #[test]
 fn browser_code_does_what_the_rust_does() {
     if Command::new("node").arg("--version").output().is_err() {

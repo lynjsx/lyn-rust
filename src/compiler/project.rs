@@ -285,7 +285,11 @@ impl CompiledProject {
         // An app of one's own is compiled by `native`: what it can't follow is an error there
         if config.demo.is_none() {
             let all = crate::native::run::sources(&root, &config);
-            diagnostics = crate::native::codegen::translate(all, &pages_prefix).problems;
+            let app = crate::native::codegen::translate(all, &pages_prefix);
+            for p in &mut pages {
+                p.is_interactive = app.scripts.iter().any(|s| s.0 == p.component);
+            }
+            diagnostics = app.problems;
         }
 
         Self {

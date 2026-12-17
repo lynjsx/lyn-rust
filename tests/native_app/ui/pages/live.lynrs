@@ -1,0 +1,18 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+
+static TICKS: AtomicI64 = AtomicI64::new(0);
+
+pub fn ticks(by: i64) -> i64 { TICKS.load(Ordering::SeqCst) * by }
+
+pub fn tick() -> i64 {
+    let n = TICKS.fetch_add(1, Ordering::SeqCst) + 1;
+    publish("ticks");
+    n
+}
+
+#[route("GET", "/live")]
+pub fn LivePage() -> Node {
+    let by = 10;
+    let mut n = live("ticks", ticks(by));
+    return (<main><button id="inc" onClick={|| { tick(); }}>tick</button><p id="label">{n} ticks</p></main>);
+}

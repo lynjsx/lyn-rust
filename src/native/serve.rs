@@ -12,11 +12,13 @@ use crate::auth::Permissions;
 use crate::compiler::{AdminPanelType, LynConfig};
 use crate::config::Env;
 use crate::core::{escape_html, Node};
+use crate::db::Connection;
 use crate::dev::{render_error_page, Profiler, Studio};
 use crate::http::security::{is_dev_request_allowed, is_local_redirect};
 use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
+use crate::queue::Queue;
 use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
 
 pub type Render = fn(&mut Request) -> Result<Node, Response>;
@@ -103,6 +105,9 @@ pub struct Setup<'a> {
     pub permissions: Permissions,
     pub admin: AdminPanel,
     pub production: bool,
+    /// The app's database and job queue, for Studio to show
+    pub db: Option<Connection>,
+    pub queue: Option<Queue>,
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
 }
@@ -407,11 +412,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
-    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, user: None, ability: None };
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, user: None, ability: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
     }
-    let (user, ability) = (setup.user.take(), setup.ability.take());
+    let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
 
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
     let sh = Arc::new(Shared {
@@ -536,6 +541,8 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     if !production {
         let mut studio = Studio::new(Arc::new(app.clone()), profiler, dir, env);
         studio.live = Some(live);
+        studio.db = db;
+        studio.queue = queue;
         app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
         if hot {
             let (s, id) = (sh, build_id.to_string());
