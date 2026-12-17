@@ -113,6 +113,14 @@ impl fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
+/// What a database or a file says is for the log, not for the visitor: `db.query(...)?` in a function that returns
+/// `Result<_, RpcError>`. Say what the visitor may read with `RpcError::bad_request("...")`.
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        Self::internal(message)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgType {
     Any,

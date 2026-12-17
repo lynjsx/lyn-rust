@@ -4,5 +4,5 @@
   "pages": "ui/pages",
   "public": "public",
   "navigation": "spa",
-  "demo": "roster"
+  "bootstrap": "setup.rs"
 }

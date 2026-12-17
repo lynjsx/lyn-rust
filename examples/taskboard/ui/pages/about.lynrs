@@ -1,5 +1,6 @@
-#[route("GET", "/about")]
+// Nothing changes here, so the page has no JavaScript of its own.
 pub fn About() -> Node {
+    Page::title("About · TaskBoard");
     return (
         <article class="card">
             <h1>About Rust TaskBoard</h1>

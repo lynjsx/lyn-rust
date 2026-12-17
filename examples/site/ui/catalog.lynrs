@@ -1,0 +1,34 @@
+// What the shop sells. The browser only gets what a page reads of it.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Product {
+    pub sku: String,
+    pub name: String,
+    pub price: i64, // in cents
+    pub about: String,
+}
+
+pub fn catalog() -> Vec<Product> {
+    [
+        ("green-tea", "Green tea", 450, "Sencha from Shizuoka."),
+        ("black-tea", "Black tea", 390, "Assam, strong and malty."),
+        ("mug", "Mug", 1200, "Stoneware, 350 ml."),
+        ("teapot", "Teapot", 3400, "Cast iron, 0.8 l."),
+    ]
+    .map(|(sku, name, price, about)| Product { sku: sku.to_string(), name: name.to_string(), price, about: about.to_string() })
+    .to_vec()
+}
+
+pub fn money(cents: i64) -> String {
+    format!("${}", number_format(cents as f64 / 100.0, 2))
+}
+
+#[route("GET", "/api/health")]
+pub fn health() -> Json {
+    Json::from_pairs([("ok", Json::from(true)), ("app", Json::from("Tea shop"))])
+}
+
+#[route("GET", "/api/catalog")]
+pub fn api_catalog() -> Vec<Product> {
+    catalog()
+}

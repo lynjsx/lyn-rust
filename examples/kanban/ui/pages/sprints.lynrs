@@ -1,56 +1,54 @@
-#[route("GET", "/sprints")]
-pub fn Sprints() -> Node {
-    let mut data = live("kanban_board", load_sprints_overview("SFL"));
-    let mut user = state(null);
+#[auth(redirect = "/login")]
+pub fn Sprints(req: &Request) -> Node {
+    let code = Page::query("project", "SFL");
+    let mut data: SprintsData = live("kanban_board", load_sprints_overview(&code));
+    let user = me(req);
+    let is_lead = user.as_ref().is_some_and(|u| u.role == "admin" || u.role == "lead");
+    let (today, later) = (lyn::dates::today_ymd(), lyn::dates::add_days_ymd(&lyn::dates::today_ymd(), 14));
     let mut toast = context("toast", "");
 
-    let proj = data.project;
-    let proj_id = coalesce(proj.id, 1);
-    let proj_code = coalesce(proj.code, "SFL");
-    let proj_color = coalesce(proj.color, "#6366f1");
-    let active_sprint_id = coalesce(data.activeSprintId, 0);
-    let is_lead = user != null && (user.role == "admin" || user.role == "lead");
+    let proj = &data.project;
+    let proj_id = proj.id;
+    let proj_code = &proj.code;
+    let proj_color = &proj.color;
+    Page::title(format!("Sprints & Backlog · {proj_code} — SprintFlow"));
+    let active_sprint_id = data.active_sprint_id;
 
-    let (bal_job, bal_status, bal_err, bal_load, run_balance) = call(|| {
-        let d = dispatch_auto_balance(proj_id);
-        process_kanban_jobs(3);
-        return d;
-    }, lazy: true);
+    let (bal_job, _, bal_err, bal_load, run_balance, ..) = call(|project: i64| dispatch_auto_balance(project));
 
     let mut drag_task_id = state(0);
     let mut drop_sprint_id = state(-1);
     let mut modal_open = state(false);
-    let mut modal_z = state(500);
     let mut s_name = state("");
     let mut s_goal = state("");
-    let mut s_start = state("");
-    let mut s_end = state("");
+    let mut s_start = state(today);
+    let mut s_end = state(later);
     let mut s_err = state("");
 
-    let move_to_sprint = |tid, target_sid| {
+    let move_to_sprint = |tid: i64, target_sid: i64| {
         drag_task_id = 0;
         drop_sprint_id = -1;
-        if to_int(tid) <= 0 { return; }
-        try {
-            assign_task_sprint(to_int(tid), to_int(target_sid));
-            data = load_sprints_overview(proj_code);
-            toast = if to_int(target_sid) > 0 { "Task moved to sprint." } else { "Task returned to backlog." };
-        } catch (err) {
-            toast = err.message;
+        if tid <= 0 { return; }
+        match assign_task_sprint(tid, target_sid) {
+            Ok(_) => {
+                data = load_sprints_overview(proj_code);
+                toast = if target_sid > 0 { "Task moved to sprint." } else { "Task returned to backlog." };
+            }
+            Err(err) => { toast = err; }
         }
     };
 
-    let change_sprint_status = |sid, status| {
-        try {
-            let r = transition_sprint(to_int(sid), status);
-            data = load_sprints_overview(proj_code);
-            toast = if r.rolledOver > 0 {
-                "Sprint completed — " + to_string(r.rolledOver) + " unfinished task(s) rolled over."
-            } else {
-                "Sprint marked " + status + "."
-            };
-        } catch (err) {
-            toast = err.message;
+    let change_sprint_status = |sid: i64, status: &str| {
+        match transition_sprint(sid, status) {
+            Ok(r) => {
+                data = load_sprints_overview(proj_code);
+                toast = if r.rolled_over > 0 {
+                    format!("Sprint completed — {} unfinished task(s) rolled over.", r.rolled_over)
+                } else {
+                    format!("Sprint marked {status}.")
+                };
+            }
+            Err(err) => { toast = err; }
         }
     };
 
@@ -58,30 +56,26 @@ pub fn Sprints() -> Node {
         s_name = "";
         s_goal = "";
         s_err = "";
-        modal_z = z_index_next("modal");
         modal_open = true;
     };
 
-    let close_modal = || {
-        z_index_release("modal");
-        modal_open = false;
-    };
+    let close_modal = || modal_open = false;
 
-    let submit_sprint = |e| {
+    let submit_sprint = |e: Event| {
         e.preventDefault();
         s_err = "";
-        try {
-            create_sprint(proj_id, s_name, s_goal, s_start, s_end);
-            data = load_sprints_overview(proj_code);
-            toast = "Created sprint '" + s_name + "'.";
-            close_modal();
-        } catch (err) {
-            s_err = err.message;
+        match create_sprint(proj_id, s_name, s_goal, s_start, s_end) {
+            Ok(_) => {
+                data = load_sprints_overview(proj_code);
+                toast = format!("Created sprint '{s_name}'.");
+                close_modal();
+            }
+            Err(err) => { s_err = err; }
         }
     };
 
     let do_balance = || {
-        run_balance();
+        run_balance(proj_id);
         toast = "Running durable Queue capacity auto-balancer...";
     };
 
@@ -97,87 +91,86 @@ pub fn Sprints() -> Node {
                 </div>
 
                 <div class="head-actions">
-                    {map(data.projects, |p| (
-                        <a key={p.id} href={"/sprints?project=" + urlencode(p.code)} class={cx("chip", { "active": p.code == proj_code })}>
+                    {data.projects.iter().map(|p| (
+                        <a key={p.id} href={format!("/sprints?project={}", url_encode(&p.code))} class={cx!("chip", { "active": p.code == *proj_code })}>
                             {p.code}
                         </a>
                     ))}
-                    {is_lead ? (
+                    {if is_lead {
                         <>
                             <button type="button" class="btn btn-ghost" onClick={do_balance} disabled={bal_load}>
-                                {bal_load ? "⚡ Balancing..." : "⚡ Auto-Balance Unassigned"}
+                                {if bal_load { "⚡ Balancing..." } else { "⚡ Auto-Balance Unassigned" }}
                             </button>
                             <button type="button" class="btn btn-primary" onClick={open_new_sprint}>+ New Sprint</button>
                         </>
-                    ) : null}
+                    }}
                 </div>
             </header>
 
-            {bal_status == "success" && bal_job != null && bal_job.jobId ? (
+            {if let Some(job) = &bal_job {
                 <div class="alert alert-ok row-between">
-                    <span>Auto-balance job <strong>#{bal_job.jobId}</strong> finished!</span>
+                    <span>Auto-balance job <strong>#{job.job_id}</strong> finished!</span>
                     <div class="row-gap">
                         <button type="button" class="btn btn-sm btn-ghost" onClick={|| data = load_sprints_overview(proj_code)}>↻ Refresh</button>
-                        <a href={"/jobs/" + to_string(bal_job.jobId)} class="btn btn-sm btn-primary">View Job Report →</a>
+                        <a href={format!("/jobs/{}", job.job_id)} class="btn btn-sm btn-primary">View Job Report →</a>
                     </div>
                 </div>
-            ) : null}
-            {bal_err != null ? <div class="alert alert-danger">{bal_err}</div> : null}
+            }}
+            {if bal_err.is_some() { <div class="alert alert-danger">{bal_err}</div> }}
 
             <div class="sprint-stack">
-                {map(data.sprints, |sp| (
+                {data.sprints.iter().map(|sp| (
                     <section
                         key={sp.id}
-                        class={cx("panel", { "drop-target": drop_sprint_id == sp.id && drag_task_id > 0 })}
+                        class={cx!("panel", { "drop-target": drop_sprint_id == sp.id && drag_task_id > 0 })}
                         onDragOver={|e| { e.preventDefault(); if drop_sprint_id != sp.id { drop_sprint_id = sp.id; } }}
                         onDrop={|e| {
                             e.preventDefault();
-                            let tid = if drag_task_id > 0 { drag_task_id } else { to_int(e.dataTransfer ? e.dataTransfer.getData("text/plain") : 0) };
-                            move_to_sprint(tid, sp.id);
+                                                        move_to_sprint(drag_task_id, sp.id);
                         }}
                     >
                         <div class="row-between">
                             <div>
                                 <div class="row-gap">
                                     <h2>{sp.name}</h2>
-                                    <span class={cx("pill", "pill-" + sp.status)}>{upper(sp.status)}</span>
+                                    <span class={cx!("pill", format!("pill-{}", sp.status))}>{sp.status.to_uppercase()}</span>
                                 </div>
                                 <p class="small muted">{sp.start_date} → {sp.end_date} · {sp.goal}</p>
                             </div>
                             <div class="row-gap">
                                 <span class="small"><strong>{sp.done_pts}/{sp.total_pts} pts</strong> ({sp.pct}%)</span>
-                                {is_lead && sp.status == "planned" ? (
+                                {if is_lead && sp.status == "planned" {
                                     <button type="button" class="btn btn-sm btn-primary" onClick={|| change_sprint_status(sp.id, "active")}>
                                         Start Sprint
                                     </button>
-                                ) : null}
-                                {is_lead && sp.status == "active" ? (
+                                }}
+                                {if is_lead && sp.status == "active" {
                                     <button type="button" class="btn btn-sm btn-ghost" onClick={|| change_sprint_status(sp.id, "completed")}>
                                         Complete Sprint
                                     </button>
-                                ) : null}
+                                }}
                             </div>
                         </div>
 
                         <div class="progress-track">
-                            <div class="progress-fill" style={{ "width": to_string(sp.pct) + "%" }}></div>
+                            <div class="progress-fill" style={{ "width": format!("{}%", sp.pct) }}></div>
                         </div>
 
                         <div class="sprint-rows">
-                            {len(sp.tasks) == 0 ? <div class="small muted">Drop tasks here to schedule into this sprint.</div> : null}
-                            {map(sp.tasks, |t| (
+                            {if sp.tasks.len() == 0 { <div class="small muted">Drop tasks here to schedule into this sprint.</div> }}
+                            {sp.tasks.iter().map(|t| (
                                 <div
                                     key={t.id}
                                     draggable="true"
-                                    class={cx("sprint-row", { "row-done": t.is_done })}
+                                    class={cx!("sprint-row", { "row-done": t.is_done })}
                                     onDragStart={|e| {
                                         drag_task_id = t.id;
-                                        if e.dataTransfer { e.dataTransfer.setData("text/plain", to_string(t.id)); }
+                                        e.dataTransfer.setData("text/plain", t.id.to_string());
                                     }}
                                     onDragEnd={|| { drag_task_id = 0; drop_sprint_id = -1; }}
                                 >
                                     <div class="row-gap">
-                                        <span class={cx("prio-dot", "prio-" + t.priority)}></span>
+                                        <span class={cx!("prio-dot", format!("prio-{}", t.priority))}></span>
                                         <span class="task-code">{t.code}</span>
                                         <span>{t.title}</span>
                                     </div>
@@ -195,44 +188,43 @@ pub fn Sprints() -> Node {
                 ))}
 
                 <section
-                    class={cx("panel", { "drop-target": drop_sprint_id == 0 && drag_task_id > 0 })}
+                    class={cx!("panel", { "drop-target": drop_sprint_id == 0 && drag_task_id > 0 })}
                     onDragOver={|e| { e.preventDefault(); if drop_sprint_id != 0 { drop_sprint_id = 0; } }}
                     onDrop={|e| {
                         e.preventDefault();
-                        let tid = if drag_task_id > 0 { drag_task_id } else { to_int(e.dataTransfer ? e.dataTransfer.getData("text/plain") : 0) };
-                        move_to_sprint(tid, 0);
+                                                move_to_sprint(drag_task_id, 0);
                     }}
                 >
                     <div class="row-between">
-                        <h2>Product Backlog ({len(data.backlog)})</h2>
+                        <h2>Product Backlog ({data.backlog.len()})</h2>
                         <span class="small muted">Drag into any sprint above or click + Active Sprint</span>
                     </div>
                     <div class="sprint-rows">
-                        {len(data.backlog) == 0 ? <div class="small muted">Backlog is empty!</div> : null}
-                        {map(data.backlog, |t| (
+                        {if data.backlog.len() == 0 { <div class="small muted">Backlog is empty!</div> }}
+                        {data.backlog.iter().map(|t| (
                             <div
                                 key={t.id}
                                 draggable="true"
                                 class="sprint-row"
                                 onDragStart={|e| {
                                     drag_task_id = t.id;
-                                    if e.dataTransfer { e.dataTransfer.setData("text/plain", to_string(t.id)); }
+                                    e.dataTransfer.setData("text/plain", t.id.to_string());
                                 }}
                                 onDragEnd={|| { drag_task_id = 0; drop_sprint_id = -1; }}
                             >
                                 <div class="row-gap">
-                                    <span class={cx("prio-dot", "prio-" + t.priority)}></span>
+                                    <span class={cx!("prio-dot", format!("prio-{}", t.priority))}></span>
                                     <span class="task-code">{t.code}</span>
                                     <span>{t.title}</span>
                                 </div>
                                 <div class="row-gap">
                                     <span class="pts-pill">{t.story_points}pt</span>
                                     <span class="small muted">{t.assignee_name}</span>
-                                    {active_sprint_id > 0 ? (
+                                    {if active_sprint_id > 0 {
                                         <button type="button" class="btn btn-sm btn-primary" onClick={|| move_to_sprint(t.id, active_sprint_id)}>
                                             + Active Sprint
                                         </button>
-                                    ) : null}
+                                    }}
                                 </div>
                             </div>
                         ))}
@@ -240,8 +232,8 @@ pub fn Sprints() -> Node {
                 </section>
             </div>
 
-            {modal_open ? (
-                <div class="modal-backdrop" style={{ "z-index": modal_z }} onClick={close_modal}>
+            {if modal_open {
+                <div class="modal-backdrop" onClick={close_modal}>
                     <div class="modal-card" role="dialog" aria-modal="true" onClick={|e| e.stopPropagation()}>
                         <div class="modal-head">
                             <h2>Plan New Sprint</h2>
@@ -266,7 +258,7 @@ pub fn Sprints() -> Node {
                                     <input type="date" value={s_end} onInput={|e| s_end = e.target.value} required />
                                 </label>
                             </div>
-                            {s_err != "" ? <div class="alert alert-danger">{s_err}</div> : null}
+                            {if s_err != "" { <div class="alert alert-danger">{s_err}</div> }}
                             <div class="row-between">
                                 <button type="button" class="btn btn-ghost" onClick={close_modal}>Cancel</button>
                                 <button type="submit" class="btn btn-primary">Create Sprint</button>
@@ -274,7 +266,7 @@ pub fn Sprints() -> Node {
                         </form>
                     </div>
                 </div>
-            ) : null}
+            }}
         </div>
     );
 }

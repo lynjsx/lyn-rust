@@ -49,13 +49,13 @@ function parse(html) {
 const walk = (n, f) => { f(n); for (const k of n.kids || []) walk(k, f); };
 
 export class Page {
-  constructor(html, rpc) {
+  constructor(html, rpc, fetchFrom) {
     this.html = html;
     this.root = parse(html);
     this.defs = {};
     this.islands = [];
     const server = { callServer: async (fn, args) => rpc(fn, args) };
-    const sandbox = { console, queueMicrotask, setTimeout, URL, URLSearchParams, location: { pathname: '/', search: '', href: 'http://x/' } };
+    const sandbox = { console, queueMicrotask, setTimeout, URL, URLSearchParams, AbortController, fetch: fetchFrom, location: { pathname: '/', search: '', href: 'http://x/' } };
     sandbox.window = sandbox;
     vm.createContext(sandbox);
     vm.runInContext(lynJs, sandbox);
@@ -66,19 +66,31 @@ export class Page {
     sandbox.__pe.frag = (...kids) => flat(kids);
     const flat = (v) => (Array.isArray(v) ? v.flatMap(flat) : v === null || v === undefined || typeof v === 'boolean' ? [] : typeof v === 'object' && v.tag ? [v] : [{ text: sandbox.__pe.php.strval(v) }]);
     this.flat = flat;
-    sandbox.__lyn.extend = () => {};
+    const factories = {};
+    sandbox.__lyn.extend = (name, f) => { factories[name] = factories[name] || f; };
     sandbox.__lyn.register = (name, def) => { this.defs[name] = def; };
     this.sandbox = sandbox;
     walk(this.root, (n) => { if (n.tag === 'script' && 'data-lyn-components' in n.attrs) vm.runInContext(n.code, sandbox); });
     sandbox.__lyn.extend = add;
+    this.starts = [];
     walk(this.root, (n) => {
       if (n.tag === 'script' && n.attrs['data-pe-state']) {
         const data = JSON.parse(n.code);
         let el;
         walk(this.root, (x) => { if (x.attrs && x.attrs['data-pe-id'] === n.attrs['data-pe-state']) el = x; });
-        this.islands.push({ el, state: data.state, props: data.props, def: this.defs[el.attrs['data-pe-comp']] });
+        const isl = { el, state: data.state, props: data.props, def: this.defs[el.attrs['data-pe-comp']] };
+        this.islands.push(isl);
+        if (isl.def && isl.def.calls) {
+          const call = factories.call({ php: sandbox.__pe.php, report: () => {} });
+          this.starts.push(call.bind(isl.state, isl.state, isl.props, isl.def.calls, null, '').start);
+        }
       }
     });
+  }
+
+  /** Makes the requests a page makes when it is loaded. */
+  start() {
+    for (const f of this.starts) f();
   }
 
   /** What an element with these attributes' new values looks like. */

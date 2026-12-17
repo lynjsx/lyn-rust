@@ -1,0 +1,11 @@
+use lyn::db::SqlValue;
+use crate::bootstrap::db;
+
+#[route("GET", "/api/visits")]
+pub fn visits() -> Result<i64, String> { db().scalar_int("SELECT COUNT(*) FROM visits", &[]) }
+
+#[route("POST", "/api/visits")]
+pub fn visit(page: String) -> Result<i64, String> {
+    db().execute("INSERT INTO visits (page) VALUES (?)", &[SqlValue::from(page.as_str())])?;
+    visits()
+}

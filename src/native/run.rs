@@ -12,6 +12,7 @@ use crate::compiler::jsx_parser::Diagnostic;
 use crate::compiler::project::{collect_lynrs_files, LynConfig};
 use crate::config::Env;
 use crate::crypto::sha256_hex;
+use crate::db::{Connection, Migrator};
 use crate::json::Json;
 
 /// The `.lynrs` files of a project: each with its path from the project's folder.
@@ -84,6 +85,31 @@ fn root() -> Result<PathBuf, String> {
     Err("lynrs builds an app with the sources of lyn-rust, and could not find them: set LYN_RUST_ROOT to a checkout".into())
 }
 
+/// An error of `rustc`, about a line of a `.lynrs` file (or of the app's setup).
+#[derive(Debug, Clone)]
+pub struct RustError {
+    pub file: String,
+    pub line: usize,
+    pub code: String,
+    pub message: String,
+    /// All of it, as the terminal shows it
+    pub text: String,
+}
+
+impl RustError {
+    pub fn diagnostic(&self) -> Diagnostic {
+        Diagnostic {
+            file: if self.file.is_empty() { "lyn.json".into() } else { self.file.clone() },
+            line: self.line,
+            col: 1,
+            severity: crate::compiler::DiagnosticSeverity::Error,
+            code: if self.code.is_empty() { "rustc".into() } else { self.code.clone() },
+            message: self.message.clone(),
+            hint: None,
+        }
+    }
+}
+
 pub struct Builder {
     pub dir: PathBuf,
     pub release: bool,
@@ -150,33 +176,45 @@ impl Builder {
     /// Builds the app: its program, or what is wrong with it.
     pub fn build(&self, config: &LynConfig) -> Result<PathBuf, String> {
         let (app, out) = self.write(config)?;
+        self.cargo("build", &app, &out).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
+        Ok(out.join("target").join(if self.release { "release" } else { "debug" }).join(format!("app{}", std::env::consts::EXE_SUFFIX)))
+    }
+
+    /// Has `rustc` check the app, without building it.
+    pub fn check(&self, config: &LynConfig) -> Result<(), Vec<RustError>> {
+        let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
+        let (app, out) = self.write(config).map_err(one)?;
+        self.cargo("check", &app, &out)
+    }
+
+    fn cargo(&self, what: &str, app: &App, out: &Path) -> Result<(), Vec<RustError>> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
         let mut cmd = Command::new(&cargo);
-        cmd.current_dir(&out).args(["build", "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
+        cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
         if self.release {
             cmd.arg("--release");
         }
-        let done = cmd.stdin(Stdio::null()).output().map_err(|e| format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e))?;
+        let done = cmd.stdin(Stdio::null()).output().map_err(|e| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e)))?;
         if done.status.success() {
-            let exe = out.join("target").join(if self.release { "release" } else { "debug" }).join(format!("app{}", std::env::consts::EXE_SUFFIX));
-            return Ok(exe);
+            return Ok(());
         }
-        let mut errors: Vec<String> = Vec::new();
+        let mut errors: Vec<RustError> = Vec::new();
         for line in String::from_utf8_lossy(&done.stdout).lines() {
-            if let Some(e) = self.message(&app, line) {
-                if !errors.contains(&e) {
+            if let Some(e) = self.message(app, line) {
+                if !errors.iter().any(|x| x.text == e.text) {
                     errors.push(e);
                 }
             }
         }
         if errors.is_empty() {
-            errors.push(String::from_utf8_lossy(&done.stderr).trim().to_string());
+            errors = one(String::from_utf8_lossy(&done.stderr).trim().to_string());
         }
-        Err(errors.join("\n\n"))
+        Err(errors)
     }
 
     /// One of Cargo's messages, if it is an error, at its place in the `.lynrs` file.
-    fn message(&self, app: &App, line: &str) -> Option<String> {
+    fn message(&self, app: &App, line: &str) -> Option<RustError> {
         let j = Json::parse_with_depth(line, 256).ok()?;
         let m = j.get("message")?;
         if m.get("level")?.as_str()? != "error" {
@@ -212,8 +250,13 @@ impl Builder {
                 None => break,
             }
         }
+        let mut whole = what.to_string();
+        let (mut file, mut line_no) = (String::new(), 1);
         match at.as_ref().and_then(place) {
             Some((p, code_line)) => {
+                if let Some((f, n)) = p.rsplit_once(':') {
+                    (file, line_no) = (f.to_string(), n.parse().unwrap_or(1));
+                }
                 out.push_str(&format!("{}: error{}: {}", p, code, what));
                 if !code_line.trim().is_empty() {
                     out.push_str(&format!("\n    {}", code_line.trim()));
@@ -226,7 +269,10 @@ impl Builder {
                 let primary = s.get("is_primary").and_then(Json::as_bool) == Some(true);
                 match place(s).filter(|_| !primary) {
                     Some((p, _)) => out.push_str(&format!("\n  {}: {}", p, l)),
-                    None => out.push_str(&format!("\n  {}", l)),
+                    None => {
+                        out.push_str(&format!("\n  {}", l));
+                        whole.push_str(&format!(": {}", l));
+                    }
                 }
             }
         }
@@ -237,7 +283,7 @@ impl Builder {
                 }
             }
         }
-        Some(out)
+        Some(RustError { file, line: line_no, code: code.trim_matches(['[', ']']).to_string(), message: whole, text: out })
     }
 }
 
@@ -248,7 +294,28 @@ fn fingerprint(dir: &Path, config: &LynConfig) -> String {
         all.push_str(&format!("{}\0{}\0", p, t));
     }
     let mut more = vec!["lyn.json".to_string(), ".env".to_string()];
-    more.extend(config.bootstrap.clone());
+    // The app's own Rust: the setup and the modules beside it, and the migrations that it runs
+    fn rust(dir: &Path, depth: usize, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (p, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+            if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist") {
+                continue;
+            }
+            if p.is_dir() && depth < 4 {
+                rust(&p, depth + 1, out);
+            } else if name.ends_with(".rs") || name.ends_with(".sql") {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(b) = &config.bootstrap {
+        let mut found = Vec::new();
+        rust(dir.join(b).parent().unwrap_or(dir), 0, &mut found);
+        rust(&dir.join(&config.migrations), 0, &mut found);
+        found.sort();
+        found.dedup();
+        more.extend(found);
+    }
     for p in more {
         all.push_str(&format!("{}\0{}\0", p, fs::read_to_string(dir.join(&p)).unwrap_or_default()));
     }
@@ -362,5 +429,74 @@ pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let _ = fs::remove_file(&target);
     fs::copy(&exe, &target).map_err(|e| format!("{}: {}", target.display(), e))?;
     let _ = writeln!(out, "Built {}. Run it in the project's folder: it reads .env and serves {}/", target.display(), config.public);
+    Ok(0)
+}
+
+/// `lynrs queue:work` and the like: the app does them, as its jobs and tasks are its own code.
+pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, String> {
+    let env = Env::load_file(dir.join(".env"));
+    let builder = Builder::new(dir, env.is_production())?;
+    let config = LynConfig::load(&builder.dir);
+    let exe = match builder.build(&config) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = writeln!(out, "{}", e);
+            return Ok(1);
+        }
+    };
+    let _ = out.flush();
+    if args.first().is_some_and(|a| a == "schedule:work") {
+        // (until it is stopped)
+        let done = Command::new(&exe).current_dir(&builder.dir).args(args).status().map_err(|e| format!("could not start {}: {}", exe.display(), e))?;
+        return Ok(done.code().unwrap_or(1).clamp(0, 255) as u8);
+    }
+    let done = Command::new(&exe).current_dir(&builder.dir).args(args).output().map_err(|e| format!("could not start {}: {}", exe.display(), e))?;
+    let _ = out.write_all(&done.stdout);
+    let _ = out.write_all(&done.stderr);
+    Ok(done.status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+/// `lynrs migrate`, `migrate:status` and `migrate:rollback`.
+pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String> {
+    let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
+    let config = LynConfig::load(&dir);
+    let folder = dir.join(&config.migrations);
+    let m = Migrator::from_dir(&folder)?;
+    if m.is_empty() {
+        let _ = writeln!(out, "There are no .sql files in {} (lynrs make:migration writes one)", folder.display());
+        return Ok(0);
+    }
+    let env = Env::load_file(dir.join(".env"));
+    let path = super::rt::serve::database_path(&dir, &env);
+    if what == "migrate:status" && !path.is_file() {
+        let _ = writeln!(out, "{} doesn't exist yet: nothing has run", path.display());
+        return Ok(0);
+    }
+    let db = Connection::open_sqlite(&path.to_string_lossy(), true)?;
+    match what {
+        "migrate:status" => {
+            for (name, ran, batch) in m.status(&db)? {
+                let _ = writeln!(out, "{}  {}", if ran { format!("ran (batch {})", batch) } else { "pending".into() }, name);
+            }
+        }
+        "migrate:rollback" => {
+            let done = m.rollback(&db)?;
+            for n in &done {
+                let _ = writeln!(out, "Rolled back {}", n);
+            }
+            if done.is_empty() {
+                let _ = writeln!(out, "There is nothing to roll back");
+            }
+        }
+        _ => {
+            let done = m.migrate(&db)?;
+            for n in &done {
+                let _ = writeln!(out, "Ran {}", n);
+            }
+            if done.is_empty() {
+                let _ = writeln!(out, "Nothing to run: {} is up to date", path.display());
+            }
+        }
+    }
     Ok(0)
 }

@@ -27,6 +27,7 @@
 # Local storage & logs
 /storage/
 /data/
+/examples/*/data/
 *.log
 
 # Node tooling (dev-only minifier)

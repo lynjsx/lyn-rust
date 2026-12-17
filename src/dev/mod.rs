@@ -558,11 +558,22 @@ impl Studio {
     }
 
     fn api_migrations_run(&self) -> Response {
-        Response::json_raw(200, r#"{"ok":true,"ran":[]}"#)
+        self.migrate("ran", Migrator::migrate)
     }
 
     fn api_migrations_rollback(&self) -> Response {
-        Response::json_raw(200, r#"{"ok":true,"rolledBack":[]}"#)
+        self.migrate("rolledBack", Migrator::rollback)
+    }
+
+    fn migrate(&self, name: &str, f: impl Fn(&Migrator, &Connection) -> Result<Vec<String>, String>) -> Response {
+        let Some(db) = &self.db else {
+            return Response::json_raw(400, r#"{"error":"The app has no database: its setup opens one with Setup::open_db()"}"#);
+        };
+        let dir = self.project_dir.join(crate::compiler::LynConfig::load(&self.project_dir).migrations);
+        match Migrator::from_dir(dir).and_then(|m| f(&m, db)) {
+            Ok(done) => Response::json(200, &Json::from_pairs([("ok", Json::Bool(true)), (name, Json::from(done))])),
+            Err(e) => Response::json(400, &Json::from_pairs([("error", Json::from(e))])),
+        }
     }
 
     fn api_queue(&self) -> Response {

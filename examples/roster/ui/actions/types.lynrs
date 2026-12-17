@@ -1,0 +1,137 @@
+// What the pages of ShiftGrid work with.
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct User { pub id: i64, pub name: String, pub email: String, pub role: String, pub title: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Day { pub date: String, pub dow: String, pub month: String, pub day_num: i64, pub label: String, pub is_today: bool, pub is_weekend: bool }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Department { pub id: i64, pub code: String, pub name: String, pub color: String, pub min_daily_staff: i64, pub weekly_budget: f64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shift {
+    pub id: i64, pub employee_id: Option<i64>, pub department_id: i64, pub work_date: String, pub start_time: String,
+    pub end_time: String, pub break_mins: i64, pub shift_type: String, pub status: String, pub notes: String,
+    pub dept_code: String, pub dept_color: String, pub hours: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worker {
+    pub id: i64, pub name: String, pub title: String, pub skills: String, pub department_id: i64, pub dept_code: String,
+    pub dept_color: String, pub max_hours_week: i64, pub week_hours: f64, pub overtime_hours: f64, pub util_pct: i64,
+    pub shifts: BTreeMap<String, Vec<Shift>>, pub off: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coverage { pub date: String, pub assigned: i64, pub open: i64, pub target: i64, pub shortfall: i64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub assigned: i64, pub published: i64, pub draft: i64, pub open: i64, pub hours: f64, pub overtime: f64,
+    pub cost: f64, pub total_budget: f64, pub budget_pct: i64, pub understaffed_days: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Week {
+    pub week: String, pub week_label: String, pub prev_week: String, pub next_week: String, pub year: i64,
+    pub days: Vec<Day>, pub departments: Vec<Department>, pub employees: Vec<Worker>,
+    pub open_shifts: BTreeMap<String, Vec<Shift>>, pub coverage: Vec<Coverage>, pub summary: Summary,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Forecast { pub projected_cost: f64, pub total_budget: f64, pub budget_pct: i64, pub understaffed_days: i64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Holiday { pub date: String, pub name: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conflicts { pub hours: f64, pub hard: Vec<String>, pub warnings: Vec<String> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swap {
+    pub id: i64, pub requester_name: String, pub target_name: String, pub dept_code: String, pub dept_color: String,
+    pub shift_date: String, pub shift_time: String, pub reason: String, pub status: String,
+    pub reviewed_by: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimeOff {
+    pub id: i64, pub employee_name: String, pub start_date: String, pub end_date: String, pub kind: String,
+    pub reason: String, pub status: String, pub reviewed_by: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MyShift { pub id: i64, pub label: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Colleague { pub id: i64, pub name: String, pub title: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestsData {
+    pub pending_count: i64, pub swaps: Vec<Swap>, pub time_off: Vec<TimeOff>, pub my_shifts: Vec<MyShift>,
+    pub employees: Vec<Colleague>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Employee {
+    pub id: i64, pub name: String, pub email: String, pub department_id: i64, pub role: String, pub title: String,
+    pub hourly_rate: f64, pub max_hours_week: i64, pub skills: String, pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaffMember {
+    pub id: i64, pub name: String, pub email: String, pub department_id: i64, pub role: String, pub title: String,
+    pub hourly_rate: f64, pub max_hours_week: i64, pub skills: String, pub active: bool, pub dept_code: String,
+    pub dept_color: String, pub week_hours: f64, pub util_pct: i64, pub skill_list: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Directory { pub week_label: String, pub departments: Vec<Department>, pub employees: Vec<StaffMember> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepartmentCost { pub id: i64, pub name: String, pub color: String, pub hours: f64, pub cost: f64, pub budget: f64, pub pct: i64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overtime { pub name: String, pub dept_code: String, pub hours: f64, pub cap: i64, pub overtime: f64, pub cost: f64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentJob { pub job_id: i64, pub name: String, pub status: String, pub progress: i64, pub message: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Audit { pub id: i64, pub actor: String, pub summary: String, pub time: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalyticsData {
+    pub week: String, pub week_label: String, pub prev_week: String, pub next_week: String, pub summary: Summary,
+    pub departments: Vec<DepartmentCost>, pub overtime_list: Vec<Overtime>, pub jobs: Vec<RecentJob>,
+    pub audit: Vec<Audit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobResult { pub download_url: Option<String>, pub details: Option<Vec<String>> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job { pub status: String, pub progress: i64, pub message: String, pub error: String, pub result: JobResult }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobStarted { pub job_id: i64 }
+
+impl Shift {
+    /// What the editor starts with
+    pub fn new() -> Shift {
+        let s = |t: &str| t.to_string();
+        Shift {
+            id: 0, employee_id: None, department_id: 1, work_date: s(""), start_time: s("08:00"), end_time: s("16:30"), break_mins: 30,
+            shift_type: s("morning"), status: s("open"), notes: s(""), dept_code: s(""), dept_color: s(""), hours: 8.0,
+        }
+    }
+}
+
+impl Employee {
+    pub fn new() -> Employee {
+        let s = |t: &str| t.to_string();
+        Employee { id: 0, name: s(""), email: s(""), department_id: 1, role: s("staff"), title: s(""), hourly_rate: 32.0, max_hours_week: 40, skills: s(""), active: true }
+    }
+}

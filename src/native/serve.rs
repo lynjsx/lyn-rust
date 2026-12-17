@@ -12,13 +12,14 @@ use crate::auth::Permissions;
 use crate::compiler::{AdminPanelType, LynConfig};
 use crate::config::Env;
 use crate::core::{escape_html, Node};
-use crate::db::Connection;
+use crate::db::{Connection, Migrator};
 use crate::dev::{render_error_page, Profiler, Studio};
 use crate::http::security::{is_dev_request_allowed, is_local_redirect};
 use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
 use crate::queue::Queue;
+use crate::schedule::{unix_to_cron_time, Scheduler};
 use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
 
 pub type Render = fn(&mut Request) -> Result<Node, Response>;
@@ -87,7 +88,8 @@ pub struct Spec {
     pub admin: &'static [Admin],
     /// Key, label, group, description, file
     pub permissions: &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)],
-    pub channels: &'static [&'static str],
+    /// Each with a function whose data it tells about
+    pub channels: &'static [(&'static str, &'static str)],
     pub layout: Option<Render>,
     pub not_found: Option<Render>,
     pub setup: Option<fn(&mut Setup) -> Result<(), String>>,
@@ -108,6 +110,10 @@ pub struct Setup<'a> {
     /// The app's database and job queue, for Studio to show
     pub db: Option<Connection>,
     pub queue: Option<Queue>,
+    /// Tasks for `lynrs schedule:run` and `schedule:work`
+    pub schedule: Scheduler,
+    dir: &'a Path,
+    migrations: PathBuf,
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
 }
@@ -118,10 +124,49 @@ impl Setup<'_> {
     pub fn user(&mut self, f: impl Fn(&Request) -> Option<String> + Send + Sync + 'static) {
         self.user = Some(Arc::new(f));
     }
+    /// Who may use the Admin Console, for an app with users of its own. Without it, it is this computer in development, and
+    /// whoever has `LYN_ADMIN_PASSWORD`.
+    pub fn admins(&mut self, f: impl Fn(&Request) -> bool + Send + Sync + 'static) {
+        self.admin.set_guard(f);
+    }
+    /// The app's SQLite database: the file `DB_PATH` names (`app.db` in the project's folder without it). Studio shows it.
+    pub fn open_db(&mut self) -> Result<Connection, String> {
+        let db = Connection::open_sqlite(&database_path(self.dir, self.env).to_string_lossy(), true)?;
+        self.db = Some(db.clone());
+        Ok(db)
+    }
+    /// Runs the migrations that `lynrs migrate` would run.
+    pub fn migrate(&self) -> Result<Vec<String>, String> {
+        let db = self.db.as_ref().ok_or("open_db() comes before migrate()")?;
+        Migrator::from_dir(&self.migrations)?.migrate(db)
+    }
+    /// The app's job queue, in its database. Register its jobs on it; `lynrs queue:work` runs them.
+    pub fn open_queue(&mut self) -> Result<Queue, String> {
+        let db = self.db.clone().ok_or("open_db() comes before open_queue()")?;
+        let q = Queue::with_sqlite(db)?;
+        q.attach_live(self.live.clone());
+        self.queue = Some(q.clone());
+        Ok(q)
+    }
+    /// The project's folder.
+    pub fn dir(&self) -> &Path {
+        self.dir
+    }
     /// What `#[auth("ability")]` asks. Without it, nobody has an ability.
     pub fn ability(&mut self, f: impl Fn(&Request, &str) -> bool + Send + Sync + 'static) {
         self.ability = Some(Arc::new(f));
     }
+}
+
+/// Where the app's database is: `DB_PATH`, from the project's folder.
+pub fn database_path(dir: &Path, env: &Env) -> PathBuf {
+    dir.join(env.get("DB_PATH").filter(|p| !p.is_empty()).unwrap_or_else(|| "app.db".into()))
+}
+
+/// What the app's own commands work with.
+pub struct Tools {
+    pub queue: Option<Queue>,
+    pub schedule: Scheduler,
 }
 
 static HUB: OnceLock<RwLock<Option<LiveHub>>> = OnceLock::new();
@@ -281,6 +326,7 @@ fn scripts_of(islands: &[&'static Comp], flags: &mut FeatureFlags, helpers: &mut
         flags.context |= c.features & 2 != 0;
         flags.server |= c.features & 4 != 0;
         flags.live |= c.features & 8 != 0;
+        flags.call |= c.features & 16 != 0;
         helpers.extend(c.helpers.iter().map(|h| h.to_string()));
         js.push_str(c.js);
     }
@@ -367,7 +413,7 @@ fn build_failed(e: &str) -> Response {
 }
 
 /// The app of `spec` for the project in `dir`.
-pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<App, String> {
+pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<(App, Tools), String> {
     let env = Env::load_file(dir.join(".env"));
     let production = env.is_production();
     if production {
@@ -377,9 +423,6 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
 
     let live = LiveHub::new();
     *HUB.get_or_init(Default::default).write().unwrap() = Some(live.clone());
-    for c in spec.channels {
-        live.channel(*c, |_, _| true);
-    }
     let perms = Permissions::new();
     for (key, label, group, description, file) in spec.permissions {
         perms.define(key, label, group, description, file);
@@ -412,10 +455,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
-    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, user: None, ability: None };
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
     }
+    let schedule = setup.schedule.clone();
     let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
 
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
@@ -436,9 +480,19 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         status,
     });
 
-    let mut groups = BTreeSet::new();
+    // Who may call the function that live() names may hear that there is news. (What the app's setup says comes first.)
+    for (channel, _) in spec.channels {
+        let s = sh.clone();
+        live.channel(*channel, move |req, _| {
+            spec.channels.iter().filter(|c| c.0 == *channel).any(|(_, f)| {
+                spec.rpcs.iter().find(|r| r.name == *f).is_some_and(|r| s.check(&Guard { rate: None, ..r.guard }, f, req).is_ok())
+            })
+        });
+    }
+
+    let mut groups: BTreeSet<String> = admin.groups();
     for a in spec.admin {
-        if groups.insert(a.group) {
+        if groups.insert(a.group.into()) {
             admin.register_group(AdminGroupMeta { name: a.group.into(), icon: "table".into(), order: 10, description: String::new() });
         }
         let (call, name, s) = (a.call, a.name, sh.clone());
@@ -542,14 +596,14 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         let mut studio = Studio::new(Arc::new(app.clone()), profiler, dir, env);
         studio.live = Some(live);
         studio.db = db;
-        studio.queue = queue;
+        studio.queue = queue.clone();
         app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
         if hot {
             let (s, id) = (sh, build_id.to_string());
             app.mount_hmr(Arc::new(move |req| hot_status(&s, &id, &public, req)));
         }
     }
-    Ok(app)
+    Ok((app, Tools { queue, schedule }))
 }
 
 /// What the browser's hot reloader asks twice a second: whether the code or only the stylesheets changed.
@@ -577,6 +631,69 @@ fn hot_status(sh: &Shared, build_id: &str, public: &Path, req: &Request) -> Resp
     r
 }
 
+/// `app queue:work`, `app schedule:run`...: the app's own jobs and tasks, which its setup registers.
+fn command(spec: &'static Spec, name: &str, args: &[String]) -> ExitCode {
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let tools = match build(spec, &dir, false, None, "") {
+        Ok((_, t)) => t,
+        Err(e) => {
+            eprintln!("[lyn] {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let run_due = || {
+        let mut ok = true;
+        for (task, r) in tools.schedule.run_due(&unix_to_cron_time(now())) {
+            match r {
+                Ok(()) => println!("{}: done", task),
+                Err(e) => {
+                    ok = false;
+                    println!("{}: failed: {}", task, e);
+                }
+            }
+        }
+        ok
+    };
+    if name.starts_with("schedule:") {
+        return match name {
+            "schedule:list" => {
+                for (task, cron, _) in tools.schedule.list() {
+                    println!("{:20} {}", cron, task);
+                }
+                ExitCode::SUCCESS
+            }
+            "schedule:run" => if run_due() { ExitCode::SUCCESS } else { ExitCode::FAILURE },
+            "schedule:work" => loop {
+                std::thread::sleep(std::time::Duration::from_secs(60 - now() % 60));
+                run_due();
+            },
+            _ => {
+                eprintln!("there is no command {}", name);
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(q) = tools.queue else {
+        eprintln!("[lyn] the app has no queue: its setup makes one with open_queue()");
+        return ExitCode::FAILURE;
+    };
+    match name {
+        "queue:status" => println!("{}", q.stats_json().to_json_string()),
+        "queue:failed" => q.failed().iter().for_each(|j| println!("#{} {}: {}", j.id, j.name, j.last_error.as_deref().unwrap_or(""))),
+        "queue:work" => {
+            let max = value(args, "--max").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+            println!("{} job(s) done", q.work(&value(args, "--queue").unwrap_or_else(|| "default".into()), max));
+        }
+        "queue:retry" => println!("{} job(s) queued again", q.failed().iter().filter(|j| q.retry(j.id)).count()),
+        _ => {
+            eprintln!("there is no command {}", name);
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn value(args: &[String], flag: &str) -> Option<String> {
     args.iter().enumerate().find_map(|(i, a)| {
         if a == flag { args.get(i + 1).cloned() } else { a.strip_prefix(flag)?.strip_prefix('=').map(str::to_string) }
@@ -585,6 +702,9 @@ fn value(args: &[String], flag: &str) -> Option<String> {
 
 pub fn main(spec: &'static Spec) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(c) = args.first().filter(|a| a.starts_with("queue:") || a.starts_with("schedule:")) {
+        return command(spec, c, &args[1..]);
+    }
     if args.iter().any(|a| a == "--supervised") {
         // `lynrs serve` holds the other end of stdin: when it ends, so does this
         std::thread::spawn(|| {
@@ -606,7 +726,7 @@ pub fn main(spec: &'static Spec) -> ExitCode {
     };
     let hot = args.iter().any(|a| a == "--hot");
     let app = match build(spec, &dir, hot, value(&args, "--status").map(PathBuf::from), &value(&args, "--build").unwrap_or_default()) {
-        Ok(a) => a,
+        Ok((a, _)) => a,
         Err(e) => {
             eprintln!("[lyn] the app doesn't start: {}", e);
             return ExitCode::FAILURE;

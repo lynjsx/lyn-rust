@@ -11,7 +11,10 @@
  *  - nav, hmr                 as files of their own: navigation for 'spa' pages, hot reloading in development
  *
  * Errors in event handlers and bindings are reported with console.error and a "lyn:error" event on
- * window ({ detail: { error, component, where } }); they never stop the rest of the page from working.
+ * window ({ detail: { error, component, where } }); they never stop the rest of the page from working. The same
+ * goes for a component whose code throws while it registers (lyn.guard()), hydrates or updates, and for a
+ * runtime module that fails to load: that island is reported with its component's name and stays as it was,
+ * and every other island keeps working.
  */
 (function (global) {
   'use strict';
@@ -21,7 +24,7 @@
     'multiple', 'hidden', 'open', 'autofocus', 'novalidate'
   ]);
   // As Lyn\Runtime\Html: attributes holding a URL (see safeUrl), and those whose values are "true" and "false"
-  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'srcset']);
+  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'srcset', 'data']);
   // Where data:image/ URLs are kept: attributes that load an image, never ones the browser goes to (href, action)
   const IMAGE_ATTRS = new Set(['src', 'poster', 'srcset']);
   const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'sms', 'blob']);
@@ -404,10 +407,17 @@
     return r[NEXT] !== undefined && r[NEXT] > next ? r[NEXT] : next;
   }
 
-  /** v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. */
+  // Half of a UTF-16 surrogate pair on its own (what substr() leaves of an emoji it cuts): no UTF-8 can hold it
+  const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+  /**
+   * v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. A lone
+   * surrogate in a string is written as U+FFFD, as PHP writes bad UTF-8, so the server can always read it.
+   */
   function toJson(v, space, replacer) {
     return JSON.stringify(v, function (k, x) {
       if (replacer) x = replacer.call(this, k, x);
+      if (typeof x === 'string') return x.replace(LONE_SURROGATE, '\uFFFD');
       if (x === null || typeof x !== 'object' || Array.isArray(x)) return x;
       const r = raw(x);
       // JSON.stringify lists a proxy's keys from its ownKeys trap
@@ -870,6 +880,51 @@
       // keys 0, 1, 2... in that order: a list
       return keysOf(out).every((k, j) => k === j) ? valuesOf(out) : out;
     },
+    /** $a % $b as PHP computes it: on the integer parts of both (7.5 % 2 is 1), an error for % 0, never -0. */
+    mod(a, b) {
+      const x = php.intval(toNumber(a, '%'));
+      const y = php.intval(toNumber(b, '%'));
+      if (y === 0) {
+        const e = new Error('Modulo by zero');
+        e.name = 'DivisionByZeroError';
+        throw e;
+      }
+      return (x % y) + 0;
+    },
+    /** $v++ and ++$v: the new value. A string that isn't a number counts on as PHP's does ('a9' to 'b0', 'Zz' to 'AAa'). */
+    inc(v) {
+      if (typeof v === 'number') return v + 1;
+      if (v === null || v === undefined) return 1;
+      if (typeof v !== 'string') return v; // (a bool doesn't change)
+      if (v === '') return '1';
+      if (NUMERIC_RE.test(v)) return toNumber(v) + 1;
+      const out = v.split('');
+      let i = out.length - 1;
+      for (; i >= 0; i--) {
+        const c = out[i];
+        if (c === 'z') out[i] = 'a';
+        else if (c === 'Z') out[i] = 'A';
+        else if (c === '9') out[i] = '0';
+        else {
+          if (/[a-yA-Y0-8]/.test(c)) out[i] = String.fromCharCode(c.charCodeAt(0) + 1);
+          return out.join(''); // (any other character ends it, unchanged)
+        }
+      }
+      // Carried past the first character: one more of its kind in front
+      const first = v.charAt(0);
+      return (first === 'z' ? 'a' : first === 'Z' ? 'A' : '1') + out.join('');
+    },
+    /** $v-- and --$v: the new value (null and a string that isn't a number stay as they are, as in PHP). */
+    dec(v) {
+      if (typeof v === 'number') return v - 1;
+      if (typeof v !== 'string') return v === undefined ? null : v;
+      if (v === '') return -1;
+      return NUMERIC_RE.test(v) ? toNumber(v) - 1 : v;
+    },
+    /** The value of $v++ (the first argument; the second did the increment). */
+    post(old) {
+      return old === undefined ? null : old;
+    },
     /** ...$array inside an array literal: its pairs, with integer keys renumbered and string keys kept (PHP 8.1). */
     spread(arr) {
       if (!isArrayLike(arr)) throw new TypeError('Only arrays and Traversables can be unpacked');
@@ -1004,10 +1059,39 @@
   // Islands
 
   /** What a text binding shows, as the server writes it (Html::text): nothing for a bool, an array's values. */
+  const NUMBER = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
+
+  /**
+   * Whether hydration keeps the server's text a where the browser would write b: the same text or number written
+   * another way, or any text with lyn.keepServerText set. As runtime/blocks.js decides it for text in blocks (see
+   * sameNumber() there).
+   */
+  function keepsServerText(a, b) {
+    if (a === b || lyn.keepServerText === true) return true;
+    if (!NUMBER.test(a) || !NUMBER.test(b)) return false;
+    const x = Number(a);
+    const y = Number(b);
+    if (x === y || php.strval(x) === b) return true;
+    if (!(Math.abs(y) > Number.MAX_SAFE_INTEGER)) return false;
+    const digits = a.trim().split(/[eE]/)[0].replace(/[-+.]/g, '').replace(/^0+/, '').length;
+    return digits >= 15 && digits <= 100 && Number(y.toPrecision(digits)) === x;
+  }
+
   function textOf(v) {
     if (typeof v === 'boolean') return '';
     return v !== null && typeof v === 'object' && isArrayLike(v) ? valuesOf(v).map(textOf).join('') : php.strval(v);
   }
+
+  /**
+   * el.closest(selector) and node.parentElement as the browser defines them. A <form> answers el.closest or
+   * el.parentElement with the control of that name, so <form><input name="closest"></form> in html={...} content
+   * would otherwise throw here, or send a walk up the tree round in circles.
+   */
+  const nativeClosest = global.Element && global.Element.prototype.closest;
+  const nativeParent = global.Node && (Object.getOwnPropertyDescriptor(global.Node.prototype, 'parentElement') || {}).get;
+
+  const closestOf = (el, selector) => (nativeClosest ? nativeClosest.call(el, selector) : el.closest(selector));
+  const parentElementOf = (node) => (nativeParent ? nativeParent.call(node) : node.parentElement);
 
   /**
    * Whether node is inside html={...} content. Island markers there (data-pe-id, data-pe-e, data-pe-h, comments) came
@@ -1015,8 +1099,8 @@
    * a handler wherever the HTML's author put them.
    */
   function inHtml(node) {
-    const parent = node.parentElement;
-    return !!parent && parent.closest('[data-pe-html]') !== null;
+    const parent = parentElementOf(node);
+    return !!parent && closestOf(parent, '[data-pe-html]') !== null;
   }
 
   function findStateScript(id) {
@@ -1077,7 +1161,7 @@
       elementsById.set(rootEl.getAttribute('data-pe-e'), rootEl);
     }
     rootEl.querySelectorAll('[data-pe-e]').forEach((el) => {
-      if (el.closest('[data-pe-id]') === rootEl && !inHtml(el)) {
+      if (!inHtml(el) && closestOf(el, '[data-pe-id]') === rootEl) {
         elementsById.set(el.getAttribute('data-pe-e'), el);
       }
     });
@@ -1117,8 +1201,8 @@
     const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_COMMENT);
     let comment;
     while ((comment = walker.nextNode())) {
-      const parentEl = comment.parentElement;
-      if (parentEl && (parentEl.closest('[data-pe-id]') !== rootEl || inHtml(comment))) {
+      const parentEl = parentElementOf(comment);
+      if (parentEl && (inHtml(comment) || closestOf(parentEl, '[data-pe-id]') !== rootEl)) {
         continue;
       }
       const text = comment.nodeValue;
@@ -1142,6 +1226,25 @@
       }
     }
 
+    // The text each binding last computed: an update writes a binding's node only when that text changes, so the
+    // text the server wrote that hydration keeps (see keepsServerText) stays until the binding's value changes
+    const shownTexts = new Map();
+
+    /** On hydration: the bindings whose server text is kept. Others (a page out of date) are written on the next update. */
+    function seedTexts() {
+      if (!def.texts) return;
+      for (const [slotId, fn] of Object.entries(def.texts)) {
+        const node = textSlots.get(slotId);
+        if (!node) continue;
+        try {
+          const str = textOf(fn(state, props));
+          if (keepsServerText(node.nodeValue, str)) shownTexts.set(slotId, str);
+        } catch (err) {
+          // (reported when it updates)
+        }
+      }
+    }
+
     function updateTexts() {
       if (!def.texts) return;
       for (const [slotId, fn] of Object.entries(def.texts)) {
@@ -1149,8 +1252,9 @@
         if (!node) continue;
         try {
           const str = textOf(fn(state, props));
-          if (node.nodeValue !== str) {
-            node.nodeValue = str;
+          if (shownTexts.get(slotId) !== str) {
+            if (node.nodeValue !== str) node.nodeValue = str;
+            shownTexts.set(slotId, str);
           }
         } catch (err) {
           report(err, compName, 'updating text binding ' + slotId);
@@ -1226,19 +1330,27 @@
     }
 
     function update() {
-      const blocksChanged = rendering(() => {
-        updateTexts();
-        updatePage();
-        updateAttrs();
-        return updateBlocks();
-      });
+      let blocksChanged = false;
+      try {
+        blocksChanged = rendering(() => {
+          updateTexts();
+          updatePage();
+          updateAttrs();
+          return updateBlocks();
+        });
+      } catch (err) {
+        report(err, compName, 'updating');
+      }
       if (blocksChanged) hydrateAll();
     }
 
     rootEl.__peUpdate = update;
 
     // Blocks are rendered by the browser on mount so their elements get event handlers
-    rendering(updateBlocks);
+    rendering(() => {
+      seedTexts();
+      return updateBlocks();
+    });
     if (def.page) {
       for (let i = 0; i < def.page.length; i++) {
         if (def.page[i].kind === 'head') {
@@ -1261,12 +1373,22 @@
     for (const [el, fn, key] of mounts) mount(el, fn, key);
   }
 
+  /**
+   * Hydrates every island on the page that has its component registered and isn't hydrated yet. Each one on its
+   * own: one that throws is reported with its component's name and stays as the server rendered it, and the
+   * others still hydrate.
+   */
   function hydrateAll() {
     const roots = document.querySelectorAll('[data-pe-id]');
     roots.forEach((root) => {
+      if (inHtml(root)) return;
       const compName = root.getAttribute('data-pe-comp');
-      if (compName && registry.has(compName) && !inHtml(root)) {
-        hydrateIsland(root, registry.get(compName), compName);
+      if (compName && registry.has(compName)) {
+        try {
+          hydrateIsland(root, registry.get(compName), compName);
+        } catch (err) {
+          report(err, compName, 'hydrating');
+        }
       }
     });
   }
@@ -1322,11 +1444,28 @@
     // The island whose markup is being rendered: { update, name }
     rendering: null,
     register(name, def) {
+      if (def === null || typeof def !== 'object') {
+        report(new TypeError('its browser code is not a component definition'), name, 'registering');
+        return;
+      }
       registry.set(name, def);
       if (document.readyState !== 'loading') {
         hydrateAll();
       }
     },
+    /**
+     * Runs fn, the browser code of one component (its helpers and its register() call), so that an exception in it
+     * is reported with the component's name instead of stopping the code of the components after it.
+     */
+    guard(name, fn) {
+      try {
+        fn();
+      } catch (err) {
+        report(err, name, 'registering');
+      }
+    },
+    /** Reports an error as the runtime does (console.error and a "lyn:error" event). */
+    report,
     hydrateAll,
     /** Runs the onMount cleanups of root and the elements inside it, before root leaves the page. */
     unmount,
@@ -1336,7 +1475,12 @@
      */
     extend(name, factory) {
       if (modules[name]) return;
-      modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount }) || {};
+      // A module that fails to load is reported, and left out: the islands that need it say so (see need())
+      try {
+        modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount, inHtml, closestOf, parentElementOf }) || {};
+      } catch (err) {
+        report(err, null, 'loading the "' + name + '" runtime module');
+      }
     },
     // Shows another page of the app: a normal page load, done in place by the nav module on 'spa' pages.
     // With { shallow: true } on the same origin, updates the URL via the History API without loading.
@@ -1367,7 +1511,13 @@
     parseHtml(html) {
       return new DOMParser().parseFromString(html, 'text/html');
     },
-    evalScript: null
+    evalScript: null,
+    // How navigation loads a script file the new page has and this one doesn't (a runtime module), as
+    // loadScript(src) returning a promise; replaceable for tests (null: a <script src> element)
+    loadScript: null,
+    // Hydration keeps all the text the server wrote until its value changes (not only numbers written another
+    // way): for a server whose formatting the browser can't always match; set before the components' code runs
+    keepServerText: false
   };
 
   global.__lyn = lyn;

@@ -1,20 +1,20 @@
-#[route("GET", "/login")]
 pub fn Login() -> Node {
-    let mut accounts = state([]);
+    Page::title("Sign In — SprintFlow");
+    let accounts = personas();
     let mut email = state("maya@sprintflow.io");
     let mut password = state("demo1234");
     let mut error = state("");
     let mut busy = state(false);
 
-    let submit = |e| {
+    let submit = |e: Event| {
         e.preventDefault();
         busy = true;
         error = "";
-        try {
-            sign_in_user(email, password);
-            navigate("/", reload: true);
-        } catch (err) {
-            error = err.message;
+        match sign_in_user(email, password) {
+            Ok(_) => {
+                load_page("/");
+            }
+            Err(err) => { error = err; }
         }
         busy = false;
     };
@@ -38,26 +38,26 @@ pub fn Login() -> Node {
                     <span>Password (demo1234)</span>
                     <input type="password" value={password} onInput={|e| password = e.target.value} required />
                 </label>
-                {error != "" ? <div class="alert alert-danger">{error}</div> : null}
+                {if error != "" { <div class="alert alert-danger">{error}</div> }}
                 <button type="submit" class="btn btn-primary btn-block" disabled={busy}>
-                    {busy ? "Signing in..." : "Sign In"}
+                    {if busy { "Signing in..." } else { "Sign In" }}
                 </button>
             </form>
 
-            <div class="divider">Or instant demo persona</div>
+            {if accounts.len() > 0 { <div class="divider">Or instant demo persona</div> }}
             <div class="demo-grid">
-                {map(accounts, |u| (
+                {accounts.iter().map(|u| (
                     <button
                         key={u.id}
                         type="button"
                         class="demo-btn"
                         onClick={|| {
                             switch_user(u.id);
-                            navigate("/", reload: true);
+                            load_page("/");
                         }}
                     >
                         <strong>{u.name}</strong>
-                        <span class="small muted">{upper(u.role)} · {u.title}</span>
+                        <span class="small muted">{u.role.to_uppercase()} · {u.title}</span>
                     </button>
                 ))}
             </div>

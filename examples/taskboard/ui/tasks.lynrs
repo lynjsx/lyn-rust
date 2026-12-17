@@ -1,0 +1,80 @@
+// The tasks: their type, and the functions that read and change them.
+use crate::bootstrap::db;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub priority: String,
+    pub col: String,
+}
+
+pub const COLUMNS: [(&str, &str); 3] = [("todo", "To Do"), ("doing", "In Progress"), ("done", "Done")];
+pub const PRIORITIES: [&str; 3] = ["high", "medium", "low"];
+
+pub fn tasks() -> Result<Vec<Task>, RpcError> {
+    Ok(db().select("SELECT id, title, priority, col FROM tasks ORDER BY id", &[])?)
+}
+
+#[permission("tasks.create", label = "Create Tasks", group = "Tasks")]
+pub fn create_task(title: &str, priority: &str) -> Result<Vec<Task>, RpcError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(RpcError::bad_request("A task needs a title"));
+    }
+    if !PRIORITIES.contains(&priority) {
+        return Err(RpcError::bad_request("No such priority"));
+    }
+    db().execute("INSERT INTO tasks (title, priority) VALUES (?, ?)", &[title.into(), priority.into()])?;
+    tasks()
+}
+
+#[permission("tasks.create")]
+pub fn move_task(id: i64, col: &str) -> Result<Vec<Task>, RpcError> {
+    if !COLUMNS.iter().any(|c| c.0 == col) {
+        return Err(RpcError::bad_request("No such column"));
+    }
+    db().execute("UPDATE tasks SET col = ? WHERE id = ?", &[col.into(), id.into()])?;
+    tasks()
+}
+
+#[permission("tasks.delete", label = "Delete Tasks", group = "Tasks")]
+pub fn delete_task(id: i64) -> Result<Vec<Task>, RpcError> {
+    db().execute("DELETE FROM tasks WHERE id = ?", &[id.into()])?;
+    tasks()
+}
+
+#[service("analytics")]
+pub fn compute_sprint_velocity(sprint_id: i64) -> i64 {
+    sprint_id * 13
+}
+
+// For the Admin Console
+
+#[admin(group = "Operations", kind = "stats", title = "Tasks", order = 1)]
+pub fn task_counts() -> Result<Json, RpcError> {
+    let all = tasks()?;
+    let count = |label: &str, n: usize| Json::from_pairs([("label", Json::from(label)), ("value", Json::from(n as i64))]);
+    let done = all.iter().filter(|t| t.col == "done").count();
+    Ok(Json::Array(vec![count("Open Tasks", all.len() - done), count("Done Tasks", done)]))
+}
+
+#[admin(group = "Operations", kind = "table", title = "Sprint Tasks", columns = "id,title,priority,col", order = 2)]
+pub fn tasks_table() -> Result<Vec<Task>, RpcError> {
+    tasks()
+}
+
+#[admin(group = "Operations", kind = "import", title = "Bulk Import Tasks (CSV)", columns = "title,priority,col", order = 3)]
+pub fn tasks_csv_import(csv: &str) -> Result<Json, RpcError> {
+    let mut imported = 0;
+    for row in lyn::admin::parse_csv_rfc4180(csv).iter().skip(1) {
+        let cell = |i: usize, or: &str| row.get(i).map(|c| c.trim()).filter(|c| !c.is_empty()).unwrap_or(or).to_string();
+        let (title, priority, col) = (cell(0, ""), cell(1, "medium"), cell(2, "todo"));
+        if title.is_empty() || !PRIORITIES.contains(&priority.as_str()) || !COLUMNS.iter().any(|c| c.0 == col) {
+            continue;
+        }
+        db().execute("INSERT INTO tasks (title, priority, col) VALUES (?, ?, ?)", &[title.into(), priority.into(), col.into()])?;
+        imported += 1;
+    }
+    Ok(Json::from_pairs([("imported", Json::from(imported))]))
+}

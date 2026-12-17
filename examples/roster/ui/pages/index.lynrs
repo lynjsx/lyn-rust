@@ -1,243 +1,138 @@
-pub fn Index() -> Node {
-    let mut roster = live("roster", list_week_roster(""));
-    let mut user = state(null);
+// The week's roster: who works when, per day and employee. Managers schedule in the cells, staff claim open shifts.
+#[auth(redirect = "/login")]
+pub fn Index(req: &Request) -> Node {
+    let week = Page::query("week", "");
+    let mut roster: Week = live("roster", list_week_roster(&week));
+    let is_manager = me(req).is_some_and(|u| u.role == "manager" || u.role == "lead");
     let mut toast = context("toast", "");
 
-    let is_manager = user != null && in_array(coalesce(user.role, ""), ["manager", "lead"]);
+    let week_iso = &roster.week;
+    let week_label = &roster.week_label;
+    let sum = &roster.summary;
 
-    let week_iso = coalesce(roster.week, "");
-    let week_label = coalesce(roster.weekLabel, "Weekly Roster");
-    let year = coalesce(roster.year, 2026);
-    let prev_week = coalesce(roster.prevWeek, "");
-    let next_week = coalesce(roster.nextWeek, "");
-    let days = coalesce(roster.days, []);
-    let departments = coalesce(roster.departments, []);
-    let employees = coalesce(roster.employees, []);
-    let open_shifts = coalesce(roster.openShifts, {});
-    let coverage = coalesce(roster.coverage, []);
-    let sum = coalesce(roster.summary, {});
-
-    let mut dept_filter = state("ALL");
-    let mut search = state("");
-    let mut active_view = state("grid");
+    // What is shown, also in the address
+    let mut dept_filter = state(Page::query("dept", "ALL"));
+    let mut search = state(Page::query("q", ""));
+    let mut active_view = state(Page::query("view", "grid"));
     let mut country = state("US");
 
-    let open_total = coalesce(sum.open, 0);
-    Page::title((if open_total > 0 { "(" + to_string(open_total) + " open) " } else { "" }) + "Roster " + week_label + (if dept_filter != "ALL" { " · " + dept_filter } else { "" }) + " — ShiftGrid");
+    let open = if sum.open > 0 { format!("({} open) ", sum.open) } else { String::new() };
+    let part = if dept_filter != "ALL" { format!(" · {dept_filter}") } else { String::new() };
+    Page::title(format!("{open}Roster {week_label}{part} — ShiftGrid"));
 
-    let (forecast, f_status, f_err, f_load, reload_forecast) = call(
-        "/api/roster/forecast?week=" + urlencode(week_iso),
-        initial: {},
-    );
+    let (forecast, _, _, f_load, reload_forecast, ..) = call::<Forecast>(get(format!("/api/roster/forecast?week={}", url_encode(week_iso))));
+    let (holidays, _, _, _, reload_holidays, ..) = call::<Vec<Holiday>>(get(format!("/api/holidays?year={}&country={country}", roster.year)).initial(vec![]));
+    let (ext_holidays, ext_status, ext_err, ext_load, sync_external, ..) =
+        call::<Vec<Holiday>>(get(format!("https://date.nager.at/api/v3/PublicHolidays/{}/{country}", roster.year)).lazy().initial(vec![]));
+    let (auto_job, _, auto_err, auto_loading, run_auto_fill, ..) = call(|week: &str| dispatch_auto_schedule(week));
+    let active_holidays = if ext_holidays.len() > 0 { &ext_holidays } else { &holidays };
 
-    let (holidays, h_status, h_err, h_load, reload_holidays) = call(
-        "/api/holidays?year=" + to_string(year) + "&country=" + urlencode(country),
-        initial: [],
-    );
+    let needle = search.trim().to_lowercase();
+    let visible_employees = roster.employees.iter().filter(|e| {
+        (dept_filter == "ALL" || e.dept_code == dept_filter) && format!("{} {} {}", e.name, e.title, e.skills).to_lowercase().contains(&needle)
+    }).collect::<Vec<_>>();
 
-    let (ext_holidays, ext_status, ext_err, ext_load, sync_external) = call(
-        "https://date.nager.at/api/v3/PublicHolidays/" + to_string(year) + "/" + urlencode(country),
-        initial: [],
-        lazy: true,
-    );
-
-    let (auto_job, auto_status, auto_err, auto_loading, run_auto_fill) = call(
-        || {
-            let d = dispatch_auto_schedule(week_iso);
-            process_queued_jobs(3);
-            return d;
-        },
-        lazy: true,
-    );
-
-    let active_holidays = if len(ext_holidays) > 0 { ext_holidays } else { holidays };
-
-    let needle = lower(trim(search));
-    let visible_employees = filter(employees, |e| {
-        let dept_ok = dept_filter == "ALL" || e.dept_code == dept_filter;
-        let hay = lower(coalesce(e.name, "") + " " + coalesce(e.title, "") + " " + coalesce(e.skills, ""));
-        let q_ok = needle == "" || contains(hay, needle);
-        return dept_ok && q_ok;
-    });
-
-    // Shift Editor Modal state + Z-Index Layer Manager
+    // The shift that the editor has open, and what the rules say about it
     let mut modal_open = state(false);
-    let mut modal_z = state(z_index("modal"));
-    let mut edit_id = state(0);
-    let mut edit_emp_id = state(0);
-    let mut edit_dept_id = state(1);
-    let mut edit_date = state("");
-    let mut edit_start = state("08:00");
-    let mut edit_end = state("16:30");
-    let mut edit_break = state(30);
-    let mut edit_type = state("morning");
-    let mut edit_status = state("draft");
-    let mut edit_notes = state("");
+    let blank = Shift::new();
+    let mut edit: Shift = state(blank.clone());
+    let mut conflicts: Conflicts = state(Conflicts { hours: 8.0, hard: vec![], warnings: vec![] });
     let mut modal_error = state("");
     let mut modal_saving = state(false);
-    let mut conflict_info = state({ "hard": [], "warnings": [], "hours": 8.0 });
 
-    let sync_url = |d, sq, v, replace_hist| {
-        let mut url = "/?week=" + urlencode(week_iso);
-        if d != "ALL" {
-            url = url + "&dept=" + urlencode(d);
-        }
-        if trim(sq) != "" {
-            url = url + "&q=" + urlencode(trim(sq));
-        }
-        if v != "grid" {
-            url = url + "&view=" + urlencode(v);
-        }
-        if replace_hist {
-            navigate(url, shallow: true, replace: true);
-        } else {
-            navigate(url, shallow: true);
-        }
+    let address = || {
+        let mut url = format!("/?week={}", url_encode(week_iso));
+        if dept_filter != "ALL" { url = format!("{url}&dept={}", url_encode(&dept_filter)); }
+        if !search.trim().is_empty() { url = format!("{url}&q={}", url_encode(search.trim())); }
+        if active_view != "grid" { url = format!("{url}&view={active_view}"); }
+        replace_url(url);
     };
-
-    let run_conflict_preview = |emp_id, dt, st, en, brk, ign| {
-        conflict_info = preview_shift_conflicts(emp_id, dt, st, en, brk, ign);
+    let refresh = || {
+        roster = list_week_roster(week_iso);
+        reload_forecast();
     };
+    let preview = || conflicts = preview_shift_conflicts(edit.clone());
 
-    let open_new_modal = |emp_id, dept_id, dt| {
-        edit_id = 0;
-        edit_emp_id = emp_id;
-        edit_dept_id = if dept_id > 0 { dept_id } else { 1 };
-        edit_date = dt;
-        edit_start = "08:00";
-        edit_end = "16:30";
-        edit_break = 30;
-        edit_type = "morning";
-        edit_status = if emp_id > 0 { "draft" } else { "open" };
-        edit_notes = "";
+    let open_edit_modal = |shift: &Shift| {
+        edit = shift.clone();
         modal_error = "";
-        modal_z = z_index_next("modal");
         modal_open = true;
-        conflict_info = preview_shift_conflicts(emp_id, dt, "08:00", "16:30", 30, 0);
+        preview();
     };
-
-    let open_edit_modal = |sh| {
-        edit_id = to_int(sh.id);
-        edit_emp_id = to_int(coalesce(sh.employee_id, 0));
-        edit_dept_id = to_int(coalesce(sh.department_id, 1));
-        edit_date = coalesce(sh.work_date, "");
-        edit_start = coalesce(sh.start_time, "08:00");
-        edit_end = coalesce(sh.end_time, "16:30");
-        edit_break = to_int(coalesce(sh.break_mins, 30));
-        edit_type = coalesce(sh.shift_type, "morning");
-        edit_status = coalesce(sh.status, "draft");
-        edit_notes = coalesce(sh.notes, "");
+    let open_new_modal = |who: Option<i64>, department: i64, date: &str| {
+        let status = if who.is_some() { "draft" } else { "open" };
+        edit = Shift { employee_id: who, department_id: department, work_date: date.to_string(), status: status.to_string(), ..blank.clone() };
         modal_error = "";
-        modal_z = z_index_next("modal");
         modal_open = true;
-        conflict_info = preview_shift_conflicts(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id);
+        preview();
     };
+    let close_modal = || modal_open = false;
 
-    let close_modal = || {
-        z_index_release("modal");
-        modal_open = false;
-        modal_error = "";
-    };
-
-    let submit_shift = |e| {
+    let submit_shift = |e: Event| {
         e.preventDefault();
         modal_saving = true;
         modal_error = "";
-        try {
-            let res = save_shift(
-                edit_id,
-                edit_emp_id,
-                edit_dept_id,
-                edit_date,
-                edit_start,
-                edit_end,
-                edit_break,
-                edit_type,
-                edit_status,
-                edit_notes,
-            );
-            roster = list_week_roster(week_iso);
-            reload_forecast();
-            let warns = coalesce(res.warnings, []);
-            let warn_txt = if len(warns) > 0 { " (with compliance warning)" } else { "" };
-            toast = (if edit_id > 0 { "Shift updated" } else { "Shift scheduled" }) + warn_txt;
-            close_modal();
-        } catch (err) {
-            modal_error = err.message;
+        match save_shift(edit.clone()) {
+            Ok(_) => {
+                refresh();
+                let how = if conflicts.warnings.len() > 0 { " (with compliance warning)" } else { "" };
+                toast = format!("{}{how}", if edit.id > 0 { "Shift updated" } else { "Shift scheduled" });
+                close_modal();
+            }
+            Err(err) => modal_error = err,
         }
         modal_saving = false;
     };
-
     let remove_shift = || {
-        if edit_id <= 0 { return; }
         modal_saving = true;
-        try {
-            delete_shift(edit_id);
-            roster = list_week_roster(week_iso);
-            reload_forecast();
-            toast = "Shift deleted.";
-            close_modal();
-        } catch (err) {
-            modal_error = err.message;
+        match delete_shift(edit.id) {
+            Ok(_) => {
+                refresh();
+                toast = "Shift deleted.";
+                close_modal();
+            }
+            Err(err) => modal_error = err,
         }
         modal_saving = false;
     };
 
-    let do_publish = || {
-        try {
-            let cnt = publish_week(week_iso);
-            roster = list_week_roster(week_iso);
-            reload_forecast();
-            toast = if cnt > 0 { "Published " + to_string(cnt) + " draft shift(s) for " + week_label + "." } else { "No draft shifts to publish." };
-        } catch (err) {
-            toast = err.message;
+    let do_publish = || match publish_week(week_iso) {
+        Ok(n) => {
+            refresh();
+            toast = if n > 0 { format!("Published {n} draft shift(s) for {week_label}.") } else { "No draft shifts to publish.".to_string() };
         }
+        Err(err) => toast = err,
     };
-
-    let do_copy_prev = || {
-        try {
-            let r = copy_previous_week(week_iso);
-            roster = list_week_roster(week_iso);
-            reload_forecast();
-            toast = "Copied " + to_string(coalesce(r.copied, 0)) + " shift(s) from previous week" + (if coalesce(r.skipped, 0) > 0 { " (" + to_string(r.skipped) + " skipped due to conflicts)." } else { "." });
-        } catch (err) {
-            toast = err.message;
+    let do_copy_prev = || match copy_previous_week(week_iso) {
+        Ok(n) => {
+            refresh();
+            toast = format!("Copied {n} shift(s) from previous week.");
         }
+        Err(err) => toast = err,
     };
-
     let do_auto_fill = || {
-        run_auto_fill();
         toast = "Auto-Fill Open Shifts job started in durable Queue...";
+        if run_auto_fill(week_iso).is_some() { refresh(); }
     };
-
-    let do_claim = |shift_id| {
-        try {
-            claim_open_shift(shift_id);
-            roster = list_week_roster(week_iso);
-            reload_forecast();
+    let do_claim = |id: i64| match claim_open_shift(id) {
+        Ok(_) => {
+            refresh();
             toast = "Open shift claimed and added to your schedule!";
-        } catch (err) {
-            toast = err.message;
         }
+        Err(err) => toast = err,
     };
 
-    let projected_cost = coalesce(forecast.projectedCost, coalesce(sum.cost, 0));
-    let total_budget = coalesce(forecast.totalBudget, 0);
-    let budget_pct = coalesce(forecast.budgetPct, 0);
-    let understaffed_days = coalesce(forecast.understaffedDays, 0);
-    let hard_list = coalesce(conflict_info.hard, []);
-    let warn_list = coalesce(conflict_info.warnings, []);
-    let first_day_date = if len(days) > 0 { coalesce(days[0].date, week_iso) } else { week_iso };
-    let first_dept_id = if len(departments) > 0 { coalesce(departments[0].id, 1) } else { 1 };
+    let first_day = roster.days.first().map(|d| d.date.clone()).unwrap_or_default();
+    let first_dept = roster.departments.first().map(|d| d.id).unwrap_or(1);
 
     return (
         <div class="page">
             <header class="page-head">
                 <div>
                     <div class="week-nav">
-                        <a href={"/?week=" + urlencode(prev_week)} class="btn btn-sm btn-ghost">← Prev</a>
+                        <a href={format!("/?week={}", url_encode(&roster.prev_week))} class="btn btn-sm btn-ghost">← Prev</a>
                         <h1 class="week-title">{week_label}</h1>
-                        <a href={"/?week=" + urlencode(next_week)} class="btn btn-sm btn-ghost">Next →</a>
+                        <a href={format!("/?week={}", url_encode(&roster.next_week))} class="btn btn-sm btn-ghost">Next →</a>
                         <a href="/" class="btn btn-sm btn-ghost">This Week</a>
                     </div>
                     <p class="muted">
@@ -246,70 +141,66 @@ pub fn Index() -> Node {
                 </div>
 
                 <div class="head-actions">
-                    {is_manager ? (
+                    {if is_manager {
                         <>
                             <button type="button" class="btn btn-ghost" onClick={do_copy_prev}>
                                 ⧉ Copy Prev Week
                             </button>
                             <button type="button" class="btn btn-ghost" onClick={do_auto_fill} disabled={auto_loading}>
-                                {auto_loading ? "⚡ Auto-Filling..." : "⚡ Auto-Fill Open Shifts"}
+                                {if auto_loading { "⚡ Auto-Filling..." } else { "⚡ Auto-Fill Open Shifts" }}
                             </button>
                             <button type="button" class="btn btn-ghost" onClick={do_publish}>
-                                ✓ Publish Drafts ({coalesce(sum.draft, 0)})
+                                ✓ Publish Drafts ({sum.draft})
                             </button>
-                            <button type="button" class="btn btn-primary" onClick={|| open_new_modal(0, first_dept_id, first_day_date)}>
+                            <button type="button" class="btn btn-primary" onClick={|| open_new_modal(None, first_dept, &first_day)}>
                                 + New Shift
                             </button>
                         </>
-                    ) : (
-                        <span class="pill pill-info">Staff View · Claim open shifts below</span>
-                    )}
+                    } else { <span class="pill pill-info">Staff View · Claim open shifts below</span> }}
                 </div>
             </header>
 
-            {auto_status == "success" && auto_job != null && get(auto_job, "jobId", 0) > 0 ? (
+            {if let Some(job) = &auto_job {
                 <div class="alert alert-ok row-between">
                     <span>
-                        Auto-Fill job <strong>#{get(auto_job, "jobId", 0)}</strong> finished!
+                        Auto-Fill job <strong>#{job.job_id}</strong> finished!
                     </span>
                     <div class="row-gap">
-                        <button type="button" class="btn btn-sm btn-ghost" onClick={|| { roster = list_week_roster(week_iso); reload_forecast(); }}>
+                        <button type="button" class="btn btn-sm btn-ghost" onClick={refresh}>
                             ↻ Sync Grid
                         </button>
-                        <a href={"/jobs/" + to_string(get(auto_job, "jobId", 0))} class="btn btn-sm btn-primary">Inspect Job Report →</a>
+                        <a href={format!("/jobs/{}", job.job_id)} class="btn btn-sm btn-primary">Inspect Job Report →</a>
                     </div>
                 </div>
-            ) : null}
-            {auto_err != null && auto_err != "" ? <div class="alert alert-danger">{auto_err}</div> : null}
+            }}
+            {if auto_err.is_some() { <div class="alert alert-danger">{auto_err}</div> }}
 
             <section class="kpi-strip">
                 <div class="kpi-card">
                     <div class="kpi-label">Assigned Shifts</div>
-                    <div class="kpi-val">{coalesce(sum.assigned, 0)}</div>
-                    <div class="kpi-sub">{coalesce(sum.published, 0)} published · {coalesce(sum.draft, 0)} draft</div>
+                    <div class="kpi-val">{sum.assigned}</div>
+                    <div class="kpi-sub">{sum.published} published · {sum.draft} draft</div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">Open Shifts</div>
-                    <div class={cx("kpi-val", { "text-warn": coalesce(sum.open, 0) > 0 })}>{coalesce(sum.open, 0)}</div>
+                    <div class={cx!("kpi-val", { "text-warn": sum.open > 0 })}>{sum.open}</div>
                     <div class="kpi-sub">Ready to claim or auto-fill</div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">Weekly Hours &amp; OT</div>
-                    <div class="kpi-val">{coalesce(sum.hours, 0)}h</div>
-                    <div class={cx("kpi-sub", { "text-danger": coalesce(sum.overtime, 0) > 0 })}>
-                        {coalesce(sum.overtime, 0) > 0 ? to_string(sum.overtime) + "h overtime (1.5×)" : "0h overtime"}
+                    <div class="kpi-val">{sum.hours}h</div>
+                    <div class={cx!("kpi-sub", { "text-danger": sum.overtime > 0.0 })}>
+                        {if sum.overtime > 0.0 { format!("{}h overtime (1.5×)", sum.overtime) } else { "0h overtime".to_string() }}
                     </div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-label">
                         Projected Budget
-                        {f_load ? <span class="muted"> · syncing…</span> : null}
+                        {if f_load { <span class="muted"> · syncing…</span> }}
                     </div>
-                    <div class="kpi-val">${number_format(projected_cost, 0)}</div>
+                    <div class="kpi-val">${number_format(forecast.as_ref().map(|f| f.projected_cost).unwrap_or(sum.cost), 0)}</div>
                     <div class="kpi-sub">
-                        {total_budget > 0
-                            ? to_string(budget_pct) + "% of $" + number_format(total_budget, 0) + " · " + to_string(understaffed_days) + " understaffed day(s)"
-                            : "Forecast loaded via call()"}
+                        {if let Some(f) = &forecast { format!("{}% of ${} · {} understaffed day(s)", f.budget_pct, number_format(f.total_budget, 0), f.understaffed_days) } else { "Forecast loaded via call()".to_string() }}
                     </div>
                 </div>
             </section>
@@ -318,17 +209,17 @@ pub fn Index() -> Node {
                 <div class="dept-pills">
                     <button
                         type="button"
-                        class={cx("chip", { "active": dept_filter == "ALL" })}
-                        onClick={|| { dept_filter = "ALL"; sync_url("ALL", search, active_view, false); }}
+                        class={cx!("chip", { "active": dept_filter == "ALL" })}
+                        onClick={|| { dept_filter = "ALL"; address(); }}
                     >
                         All Depts
                     </button>
-                    {map(departments, |d| (
+                    {roster.departments.iter().map(|d| (
                         <button
                             key={d.id}
                             type="button"
-                            class={cx("chip", { "active": dept_filter == d.code })}
-                            onClick={|| { dept_filter = d.code; sync_url(d.code, search, active_view, false); }}
+                            class={cx!("chip", { "active": dept_filter == d.code })}
+                            onClick={|| { dept_filter = d.code; address(); }}
                         >
                             <span class="dot" style={{ "background": d.color }}></span>
                             {d.code}
@@ -342,35 +233,35 @@ pub fn Index() -> Node {
                         class="search-input"
                         placeholder="Filter employee, role, skill..."
                         value={search}
-                        onInput={|e| { search = e.target.value; sync_url(dept_filter, search, active_view, true); }}
+                        onInput={|e| { search = e.target.value; address(); }}
                     />
                     <select
                         class="compact-select"
                         value={country}
                         onChange={|e| {
                             country = e.target.value;
-                            reload_holidays("/api/holidays?year=" + to_string(year) + "&country=" + urlencode(country));
+                            reload_holidays();
                         }}
                     >
                         <option value="US">Holidays: US</option>
                         <option value="PH">Holidays: PH</option>
                         <option value="GB">Holidays: UK</option>
                     </select>
-                    <button type="button" class="btn btn-sm btn-ghost" onClick={sync_external} disabled={ext_load}>
-                        {ext_load ? "Syncing API..." : (ext_status == "success" ? "✓ Nager API Synced" : "🌐 Sync Nager API")}
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={|| { sync_external(); }} disabled={ext_load}>
+                        {if ext_load { "Syncing API..." } else if ext_status == "success" { "✓ Nager API Synced" } else { "🌐 Sync Nager API" }}
                     </button>
                     <div class="seg">
                         <button
                             type="button"
-                            class={cx("seg-btn", { "active": active_view == "grid" })}
-                            onClick={|| { active_view = "grid"; sync_url(dept_filter, search, "grid", false); }}
+                            class={cx!("seg-btn", { "active": active_view == "grid" })}
+                            onClick={|| { active_view = "grid"; address(); }}
                         >
                             Grid
                         </button>
                         <button
                             type="button"
-                            class={cx("seg-btn", { "active": active_view == "coverage" })}
-                            onClick={|| { active_view = "coverage"; sync_url(dept_filter, search, "coverage", false); }}
+                            class={cx!("seg-btn", { "active": active_view == "coverage" })}
+                            onClick={|| { active_view = "coverage"; address(); }}
                         >
                             Coverage
                         </button>
@@ -378,29 +269,25 @@ pub fn Index() -> Node {
                 </div>
             </section>
 
-            {ext_err != null && ext_err != "" ? (
+            {if ext_err.is_some() {
                 <div class="alert alert-warn">
                     External holiday API unreachable ({ext_err}) — using built-in <code>/api/holidays</code> schedule.
                 </div>
-            ) : null}
+            }}
 
-            {active_view == "grid" ? (
+            {if active_view == "grid" {
                 <div class="roster-wrap">
                     <table class="roster-table">
                         <thead>
                             <tr>
-                                <th class="col-emp">Employee ({len(visible_employees)})</th>
-                                {map(days, |d| (
-                                    <th key={d.date} class={cx("col-day", { "today": d.isToday, "weekend": d.isWeekend })}>
+                                <th class="col-emp">Employee ({visible_employees.len()})</th>
+                                {roster.days.iter().map(|d| (
+                                    <th key={d.date} class={cx!("col-day", { "today": d.is_today, "weekend": d.is_weekend })}>
                                         <div class="day-head">
                                             <span class="day-dow">{d.dow}</span>
-                                            <span class="day-num">{d.month} {d.dayNum}</span>
+                                            <span class="day-num">{d.month} {d.day_num}</span>
                                         </div>
-                                        {holiday_for_date(active_holidays, d.date) != null ? (
-                                            <div class="holiday-pill" title={holiday_for_date(active_holidays, d.date)}>
-                                                ★ {holiday_for_date(active_holidays, d.date)}
-                                            </div>
-                                        ) : null}
+                                        {if let Some(h) = active_holidays.iter().find(|h| h.date == d.date) { <div class="holiday-pill" title={h.name}>★ {h.name}</div> }}
                                     </th>
                                 ))}
                             </tr>
@@ -413,100 +300,94 @@ pub fn Index() -> Node {
                                         <strong>Unassigned Shifts</strong>
                                     </div>
                                     <div class="muted small">
-                                        {is_manager ? "Click to assign or Auto-Fill" : "Click Claim to pick up"}
+                                        {if is_manager { "Click to assign or Auto-Fill" } else { "Click Claim to pick up" }}
                                     </div>
                                 </td>
-                                {map(days, |d| (
-                                    <td key={d.date} class={cx("shift-cell", { "weekend": d.isWeekend })}>
-                                        {map(get(open_shifts, d.date, []), |sh| (
-                                            dept_filter == "ALL" || sh.dept_code == dept_filter ? (
+                                {roster.days.iter().map(|d| (
+                                    <td key={d.date} class={cx!("shift-cell", { "weekend": d.is_weekend })}>
+                                        {roster.open_shifts.get(&d.date).cloned().unwrap_or_default().iter().filter(|sh| dept_filter == "ALL" || sh.dept_code == dept_filter).map(|sh| (
                                                 <div key={sh.id} class="shift-pill shift-open" style={{ "border-left-color": sh.dept_color }}>
                                                     <div class="shift-top">
                                                         <span class="shift-time">{sh.start_time}–{sh.end_time}</span>
                                                         <span class="shift-dept">{sh.dept_code}</span>
                                                     </div>
-                                                    <div class="shift-meta">{sh.hours}h · {sh.notes != "" ? sh.notes : "Open"}</div>
+                                                    <div class="shift-meta">{sh.hours}h · {if sh.notes.is_empty() { "Open" } else { &sh.notes }}</div>
                                                     <div class="shift-actions">
                                                         <button type="button" class="mini-btn mini-claim" onClick={|| do_claim(sh.id)}>
                                                             Claim
                                                         </button>
-                                                        {is_manager ? (
+                                                        {if is_manager {
                                                             <button type="button" class="mini-btn" onClick={|| open_edit_modal(sh)}>
                                                                 Assign
                                                             </button>
-                                                        ) : null}
+                                                        }}
                                                     </div>
                                                 </div>
-                                            ) : null
                                         ))}
-                                        {is_manager ? (
+                                        {if is_manager {
                                             <button
                                                 type="button"
                                                 class="cell-add"
-                                                onClick={|| open_new_modal(0, first_dept_id, d.date)}
+                                                onClick={|| open_new_modal(None, first_dept, &d.date)}
                                             >
                                                 + Open
                                             </button>
-                                        ) : null}
+                                        }}
                                     </td>
                                 ))}
                             </tr>
 
-                            {map(visible_employees, |emp| (
+                            {visible_employees.iter().map(|emp| (
                                 <tr key={emp.id}>
                                     <td class="emp-cell">
                                         <div class="emp-top">
                                             <span class="dot" style={{ "background": emp.dept_color }}></span>
                                             <strong>{emp.name}</strong>
-                                            {emp.overtime_hours > 0 ? (
-                                                <span class="pill pill-danger">OT +{emp.overtime_hours}h</span>
-                                            ) : null}
+                                            {if emp.overtime_hours > 0.0 { <span class="pill pill-danger">OT +{emp.overtime_hours}h</span> }}
                                         </div>
                                         <div class="muted small">{emp.dept_code} · {emp.title}</div>
                                         <div class="util-row">
                                             <div class="util-bar">
                                                 <div
-                                                    class={cx("util-fill", { "over": emp.overtime_hours > 0 })}
-                                                    style={{ "width": to_string(min(100, emp.util_pct)) + "%" }}
+                                                    class={cx!("util-fill", { "over": emp.overtime_hours > 0.0 })}
+                                                    style={{ "width": format!("{}%", min(100, emp.util_pct)) }}
                                                 ></div>
                                             </div>
                                             <span class="small muted">{emp.week_hours}/{emp.max_hours_week}h</span>
                                         </div>
                                     </td>
 
-                                    {map(days, |d| (
-                                        <td key={d.date} class={cx("shift-cell", { "today": d.isToday, "weekend": d.isWeekend })}>
-                                            {get(emp.off, d.date, null) != null ? (
-                                                <div class="off-pill">⊘ {get(emp.off, d.date, "")} Approved</div>
-                                            ) : null}
+                                    {roster.days.iter().map(|d| (
+                                        <td key={d.date} class={cx!("shift-cell", { "today": d.is_today, "weekend": d.is_weekend })}>
+                                            {if let Some(kind) = emp.off.get(&d.date) { <div class="off-pill">⊘ {kind} Approved</div> }}
 
-                                            {map(get(emp.shifts, d.date, []), |sh| (
+                                            {emp.shifts.get(&d.date).cloned().unwrap_or_default().iter().map(|sh| (
                                                 <button
                                                     key={sh.id}
                                                     type="button"
-                                                    class={cx("shift-pill", "shift-" + sh.shift_type, { "shift-draft": sh.status == "draft" })}
+                                                    class={cx!("shift-pill", format!("shift-{}", sh.shift_type), { "shift-draft": sh.status == "draft" })}
                                                     style={{ "border-left-color": sh.dept_color }}
                                                     onClick={|| { if is_manager { open_edit_modal(sh); } }}
                                                 >
                                                     <div class="shift-top">
                                                         <span class="shift-time">{sh.start_time}–{sh.end_time}</span>
-                                                        <span class="shift-dept">{sh.status == "draft" ? "DRAFT" : sh.dept_code}</span>
+                                                        <span class="shift-dept">{if sh.status == "draft" { "DRAFT" } else { &sh.dept_code }}</span>
                                                     </div>
                                                     <div class="shift-meta">
-                                                        {sh.hours}h · {ucfirst(sh.shift_type)}{sh.notes != "" ? " · " + sh.notes : ""}
+                                                        {sh.hours}h · {ucfirst(&sh.shift_type)}{if sh.notes != "" { format!(" · {}", sh.notes) } else { String::new() }}
                                                     </div>
                                                 </button>
                                             ))}
 
-                                            {is_manager && get(emp.off, d.date, null) == null ? (
+                                            {if is_manager && !emp.off.contains_key(&d.date) {
                                                 <button
                                                     type="button"
                                                     class="cell-add"
-                                                    onClick={|| open_new_modal(emp.id, emp.department_id, d.date)}
+                                                    onClick={|| open_new_modal(Some(emp.id), emp.department_id, &d.date)}
                                                 >
                                                     +
                                                 </button>
-                                            ) : null}
+                                            }}
                                         </td>
                                     ))}
                                 </tr>
@@ -518,53 +399,50 @@ pub fn Index() -> Node {
                                     <strong>Daily Staffing Coverage</strong>
                                     <div class="muted small">Assigned vs Min Target</div>
                                 </td>
-                                {map(coverage, |cov| (
+                                {roster.coverage.iter().map(|cov| (
                                     <td key={cov.date} class="cov-cell">
-                                        <span class={cx("pill", cov.shortfall > 0 ? "pill-warn" : "pill-ok")}>
+                                        <span class={cx!("pill", if cov.shortfall > 0 { "pill-warn" } else { "pill-ok" })}>
                                             {cov.assigned} / {cov.target}
                                         </span>
-                                        {cov.open > 0 ? <div class="small muted">{cov.open} open</div> : null}
+                                        {if cov.open > 0 { <div class="small muted">{cov.open} open</div> }}
                                     </td>
                                 ))}
                             </tr>
                         </tfoot>
                     </table>
                 </div>
-            ) : (
+            } else {
                 <section class="panel">
                     <h2>Daily Coverage Heatmap ({week_label})</h2>
                     <div class="cov-grid">
-                        {map(coverage, |cov| (
+                        {roster.coverage.iter().map(|cov| (
                             <div key={cov.date} class="cov-card">
                                 <div class="cov-date">{cov.date}</div>
                                 <div class="cov-num">{cov.assigned} <span>/ {cov.target} target</span></div>
                                 <div class="progress-track">
                                     <div
-                                        class={cx("progress-fill", { "fill-warn": cov.shortfall > 0 })}
-                                        style={{ "width": to_string(min(100, if cov.target > 0 { round((cov.assigned / cov.target) * 100) } else { 100 })) + "%" }}
+                                        class={cx!("progress-fill", { "fill-warn": cov.shortfall > 0 })}
+                                        style={{ "width": format!("{}%", min(100, if cov.target > 0 { cov.assigned * 100 / cov.target } else { 100 })) }}
                                     ></div>
                                 </div>
                                 <div class="small muted">
-                                    {cov.shortfall > 0
-                                        ? "Short by " + to_string(cov.shortfall) + " staff (" + to_string(cov.open) + " open shift(s))"
-                                        : "Fully staffed ✓"}
+                                    {if cov.shortfall > 0 { format!("Short by {} staff ({} open shift(s))", cov.shortfall, cov.open) } else { "Fully staffed ✓".to_string() }}
                                 </div>
                             </div>
                         ))}
                     </div>
                 </section>
-            )}
+            }}
 
-            {modal_open ? (
+            {if modal_open {
                 <div
                     class="modal-backdrop"
-                    style={{ "z-index": modal_z }}
                     onClick={close_modal}
                     onKeyDown={|e| { if e.key == "Escape" { close_modal(); } }}
                 >
                     <div class="modal-card" role="dialog" aria-modal="true" onClick={|e| e.stopPropagation()}>
                         <div class="modal-head">
-                            <h2>{edit_id > 0 ? "Edit Shift #" + to_string(edit_id) : "Schedule New Shift"}</h2>
+                            <h2>{if edit.id > 0 { format!("Edit Shift #{}", edit.id) } else { "Schedule New Shift".to_string() }}</h2>
                             <button type="button" class="btn btn-sm btn-ghost" onClick={close_modal}>×</button>
                         </div>
 
@@ -573,14 +451,14 @@ pub fn Index() -> Node {
                                 <label class="field">
                                     <span>Assigned Employee</span>
                                     <select
-                                        value={edit_emp_id}
+                                        value={edit.employee_id.unwrap_or(0)}
                                         onChange={|e| {
-                                            edit_emp_id = to_int(e.target.value);
-                                            run_conflict_preview(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id);
+                                            edit.employee_id = Some(parse_int(e.target.value)).filter(|id| *id > 0);
+                                            preview();
                                         }}
                                     >
                                         <option value="0">— Open / Unassigned Shift —</option>
-                                        {map(employees, |e| (
+                                        {roster.employees.iter().map(|e| (
                                             <option key={e.id} value={e.id}>{e.name} ({e.dept_code} · {e.week_hours}/{e.max_hours_week}h)</option>
                                         ))}
                                     </select>
@@ -588,8 +466,8 @@ pub fn Index() -> Node {
 
                                 <label class="field">
                                     <span>Department</span>
-                                    <select value={edit_dept_id} onChange={|e| edit_dept_id = to_int(e.target.value)}>
-                                        {map(departments, |d| (
+                                    <select value={edit.department_id} onChange={|e| edit.department_id = parse_int(e.target.value)}>
+                                        {roster.departments.iter().map(|d| (
                                             <option key={d.id} value={d.id}>{d.code} — {d.name}</option>
                                         ))}
                                     </select>
@@ -598,13 +476,13 @@ pub fn Index() -> Node {
                                 <label class="field">
                                     <span>Work Date</span>
                                     <select
-                                        value={edit_date}
+                                        value={edit.work_date}
                                         onChange={|e| {
-                                            edit_date = e.target.value;
-                                            run_conflict_preview(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id);
+                                            edit.work_date = e.target.value;
+                                            preview();
                                         }}
                                     >
-                                        {map(days, |d| (
+                                        {roster.days.iter().map(|d| (
                                             <option key={d.date} value={d.date}>{d.label} ({d.date})</option>
                                         ))}
                                     </select>
@@ -612,7 +490,7 @@ pub fn Index() -> Node {
 
                                 <label class="field">
                                     <span>Shift Type</span>
-                                    <select value={edit_type} onChange={|e| edit_type = e.target.value}>
+                                    <select value={edit.shift_type} onChange={|e| edit.shift_type = e.target.value}>
                                         <option value="morning">Morning</option>
                                         <option value="afternoon">Afternoon</option>
                                         <option value="night">Night (wraps midnight)</option>
@@ -624,10 +502,10 @@ pub fn Index() -> Node {
                                     <span>Start Time</span>
                                     <input
                                         type="time"
-                                        value={edit_start}
+                                        value={edit.start_time}
                                         onInput={|e| {
-                                            edit_start = e.target.value;
-                                            run_conflict_preview(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id);
+                                            edit.start_time = e.target.value;
+                                            preview();
                                         }}
                                         required
                                     />
@@ -637,10 +515,10 @@ pub fn Index() -> Node {
                                     <span>End Time</span>
                                     <input
                                         type="time"
-                                        value={edit_end}
+                                        value={edit.end_time}
                                         onInput={|e| {
-                                            edit_end = e.target.value;
-                                            run_conflict_preview(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id);
+                                            edit.end_time = e.target.value;
+                                            preview();
                                         }}
                                         required
                                     />
@@ -652,17 +530,17 @@ pub fn Index() -> Node {
                                         type="number"
                                         min="0"
                                         max="180"
-                                        value={edit_break}
+                                        value={edit.break_mins}
                                         onInput={|e| {
-                                            edit_break = to_int(e.target.value);
-                                            run_conflict_preview(edit_emp_id, edit_date, edit_start, edit_end, edit_break, edit_id);
+                                            edit.break_mins = parse_int(e.target.value);
+                                            preview();
                                         }}
                                     />
                                 </label>
 
                                 <label class="field">
                                     <span>Status</span>
-                                    <select value={edit_status} onChange={|e| edit_status = e.target.value}>
+                                    <select value={edit.status} onChange={|e| edit.status = e.target.value}>
                                         <option value="draft">Draft</option>
                                         <option value="published">Published</option>
                                         <option value="open">Open</option>
@@ -672,48 +550,48 @@ pub fn Index() -> Node {
 
                             <label class="field">
                                 <span>Shift Notes</span>
-                                <input type="text" value={edit_notes} onInput={|e| edit_notes = e.target.value} placeholder="e.g. Trauma coverage, Lead handover..." />
+                                <input type="text" value={edit.notes} onInput={|e| edit.notes = e.target.value} placeholder="e.g. Trauma coverage, Lead handover..." />
                             </label>
 
                             <div class="compliance-box">
                                 <div class="small muted">
-                                    Paid duration: <strong>{coalesce(conflict_info.hours, 0)}h</strong>
+                                    Paid duration: <strong>{conflicts.hours}h</strong>
                                 </div>
-                                {len(hard_list) > 0 ? (
+                                {if conflicts.hard.len() > 0 {
                                     <div class="alert alert-danger">
-                                        <strong>Hard Conflict (blocked):</strong> {join(hard_list, " ")}
+                                        <strong>Hard Conflict (blocked):</strong> {conflicts.hard.join(" ")}
                                     </div>
-                                ) : null}
-                                {len(warn_list) > 0 ? (
+                                }}
+                                {if conflicts.warnings.len() > 0 {
                                     <div class="alert alert-warn">
-                                        <strong>Compliance Warning:</strong> {join(warn_list, " ")}
+                                        <strong>Compliance Warning:</strong> {conflicts.warnings.join(" ")}
                                     </div>
-                                ) : null}
+                                }}
                             </div>
 
-                            {modal_error != "" ? <div class="alert alert-danger">{modal_error}</div> : null}
+                            {if modal_error != "" { <div class="alert alert-danger">{modal_error}</div> }}
 
                             <div class="modal-foot">
-                                {edit_id > 0 ? (
+                                {if edit.id > 0 {
                                     <button type="button" class="btn btn-danger" onClick={remove_shift} disabled={modal_saving}>
                                         Delete Shift
                                     </button>
-                                ) : <span></span>}
+                                } else { <span></span> }}
                                 <div class="row-gap">
                                     <button type="button" class="btn btn-ghost" onClick={close_modal}>Cancel</button>
                                     <button
                                         type="submit"
                                         class="btn btn-primary"
-                                        disabled={modal_saving || len(hard_list) > 0}
+                                        disabled={modal_saving || conflicts.hard.len() > 0}
                                     >
-                                        {modal_saving ? "Saving..." : (edit_id > 0 ? "Save Changes" : "Create Shift")}
+                                        {if modal_saving { "Saving..." } else if edit.id > 0 { "Save Changes" } else { "Create Shift" }}
                                     </button>
                                 </div>
                             </div>
                         </form>
                     </div>
                 </div>
-            ) : null}
+            }}
         </div>
     );
 }

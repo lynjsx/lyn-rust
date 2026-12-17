@@ -195,7 +195,7 @@ pub fn ProductCard(sku: &str) -> Node {
     queueMicrotask,
     setTimeout,
     clearTimeout,
-    Node: { TEXT_NODE: 3, COMMENT_NODE: 8 },
+    Node: Object.assign(function () {}, { TEXT_NODE: 3, COMMENT_NODE: 8 }),
     NodeFilter: { SHOW_COMMENT: 128 },
     document: doc,
     location: { href: 'http://127.0.0.1:8080/', pathname: '/', assign() {}, replace() {} },

@@ -14,9 +14,12 @@ use super::bdd::{F, FALSE, TRUE};
 use super::flow::{Facts, Read, Sym, What};
 use super::items::Func;
 use super::parse::{is_ident_byte, skip_literal, skip_trivia};
-use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Scope};
+use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Live, Scope};
 use super::ty::{Ty, Types};
 use crate::runtime::FeatureFlags;
+
+/// What only a handler can do, in the browser.
+const BROWSER: &[&str] = &["navigate", "load_page", "push_url", "replace_url", "alert", "confirm"];
 
 /// What the compiler knows of the project's functions.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +30,10 @@ pub struct Known {
     pub fns: HashMap<String, Vec<String>>,
     /// Functions that return a `Result`
     pub results: HashSet<String>,
+    /// Functions with `#[admin]`: only the Admin Console calls them
+    pub admin: HashSet<String>,
+    /// Which parameters of each function are the request
+    pub requests: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +75,8 @@ pub struct Output {
     pub js: String,
     pub helpers: BTreeSet<String>,
     pub rpcs: BTreeSet<String>,
-    pub channels: BTreeSet<String>,
+    /// Each with the function that loads what it tells about
+    pub channels: BTreeSet<(String, String)>,
     pub features: FeatureFlags,
     pub problems: Vec<Problem>,
 }
@@ -185,6 +193,7 @@ pub struct Emitter<'a> {
     texts: Vec<String>,
     attrs: Vec<String>,
     blocks: Vec<(usize, String)>,
+    calls: Vec<String>,
     n_el: usize,
     n_text: usize,
     n_block: usize,
@@ -294,7 +303,7 @@ fn named_args(args: &[Expr]) -> (Vec<&Expr>, Vec<(&str, &Expr)>) {
 }
 
 pub fn compile<'a>(src: &'a str, func: &'a Func, known: &'a Known) -> Output {
-    let sc = Scope::new(&known.types, func);
+    let sc = Scope::new(&known.types, func, src);
     let mut em = Emitter {
         src,
         known,
@@ -329,6 +338,7 @@ pub fn compile<'a>(src: &'a str, func: &'a Func, known: &'a Known) -> Output {
         texts: vec![],
         attrs: vec![],
         blocks: vec![],
+        calls: vec![],
         n_el: 0,
         n_text: 0,
         n_block: 0,
@@ -402,6 +412,10 @@ impl<'a> Emitter<'a> {
             e.children(&mut |c| pages(s, c, &on, out));
         }
         code.exprs(&mut |e| pages(&self.sc, e, &BTreeSet::new(), &mut roots));
+        for c in &self.sc.calls {
+            roots.extend(self.sc.reads(c.target));
+            c.options.iter().flat_map(|o| o.1).for_each(|e| roots.extend(self.sc.reads(e)));
+        }
         self.sc.need(roots);
         if !self.out.problems.is_empty() {
             return;
@@ -496,17 +510,24 @@ impl<'a> Emitter<'a> {
                 What::State(d) => {
                     let (name, after, live_of) = {
                         let x = &self.sc.decls[d];
-                        (x.name.clone(), x.after, x.live.as_ref().map(|(c, f, a)| (c.clone(), f.clone(), *a)))
+                        (x.name.clone(), x.after, x.live.clone())
                     };
                     self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.state({}, || lyn::rt::to_json(&{}));", js_str(&name), name));
                     send.push_str(&format!("if {} {{ __isl.send_state({}); }} ", test, js_str(&name)));
-                    if let Some((channel, f, args)) = live_of {
+                    if let Some(Live { channel, named, f, args }) = live_of {
+                        if self.known.admin.contains(&f) {
+                            let at = self.sc.decls[d].pos;
+                            self.for_console(&f, at);
+                        }
                         self.out.rpcs.insert(f.clone());
-                        self.out.channels.insert(channel.clone());
+                        self.out.channels.insert((channel.clone(), f.clone()));
+                        let channel = named.map_or(js_str(&channel), |a| format!("&{}", one_line(&self.src[a.span.start..a.span.end])));
                         self.out.features.live = true;
                         self.out.features.server = true;
-                        let list: Vec<String> = args.iter().map(|a| format!("lyn::rt::to_json(&({}))", one_line(&self.src[a.span.start..a.span.end]))).collect();
-                        self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.live({}, {}, {}, vec![{}]);", js_str(&name), js_str(&channel), js_str(&f), list.join(", ")));
+                        // (the request is not for the browser: the server has the next one itself)
+                        let req = self.known.requests.get(&f).cloned().unwrap_or_default();
+                        let list: Vec<String> = args.iter().enumerate().filter(|(i, _)| !req.contains(i)).map(|(_, a)| format!("lyn::rt::to_json(&({}))", one_line(&self.src[a.span.start..a.span.end]))).collect();
+                        self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.live({}, {}, {}, vec![{}]);", js_str(&name), channel, js_str(&f), list.join(", ")));
                         live.push_str(&format!("if {} {{ __isl.send_live({}); }} ", test, js_str(&name)));
                     }
                 }
@@ -545,6 +566,7 @@ impl<'a> Emitter<'a> {
                 parts.push(format!("  {}: {}\n{}\n  {}", name, open, of.join(",\n"), close));
             }
         };
+        list("calls", "[", "]", &self.calls);
         list("events", "[", "]", &self.events);
         list("texts", "{", "}", &self.texts);
         list("attrs", "[", "]", &self.attrs);
@@ -562,12 +584,10 @@ impl<'a> Emitter<'a> {
             self.out.plan = Plan { dropped: std::mem::take(&mut self.out.plan.dropped), ..Plan::default() };
             return;
         }
-        let register = format!("window.__lyn && window.__lyn.register({}, {{\n{}\n}});\n", js_str(&func.name), parts.join(",\n"));
-        self.out.js = if has_locals {
-            format!("(() => {{\n  const __derived = {};\n{}}})();\n", derived, register)
-        } else {
-            register
-        };
+        let register = format!("window.__lyn.register({}, {{\n{}\n}});\n", js_str(&func.name), parts.join(",\n"));
+        let derived = if has_locals { format!("  const __derived = {};\n", derived) } else { String::new() };
+        // (an exception in one component's code leaves the others working)
+        self.out.js = format!("window.__lyn && window.__lyn.guard({}, () => {{\n{}{}}});\n", js_str(&func.name), derived, register);
     }
 
     // --- statements ---------------------------------------------------------------------------------------------------
@@ -681,6 +701,9 @@ impl<'a> Emitter<'a> {
         }
         let mark = guard_mark(&ids);
         self.guards.insert(ids);
+        if js.contains("=>") {
+            return format!("{}({})", mark, js);
+        }
         format!("{}{}", mark, js)
     }
 
@@ -688,7 +711,15 @@ impl<'a> Emitter<'a> {
         if value.as_ref().is_some_and(|e| hook_of(e).is_some()) {
             return match self.inline {
                 true => self.err(s.span.start, "LYNRS003", "state is declared at the top of the component"),
-                false => String::new(),
+                false => {
+                    let span = s.span;
+                    if self.mode == Mode::Derived {
+                        if let Some(i) = (0..self.sc.calls.len()).find(|i| self.sc.calls[*i].at >= span.start && self.sc.calls[*i].at < span.end) {
+                            self.call_spec(i);
+                        }
+                    }
+                    String::new()
+                }
             };
         }
         let mut names = Vec::new();
@@ -767,7 +798,7 @@ impl<'a> Emitter<'a> {
     fn only_browser(&self, d: usize, c: &Expr) -> bool {
         if c.any(&mut |x| match &x.kind {
             Kind::Assign(_, t, _) => root_name(t).and_then(|(n, p)| self.sc.resolve(n, p)).is_some_and(|d| self.sc.decls[d].kind == DeclKind::State),
-            Kind::Call(f, _) => f.name().is_some_and(|n| n == "navigate" || n == "alert" || n == "confirm"),
+            Kind::Call(f, _) => f.name().is_some_and(|n| BROWSER.contains(&n)),
             _ => false,
         }) {
             return true;
@@ -808,7 +839,7 @@ impl<'a> Emitter<'a> {
             Kind::Call(f, _) => match f.name() {
                 Some(n) => match self.sc.resolve(n, f.span.start) {
                     Some(x) => self.acting_closures.contains(&x),
-                    None => self.known.fns.contains_key(n) || matches!(n, "navigate" | "alert" | "confirm"),
+                    None => self.known.fns.contains_key(n) || BROWSER.contains(&n),
                 },
                 None => false,
             },
@@ -1794,6 +1825,9 @@ impl<'a> Emitter<'a> {
             ("clear", Ty::List(_)) => "[]".into(),
             ("remove", Ty::List(_)) => format!("{}({}, {})", self.helper("rs_remove"), place, a(0)),
             ("insert", Ty::List(_)) => format!("{}({}, {}, {})", self.helper("rs_insert"), place, a(0), a(1)),
+            ("clear", Ty::Map(_)) => "{}".into(),
+            ("remove", Ty::Map(_)) => format!("{}({}, {})", self.helper("rs_map_del"), place, a(0)),
+            ("insert", Ty::Map(_)) => format!("{}({}, {}, {})", self.helper("rs_map_set"), place, a(0), a(1)),
             ("retain", Ty::List(_)) => format!("{}.filter({})", place, a(0)),
             ("truncate", Ty::List(_)) => format!("{}.slice(0, {})", place, a(0)),
             ("reverse", Ty::List(_)) => format!("[...{}].reverse()", place),
@@ -2078,6 +2112,78 @@ impl<'a> Emitter<'a> {
         Some(self.server_cond(text.clone(), text))
     }
 
+    /// What `runtime/call.js` needs of a `call()`.
+    fn call_spec(&mut self, i: usize) {
+        self.out.features.call = true;
+        let (slots, method, target, options) = {
+            let c = &self.sc.calls[i];
+            (c.slots.clone(), c.method, c.target, c.options.clone())
+        };
+        let vars: Vec<String> = slots.iter().filter(|s| s.0 != "run").map(|s| format!("{}: {}", s.0, js_str(&self.sc.decls[s.1].name))).collect();
+        let mut parts = vec![format!("vars: {{ {} }}", vars.join(", "))];
+        let value = |em: &mut Self, e: &'a Expr| {
+            em.in_body = false;
+            let js = em.run_later(|em| em.root_fn(|em| em.js(e)));
+            em.in_body = true;
+            js
+        };
+        let mut lazy = !matches!(method, "" | "get");
+        if method.is_empty() {
+            let Kind::Closure(ps, body) = &target.kind else { return };
+            lazy = !ps.is_empty();
+            let js = self.later_fn("__s, __p", ps, body);
+            parts.push(format!("fn: {}", js));
+        } else {
+            let js = value(self, target);
+            parts.push(format!("url: {}", js));
+            parts.push(format!("method: () => {}", js_str(&method.to_uppercase())));
+            let headers: Vec<String> = options.iter().filter(|o| o.0 == "header").map(|o| {
+                let (n, v) = (value(self, &o.1[0]), value(self, &o.1[1]));
+                format!("[({})(__s, __p)]: ({})(__s, __p)", n, v)
+            }).collect();
+            if !headers.is_empty() {
+                parts.push(format!("headers: (__s, __p) => ({{ {} }})", headers.join(", ")));
+            }
+            for o in options.iter().filter(|o| matches!(o.0, "body" | "credentials")) {
+                let v = value(self, &o.1[0]);
+                parts.push(format!("{}: {}", o.0, v));
+            }
+        }
+        let mut when = match options.iter().find(|o| o.0 == "lazy") {
+            Some((_, [])) => "true".to_string(),
+            Some((_, [e, ..])) => format!("({})(__s, __p)", value(self, e)),
+            None => lazy.to_string(),
+        };
+        let pc = self.pc;
+        let here = self.facts.bdd.project(pc);
+        if here != TRUE {
+            // Only a visitor who comes to the call makes it
+            when = format!("!{} || {}", self.answer_js(here), when);
+        }
+        if when != "false" {
+            parts.push(format!("lazy: (__s, __p) => {}", when));
+        }
+        self.calls.push(format!("    {{ {} }}", parts.join(", ")));
+    }
+
+    /// `async (__s, __p, a) => { ... }`: a closure that runs with the state as it is then.
+    fn later_fn(&mut self, before: &str, ps: &'a [Pat], body: &'a Expr) -> String {
+        let used = std::mem::take(&mut self.used);
+        let in_body = std::mem::replace(&mut self.in_body, false);
+        let temps = std::mem::take(&mut self.temps);
+        let awaits = std::mem::take(&mut self.awaits);
+        let was = std::mem::replace(&mut self.owners, vec![None]);
+        let (params, code) = self.run_later(|em| (ps.iter().map(|p| em.param(p)).collect::<Vec<_>>(), em.body_of(body)));
+        self.owners = was;
+        let temps = std::mem::replace(&mut self.temps, temps);
+        self.awaits = awaits;
+        self.in_body = in_body;
+        let used = std::mem::replace(&mut self.used, used);
+        let locals = self.derived_names(&used);
+        let list: String = params.iter().map(|p| format!(", {}", p)).collect();
+        format!("async ({}{}) => {{ {}{}{}}}", before, list, declare(&temps), locals, code)
+    }
+
     /// An event handler: `(__s, __p, e) => { ... }`
     fn event(&mut self, a: &'a Attr, e: &'a Expr) -> String {
         let used = std::mem::take(&mut self.used);
@@ -2102,6 +2208,7 @@ impl<'a> Emitter<'a> {
                         em.awaits |= !wait.is_empty();
                         ("__e".into(), format!("{}{}(__e); ", wait, js))
                     }
+                    Some(d) if em.sc.decls[d].kind == DeclKind::Runner => ("__e".into(), format!("__s.__call({}); ", em.sc.decls[d].runner)),
                     _ => ("__e".into(), em.err(e.span.start, "LYNRS012", format!("{} needs a closure: {}={{|| ...}}", a.name, a.name))),
                 }
             }
@@ -2793,6 +2900,10 @@ impl<'a> Emitter<'a> {
     // --- expressions --------------------------------------------------------------------------------------------------
 
     fn name_js(&mut self, d: usize, pos: usize) -> String {
+        if self.sc.decls[d].kind == DeclKind::Runner {
+            let n = self.sc.decls[d].name.clone();
+            return self.err(pos, "LYNRS012", format!("`{}` starts a request: write onClick={{{}}} or call it in a handler", n, n));
+        }
         if let Some(c) = self.sc.decls[d].closure.filter(|_| !self.sc.decls[d].needed) {
             let js = self.closure_let(d, c); // (it reads no state: written where it is used)
             return format!("({})", js);
@@ -3224,6 +3335,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn path_js(&mut self, p: &[String], at: usize) -> String {
+        if p.len() == 1 && matches!(p[0].as_str(), "window" | "document") {
+            if !self.handler {
+                return self.err(at, "LYNRS012", format!("`{}` is the browser's: only handlers have it", p[0]));
+            }
+            return p[0].clone();
+        }
         if p.len() == 1 {
             if self.known.fns.contains_key(&p[0]) {
                 return self.err(at, "LYNRS012", format!("`{}` runs on the server: call it in the event handler, {}(...)", p[0], p[0]));
@@ -3334,7 +3451,14 @@ impl<'a> Emitter<'a> {
         js
     }
 
+    fn for_console(&mut self, name: &str, at: usize) -> String {
+        self.err(at, "LYNRS011", format!("{}() has #[admin]: only the Admin Console calls it. Write a function for this page that does what its visitors may do", name))
+    }
+
     fn rpc(&mut self, name: &str, args: &'a [Expr], at: usize) -> String {
+        if self.known.admin.contains(name) {
+            return self.for_console(name, at);
+        }
         let want = self.known.fns[name].clone();
         if want.len() != args.len() {
             return self.err(at, "LYNRS012", format!("{}() takes {} value{}, and {} given", name, want.len(), if want.len() == 1 { "" } else { "s" }, args.len()));
@@ -3357,6 +3481,15 @@ impl<'a> Emitter<'a> {
         let name = p.last().unwrap().as_str();
         if p.len() == 1 {
             if let Some(d) = self.sc.resolve(name, f.span.start) {
+                if self.sc.decls[d].kind == DeclKind::Runner {
+                    if !self.handler {
+                        return self.err(at, "LYNRS012", format!("`{}` starts a request: call it in an event handler", name));
+                    }
+                    let mut list = vec![self.sc.decls[d].runner.to_string()];
+                    list.extend(args.iter().map(|a| self.js(a)));
+                    self.awaits = true;
+                    return format!("(await __s.__call({}))", list.join(", "));
+                }
                 if self.sc.decls[d].closure.is_none() {
                     return self.err(at, "LYNRS012", format!("`{}` isn't a function", name));
                 }
@@ -3429,6 +3562,9 @@ impl<'a> Emitter<'a> {
             "cx" => format!("{}({})", self.helper("cx"), list.join(", ")),
             "is_allowed" if count(1) => format!("{}({})", self.helper("is_allowed"), a(0)),
             "navigate" if count(1) && self.handler => format!("__lyn.navigate({})", a(0)),
+            "load_page" if count(1) && self.handler => format!("__lyn.navigate({}, {{ reload: true }})", a(0)),
+            "push_url" if count(1) && self.handler => format!("__lyn.navigate({}, {{ shallow: true }})", a(0)),
+            "replace_url" if count(1) && self.handler => format!("__lyn.navigate({}, {{ shallow: true, replace: true }})", a(0)),
             "alert" if count(1) && self.handler => format!("window.alert({})", a(0)),
             "confirm" if count(1) && self.handler => format!("window.confirm({})", a(0)),
             _ => self.err(at, "LYNRS012", format!("the browser doesn't know {}(): it isn't a function of the project's .lynrs files, nor one of those Lyn has for browser code", p.join("::"))),
@@ -3488,12 +3624,24 @@ impl<'a> Emitter<'a> {
         if t == Ty::Event {
             let o = self.js(x);
             let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
-            let n = match name {
-                "prevent_default" => "preventDefault",
-                "stop_propagation" => "stopPropagation",
-                n => n,
+            let n = match (name, l.len()) {
+                ("len", 0) => return format!("{}.length", o),
+                ("is_empty", 0) => return format!("({}.length === 0)", o),
+                ("first", 0) => return format!("({}[0] ?? null)", o),
+                ("get", 1) if self.sc.ty(&args[0]).is_num() => return format!("({}[{}] ?? null)", o, l[0]),
+                ("prevent_default", _) => "preventDefault",
+                ("stop_propagation", _) => "stopPropagation",
+                ("set_data", _) => "setData",
+                ("get_data", _) => "getData",
+                (n, _) => n,
             };
-            return format!("{}.{}({})", o, n, l.join(", "));
+            let js = format!("{}.{}({})", o, n, l.join(", "));
+            if self.handler && (o.starts_with("window.") || o.starts_with("document.") || o == "window" || o == "document") {
+                // (the browser's own functions may answer later)
+                self.awaits = true;
+                return format!("(await {})", js);
+            }
+            return js;
         }
         // An iterator over a range or a list, and what is made of it
         let iter = matches!(t, Ty::Iter(_));
@@ -3619,7 +3767,7 @@ impl<'a> Emitter<'a> {
             (Ty::Json, "as_bool", 0) => h(self, "rs_as", &["\"boolean\""]),
             (Ty::Json, "is_null", 0) => format!("({} == null)", o),
             (Ty::Json, "as_array", 0) => h(self, "rs_as", &["\"array\""]),
-            (Ty::Unknown, _, _) => self.err(at, "LYNRS012", format!("the compiler doesn't know the type of what .{}() is called on, and the browser needs it: declare it (`let x: String = ...`)", name)),
+            (Ty::Unknown, _, _) => self.err(at, "LYNRS012", format!("the compiler doesn't know the type of what .{}() is called on, and the browser needs it: declare it (`{}`)", name, if matches!(name, "preventDefault" | "prevent_default" | "stopPropagation" | "stop_propagation") { "|e: Event| ..." } else { "let x: String = ...`, `|x: &str| ..." })),
             _ => self.err(at, "LYNRS012", format!("the browser can't run .{}() here: compute it on the server, in a `let` or a server function", name)),
         }
     }

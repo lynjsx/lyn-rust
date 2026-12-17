@@ -39,6 +39,13 @@ export const cases = [
     ['inc', '<ann>Ship <it>t1x1|<ann>Docst2x2', '4 big <ann>']),
   T('/m/visitor/P2', ['label'], [null, 'closed'], ['inc', 'P2 (2)'], ['inc', 'closed']),
   T('/m/visitor/zed', ['label'], [null, 'closed'], ['inc', 'nobody']),
+  T('/m/cart/admin', ['label'], [null, 'mug:1 '], ['inc', 'apple:2 mug:1 '], ['inc', 'apple:4 mug:1 '], ['none', 'apple:4 gone']),
+  T('/m/cart/bob', ['label'], [null, 'mug:1 '], ['inc', 'apple:2 mug:1 ']),
+  T('/c/rows', ['label', 'list'], [null, '2 success ', 'DocsTests'], ['inc', '1 success ', 'Tests'], ['reload', '1 success ', 'Tests']),
+  T('/c/save', ['label', 'problem', 'half'], [null, 'idle 0 - ', 'none', '  0 '], ['inc', 'error 422 - failed', 'is missing', '  0 '], ['name', 'error 422 - failed', 'is missing', '  0 x'],
+    ['inc', 'success 201 x:3 ', 'none', '  0 x'], ['half3', 'success 201 x:3 ', 'none', ' 3 is odd 422 x'], ['half4', 'success 201 x:3 ', 'none', '2  200 2']),
+  T('/c/guest/admin', ['label'], [null, '3 rows']),
+  T('/c/guest/bob', ['label'], [null, 'guest 0']),
   T('/console', ['count'], [null, 'You have 1 items, 1 of them new.'], ['more', 'You have 2 items, 2 of them new.'], ['more', 'You have 3 items, 3 of them new.']),
   T('/v/hoist', ['label', 'empty'], [null, 'closed', '3'], ['inc', 'day 3', '3'], ['inc', 'closed', '3']),
 ];

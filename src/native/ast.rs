@@ -102,6 +102,8 @@ pub struct Arm {
 pub struct Pat {
     pub span: Span,
     pub kind: PatKind,
+    /// `n: i64`, of a closure's parameter
+    pub ty: Option<String>,
 }
 
 #[derive(Debug, Clone)]

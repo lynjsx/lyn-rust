@@ -1,0 +1,174 @@
+// The functions that ShiftGrid's pages and the browser call. The data itself is in store.rs.
+use crate::bootstrap::{store, typed};
+
+// Who is asking
+
+pub fn me(req: &Request) -> Option<User> {
+    store().resolve_user(req).map(typed)
+}
+
+/// For the persona switcher of the demo; nobody in production.
+pub fn personas() -> Vec<User> {
+    if store().session.demo { typed(store().demo_accounts()) } else { vec![] }
+}
+
+pub fn switch_persona(id: i64) -> Result<(), RpcError> {
+    store().switch_persona(id).map(|_| ())
+}
+
+#[rate_limit(max = 10, decay = 60)]
+pub fn sign_in_employee(email: &str, password: &str) -> Result<(), RpcError> {
+    store().sign_in_employee(email, password).map(|_| ())
+}
+
+pub fn sign_out_employee() {
+    store().session.sign_out()
+}
+
+// The week. What only managers and leads may do, the store refuses to others
+
+#[auth]
+pub fn pending_approvals_count() -> i64 {
+    store().pending_approvals_count()
+}
+
+#[auth]
+pub fn list_week_roster(week: &str) -> Week {
+    typed(store().list_week_roster(week))
+}
+
+#[auth]
+pub fn preview_shift_conflicts(s: Shift) -> Conflicts {
+    typed(store().check_conflicts(s.employee_id.unwrap_or(0), &s.work_date, &s.start_time, &s.end_time, s.break_mins, s.id))
+}
+
+#[auth]
+pub fn save_shift(req: &Request, s: Shift) -> Result<(), RpcError> {
+    let who = s.employee_id.unwrap_or(0);
+    store().save_shift(req, s.id, who, s.department_id, &s.work_date, &s.start_time, &s.end_time, s.break_mins, &s.shift_type, &s.status, &s.notes).map(|_| ())
+}
+
+#[auth]
+pub fn delete_shift(req: &Request, id: i64) -> Result<(), RpcError> {
+    store().delete_shift(req, id).map(|_| ())
+}
+
+#[auth]
+pub fn claim_open_shift(req: &Request, id: i64) -> Result<(), RpcError> {
+    store().claim_open_shift(req, id).map(|_| ())
+}
+
+#[auth]
+pub fn publish_week(req: &Request, week: &str) -> Result<i64, RpcError> {
+    store().publish_week(req, week).map(typed)
+}
+
+#[auth]
+pub fn copy_previous_week(req: &Request, week: &str) -> Result<i64, RpcError> {
+    store().copy_previous_week(req, week).map(|r| r["created"].as_i64().unwrap_or(0))
+}
+
+// Swaps, time off, staff
+
+#[auth]
+pub fn list_requests(req: &Request) -> RequestsData {
+    typed(store().list_requests(me(req).map_or(0, |u| u.id)))
+}
+
+#[auth]
+pub fn create_swap_request(req: &Request, shift: i64, with: i64, reason: &str) -> Result<i64, RpcError> {
+    store().create_swap_request(req, shift, with, reason).map(typed)
+}
+
+#[auth]
+pub fn create_time_off(req: &Request, start: &str, end: &str, kind: &str, reason: &str) -> Result<i64, RpcError> {
+    store().create_time_off(req, start, end, kind, reason).map(typed)
+}
+
+#[auth]
+pub fn review_swap(req: &Request, id: i64, decision: &str) -> Result<(), RpcError> {
+    store().review_swap(req, id, decision).map(|_| ())
+}
+
+#[auth]
+pub fn review_time_off(req: &Request, id: i64, decision: &str) -> Result<(), RpcError> {
+    store().review_time_off(req, id, decision).map(|_| ())
+}
+
+#[auth]
+pub fn list_staff_directory() -> Directory {
+    typed(store().list_staff_directory())
+}
+
+#[auth]
+pub fn save_employee(req: &Request, e: Employee) -> Result<(), RpcError> {
+    store().save_employee(req, e.id, &e.name, &e.email, e.department_id, &e.role, &e.title, e.hourly_rate, e.max_hours_week, &e.skills).map(|_| ())
+}
+
+#[auth]
+pub fn toggle_employee_active(req: &Request, id: i64) -> Result<bool, RpcError> {
+    store().toggle_employee_active(req, id).map(typed)
+}
+
+#[auth]
+pub fn get_analytics(req: &Request, week: &str) -> AnalyticsData {
+    typed(store().get_analytics(week, &me(req).map_or(String::new(), |u| u.email)))
+}
+
+// Jobs: whoever started one sees how it goes. In production `lynrs queue:work` does them
+
+#[auth]
+pub fn dispatch_auto_schedule(req: &Request, week: &str) -> Result<JobStarted, RpcError> {
+    store().dispatch_auto_schedule(req, week).map(typed)
+}
+
+#[auth]
+pub fn dispatch_payroll_export(req: &Request, week: &str) -> Result<JobStarted, RpcError> {
+    store().dispatch_payroll_export(req, week).map(typed)
+}
+
+#[auth]
+pub fn process_queued_jobs(most: i64) -> Result<(), RpcError> {
+    store().process_queued_jobs(most).map(|_| ())
+}
+
+#[auth]
+pub fn job_progress(req: &Request, id: i64) -> Option<Job> {
+    store().job_progress(req, id).ok().map(typed)
+}
+
+// Addresses for programs, and files
+
+#[route("GET", "/api/health")]
+pub fn api_health(req: &Request) -> Response {
+    store().api_health(req)
+}
+
+#[route("GET", "/api/holidays")]
+pub fn api_holidays(req: &Request) -> Response {
+    store().api_holidays(req)
+}
+
+#[route("GET", "/api/roster/forecast")]
+#[auth]
+pub fn api_forecast(week: Option<&str>) -> Forecast {
+    typed(store().forecast_json(week.unwrap_or("")))
+}
+
+#[route("GET", "/api/payroll/{job_id}/download")]
+#[auth]
+pub fn api_payroll(req: &Request) -> Response {
+    store().api_payroll_download(req)
+}
+
+// For the Admin Console
+
+#[admin(group = "ShiftGrid", kind = "stats", title = "Weekly Roster Overview", description = "Live shift counts and labor cost", order = 1)]
+pub fn sg_kpis() -> Result<Json, String> {
+    store().sg_kpis()
+}
+
+#[admin(group = "ShiftGrid", kind = "table", title = "Staff Directory", description = "All active and inactive hospital staff", columns = "name,dept_code,role,title,hourly_rate", order = 2)]
+pub fn sg_staff() -> Result<Json, String> {
+    store().sg_staff()
+}

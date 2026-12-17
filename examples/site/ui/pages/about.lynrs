@@ -1,7 +1,7 @@
-// /about — No interactive state, ships 0 bytes of JavaScript of its own.
-#[route("GET", "/about")]
+// /about: nothing changes here, so the page has no JavaScript of its own.
 pub fn About() -> Node {
     Page::title("About us");
+    Page::head(<meta name="description" content="Who sells the tea" />);
     return (
         <section>
             <h1>About us</h1>

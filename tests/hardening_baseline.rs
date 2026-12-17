@@ -1,5 +1,7 @@
 //! Comprehensive verification suite for the Common Lyn Hardening Baseline (H-01 .. H-35).
 
+#![cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -319,6 +321,7 @@ fn h18_h19_h20_mesh_live_oauth() {
     assert!(oauth.exchange_and_fetch_user(&prov, &cb, "code", st).is_err()); // single-use
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn h21_h22_h23_h24_data_and_rpc() {
     // H-21: Mass assignment default-closed

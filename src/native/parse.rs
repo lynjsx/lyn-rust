@@ -448,7 +448,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             all.push(self.pattern_one()?);
         }
-        Ok(Pat { span: Span { start, end: self.pos }, kind: PatKind::Or(all) })
+        Ok(Pat { span: Span { start, end: self.pos }, kind: PatKind::Or(all), ty: None })
     }
 
     fn patterns(&mut self, close: &str) -> Res<Vec<Pat>> {
@@ -466,7 +466,7 @@ impl<'a> Parser<'a> {
     fn pattern_one(&mut self) -> Res<Pat> {
         self.trivia();
         let start = self.pos;
-        let done = |p: &Self, kind| Ok(Pat { span: Span { start, end: p.pos }, kind });
+        let done = |p: &Self, kind| Ok(Pat { span: Span { start, end: p.pos }, kind, ty: None });
         if self.eat("..=") {
             let hi = self.pattern_value()?;
             return done(self, PatKind::Range(None, Some(Box::new(hi)), true));
@@ -542,7 +542,7 @@ impl<'a> Parser<'a> {
                 let p = if self.eat(":") {
                     self.pattern()?
                 } else {
-                    Pat { span: Span { start: fstart, end: self.pos }, kind: PatKind::Bind(name.clone(), m, None) }
+                    Pat { span: Span { start: fstart, end: self.pos }, kind: PatKind::Bind(name.clone(), m, None), ty: None }
                 };
                 fields.push((name, p));
                 if !self.eat(",") {
@@ -569,7 +569,7 @@ impl<'a> Parser<'a> {
     fn pattern_range(&mut self, start: usize, lo: Expr) -> Res<Pat> {
         let incl = self.at("..=");
         if !self.at("..") {
-            return Ok(Pat { span: Span { start, end: self.pos }, kind: PatKind::Lit(Box::new(lo)) });
+            return Ok(Pat { span: Span { start, end: self.pos }, kind: PatKind::Lit(Box::new(lo)), ty: None });
         }
         self.pos += if incl { 3 } else { 2 };
         let c = self.peek();
@@ -578,7 +578,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Pat { span: Span { start, end: self.pos }, kind: PatKind::Range(Some(Box::new(lo)), hi, incl) })
+        Ok(Pat { span: Span { start, end: self.pos }, kind: PatKind::Range(Some(Box::new(lo)), hi, incl), ty: None })
     }
 
     fn pattern_value(&mut self) -> Res<Expr> {
@@ -962,10 +962,11 @@ impl<'a> Parser<'a> {
                 let mut params = Vec::new();
                 if !self.eat("|") {
                     loop {
-                        params.push(self.pattern_one()?);
+                        let mut p = self.pattern_one()?;
                         if self.eat(":") {
-                            self.type_text()?;
+                            p.ty = Some(self.type_text()?.trim().to_string());
                         }
+                        params.push(p);
                         if !self.eat(",") {
                             self.expect("|")?;
                             break;
@@ -1084,7 +1085,7 @@ impl<'a> Parser<'a> {
         // A path
         let mut path = vec![self.ident()?];
         if !self.no_arrow && path.len() == 1 && self.b[skip_trivia(self.b, self.pos)..].starts_with(b"=>") {
-            let p = Pat { span: Span { start, end: self.pos }, kind: PatKind::Bind(path.remove(0), false, None) };
+            let p = Pat { span: Span { start, end: self.pos }, kind: PatKind::Bind(path.remove(0), false, None), ty: None };
             self.expect("=>")?;
             return self.closure_body(start, vec![p]);
         }

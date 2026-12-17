@@ -1,0 +1,138 @@
+// What the pages of SprintFlow work with.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct User { pub id: i64, pub name: String, pub email: String, pub role: String, pub title: String, pub avatar_color: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project { pub id: i64, pub code: String, pub name: String, pub color: String, pub open_count: i64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRef { pub id: i64, pub code: String, pub name: String, pub color: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    pub id: i64, pub name: String, pub color: String, pub wip_limit: i64, pub is_done: bool, pub prev_col_id: i64,
+    pub next_col_id: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SprintRef { pub id: i64, pub name: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub id: i64, pub column_id: i64, pub sprint_id: i64, pub code: String, pub title: String, pub priority: String,
+    pub kind: String, pub story_points: i64, pub assignee_id: i64, pub assignee_name: String,
+    pub assignee_color: String, pub assignee_initials: String, pub due_date: String, pub is_overdue: bool,
+    pub labels_csv: String, pub labels: Vec<String>, pub check_done: i64, pub check_total: i64, pub comments_count: i64,
+    pub attachments_count: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Metrics {
+    pub project_code: String, pub total_tasks: i64, pub open_tasks: i64, pub done_tasks: i64, pub total_points: i64,
+    pub done_points: i64, pub completion_pct: i64, pub overdue_tasks: i64, pub unassigned_tasks: i64,
+    pub wip_alerts: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardData {
+    pub project: ProjectRef, pub columns: Vec<Column>, pub sprints: Vec<SprintRef>, pub users: Vec<User>,
+    pub tasks: Vec<Task>, pub active_sprint_id: i64, pub metrics: Metrics,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check { pub text: String, pub done: bool }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Comment { pub id: i64, pub author: String, pub body: String, pub at: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment { pub id: i64, pub file_name: String, pub size_kb: f64, pub download_url: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detail {
+    pub id: i64, pub code: String, pub title: String, pub description: String, pub column_id: i64, pub sprint_id: i64,
+    pub priority: String, pub kind: String, pub story_points: i64, pub assignee_id: i64, pub due_date: String,
+    pub labels: String, pub checklist: Vec<Check>, pub comments: Vec<Comment>, pub attachments: Vec<Attachment>,
+}
+
+impl Detail {
+    /// Before a card is opened
+    pub fn none() -> Detail {
+        let no = String::new;
+        Detail {
+            id: 0, code: no(), title: no(), description: no(), column_id: 0, sprint_id: 0, priority: no(), kind: no(), story_points: 0, assignee_id: 0,
+            due_date: no(), labels: no(), checklist: vec![], comments: vec![], attachments: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uploaded { pub id: i64, pub file_name: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved { pub wip_exceeded: bool, pub wip_limit: i64, pub column_count: i64, pub column_name: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Created { pub id: i64, pub code: String, pub title: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SprintTask {
+    pub id: i64, pub code: String, pub title: String, pub priority: String, pub story_points: i64,
+    pub assignee_name: String, pub is_done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sprint {
+    pub id: i64, pub name: String, pub goal: String, pub start_date: String, pub end_date: String, pub status: String,
+    pub tasks: Vec<SprintTask>, pub total_pts: i64, pub done_pts: i64, pub pct: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SprintsData {
+    pub project: ProjectRef, pub projects: Vec<Project>, pub active_sprint_id: i64, pub sprints: Vec<Sprint>,
+    pub backlog: Vec<SprintTask>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transition { pub status: String, pub rolled_over: i64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub id: i64, pub name: String, pub title: String, pub avatar_color: String, pub capacity_pts: i64,
+    pub open_tasks: i64, pub open_pts: i64, pub done_pts: i64, pub urgent: i64, pub bugs: i64, pub utilization_pct: i64,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TeamData {
+    pub members: Vec<Member>, pub unassigned_count: i64, pub unassigned_pts: i64, pub sent_digests_count: i64,
+    pub last_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Priorities { pub urgent: i64, pub high: i64, pub medium: i64, pub low: i64 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity { pub id: i64, pub actor: String, pub summary: String, pub at: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentJob { pub job_id: i64, pub status: String, pub progress: i64, pub step: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scheduled { pub name: String, pub expression: String, pub description: String, pub next_run: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InsightsData {
+    pub project: ProjectRef, pub projects: Vec<Project>, pub total_tasks: i64, pub priorities: Priorities,
+    pub activities: Vec<Activity>, pub recent_jobs: Vec<RecentJob>, pub scheduled_tasks: Vec<Scheduled>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobResult { pub summary: Option<String>, pub download_url: Option<String> }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job { pub id: i64, pub status: String, pub progress: i64, pub message: String, pub error: String, pub result: JobResult }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobStarted { pub job_id: i64 }

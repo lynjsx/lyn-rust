@@ -62,3 +62,19 @@ pub fn MVisitor(who: &str) -> Node {
         </main>
     );
 }
+
+// A closure that only a button for some visitors calls, and a map that handlers change
+#[route("GET", "/m/cart/{who}")]
+pub fn MCart(who: &str) -> Node {
+    let mut cart: std::collections::BTreeMap<String, i64> = state(std::collections::BTreeMap::from([("mug".to_string(), 1)]));
+    let mut msg = state(String::new());
+    let add = |what: &str, n: i64| { cart.insert(what.to_string(), cart.get(what).copied().unwrap_or(0) + n); };
+    let empty = |why: &str| { cart.remove("mug"); msg = why.to_string(); };
+    return (
+        <main>
+            <button id="inc" onClick={|| add("apple", 2)}>apple</button>
+            {if who == "admin" { <button id="none" onClick={|| empty("gone")}>no mug</button> }}
+            <p id="label">{cart.iter().map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>().join(" ")} {msg}</p>
+        </main>
+    );
+}
