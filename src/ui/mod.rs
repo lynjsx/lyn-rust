@@ -206,7 +206,7 @@ impl UiKit {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dest = dir.join(format!("{}.lynrs", comp.name));
         if dest.exists() && !force {
-            return Err(format!("{} already exists (pass --force to overwrite)", dest.display()));
+            return Err(format!("{} is already there (--force writes over it)", dest.display()));
         }
         fs::write(&dest, comp.source).map_err(|e| e.to_string())?;
         Ok(dest.to_string_lossy().into_owned())
@@ -251,7 +251,7 @@ impl UiKit {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dest = dir.join(format!("{}.lynrs", name));
         if dest.exists() && !force {
-            return Err(format!("{} already exists (pass --force to overwrite)", dest.display()));
+            return Err(format!("{} is already there (--force writes over it)", dest.display()));
         }
         fs::write(&dest, source).map_err(|e| e.to_string())?;
         Ok(dest.to_string_lossy().into_owned())
@@ -307,7 +307,7 @@ pub fn {comp}Page() -> Node {{
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dest = dir.join(format!("{}.lynrs", lower));
         if dest.exists() && !force {
-            return Err(format!("{} already exists", dest.display()));
+            return Err(format!("{} is already there (--force writes over it)", dest.display()));
         }
         fs::write(&dest, code).map_err(|e| e.to_string())?;
         Ok(dest.to_string_lossy().into_owned())

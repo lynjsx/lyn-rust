@@ -196,9 +196,8 @@ Call `add_user` as well when someone signs up, changes a name or a password.
 Sign in with a form and an endpoint, as above, rather than with a server function: a server function has no response to put the session cookie in. The page that follows is
 loaded in full, so the layout shows the new user.
 
-Passwords are hashed with PBKDF2-HMAC-SHA256 in 600,000 rounds. In an optimized build that takes about half a second; in a development build, with `lynrs serve`, about four seconds, so
-signing in and making users is slow there. `users.password_rounds = 10_000;` makes creating test users fast, but not the first sign-in of each: it makes a new hash with
-all rounds.
+Passwords are hashed with PBKDF2-HMAC-SHA256 in 600,000 rounds. That takes about half a second, and with `lynrs serve` a little more. For tests,
+`users.password_rounds = 10_000;` makes it fast. When someone signs in whose hash has fewer rounds than that setting, they get a new one.
 
 ### Acting as another user
 

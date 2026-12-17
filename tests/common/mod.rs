@@ -48,6 +48,10 @@ pub fn copy(from: &Path, to: &Path) {
     }
 }
 
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 pub struct Server {
     pub port: u16,
     child: Child,
@@ -75,24 +79,33 @@ impl Server {
     }
 
     fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Option<Self> {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let mut cmd = Command::new(exe);
         cmd.current_dir(dir).args(["--port", &port.to_string()]).stdout(Stdio::null());
         for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
             cmd.env_remove(k);
         }
-        let mut s = Server { port, child: cmd.envs(env.iter().copied()).spawn().unwrap() };
-        let until = Instant::now() + Duration::from_secs(20);
+        Self::wait_for(cmd.envs(env.iter().copied()), port) // (None: the port was taken)
+    }
+
+    /// Runs a command that serves on a port, and waits until it does.
+    pub fn wait_for(cmd: &mut Command, port: u16) -> Option<Self> {
+        let mut s = Server { port, child: cmd.spawn().unwrap() };
+        let until = Instant::now() + Duration::from_secs(120);
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(30));
-            if s.child.try_wait().unwrap().is_some() {
-                return None; // the port was taken
+            if !s.runs() {
+                return None;
             }
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 return Some(s);
             }
         }
         None
+    }
+
+    pub fn runs(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
     }
 
     /// The status, the headers and the body.

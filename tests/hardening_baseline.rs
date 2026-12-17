@@ -269,7 +269,7 @@ fn h15_h16_h17_passwords_crypto_tokens() {
     let h = hash_password("hunter2", 10_000).unwrap();
     assert!(verify_password("hunter2", &h));
     assert!(!verify_password("wrong", &h));
-    assert!(password_needs_rehash(&h));
+    assert!(password_needs_rehash(&h, lyn::crypto::DEFAULT_PBKDF2_ROUNDS));
     // Tampered astronomical rounds rejected
     assert!(!verify_password("hunter2", "$pbkdf2-sha256$999999999$AAAA$AAAA"));
     assert!(ct_eq(b"secret", b"secret"));

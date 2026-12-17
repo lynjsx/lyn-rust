@@ -167,7 +167,7 @@ impl Builder {
         write(
             &out.join("Cargo.toml"),
             &format!(
-                "# Written by lynrs\n[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n[workspace]\n",
+                "# Written by lynrs\n[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
                 self.root.to_string_lossy(), features
             ),
         )?;
@@ -177,18 +177,24 @@ impl Builder {
     /// Builds the app: its program, or what is wrong with it.
     pub fn build(&self, config: &LynConfig) -> Result<PathBuf, String> {
         let (app, out) = self.write(config)?;
-        self.cargo("build", &app, &out).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
-        Ok(out.join("target").join(if self.release { "release" } else { "debug" }).join(format!("app{}", std::env::consts::EXE_SUFFIX)))
+        let said = self.cargo("build", &app, &out).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
+        // (where it is depends on the target, which the environment or a Cargo config can set)
+        let exe = said.lines().filter(|l| l.contains("\"executable\"")).find_map(|l| {
+            let j = Json::parse_with_depth(l, 256).ok()?;
+            j.get("executable")?.as_str().map(PathBuf::from)
+        });
+        exe.ok_or_else(|| "Cargo built the app, and didn't say where its program is".to_string())
     }
 
     /// Has `rustc` check the app, without building it.
     pub fn check(&self, config: &LynConfig) -> Result<(), Vec<RustError>> {
         let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
         let (app, out) = self.write(config).map_err(one)?;
-        self.cargo("check", &app, &out)
+        self.cargo("check", &app, &out).map(|_| ())
     }
 
-    fn cargo(&self, what: &str, app: &App, out: &Path) -> Result<(), Vec<RustError>> {
+    /// Runs Cargo on the app's package: what it said, or the errors.
+    fn cargo(&self, what: &str, app: &App, out: &Path) -> Result<String, Vec<RustError>> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
         let mut cmd = Command::new(&cargo);
@@ -198,7 +204,7 @@ impl Builder {
         }
         let done = cmd.stdin(Stdio::null()).output().map_err(|e| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e)))?;
         if done.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
         }
         let mut errors: Vec<RustError> = Vec::new();
         for line in String::from_utf8_lossy(&done.stdout).lines() {
@@ -347,8 +353,8 @@ pub struct ServeOptions {
     pub hot: bool,
 }
 
-/// Builds the app and runs it. In development it is built again when a file changes; while a change doesn't build, the
-/// app that runs shows what is wrong on its pages.
+/// Builds the app and runs it. In development it is built again when a file changes, unless `hot` is off; while a change
+/// doesn't build, the app that runs shows what is wrong on its pages.
 pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8, String> {
     let env = Env::load_file(dir.join(".env"));
     let production = env.is_production();
@@ -367,7 +373,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
         if let Ok(c) = &read {
             config = c.clone();
         }
-        let now = fingerprint(&builder.dir, &config);
+        let now = if hot || first { fingerprint(&builder.dir, &config) } else { last.clone() };
         if now != last {
             let status = builder.app_dir(&config).join("status/build.txt");
             let _ = writeln!(out, "[lynrs] building {}{}", dir.display(), if first { " (the first build compiles lyn-rust too)" } else { "" });
@@ -394,10 +400,10 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                 Err(e) => {
                     write(&status, &format!("error\n{}", e))?;
                     let _ = writeln!(out, "{}", e);
-                    let _ = writeln!(out, "[lynrs] {}", if app.0.is_some() { "not rebuilt: the app's pages show this until it is fixed" } else { "nothing to serve until this is fixed" });
                     if !hot {
                         return Ok(1);
                     }
+                    let _ = writeln!(out, "[lynrs] {}", if app.0.is_some() { "not rebuilt: the app's pages show this until it is fixed" } else { "nothing to serve until this is fixed" });
                 }
             }
             let _ = out.flush();
@@ -450,16 +456,17 @@ pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, S
             return Ok(1);
         }
     };
-    let _ = out.flush();
-    if args.first().is_some_and(|a| a == "schedule:work") {
-        // (until it is stopped)
-        let done = Command::new(&exe).current_dir(&builder.dir).args(args).status().map_err(|e| format!("could not start {}: {}", exe.display(), e))?;
-        return Ok(done.code().unwrap_or(1).clamp(0, 255) as u8);
+    let failed = |e: std::io::Error| format!("{}: {}", exe.display(), e);
+    let mut app = Command::new(&exe).current_dir(&builder.dir).args(args).stdout(Stdio::piped()).spawn().map_err(failed)?;
+    // (what it says comes as it is said: some of these go on for long)
+    if let Some(mut said) = app.stdout.take() {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut said, &mut buf) {
+            let _ = out.write_all(&buf[..n]);
+            let _ = out.flush();
+        }
     }
-    let done = Command::new(&exe).current_dir(&builder.dir).args(args).output().map_err(|e| format!("could not start {}: {}", exe.display(), e))?;
-    let _ = out.write_all(&done.stdout);
-    let _ = out.write_all(&done.stderr);
-    Ok(done.status.code().unwrap_or(1).clamp(0, 255) as u8)
+    Ok(app.wait().map_err(failed)?.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
 /// `lynrs migrate`, `migrate:status` and `migrate:rollback`.

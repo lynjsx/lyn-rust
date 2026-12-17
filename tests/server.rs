@@ -318,3 +318,81 @@ fn a_second_layout_is_an_error() {
     assert_eq!(says.len(), 1, "{says:?}");
     assert!(says[0].starts_with("ui/pages/layout.lynrs LYNRS010 ui/pages/admin/layout.lynrs is the layout of all pages already"), "{says:?}");
 }
+
+/// `lynrs` in a folder: its exit code, and what it says.
+fn run_in(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs")).current_dir(dir).args(args).envs(env.iter().copied()).output().unwrap();
+    (done.status.code().unwrap(), String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr))
+}
+
+/// What makes files leaves those that are there alone, and says when it could not make one.
+#[test]
+fn commands_keep_the_files_that_are_there() {
+    let dir = folder("makes");
+    let run = |args: &[&str]| run_in(&dir, args, &[]);
+    assert_eq!(run(&["ui:export", "Modal", "modal.lyn-ui.json"]).0, 0);
+    for (args, file) in [
+        (vec!["make", "components/price"], "ui/components/price.lynrs"),
+        (vec!["make:crud", "product"], "ui/pages/product.lynrs"),
+        (vec!["ui:add", "Pagination"], "ui/components/Pagination.lynrs"),
+        (vec!["ui:install", "modal.lyn-ui.json"], "ui/components/Modal.lynrs"),
+    ] {
+        let (code, says) = run(&args);
+        assert_eq!(code, 0, "{says}");
+        let made = std::fs::read_to_string(dir.join(file)).unwrap();
+        std::fs::write(dir.join(file), "mine").unwrap();
+        let (code, says) = run(&args);
+        assert!(code == 1 && says.contains("is already there"), "{args:?}: {code} {says}");
+        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), "mine");
+        assert_eq!(run(&[&args[..], &["--force"]].concat()).0, 0);
+        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), made);
+    }
+    assert!(std::fs::read_to_string(dir.join("ui/components/price.lynrs")).unwrap().starts_with("pub fn Price()"));
+    assert_eq!(run(&["check"]).0, 0, "{}", run(&["check"]).1);
+    for args in [["make", "../outside"], ["make", "a-b"], ["make:migration", "a b"], ["make:migration", "x/y"]] {
+        assert!(run(&args).1.contains("can't be a name"), "{args:?}");
+    }
+}
+
+#[test]
+fn check_wants_something_to_check() {
+    let dir = folder("nothing");
+    assert!(matches!(run_in(&dir, &["check", "nowhere"], &[]), (1, s) if s.contains("there is no nowhere")));
+    assert!(matches!(run_in(&dir, &["check"], &[]), (1, s) if s.contains("there are no .lynrs files")));
+}
+
+#[test]
+fn list_has_the_endpoints() {
+    let (_, says) = lynrs(&["list", APP]);
+    assert!(says.contains("Endpoints (7):\n  GET    /api/one                 -> one (ui/pages/limits.lynrs)"), "{says}");
+    assert!(lynrs(&["list", APP, "--json"]).1.contains(r#"{"method":"GET","path":"/api/one","function":"one","file":"ui/pages/limits.lynrs"}"#));
+}
+
+/// The app that runs is the one that was built, wherever Cargo puts it; with --no-hot it is built once.
+#[test]
+fn the_app_that_was_built_runs() {
+    let dir = folder("built");
+    let page = |text: &str| std::fs::write(dir.join("ui/pages/index.lynrs"), format!("pub fn Index() -> Node {{ return (<p>{text}</p>); }}")).unwrap();
+    std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+    std::fs::write(dir.join("lyn.json"), r#"{"bootstrap": "setup.rs"}"#).unwrap();
+    let setup = |line: &str| std::fs::write(dir.join("setup.rs"), format!("pub fn setup(s: &mut lyn::Setup) -> Result<(), String> {{ {line} s.schedule.call(\"first\", \"* * * * *\", false, || Ok(()))?; Ok(()) }}")).unwrap();
+    page("one");
+    setup("");
+    let version = std::process::Command::new("rustc").arg("-vV").output().unwrap();
+    let host = String::from_utf8_lossy(&version.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(str::to_string)).unwrap();
+    let env = [("CARGO_BUILD_TARGET", host.as_str())];
+    let (code, says) = run_in(&dir, &["schedule:list"], &env);
+    assert!(code == 0 && says.contains("first"), "{says}");
+    setup(r#"s.schedule.call("second", "* * * * *", false, || Ok(()))?;"#);
+    assert!(run_in(&dir, &["schedule:list"], &env).1.contains("second"));
+
+    let port = common::free_port();
+    let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
+    let mut s = Server::wait_for(serve.current_dir(&dir).args(["serve", "--no-hot", "--port", &port.to_string()]).envs(env), port).unwrap();
+    assert!(s.get("/").1.contains("<p>one</p>"));
+    page("{");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(s.runs());
+    let after = s.get("/");
+    assert!(after.0 == 200 && after.1.contains("<p>one</p>"), "{after:?}");
+}

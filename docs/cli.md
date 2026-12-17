@@ -6,19 +6,20 @@
 | --- | --- |
 | [`new <folder>`](#new) | Makes an app |
 | [`serve [folder]`](#serve) | Builds the app, runs it, and builds it again when a file changes |
-| [`check [folder or file]`](#check) | Finds mistakes in markup and in browser code |
-| [`list [folder]`](#list) | Lists pages, server functions, permissions and services |
+| [`check [folder or file]`](#check) | Finds mistakes in markup and in browser code; with `--full`, in all of the Rust |
+| `test [folder]` | The same as `check --full`. The app's own tests run with [`cargo test`](testing.md) |
+| [`list [folder]`](#list) | Lists pages, endpoints, server functions, permissions and services |
 | [`build [folder]`](building-and-deploying.md) | Makes one optimized program: `dist/app` |
 | [`compile <file>`](#compile-cache-and-clear) | Shows the Rust and the JavaScript made of one file |
 | `cache [folder]`, `clear [folder]` | Writes the app's Rust to `.lyn-cache/app` without building it; deletes `.lyn-cache` |
 | [`make <Name>`](#make) | Writes a component |
 | `make:crud <name>`, `make:migration <name>` | Write a page with a form; a file with SQL |
+| [`migrate`, `migrate:status`, `migrate:rollback`](#migrate) | Run the app's SQL files, list them, or undo the last ones |
+| [`queue:work` and others, `schedule:work` and others](#jobs-and-schedules) | Do the app's jobs and tasks |
 | `ui:list`, `ui:add`, `ui:export`, `ui:install` | [UI components](ui-components.md) |
 | `split:plan [folder]`, `service:keygen` | [Microservices](microservices.md) |
 | `lsp` | Starts the language server, for [editors](editors.md) |
 | `version`, `help` | |
-
-Some commands are there and [do nothing for your app yet](#commands-that-dont-work-yet).
 
 ## new
 
@@ -29,8 +30,7 @@ lynrs new shop --api      # an endpoint, /api/health, and a page without JavaScr
 ```
 
 It writes `lyn.json`, `.env` with a new `APP_SECRET`, `.gitignore`, `public/style.css` and `ui/pages/index.lynrs`. In a folder that has files it
-refuses (`Directory 'shop' already exists and is not empty (pass --force).`); `--force` writes over those five, `.env` included. `--saas` gives the same as no
-option.
+refuses (`Directory 'shop' already exists and is not empty (pass --force).`); `--force` writes over those five, `.env` included.
 
 ## serve
 
@@ -43,18 +43,24 @@ lynrs serve ../shop --port 3000 --host 0.0.0.0
 | --- | --- | --- |
 | `--port` | `APP_PORT`, or 8080 | |
 | `--host` | `127.0.0.1` | `0.0.0.0` lets other computers connect. [Studio](studio.md) and the admin console still answer only this one |
-| `--no-hot` | | The open page doesn't update itself. The app is still built again when a file changes, but `serve` ends when a build fails |
+| `--no-hot` | | Builds the app once and runs it. Changes to files do nothing |
 
-Otherwise, when a build fails, `serve` shows the errors and waits for the next change. With `LYN_ENV=production` it makes an optimized build and
-works as with `--no-hot`; for a server, use [`lynrs build`](building-and-deploying.md).
+When a build fails, `serve` shows the errors and waits for the next change. With `--no-hot` it ends instead. With `LYN_ENV=production` it makes an
+optimized build and works as with `--no-hot`; for a server, use [`lynrs build`](building-and-deploying.md).
+
+The first build of an app takes about ten seconds longer, as it compiles `lyn-rust` too.
 
 ## check
 
 ```bash
 lynrs check
 # OK: checked 8 .lynrs file(s), 0 problems.
+lynrs check --full
 lynrs check ui/pages/index.lynrs --format json
 ```
+
+Without `--full` it looks at the markup and at what becomes JavaScript, in less than a second. `--full` has `rustc` check everything else too, such as
+types and missing `use` lines, with the messages at the lines of your files. It works for a folder, not for one file.
 
 | `--format` | Output |
 | --- | --- |
@@ -62,14 +68,9 @@ lynrs check ui/pages/index.lynrs --format json
 | `github` | Annotations for GitHub Actions |
 | `json` | `{"filesChecked": 1, "errorCount": 0, "diagnostics": [...]}` |
 
-It exits with 1 when there is an error. Two things to know:
-
-- It doesn't run `rustc`, so a wrong type or a missing `use` isn't found.
-- A folder that doesn't exist, or has no `.lynrs` files, is `OK: checked 0 .lynrs file(s), 0 problems.`
+It exits with 1 when there is an error, and when there is nothing to check: `there are no .lynrs files in .`
 
 ### Checking in CI
-
-Build the app: that finds everything.
 
 ```yaml
 # .github/workflows/ci.yml
@@ -83,8 +84,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: git clone https://github.com/lynjsx/lyn-rust "$RUNNER_TEMP/lyn-rust"
       - run: cargo install --path "$RUNNER_TEMP/lyn-rust"
-      - run: lynrs check --format github
-      - run: lynrs build
+      - run: lynrs check --full --format github
 ```
 
 To run the app's tests as well, see [Testing](testing.md#in-ci).
@@ -95,6 +95,8 @@ To run the app's tests as well, see [Testing](testing.md#in-ci).
 Pages (1):
   GET    /                        -> Index (ui/pages/index.lynrs, island)
 
+Endpoints (0):
+
 Server RPCs (1):
   save_name (ui/pages/index.lynrs)
 
@@ -103,9 +105,7 @@ Permissions (0):
 Services (0): []
 ```
 
-An `island` has JavaScript of its own; `0-JS static` has none. Server functions are those that a handler calls. `--json` gives the same as JSON.
-
-Endpoints aren't in the list yet, and a layout is, as if it were a page (`/layout`). It isn't one.
+An `island` has JavaScript of its own; `0-JS static` has none. `Server RPCs` are the functions that browser code calls. `--json` gives the same as JSON.
 
 ## compile, cache and clear
 
@@ -121,7 +121,7 @@ The whole app is in `.lyn-cache/app`, as a normal Cargo package, after `serve`, 
 
 ## make
 
-Run these in the app's folder. They write over a file that is already there.
+Run these in the app's folder. A file that is already there stays as it is, unless you add `--force`.
 
 ```bash
 lynrs make components/Price            # ui/components/Price.lynrs
@@ -131,14 +131,30 @@ lynrs make:migration orders            # database/migrations/1797537598_orders.s
 ```
 
 - `make:crud` writes a page with a form and two server functions that don't store anything yet. Fill in `create_product` and `delete_product`.
-- `make:migration` writes a SQL file, and nothing runs it by itself: see [Migrations](database.md#migrations).
+- `make:migration` writes a SQL file that makes an empty table: see [Migrations](database.md#migrations).
 
-## Commands that don't work yet
+## migrate
 
-| Command | What happens |
+```bash
+lynrs migrate            # Ran 1797537598_orders
+lynrs migrate:status     # ran (batch 1)  1797537598_orders
+lynrs migrate:rollback   # Rolled back 1797537598_orders
+```
+
+They work on the database that `DB_PATH` names, in the environment or in `.env`, or else `app.db` in the app's folder. The files are in
+`database/migrations`, or in the folder that `"migrations"` in `lyn.json` names. See [Migrations](database.md#migrations).
+
+## Jobs and schedules
+
+Jobs and tasks are code of your app, so these commands build the app and have it do them:
+
+| Command | Does |
 | --- | --- |
-| `migrate`, `migrate:status`, `migrate:rollback` | Print `Executed migrate for .` and do nothing. Run migrations [in the setup file](database.md#migrations) |
-| `schedule:list`, `schedule:run`, `schedule:work` | Print `Schedule command 'schedule:list' ready.` and do nothing. Run the [scheduler](queue-and-schedule.md#schedules) in the app |
-| `queue:status`, `queue:failed`, `queue:work`, `queue:retry` | Use a database of their own, `.lyn-demo.db`, which they create. Your app's jobs aren't in it: [look at them in Studio](queue-and-schedule.md#looking-at-jobs) |
-| `make:model`, `make:job`, `make:mail` | Write a component, like `make` |
-| `test` | Does what `check` does. It doesn't run tests: see [Testing](testing.md) |
+| `queue:work [folder] [--queue mail] [--max 10]` | The jobs that are due, until there are none left |
+| `queue:status` | Says how many are waiting, running, done and failed |
+| `queue:failed`, `queue:retry` | Lists the failed jobs with their errors; lets them try again |
+| `schedule:list` | The tasks with their times |
+| `schedule:run` | The tasks that are due in this minute, for `cron` |
+| `schedule:work` | The same every minute, until you stop it |
+
+Where there is no Rust, on a server, the [built program](building-and-deploying.md) does the same: `./app queue:work`. See [Queue and Schedule](queue-and-schedule.md).

@@ -75,10 +75,11 @@ Usage:
   lynrs <command> [target] [options]
 
 Commands:
-  new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Rust application
+  new <dir> [--minimal|--api] [--force]          Scaffold a new Lyn-Rust application
   serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot]
                                                  Build the project's app, run it, and build it again when a file
-                                                 changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin)
+                                                 changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin).
+                                                 With --no-hot, and in production, it builds and runs it once
   check [target] [--full] [--format=text|github|json]
                                                  Check all .lynrs files & routes; with --full, rustc's errors too
   list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
@@ -94,9 +95,10 @@ Commands:
                                                  Print microservice worker commands & LYN_SPLIT_SERVICES
   service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_SECRET
   lsp                                            Start built-in LSP 3.17 stdio Language Server
-  make <Folder/Name> [--island]                  Generate a .lynrs component
-  make:migration|crud <Name>                     Write a migration, or a page with its functions
-  ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
+  make <folder/Name> [--island] [--force]        Write a component: ui/<folder>/<Name>.lynrs
+  make:migration|crud <name> [--force]           Write a migration, or a page with its functions
+  ui:list|add|export|install [--force]           Manage built-in & shareable .lyn-ui.json UI Kit components
+                                                 (files that are there already stay, unless you say --force)
   version / help                                 Print version or help
 "#
     )
@@ -164,7 +166,7 @@ fn cmd_new(args: &[String], out: &mut dyn Write) -> u8 {
 fn new_app(args: &[String], secret: std::io::Result<String>, out: &mut dyn Write) -> u8 {
     let dir = first_positional(args, "");
     if dir.is_empty() {
-        let _ = writeln!(out, "Usage: lynrs new <dir> [--minimal|--api|--saas] [--force]");
+        let _ = writeln!(out, "Usage: lynrs new <dir> [--minimal|--api] [--force]");
         return 1;
     }
     let force = has_flag(args, "--force");
@@ -172,8 +174,6 @@ fn new_app(args: &[String], secret: std::io::Result<String>, out: &mut dyn Write
         "minimal"
     } else if has_flag(args, "--api") {
         "api"
-    } else if has_flag(args, "--saas") {
-        "saas"
     } else {
         "fullstack"
     };
@@ -194,22 +194,23 @@ fn new_app(args: &[String], secret: std::io::Result<String>, out: &mut dyn Write
             return 1;
         }
     };
-    let _ = fs::create_dir_all(root.join("ui/pages"));
-    let _ = fs::create_dir_all(root.join("public"));
-    let _ = fs::write(
-        root.join("lyn.json"),
+    let mut failed = Vec::new();
+    let mut write = |name: &str, text: &str| {
+        if let Err(e) = write_new(&root.join(name), text, true) {
+            failed.push(e);
+        }
+    };
+    write(
+        "lyn.json",
         "{\n  \"sources\": { \"ui\": \"app\" },\n  \"cache\": \".lyn-cache\",\n  \"pages\": \"ui/pages\",\n  \"public\": \"public\",\n  \"navigation\": \"spa\"\n}\n",
     );
-    let _ = fs::write(
-        root.join(".env"),
-        format!("LYN_ENV=development\nAPP_SECRET={}\n", app_secret),
-    );
-    let _ = fs::write(
-        root.join(".gitignore"),
+    write(".env", &format!("LYN_ENV=development\nAPP_SECRET={}\n", app_secret));
+    write(
+        ".gitignore",
         ".env\n.env.*\n!.env.example\n*.db\n*.db-shm\n*.db-wal\n*.sqlite\n*.pem\n*.key\n.lyn-cache/\n/storage/\n/target/\n",
     );
-    let _ = fs::write(
-        root.join("public/style.css"),
+    write(
+        "public/style.css",
         "body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#0f172a}button{padding:.5rem 1rem;border-radius:6px;border:1px solid #cbd5e1;cursor:pointer}\n",
     );
 
@@ -260,7 +261,11 @@ pub fn Index() -> Node {
 }
 "#,
     };
-    let _ = fs::write(root.join("ui/pages/index.lynrs"), index_src);
+    write("ui/pages/index.lynrs", index_src);
+    if let Some(e) = failed.first() {
+        let _ = writeln!(out, "[lynrs] {}", e);
+        return 1;
+    }
     let _ = writeln!(out, "Scaffolded Lyn-Rust ({}) project in {}", preset, dir);
     0
 }
@@ -270,13 +275,27 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
     let format = flag_value(args, "--format").unwrap_or("text");
     let path = Path::new(target);
 
+    if !path.exists() {
+        let _ = writeln!(out, "[lynrs] there is no {}", target);
+        return 1;
+    }
     let (files_checked, diagnostics) = if path.is_file() {
-        let src = fs::read_to_string(path).unwrap_or_default();
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(out, "[lynrs] {}: {}", target, e);
+                return 1;
+            }
+        };
         (1usize, native_run::check_file(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), &src))
     } else if let Some(d) = broken_settings(target) {
         (0, vec![d])
     } else {
         let proj = CompiledProject::scan_and_compile(path);
+        if proj.files.is_empty() {
+            let _ = writeln!(out, "[lynrs] there are no .lynrs files in {}", target);
+            return 1;
+        }
         let mut found = proj.diagnostics;
         if has_flag(args, "--full") && found.is_empty() {
             let checked = native_run::Builder::new(path, false).map_err(|e| {
@@ -380,6 +399,18 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> u8 {
                 ])
             })
             .collect();
+        let endpoints: Vec<Json> = proj
+            .endpoints
+            .iter()
+            .map(|e| {
+                Json::from_pairs([
+                    ("method", Json::from(e.method.as_str())),
+                    ("path", Json::from(e.path.as_str())),
+                    ("function", Json::from(e.fn_name.as_str())),
+                    ("file", Json::from(e.source_file.as_str())),
+                ])
+            })
+            .collect();
         let perms: Vec<Json> = proj
             .permissions
             .iter()
@@ -387,6 +418,7 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> u8 {
             .collect();
         let obj = Json::from_pairs([
             ("pages", Json::Array(pages)),
+            ("endpoints", Json::Array(endpoints)),
             ("rpcs", Json::Array(rpcs)),
             ("permissions", Json::Array(perms)),
             ("services", Json::from(proj.services)),
@@ -406,6 +438,10 @@ fn cmd_list(args: &[String], out: &mut dyn Write) -> u8 {
             p.source_file,
             if p.is_interactive { "island" } else { "0-JS static" }
         );
+    }
+    let _ = writeln!(out, "\nEndpoints ({}):", proj.endpoints.len());
+    for e in &proj.endpoints {
+        let _ = writeln!(out, "  {:6} {:24} -> {} ({})", e.method, e.path, e.fn_name, e.source_file);
     }
     let _ = writeln!(out, "\nServer RPCs ({}):", proj.rpcs.len());
     for f in &proj.rpcs {
@@ -487,9 +523,14 @@ fn compile_own_file(file: &Path, dir: Option<&Path>, src: &str, args: &[String],
 
 fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
     let target = Path::new(first_positional(args, "."));
-    let cache = target.join(".lyn-cache");
+    // (of another "cache" in lyn.json only what lynrs makes there: it may be a folder with more in it)
+    let config = LynConfig::load(target);
+    let cache = if config.cache == ".lyn-cache" { target.join(".lyn-cache") } else { target.join(&config.cache).join("app") };
     if cache.exists() {
-        let _ = fs::remove_dir_all(&cache);
+        if let Err(e) = fs::remove_dir_all(&cache) {
+            let _ = writeln!(out, "[lynrs] {}: {}", cache.display(), e);
+            return 1;
+        }
     }
     let _ = writeln!(out, "Cleared {}", cache.display());
     0
@@ -572,10 +613,10 @@ fn cmd_ui_list(out: &mut dyn Write) -> u8 {
 fn cmd_ui_add(args: &[String], out: &mut dyn Write) -> u8 {
     let name = first_positional(args, "");
     if name.is_empty() {
-        let _ = writeln!(out, "Usage: lynrs ui:add <ComponentName>");
+        let _ = writeln!(out, "Usage: lynrs ui:add <ComponentName> [--force]");
         return 1;
     }
-    match UiKit::add_to_project(Path::new("."), name, true) {
+    match UiKit::add_to_project(Path::new("."), name, has_flag(args, "--force")) {
         Ok(dest) => {
             let _ = writeln!(out, "Added UI Kit component -> {}", dest);
             0
@@ -610,7 +651,7 @@ fn cmd_ui_install(args: &[String], out: &mut dyn Write) -> u8 {
         let _ = writeln!(out, "Usage: lynrs ui:install <bundle.lyn-ui.json>");
         return 1;
     }
-    match UiKit::install_bundle(Path::new("."), Path::new(bundle), true) {
+    match UiKit::install_bundle(Path::new("."), Path::new(bundle), has_flag(args, "--force")) {
         Ok(dest) => {
             let _ = writeln!(out, "Installed component -> {}", dest);
             0
@@ -625,11 +666,12 @@ fn cmd_ui_install(args: &[String], out: &mut dyn Write) -> u8 {
 fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
     let name = first_positional(args, "");
     if name.is_empty() {
-        let _ = writeln!(out, "Usage: lynrs {} <Name>", cmd);
+        let _ = writeln!(out, "Usage: lynrs {} <Name> [--force]", cmd);
         return 1;
     }
+    let force = has_flag(args, "--force");
     match cmd {
-        "make:crud" => match UiKit::generate_crud(Path::new("."), name, true) {
+        "make:crud" => match UiKit::generate_crud(Path::new("."), name, force) {
             Ok(p) => {
                 let _ = writeln!(out, "Generated CRUD page -> {}", p);
                 0
@@ -640,47 +682,59 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
             }
         },
         "make:migration" => {
-            let dir = Path::new("database/migrations");
-            let _ = fs::create_dir_all(dir);
-            let ts = crate::http::middleware::now_unix();
-            let path = dir.join(format!("{}_{}.sql", ts, name.to_ascii_lowercase()));
-            let _ = fs::write(
-                &path,
-                format!(
-                    "-- {0}\nCREATE TABLE {1} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT\n);\n\n-- down\nDROP TABLE {1};\n",
-                    name,
-                    name.to_ascii_lowercase()
-                ),
-            );
-            let _ = writeln!(out, "Created migration -> {}", path.display());
-            0
+            let table = name.to_ascii_lowercase();
+            let r = plain(&table).and_then(|_| {
+                let path = Path::new("database/migrations").join(format!("{}_{}.sql", crate::http::middleware::now_unix(), table));
+                let text = format!("-- {0}\nCREATE TABLE {0} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT\n);\n\n-- down\nDROP TABLE {0};\n", table);
+                write_new(&path, &text, force).map(|_| path)
+            });
+            made("migration", r, out)
         }
         _ => {
-            let island = has_flag(args, "--island");
-            let dest = PathBuf::from("ui").join(format!("{}.lynrs", name));
-            if let Some(parent) = dest.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let comp = Path::new(name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Component");
-            let body = if island {
-                format!(
-                    "pub fn {}() -> Node {{\n    let mut count = state(0);\n    return (<section><h2>{}</h2><button onClick={{|| count += 1}}>{{count}}</button></section>);\n}}\n",
-                    comp, comp
-                )
-            } else {
-                format!(
-                    "pub fn {}() -> Node {{\n    return (<section><h2>{}</h2></section>);\n}}\n",
-                    comp, comp
-                )
-            };
-            let _ = fs::write(&dest, body);
-            let _ = writeln!(out, "Created component -> {}", dest.display());
-            0
+            let r = name.split('/').try_for_each(plain).and_then(|_| {
+                let path = Path::new("ui").join(format!("{}.lynrs", name));
+                let last = name.rsplit('/').next().unwrap_or("");
+                let comp = format!("{}{}", last[..1].to_ascii_uppercase(), &last[1..]);
+                let text = if has_flag(args, "--island") {
+                    format!("pub fn {0}() -> Node {{\n    let mut count = state(0);\n    return (<section><h2>{0}</h2><button onClick={{|| count += 1}}>{{count}}</button></section>);\n}}\n", comp)
+                } else {
+                    format!("pub fn {0}() -> Node {{\n    return (<section><h2>{0}</h2></section>);\n}}\n", comp)
+                };
+                write_new(&path, &text, force).map(|_| path)
+            });
+            made("component", r, out)
         }
     }
+}
+
+/// Whether a name can be one of a file, a table and a function: a letter, then letters, digits and _.
+fn plain(name: &str) -> Result<(), String> {
+    if name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Ok(())
+    } else {
+        Err(format!("{:?} can't be a name: use letters, digits and _", name))
+    }
+}
+
+/// Writes a file that isn't there yet, with the folders it is in.
+fn write_new(path: &Path, text: &str, force: bool) -> Result<(), String> {
+    if !force && path.exists() {
+        return Err(format!("{} is already there (--force writes over it)", path.display()));
+    }
+    let failed = |e: std::io::Error| format!("{}: {}", path.display(), e);
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).map_err(failed)?;
+    }
+    fs::write(path, text).map_err(failed)
+}
+
+fn made(what: &str, r: Result<PathBuf, String>, out: &mut dyn Write) -> u8 {
+    let (code, text) = match r {
+        Ok(p) => (0, format!("Created {} -> {}", what, p.display())),
+        Err(e) => (1, format!("[lynrs] {}", e)),
+    };
+    let _ = writeln!(out, "{}", text);
+    code
 }
 
 fn said(r: Result<u8, String>, out: &mut dyn Write) -> u8 {

@@ -96,7 +96,7 @@ fn guards_run() {
 /// What `lynrs new`, `make:crud` and the UI kit write is an app that compiles.
 #[test]
 fn generated_code_compiles() {
-    for preset in ["--minimal", "--api", "--saas", ""] {
+    for preset in ["--minimal", "--api", ""] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("new{preset}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut args = vec!["lynrs".to_string(), "new".into(), dir.to_string_lossy().into_owned()];

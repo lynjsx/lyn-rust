@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::crypto::{
-    base64url_decode, base64url_encode, ct_eq, hash_password, hash_password_default, hmac_sha256,
+    base64url_decode, base64url_encode, ct_eq, hash_password, hmac_sha256,
     password_needs_rehash, random_hex, verify_dummy_password, verify_password, DEFAULT_PBKDF2_ROUNDS,
 };
 use crate::http::middleware::now_unix;
@@ -204,9 +204,9 @@ impl AuthManager {
         if !verify_password(password, &user.password_hash) {
             return None;
         }
-        // Rehash on login when parameters fall below default rounds (H-15)
-        if password_needs_rehash(&user.password_hash) {
-            if let Ok(new_hash) = hash_password_default(password) {
+        // A new hash when this one has fewer rounds than `password_rounds` asks for (H-15)
+        if password_needs_rehash(&user.password_hash, self.password_rounds) {
+            if let Ok(new_hash) = hash_password(password, self.password_rounds) {
                 user.password_hash = new_hash.clone();
                 if let Some(stored) = self.users.write().unwrap().get_mut(&user.id) {
                     stored.password_hash = new_hash;
