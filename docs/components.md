@@ -381,7 +381,8 @@ In development the last two show the real message.
 
 In a handler, `match save(x) { Ok(v) => ..., Err(e) => ... }` and `if let Err(e) = save(x)` look at the result; `e` is the text. Without them, `total =
 save(x)` gets the value itself, also when the function returns a `Result`: after an error the handler stops, and the browser's console says why. Use `match` for every
-call whose failure the visitor should see. `?` doesn't work in handlers.
+call whose failure the visitor should see. It works on functions that return a `Result` only, so give one to a function with
+[a guard](auth-and-middleware.md#protecting-functions-endpoints-and-pages) too. `?` doesn't work in handlers.
 
 A server that can't be reached is an `Err` too: `Could not reach the server to call subscribe()`.
 
@@ -459,6 +460,7 @@ pub fn Toolbar() -> Node {
 | What you see | Cause |
 | --- | --- |
 | `<Counter> is in markup the browser renders again when the state changes` | A component tag inside an `if` or a list that reads state. Keep it outside, and put the condition in the component |
+| `Cannot use 'in' operator to search for 'Ok' in ...` in the console | `match` with `Ok` and `Err` on a server function that doesn't return a `Result` |
 | `` `label` is computed again each time the component renders `` | A handler changes a local that isn't a state. Make it `state(...)` |
 | `` `n` is a state: it changes in an event handler `` | `n += 1` in the body of the component |
 | Nothing happens after a click, and the console says `notes() failed` or shows your error's text | The server function returned an error that the handler doesn't look at. Use `match` |
