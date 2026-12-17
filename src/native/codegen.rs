@@ -104,6 +104,13 @@ impl<'a> Gen<'a> {
     fn function(&mut self, f: &'a Func, out: &mut Out<'a>) {
         let Some(code) = &f.code else { return };
         out.copy(f.at, code.span.start + 1);
+        if !f.directives.permissions.is_empty() {
+            let all: Vec<String> = f.directives.permissions.iter().map(|p| format!("lyn::rt::is_allowed({:?})", p.key)).collect();
+            if f.ret.contains('<') {
+                self.err(f.at, "LYNRS011", format!("#[permission] is for a component that returns Node, not {}", f.ret));
+            }
+            out.push(&format!(" if !({}) {{ return lyn::rt::nothing(); }}", all.join(" && ")));
+        }
         if self.plan.island {
             out.push(&format!(" let __isl = lyn::rt::Island::new(&__LYN_{});", self.name));
         }
@@ -678,8 +685,9 @@ fn guard_text(d: &FunctionDirectives, file: &str) -> String {
     )
 }
 
-/// Attributes that would guard nothing: code must not look safer than it is.
-fn idle_guards(f: &Func, exposed: bool) -> Vec<Problem> {
+/// Attributes that would guard nothing: code must not look safer than it is. `exposed`: a page, or a function browsers
+/// call; `used`: other code of the project has its name.
+fn idle_guards(f: &Func, exposed: bool, used: bool) -> Vec<Problem> {
     let d = &f.directives;
     let mut out = Vec::new();
     let mut say = |message: String| out.push(Problem { at: f.at, code: "LYNRS011", message });
@@ -689,21 +697,22 @@ fn idle_guards(f: &Func, exposed: bool) -> Vec<Problem> {
     if d.admin.is_some() && f.code.is_some() {
         say(format!("#[admin] is for functions that return data: {} returns markup", f.name));
     }
-    if exposed {
-        return out;
-    }
+    let component = f.code.is_some();
     let guard = if d.auth.is_some() {
         "#[auth]"
-    } else if !d.permissions.is_empty() {
-        "#[permission]"
     } else if d.rate_limit.is_some() {
         "#[rate_limit]"
+    } else if !d.permissions.is_empty() && !component {
+        "#[permission]" // (a component without it renders nothing)
     } else {
         return out;
     };
-    if f.code.is_some() {
-        say(format!("{} guards a page, an endpoint or a server function, and {} is a component: put it on the page, or permission=\"...\" on the markup", guard, f.name));
-    } else {
+    if exposed {
+        return out;
+    }
+    if component {
+        say(format!("{} guards a page, an endpoint or a server function, and {} is a component: put it on the page, or #[permission] on the component", guard, f.name));
+    } else if used {
         say(format!("no browser calls {}(), so {} guards nothing: remove it, or put it on what is called", f.name, guard));
     }
     out
@@ -879,6 +888,13 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
 
     // Pages, endpoints, server functions, admin panels
     let mut spec = Spec::default();
+    let mut words: HashMap<&str, usize> = HashMap::new();
+    for f in &files {
+        for w in f.source.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            *words.entry(w).or_default() += 1;
+        }
+    }
+    let times = |name: &str| words.get(name).copied().unwrap_or(0);
     let prefix = format!("{}/", pages_dir.trim_matches('/'));
     let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -901,7 +917,10 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
         }
         if in_pages && !routed && is_special(&f.path) {
             if let Some(p) = page {
-                let mut probs = idle_guards(p, false);
+                let mut probs = idle_guards(p, false, true);
+                if !p.directives.permissions.is_empty() {
+                    probs.push(Problem { at: p.at, code: "LYNRS011", message: format!("{} is part of every page: put #[permission] on the pages", p.name) });
+                }
                 let layout = name == "layout";
                 let mut args = Vec::new();
                 for a in &p.params {
@@ -934,7 +953,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             };
             let mut probs = Vec::new();
             let exposed = here.is_some() || (func.code.is_none() && (rpcs.contains(&func.name) || d.admin.is_some()));
-            probs.extend(idle_guards(func, exposed));
+            probs.extend(idle_guards(func, exposed, times(&func.name) > 1));
             if exposed && (func.is_async || func.generic) {
                 probs.push(Problem { at: func.at, code: "LYNRS016", message: format!("{}() can't be {}: the server calls it with plain values", func.name, if func.is_async { "async" } else { "generic" }) });
             }

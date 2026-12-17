@@ -169,7 +169,32 @@ fn guards_run() {
         assert_eq!(with(&[]), if path == "/reports" { 302 } else { 401 });
         assert_eq!((with(&[bob]), with(&[ann])), (403, 200));
     }
+    // A component without its permission is nothing, and its data stays here
+    for (who, there) in [(&[][..], false), (&[bob], false), (&[ann], true)] {
+        let page = s.ask("GET", "/team", who, "").2;
+        assert!(page.contains("<h1>Team</h1>"));
+        assert_eq!(page.contains("PAY"), there, "{who:?} {page}");
+    }
     assert_eq!((s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0), (200, 200, 429));
+}
+
+/// What `lynrs new`, `make:crud` and the UI kit write is an app that compiles.
+#[test]
+fn generated_code_compiles() {
+    for preset in ["--minimal", "--api", "--saas", ""] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("new{preset}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut args = vec!["lynrs".to_string(), "new".into(), dir.to_string_lossy().into_owned()];
+        args.extend((!preset.is_empty()).then(|| preset.to_string()));
+        assert_eq!(lyn::cli::run(&args, &mut Vec::new()), 0);
+        for c in lyn::ui::BUILTIN_COMPONENTS {
+            lyn::ui::UiKit::add_to_project(&dir, c.name, false).unwrap();
+        }
+        lyn::ui::UiKit::generate_crud(&dir, "orders", false).unwrap();
+        let mut out = Vec::new();
+        let code = lyn::cli::run(&["lynrs".into(), "check".into(), dir.to_string_lossy().into_owned()], &mut out);
+        assert_eq!(code, 0, "{preset}: {}", String::from_utf8_lossy(&out));
+    }
 }
 
 /// What has `#[admin]` is only for who the Admin Console lets in, wherever it is called.
@@ -302,13 +327,13 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
     // Attributes that would guard nothing
     for (src, says) in [
         ("#[auth]\npub fn B() -> Node { return (<p/>); }\n#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<B/>); }", "LYNRS011 #[auth] guards a page"),
-        ("#[permission(\"x.y\")]\npub fn helper() -> i64 { 1 }", "LYNRS011 no browser calls helper()"),
-        ("#[rate_limit(max = 1, decay = 1)]\npub fn helper() -> i64 { 1 }", "LYNRS011 no browser calls helper()"),
+        ("#[permission(\"x.y\")]\npub fn helper() -> i64 { 1 }\npub fn A() -> Node { return (<p>{helper()}</p>); }", "LYNRS011 no browser calls helper()"),
+        ("#[rate_limit(max = 1, decay = 1)]\npub fn helper() -> i64 { 1 }\npub fn A() -> Node { return (<p>{helper()}</p>); }", "LYNRS011 no browser calls helper()"),
         ("#[route(\"GET\", \"/\")]\n#[middleware(\"Audit\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[middleware(\"Audit\")] doesn't run"),
         ("#[route(\"GET\", \"/\")]\n#[admin(group = \"x\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[admin] is for functions that return data"),
         ("#[route(\"GET\", \"/\")]\npub fn A(admin: bool) -> Node { return (<p/>); }", "LYNRS016 `admin` isn't in the page's address"),
         ("#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<p/>); }\n#[route(\"GET\", \"/\")]\npub fn B() -> Node { return (<p/>); }", "LYNRS010 GET / is already A"),
-        ("pub fn A() -> Node { return (<p/>); }\npub fn C() -> Node { return (<p/>); }", "LYNRS010"),
+        ("pub fn B() -> Node { return (<p/>); }\npub fn C() -> Node { return (<p/>); }", "LYNRS010 which of B, C is the page?"),
     ] {
         let got = problems(src);
         assert!(got.iter().any(|g| g.contains(says)), "{src}\nwant {says}\ngot  {got:#?}");
