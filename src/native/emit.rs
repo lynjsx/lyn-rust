@@ -83,6 +83,16 @@ enum Mode {
     Page(&'static str),
 }
 
+/// What the branches of a statement end with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Nothing,
+    /// The value of a closure or a block
+    Value,
+    /// What the component returns
+    Return,
+}
+
 struct Wrap {
     subject: String,
     pat: String,
@@ -209,6 +219,19 @@ fn has_return(e: &Expr) -> bool {
         _ => {
             let mut found = false;
             e.children(&mut |c| found = found || has_return(c));
+            found
+        }
+    }
+}
+
+/// `break` and `continue` of a loop around `e`
+fn jumps(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Break(_) | Kind::Continue => true,
+        Kind::Closure(..) | Kind::For(..) | Kind::While(..) | Kind::Loop(_) => false,
+        _ => {
+            let mut found = false;
+            e.children(&mut |c| found = found || jumps(c));
             found
         }
     }
@@ -524,7 +547,7 @@ impl<'a> Emitter<'a> {
         if self.inline {
             return true;
         }
-        if !self.writes_in(e.span).is_empty() || has_return(e) {
+        if !self.writes_in(e.span).is_empty() || has_return(e) || jumps(e) {
             return true;
         }
         match self.mode {
@@ -540,11 +563,16 @@ impl<'a> Emitter<'a> {
         }
         let mut now: Vec<Option<usize>> = self.writes_in(e.span).into_iter().map(Some).collect();
         let pages = e.any(&mut |x| page_call(x).is_some()) && matches!(self.mode, Mode::Page(_));
-        if has_return(e) || pages || now.is_empty() {
+        if has_return(e) || pages || now.is_empty() || self.ends_body(e) {
             now = vec![None];
         }
         self.owners = now;
         was
+    }
+
+    /// Whether `e` is (around) what the component returns at its end.
+    fn ends_body(&self, e: &Expr) -> bool {
+        self.sc.rets.iter().any(|r| r.1 >= e.span.start && r.1 < e.span.end)
     }
 
     fn stmts(&mut self, b: &'a Block, body: bool) -> String {
@@ -558,8 +586,8 @@ impl<'a> Emitter<'a> {
             match &s.kind {
                 StmtKind::Let(p, _, value, other) => out.push_str(&self.let_js(p, value, other, s)),
                 StmtKind::Expr(e, semi) => {
-                    if body && i + 1 == n && !semi && !matches!(e.kind, Kind::Return(_)) {
-                        out.push_str(&self.ret(Some(e), e.span.start));
+                    if body && i + 1 == n && !semi {
+                        out.push_str(&self.tail(e));
                     } else if self.inline || self.relevant(e) || !matches!(self.mode, Mode::Page(_)) {
                         out.push_str(&self.stmt_expr(e));
                     }
@@ -578,6 +606,18 @@ impl<'a> Emitter<'a> {
             }
         }
         out
+    }
+
+    /// The end of the body, through `if`, `match` and blocks: each end is a return.
+    fn tail(&mut self, e: &'a Expr) -> String {
+        match &e.kind {
+            Kind::Paren(x) if !matches!(x.kind, Kind::Jsx(_)) => self.tail(x),
+            Kind::Block(b) => self.stmts(b, true),
+            Kind::Return(v) => self.ret(v.as_deref(), e.span.start),
+            Kind::If(_, _, Some(_)) => self.if_stmt(e, End::Return),
+            Kind::Match(..) => self.match_stmt(e, End::Return),
+            _ => self.ret(Some(e), e.span.start),
+        }
     }
 
     fn version(&mut self, d: usize, s: Sym) {
@@ -614,7 +654,7 @@ impl<'a> Emitter<'a> {
         }
         let mut names = Vec::new();
         p.names(&mut names);
-        let ids: Vec<usize> = names.iter().filter_map(|(n, _)| self.sc.resolve(n, s.span.end)).collect();
+        let ids: Vec<usize> = names.iter().filter_map(|(n, _)| self.decl_of(n, p.span)).collect();
         if !self.inline {
             self.body_decls.extend(&ids);
         }
@@ -778,7 +818,7 @@ impl<'a> Emitter<'a> {
 
     fn param(&mut self, p: &'a Pat) -> String {
         match &p.kind {
-            PatKind::Bind(n, _, None) => self.sc.resolve(n, p.span.end).map_or(n.clone(), |d| self.sc.decls[d].js.clone()),
+            PatKind::Bind(n, _, None) => self.decl_of(n, p.span).map_or(n.clone(), |d| self.sc.decls[d].js.clone()),
             PatKind::Ref(p) => self.param(p),
             PatKind::Tuple(ps) => {
                 let parts: Vec<String> = ps.iter().map(|p| self.param(p)).collect();
@@ -816,7 +856,7 @@ impl<'a> Emitter<'a> {
             Kind::Block(b) => self.body_of(b.only().unwrap()),
             Kind::If(_, _, other) if other.is_none() || self.sc.ty(e) == Ty::Unknown && !e.has_markup() => {
                 let was = std::mem::replace(&mut self.inline, true);
-                let js = self.if_stmt(e, true);
+                let js = self.if_stmt(e, End::Value);
                 self.inline = was;
                 js
             }
@@ -828,7 +868,7 @@ impl<'a> Emitter<'a> {
             }
             Kind::Match(..) if self.sc.ty(e) == Ty::Unknown && !e.has_markup() => {
                 let was = std::mem::replace(&mut self.inline, true);
-                let js = self.match_stmt(e, true);
+                let js = self.match_stmt(e, End::Value);
                 self.inline = was;
                 js
             }
@@ -842,9 +882,11 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn branch(&mut self, e: &'a Expr, value: bool) -> String {
-        if value {
-            return self.body_of(e);
+    fn branch(&mut self, e: &'a Expr, end: End) -> String {
+        match end {
+            End::Value => return self.body_of(e),
+            End::Return => return self.tail(e),
+            End::Nothing => {}
         }
         match &e.kind {
             Kind::Block(b) => self.stmts(b, false),
@@ -853,7 +895,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `if` as a statement; with `value`, what its branches give is returned.
-    fn if_stmt(&mut self, e: &'a Expr, value: bool) -> String {
+    fn if_stmt(&mut self, e: &'a Expr, end: End) -> String {
         let Kind::If(c, then, other) = &e.kind else { unreachable!() };
         let dynamic = self.sc.dynamic(c);
         let owners = self.set_owners(e);
@@ -865,12 +907,15 @@ impl<'a> Emitter<'a> {
         let (pc, certain, env) = (self.pc, self.certain, self.env.clone());
         self.certain &= !dynamic;
         self.pc = self.facts.bdd.and(pc, f);
-        let yes = if value && then.only().is_some() { self.body_of(then.only().unwrap()) } else if value { self.block_value(then) } else { self.stmts(then, false) };
+        let yes = match end {
+            End::Value => self.block_value(then),
+            _ => self.stmts(then, end == End::Return),
+        };
         let (pc1, env1) = (self.pc, std::mem::replace(&mut self.env, env));
         self.wraps.truncate(wraps);
         let nf = self.facts.bdd.not(f);
         self.pc = self.facts.bdd.and(pc, nf);
-        let no = other.as_ref().map(|o| self.branch(o, value));
+        let no = other.as_ref().map(|o| self.branch(o, end));
         let (pc1, pc2) = (if diverges(then) { FALSE } else { pc1 }, if other.as_ref().is_some_and(|o| matches!(&o.kind, Kind::Block(b) if diverges(b))) { FALSE } else { self.pc });
         self.join_env(f, env1, pc1 == FALSE, pc2 == FALSE);
         self.pc = self.facts.bdd.or(pc1, pc2);
@@ -920,7 +965,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn match_stmt(&mut self, e: &'a Expr, value: bool) -> String {
+    fn match_stmt(&mut self, e: &'a Expr, end: End) -> String {
         let Kind::Match(subject, arms) = &e.kind else { unreachable!() };
         let dynamic = self.sc.dynamic(subject) || arms.iter().any(|a| a.guard.as_ref().is_some_and(|g| self.sc.dynamic(g)));
         let owners = self.set_owners(e);
@@ -942,7 +987,7 @@ impl<'a> Emitter<'a> {
             self.owners = owners.clone();
             self.pc = self.facts.bdd.and(rest, f);
             self.certain = certain && !dynamic;
-            let code = self.branch(&a.body, value);
+            let code = self.branch(&a.body, end);
             self.certain = certain;
             self.wraps.truncate(wraps);
             let gone = matches!(&a.body.kind, Kind::Block(b) if diverges(b)) || matches!(a.body.kind, Kind::Return(_) | Kind::Break(_) | Kind::Continue);
@@ -1045,7 +1090,7 @@ impl<'a> Emitter<'a> {
         let mut names = Vec::new();
         p.names(&mut names);
         for (n, _) in names {
-            if let Some(d) = self.sc.resolve(&n, p.span.end) {
+            if let Some(d) = self.decl_of(&n, p.span) {
                 self.version(d, sym.clone());
             }
         }
@@ -1064,7 +1109,7 @@ impl<'a> Emitter<'a> {
         };
         if let (Some(yes), Some(d)) = (some, self.local_of(subject)) {
             let s = self.sym_of(d);
-            if let Some(f) = self.facts.some(&s) {
+            if let Some(f) = self.some_of(&s) {
                 let f = if self.handler { self.facts.bdd.project(f) } else { f };
                 return if yes { f } else { self.facts.bdd.not(f) };
             }
@@ -1157,8 +1202,8 @@ impl<'a> Emitter<'a> {
                 let js = self.stmts(b, false);
                 format!("{{ {}}} ", js)
             }
-            Kind::If(..) if self.relevant(e) => self.if_stmt(e, false),
-            Kind::Match(..) if self.relevant(e) => self.match_stmt(e, false),
+            Kind::If(..) if self.relevant(e) => self.if_stmt(e, End::Nothing),
+            Kind::Match(..) if self.relevant(e) => self.match_stmt(e, End::Nothing),
             Kind::For(..) | Kind::While(..) | Kind::Loop(_) if self.relevant(e) => self.loop_stmt(e),
             Kind::Return(v) => {
                 if !self.inline {
@@ -2130,7 +2175,7 @@ impl<'a> Emitter<'a> {
                 let js = self.js(x);
                 let d = self.local_of(x);
                 let s = d.map(|d| self.sym_of(d));
-                let f = match s.and_then(|s| self.facts.some(&s)) {
+                let f = match s.and_then(|s| self.some_of(&s)) {
                     Some(f) if self.handler => self.facts.bdd.project(f),
                     Some(f) => f,
                     None => {
@@ -2148,7 +2193,7 @@ impl<'a> Emitter<'a> {
             for (x, y) in [(a, b), (b, a)] {
                 if matches!(y.bare().kind, Kind::Path(ref p) if p.len() == 1 && p[0] == "None") && matches!(*op, "==" | "!=") {
                     let s = self.local_of(x).map(|d| self.sym_of(d));
-                    let f = match s.and_then(|s| self.facts.some(&s)) {
+                    let f = match s.and_then(|s| self.some_of(&s)) {
                         Some(f) if self.handler => self.facts.bdd.project(f),
                         Some(f) => f,
                         None => {
@@ -2188,6 +2233,25 @@ impl<'a> Emitter<'a> {
         let vague = self.mixes(e).then_some(e.span.start);
         let key = self.canon(e);
         (js, self.state_lit(key, vague))
+    }
+
+    /// When an Option has a value.
+    fn some_of(&mut self, s: &Sym) -> Option<F> {
+        match s {
+            Sym::Opt(f) => Some(*f),
+            Sym::Server(text) => Some(self.server_cond(format!("({}).is_some()", text), format!("{} is some", text)).1),
+            Sym::Ite(c, a, b) => {
+                let pc = self.pc;
+                self.pc = self.facts.bdd.and(pc, *c);
+                let a = self.some_of(a);
+                let nc = self.facts.bdd.not(*c);
+                self.pc = self.facts.bdd.and(pc, nc);
+                let b = self.some_of(b);
+                self.pc = pc;
+                Some(self.facts.bdd.ite(*c, a?, b?))
+            }
+            _ => None,
+        }
     }
 
     fn said_wrapped(&self, e: &Expr) -> bool {
@@ -2294,7 +2358,7 @@ impl<'a> Emitter<'a> {
         let from = {
             let mut names = Vec::new();
             p.names(&mut names);
-            names.iter().filter_map(|(n, _)| self.sc.resolve(n, p.span.end.max(p.span.start + 1)).or_else(|| self.declared_at(n, p.span))).collect::<Vec<_>>()
+            names.iter().filter_map(|(n, _)| self.decl_of(n, p.span)).collect::<Vec<_>>()
         };
         if let (Some(a), Some(b)) = (from.iter().min(), from.iter().max()) {
             self.wraps.push(Wrap { subject: subject.clone(), pat: pat.clone(), from: *a, to: *b + 1 });
@@ -2306,8 +2370,10 @@ impl<'a> Emitter<'a> {
         self.server_cond(format!("matches!({}, {})", subject, pat), key)
     }
 
-    fn declared_at(&self, n: &str, span: Span) -> Option<usize> {
-        (0..self.sc.decls.len()).find(|d| self.sc.decls[*d].name == n && self.sc.decls[*d].pos >= span.start && self.sc.decls[*d].pos <= span.end)
+    /// The name a pattern (or a part of one) declares.
+    fn decl_of(&self, n: &str, part: Span) -> Option<usize> {
+        let all = self.sc.by_name.get(n)?;
+        all.iter().copied().filter(|d| self.sc.decls[*d].pos <= part.start && self.sc.decls[*d].after >= part.end).max_by_key(|d| self.sc.decls[*d].pos)
     }
 
     fn temp(&mut self) -> String {
@@ -2321,7 +2387,7 @@ impl<'a> Emitter<'a> {
         match &p.kind {
             PatKind::Wild | PatKind::Rest => ("true".into(), vec![]),
             PatKind::Bind(n, _, sub) => {
-                let Some(d) = self.sc.resolve(n, p.span.end).or_else(|| self.declared_at(n, p.span)).or_else(|| self.after_pattern(n, p)) else {
+                let Some(d) = self.decl_of(n, p.span) else {
                     return (self.err(p.span.start, "LYNRS012", format!("`{}` can't be followed here", n)), vec![]);
                 };
                 let js = self.sc.decls[d].js.clone();
@@ -2415,14 +2481,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The name a pattern declares, whose scope starts after it.
-    fn after_pattern(&self, n: &str, p: &Pat) -> Option<usize> {
-        (0..self.sc.decls.len()).filter(|d| self.sc.decls[*d].name == n && self.sc.decls[*d].after >= p.span.end).min_by_key(|d| self.sc.decls[*d].after)
-    }
-
     // --- expressions --------------------------------------------------------------------------------------------------
 
     fn name_js(&mut self, d: usize, pos: usize) -> String {
+        if !self.sc.decls[d].dynamic && is_markup(&self.sc.decls[d].ty) && !self.inline_local(d) {
+            // Markup the server has: written again when it is a local's, with one value
+            if let Some(e) = self.sc.decls[d].init.filter(|_| self.sc.decls[d].writes.len() == 1) {
+                return self.js(e);
+            }
+            let n = self.sc.decls[d].name.clone();
+            return self.err(pos, "LYNRS013", format!("`{}` is markup the server rendered, and the browser renders what is around it again when the state changes: keep it where it always is, and put the `if` around other markup", n));
+        }
         match self.sc.decls[d].kind {
             DeclKind::State => {
                 self.read(What::State(d), pos);
@@ -2438,6 +2507,11 @@ impl<'a> Emitter<'a> {
                 self.sc.decls[d].js.clone()
             }
         }
+    }
+
+    /// A local of a closure or a block the browser runs itself.
+    fn inline_local(&self, d: usize) -> bool {
+        self.sc.decls[d].kind == DeclKind::Bound || self.env.contains_key(&d)
     }
 
     pub fn js(&mut self, e: &'a Expr) -> String {
@@ -2466,7 +2540,7 @@ impl<'a> Emitter<'a> {
             Kind::Str(s) => return (js_str(s), Rc::new(Sym::Str(s.clone()))),
             Kind::Char(c) => return (js_str(&c.to_string()), Rc::new(Sym::Str(c.to_string()))),
             Kind::Path(p) if p.len() == 1 && p[0] == "None" => return ("null".into(), Rc::new(Sym::Opt(FALSE))),
-            Kind::Call(f, args) if args.len() == 1 && matches!(&f.kind, Kind::Path(p) if p.last().is_some_and(|n| n == "Some")) && (self.sc.dynamic(e) || self.handler) => {
+            Kind::Call(f, args) if args.len() == 1 && matches!(&f.kind, Kind::Path(p) if p.last().is_some_and(|n| n == "Some")) => {
                 return (self.js(&args[0]), Rc::new(Sym::Opt(TRUE)));
             }
             // `x.to_string()` of a string literal
@@ -2476,7 +2550,7 @@ impl<'a> Emitter<'a> {
             }
             _ => {}
         }
-        if !self.sc.dynamic(e) {
+        if !self.sc.dynamic(e) && !constant(e) && !is_markup(&self.sc.ty(e)) {
             if let Some((text, _, until)) = self.rust_of(e) {
                 if let Some(js) = self.server_value(e) {
                     let sym = if until == usize::MAX || until > self.point { Sym::Server(text) } else { Sym::Mixed };
@@ -2717,7 +2791,10 @@ impl<'a> Emitter<'a> {
                 format!("{{ {} }}", parts.join(", "))
             }
             Kind::Jsx(el) => self.element_js(el),
-            Kind::Path(p) => self.path_js(p, e.span.start),
+            Kind::Path(p) => match self.sc.resolve(&p[0], e.span.start).filter(|_| p.len() == 1) {
+                Some(d) => self.name_js(d, e.span.start),
+                None => self.path_js(p, e.span.start),
+            },
             Kind::Call(f, args) => self.call(f, args, e),
             Kind::Method(x, n, types, args) => self.method(x, n, types.as_deref(), args, e),
             Kind::Return(_) | Kind::Break(_) | Kind::Continue => self.err(e.span.start, "LYNRS014", "this can't be followed inside an expression: write it as a statement"),
@@ -2821,7 +2898,7 @@ impl<'a> Emitter<'a> {
             let mut names = Vec::new();
             p.names(&mut names);
             for (n, _) in names {
-                if let Some(d) = self.sc.resolve(&n, p.span.end) {
+                if let Some(d) = self.decl_of(&n, p.span) {
                     let from = self.sc.decls[d].deps.clone();
                     let mixed = from.iter().any(|x| !self.sc.decls[*x].dynamic || self.env.get(x).is_some_and(|s| self.facts.mixed(&s.1)));
                     self.version(d, if mixed { Sym::Mixed } else { Sym::State });
@@ -2985,7 +3062,7 @@ impl<'a> Emitter<'a> {
         // An iterator over a range or a list, and what is made of it
         let iter = matches!(t, Ty::Iter(_));
         if iter || matches!(t, Ty::List(_)) {
-            if let Some(js) = self.list_method(x, &t, name, types, args, at) {
+            if let Some(js) = self.list_method(x, &t, name, types, args, e) {
                 return js;
             }
             return self.err(at, "LYNRS012", format!("the browser can't run .{}() on a list", name));
@@ -3101,7 +3178,8 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn list_method(&mut self, x: &'a Expr, t: &Ty, name: &str, types: Option<&str>, args: &'a [Expr], at: usize) -> Option<String> {
+    fn list_method(&mut self, x: &'a Expr, t: &Ty, name: &str, types: Option<&str>, args: &'a [Expr], e: &'a Expr) -> Option<String> {
+        let at = e.span.start;
         let item = t.item();
         let o = self.js(x);
         let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
@@ -3158,6 +3236,8 @@ impl<'a> Emitter<'a> {
                     format!("{}.join(\"\")", o)
                 }
                 Some((Ty::List(_), t)) if t.starts_with("Vec") => format!("{}.slice()", o),
+                None if self.sc.wanted.get(&e.id) == Some(&Ty::Str) && matches!(item, Ty::Str | Ty::Char) => format!("{}.join(\"\")", o),
+                None if matches!(self.sc.wanted.get(&e.id), Some(Ty::List(_))) => format!("{}.slice()", o),
                 None => {
                     return Some(self.err(at, "LYNRS012", "say what to collect into: .collect::<Vec<_>>() or .collect::<String>()"));
                 }
@@ -3294,6 +3374,32 @@ impl<'a> Emitter<'a> {
             js = format!("{}({}, {}, \"{}\", {}, {})", self.helper("rs_pad"), js, w, a, js_str(&fill.to_string()), zero && ty.is_num());
         }
         js
+    }
+}
+
+fn is_markup(t: &Ty) -> bool {
+    match t {
+        Ty::Node => true,
+        Ty::List(t) | Ty::Iter(t) | Ty::Opt(t) => is_markup(t),
+        _ => false,
+    }
+}
+
+/// The same for everyone: written in the browser's code rather than sent.
+fn constant(e: &Expr) -> bool {
+    match &e.kind {
+        Kind::Int(_) | Kind::Float(_) | Kind::Str(_) | Kind::Char(_) | Kind::Bool(_) => true,
+        Kind::Paren(x) | Kind::Ref(_, x) | Kind::Unary("-", x) => constant(x),
+        Kind::Array(es) | Kind::Tuple(es) => es.iter().all(constant),
+        Kind::Method(x, m, _, a) => a.is_empty() && matches!(m.as_str(), "to_string" | "to_owned" | "into") && matches!(x.kind, Kind::Str(_)),
+        Kind::Path(p) => p.len() == 1 && p[0] == "None",
+        Kind::Call(f, args) => {
+            let Kind::Path(p) = &f.kind else { return false };
+            let name = p.last().map_or("", String::as_str);
+            let of = if p.len() > 1 { p[p.len() - 2].as_str() } else { "" };
+            matches!((of, name), ("Vec", "new") | ("String", "new") | ("String", "from") | ("Node", "empty") | ("", "Some")) && args.iter().all(constant)
+        }
+        _ => false,
     }
 }
 

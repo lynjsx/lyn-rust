@@ -1,0 +1,75 @@
+// Types and server functions that pages use without importing them.
+use std::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub points: f64,
+    pub level: Level,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level { Low, High }
+
+pub const LIMIT: i64 = 3;
+
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn task(id: i64, title: &str, points: f64, level: Level) -> Task {
+    Task { id, title: title.to_string(), points, level, tags: vec![format!("t{}", id)] }
+}
+
+pub fn tasks() -> Vec<Task> {
+    vec![task(1, "Ship <it>", 1.5, Level::High), task(2, "Docs", 0.25, Level::Low), task(3, "Tests", 3.0, Level::High)]
+}
+
+pub fn shout(text: &str) -> String {
+    LOG.lock().unwrap().push(text.to_string());
+    format!("HEARD {}", text.to_uppercase())
+}
+
+pub fn heard() -> usize { LOG.lock().unwrap().len() }
+
+pub fn rename(task: Task, title: &str) -> Task { Task { title: title.to_string(), ..task } }
+
+pub fn add_all(list: &[i64], more: Option<i64>) -> i64 { list.iter().sum::<i64>() + more.unwrap_or(0) }
+
+/// What went wrong is for the visitor.
+pub fn half(n: i64) -> Result<i64, String> {
+    if n % 2 != 0 { return Err(format!("{} is odd", n)); }
+    Ok(n / 2)
+}
+
+/// What went wrong isn't.
+pub fn broken(path: &str) -> Result<String, Box<dyn std::error::Error>> { Ok(std::fs::read_to_string(path)?) }
+
+pub fn boom(n: i64) -> i64 { let list = vec![1, 2, 3]; list[n as usize] }
+
+pub fn who(req: &Request) -> String { req.cookie("who").unwrap_or("nobody").to_string() }
+
+#[auth]
+pub fn mine() -> String { "only yours".to_string() }
+
+#[permission("notes.read")]
+pub fn notes() -> String { "the notes".to_string() }
+
+#[rate_limit(max = 2, decay = 60)]
+pub fn rare() -> i64 { 1 }
+
+#[route("GET", "/api/health")]
+pub fn health() -> &'static str { "ok" }
+
+#[route("GET", "/api/tasks/{id}")]
+pub fn one_task(id: i64, full: Option<bool>) -> Result<Json, RpcError> {
+    let t = tasks().into_iter().find(|t| t.id == id).ok_or_else(|| RpcError::not_found("no such task"))?;
+    Ok(if full == Some(true) { t.to_json() } else { Json::from(t.title) })
+}
+
+#[route("POST", "/api/tasks")]
+pub fn new_task(title: String, tags: Vec<String>) -> Task { Task { tags, ..task(9, &title, 0.0, Level::Low) } }
+
+#[route("GET", "/api/secret")]
+#[permission("notes.read")]
+pub fn secret_api() -> String { "for readers".to_string() }

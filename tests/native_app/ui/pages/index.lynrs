@@ -1,0 +1,13 @@
+pub fn Index() -> Node {
+    let who = format!("mine {}", 6 * 7);
+    Page::title("Home");
+    return (
+        <main>
+            <h1>{who}</h1>
+            <Card title={format!("{} tasks", tasks().len())}>
+                <ul>{tasks().iter().map(|t| <li class="task">{t.title}: {t.points} <Badge level={t.level} note={if t.id == 1 { Some("first") } else { None }} /></li>)}</ul>
+            </Card>
+            <p>{if heard() > 1000 { "loud" } else { "quiet" }} {true} {None::<i64>} {'x'}</p>
+        </main>
+    );
+}

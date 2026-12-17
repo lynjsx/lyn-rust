@@ -143,18 +143,6 @@ impl Facts {
         (out, vague)
     }
 
-    /// When an Option has a value.
-    pub fn some(&mut self, s: &Sym) -> Option<F> {
-        match s {
-            Sym::Opt(f) => Some(*f),
-            Sym::Ite(c, a, b) => {
-                let (a, b) = (self.some(&a.clone())?, self.some(&b.clone())?);
-                Some(self.bdd.ite(*c, a, b))
-            }
-            _ => None,
-        }
-    }
-
     pub fn truth(&mut self, s: &Sym) -> Option<F> {
         match s {
             Sym::Bool(f) => Some(*f),

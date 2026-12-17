@@ -36,6 +36,8 @@ pub struct Decl<'a> {
     /// Where it is given a value after its declaration
     pub writes: Vec<usize>,
     pub closure: Option<&'a Expr>,
+    /// What its `let` gives it
+    pub init: Option<&'a Expr>,
     pub js: String,
     /// `context("name", ...)`
     pub context: Option<String>,
@@ -50,6 +52,8 @@ pub struct Scope<'a> {
     /// Each `return` (and the expression at the end), with what decides whether it is reached
     pub rets: Vec<(Option<&'a Expr>, usize, BTreeSet<usize>, bool)>,
     pub errors: Vec<(usize, &'static str, String)>,
+    /// The type a `let` declares for its value
+    pub wanted: BTreeMap<u32, Ty>,
     ctl: Vec<BTreeSet<usize>>,
     barrier: BTreeSet<usize>,
     loops: usize,
@@ -169,6 +173,7 @@ impl<'a> Scope<'a> {
             by_name: BTreeMap::new(),
             rets: vec![],
             errors: vec![],
+            wanted: BTreeMap::new(),
             ctl: vec![],
             barrier: BTreeSet::new(),
             loops: 0,
@@ -203,6 +208,7 @@ impl<'a> Scope<'a> {
             needed: false,
             writes: vec![],
             closure: None,
+            init: None,
             js,
             context: None,
             live: None,
@@ -234,6 +240,53 @@ impl<'a> Scope<'a> {
     // --- the walk -----------------------------------------------------------------------------------------------------
 
     fn block(&mut self, b: &'a Block, body: bool) {
+        self.block_at(b, body, body)
+    }
+
+    /// The expression at the end of the body, through `if`, `match` and blocks: each end is a return.
+    fn tail(&mut self, e: &'a Expr) {
+        match &e.kind {
+            Kind::Paren(x) if !matches!(x.kind, Kind::Jsx(_)) => self.tail(x),
+            Kind::Block(b) => self.block_at(b, false, true),
+            Kind::Return(_) => self.expr(e),
+            Kind::If(c, then, Some(o)) => {
+                self.lets(c, then.span.end);
+                let on = self.reads(c);
+                self.ctl.push(on);
+                self.block_at(then, false, true);
+                self.tail(o);
+                self.ctl.pop();
+            }
+            Kind::Match(subject, arms) => self.arms(subject, arms, true),
+            _ => {
+                self.expr(e);
+                let on = self.conditions();
+                self.rets.push((Some(e), e.span.start, on, self.loops > 0));
+            }
+        }
+    }
+
+    fn arms(&mut self, subject: &'a Expr, arms: &'a [Arm], tail: bool) {
+        self.expr(subject);
+        let t = self.ty(subject);
+        let mut on = self.reads(subject);
+        for a in arms {
+            self.bind_from(&a.pat, &t, &on.clone(), a.pat.span.end, a.body.span.end);
+            if let Some(g) = &a.guard {
+                self.expr(g);
+                on.extend(self.reads(g));
+            }
+            self.ctl.push(on.clone());
+            if tail {
+                self.tail(&a.body);
+            } else {
+                self.expr(&a.body);
+            }
+            self.ctl.pop();
+        }
+    }
+
+    fn block_at(&mut self, b: &'a Block, body: bool, tail: bool) {
         let top = std::mem::replace(&mut self.top, body);
         let n = b.stmts.len();
         for (i, s) in b.stmts.iter().enumerate() {
@@ -242,10 +295,8 @@ impl<'a> Scope<'a> {
                 StmtKind::Let(p, ty, value, other) => self.let_stmt(p, ty, value, other, s, b.span.end),
                 StmtKind::Expr(e, semi) => {
                     self.top = false;
-                    if body && i + 1 == n && !semi && !matches!(e.kind, Kind::Return(_)) {
-                        self.expr(e);
-                        let on = self.conditions();
-                        self.rets.push((Some(e), e.span.start, on, self.loops > 0));
+                    if tail && i + 1 == n && !semi {
+                        self.tail(e);
                     } else {
                         self.expr(e);
                     }
@@ -284,6 +335,9 @@ impl<'a> Scope<'a> {
             self.block(b, false);
             self.ctl.pop();
         }
+        if let (Some(_), Some(e)) = (ty, value) {
+            self.wanted.insert(e.id, t.clone());
+        }
         let from = self.decls.len();
         self.bind(p, &t, s.span.start, s.span.end, end, DeclKind::Local);
         if let Some(e) = value {
@@ -293,6 +347,9 @@ impl<'a> Scope<'a> {
                 d.deps.extend(&deps);
                 d.dynamic |= handlers;
                 d.writes.push(s.span.start);
+            }
+            if let PatKind::Bind(_, _, None) = &p.kind {
+                self.decls[from].init = Some(e);
             }
             if let (Kind::Closure(..), PatKind::Bind(_, _, None)) = (&e.kind, &p.kind) {
                 self.decls[from].kind = DeclKind::Closure;
@@ -444,21 +501,7 @@ impl<'a> Scope<'a> {
                 }
                 self.ctl.pop();
             }
-            Kind::Match(subject, arms) => {
-                self.expr(subject);
-                let t = self.ty(subject);
-                let mut on = self.reads(subject);
-                for a in arms {
-                    self.bind_from(&a.pat, &t, &on.clone(), a.pat.span.end, a.body.span.end);
-                    if let Some(g) = &a.guard {
-                        self.expr(g);
-                        on.extend(self.reads(g));
-                    }
-                    self.ctl.push(on.clone());
-                    self.expr(&a.body);
-                    self.ctl.pop();
-                }
-            }
+            Kind::Match(subject, arms) => self.arms(subject, arms, false),
             Kind::Matches(x, p, g) => {
                 self.expr(x);
                 let t = self.ty(x);
@@ -510,6 +553,15 @@ impl<'a> Scope<'a> {
                 let rt = self.ty(recv);
                 for a in args {
                     self.arg(a, &rt, name, recv);
+                }
+                if let ("push", [a]) = (name.as_str(), args.as_slice()) {
+                    // (`Vec::new()`: what is put in it says what it holds)
+                    if rt == Ty::List(Box::new(Ty::Unknown)) {
+                        let t = self.ty(a);
+                        if let Some(d) = root_name(recv).filter(|_| recv.name().is_some()).and_then(|(n, at)| self.resolve(n, at)) {
+                            self.decls[d].ty = Ty::List(Box::new(t));
+                        }
+                    }
                 }
                 if CHANGES.contains(&name.as_str()) {
                     let mut deps = BTreeSet::new();
@@ -775,6 +827,7 @@ impl<'a> Scope<'a> {
         }
         let first = || args.first().map_or(Ty::Unknown, |a| self.ty(a));
         match name {
+            "empty" | "text" if p.len() > 1 && p[p.len() - 2] == "Node" => Ty::Node,
             "Some" => Ty::Opt(Box::new(first())),
             "Ok" => Ty::Result(Box::new(first())),
             "max" | "min" => first(),

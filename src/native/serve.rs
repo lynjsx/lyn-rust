@@ -356,7 +356,9 @@ fn build_failed(e: &str) -> Response {
 pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<App, String> {
     let env = Env::load_file(dir.join(".env"));
     let production = env.is_production();
-    Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), production)?;
+    if production {
+        Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
+    }
     let config = LynConfig::load(dir);
 
     let live = LiveHub::new();

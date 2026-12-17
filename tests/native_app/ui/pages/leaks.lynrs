@@ -1,0 +1,320 @@
+// Who may see what. The page of a visitor who isn't an admin must not have the secret anywhere: tests/native.rs looks for
+// it in the whole page, then clicks.
+
+#[derive(Clone)]
+pub struct User { pub name: String, pub key: String }
+
+pub fn vault() -> String { format!("S3C{}", "RET") }
+
+fn code_is(s: &str) -> bool { s.len() == 6 }
+
+#[route("GET", "/leak/mixed/{who}")]
+pub fn LMixedPage(who: &str) -> Node { return (<div><LMixed admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LMixed(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if admin && n > 0 { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/mixed_back/{who}")]
+pub fn LMixedBackPage(who: &str) -> Node { return (<div><LMixedBack admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LMixedBack(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 && admin { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/either/{who}")]
+pub fn LEitherPage(who: &str) -> Node { return (<div><LEither admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LEither(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if !admin || n == 0 { "no" } else { secret }}</p></main>);
+}
+
+#[route("GET", "/leak/nested/{who}")]
+pub fn LNestedPage(who: &str) -> Node { return (<div><LNested admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LNested(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 { if admin { secret } else { "no" } } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/matched/{who}")]
+pub fn LMatchedPage(who: &str) -> Node { return (<div><LMatched admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LMatched(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{match n { 0 => "no", _ if admin => secret, _ => "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/cond/{who}")]
+pub fn LCondPage(who: &str) -> Node { return (<div><LCond admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LCond(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if admin && code_is(secret) && n > 0 { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/assign/{who}")]
+pub fn LAssignPage(who: &str) -> Node { return (<div><LAssign admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LAssign(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut v = "no"; if admin { if n > 0 { v = secret; } }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/early/{who}")]
+pub fn LEarlyPage(who: &str) -> Node { return (<div><LEarly admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LEarly(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    if !admin { return (<p id="sec">denied</p>); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/early_mixed/{who}")]
+pub fn LEarlyMixedPage(who: &str) -> Node { return (<div><LEarlyMixed admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LEarlyMixed(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    if n > 0 && !admin { return (<main><p id="sec">denied</p></main>); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/flag/{who}")]
+pub fn LFlagPage(who: &str) -> Node { return (<div><LFlag admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlag(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let show = n > 0 && admin;
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if show { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/flag2/{who}")]
+pub fn LFlag2Page(who: &str) -> Node { return (<div><LFlag2 admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlag2(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let vip = admin; let show = vip && n > 0; let both = show;
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if both { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/not/{who}")]
+pub fn LNotPage(who: &str) -> Node { return (<div><LNot admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LNot(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let hide = !admin || n == 0;
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if !hide { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/assigned/{who}")]
+pub fn LAssignedPage(who: &str) -> Node { return (<div><LAssigned admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LAssigned(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = false; if admin { show = n > 0; } let mut v = "no"; if show { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/flagelse/{who}")]
+pub fn LFlagelsePage(who: &str) -> Node { return (<div><LFlagelse admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlagelse(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let show; if admin { show = n > 0; } else { show = false; } let mut v = "no"; if show { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/flagreset/{who}")]
+pub fn LFlagresetPage(who: &str) -> Node { return (<div><LFlagreset admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlagreset(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = n > 0; if !admin { show = false; } let mut v = "no"; if show { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/flagsteps/{who}")]
+pub fn LFlagstepsPage(who: &str) -> Node { return (<div><LFlagsteps admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlagsteps(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = n > 0; show = show && admin; let mut v = "no"; if show { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/flagand/{who}")]
+pub fn LFlagandPage(who: &str) -> Node { return (<div><LFlagand admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlagand(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = n > 0; show &= admin; let mut v = "no"; if show { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/hide/{who}")]
+pub fn LHidePage(who: &str) -> Node { return (<div><LHide admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LHide(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut hide = false; if !admin { hide = true; } else if n == 0 { hide = true; } let mut v = "no"; if !hide { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/flagearly/{who}")]
+pub fn LFlagearlyPage(who: &str) -> Node { return (<div><LFlagearly admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LFlagearly(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = n > 0; if !admin { show = false; } if !show { return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">no</p></main>); } let v = secret;
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/tern/{who}")]
+pub fn LTernPage(who: &str) -> Node { return (<div><LTern admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LTern(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let show = if admin { n > 0 } else { false }; let v = if show { secret } else { "no" };
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/eqtrue/{who}")]
+pub fn LEqtruePage(who: &str) -> Node { return (<div><LEqtrue admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LEqtrue(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = n > 0; if !admin { show = false; } let mut v = "no"; if show == true { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/truene/{who}")]
+pub fn LTruenePage(who: &str) -> Node { return (<div><LTruene admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LTruene(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut show = n > 0; if !admin { show = false; } let mut v = "no"; if false != show { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/mode/{who}")]
+pub fn LModePage(who: &str) -> Node { return (<div><LMode admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LMode(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mode = if admin && n > 0 { "full" } else { "none" }; let mut v = "no"; if mode == "full" { v = secret; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/count/{who}")]
+pub fn LCountPage(who: &str) -> Node { return (<div><LCount admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LCount(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut k = 0; if admin { k = n; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if k > 0 { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/option/{who}")]
+pub fn LOptionPage(who: &str) -> Node { return (<div><LOption admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LOption(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut found: Option<i64> = None; if admin && n > 0 { found = Some(1); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if found.is_some() { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/optlet/{who}")]
+pub fn LOptletPage(who: &str) -> Node { return (<div><LOptlet admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LOptlet(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut found: Option<i64> = None; if admin && n > 0 { found = Some(1); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if let Some(_) = found { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/optnone/{who}")]
+pub fn LOptnonePage(who: &str) -> Node { return (<div><LOptnone admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LOptnone(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut found: Option<i64> = None; if admin && n > 0 { found = Some(1); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if found != None { secret } else { "no" }}</p></main>);
+}
+
+#[route("GET", "/leak/unread/{who}")]
+pub fn LUnreadPage(who: &str) -> Node { return (<div><LUnread admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LUnread(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let line = format!("{} {}", secret, n); let mut v = "no".to_string(); if admin && n > 0 { v = line; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
+#[route("GET", "/leak/text/{who}")]
+pub fn LTextPage(who: &str) -> Node { return (<div><LText admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LText(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let line = format!("{secret} {n}");
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if admin && n > 0 { line } else { "no".to_string() }}</p></main>);
+}
+
+#[route("GET", "/leak/field/{who}")]
+pub fn LFieldPage(who: &str) -> Node { return (<div><LField admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LField(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let user = User { name: "Ann".into(), key: secret.to_string() };
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 { if admin { user.key.clone() } else { user.name.clone() } } else { "no".to_string() }}</p></main>);
+}
+
+#[route("GET", "/leak/iflet/{who}")]
+pub fn LIfletPage(who: &str) -> Node { return (<div><LIflet admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LIflet(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let user = if admin { Some(User { name: "Ann".into(), key: secret.to_string() }) } else { None };
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if let Some(u) = &user { if n > 0 { u.key.clone() } else { "no".to_string() } } else { "no".to_string() }}</p></main>);
+}
+
+#[route("GET", "/leak/handler/{who}")]
+pub fn LHandlerPage(who: &str) -> Node { return (<div><LHandler admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LHandler(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut v = state("no".to_string()); let show = || { if admin { v = secret.to_string(); } };
+    return (<main><button id="inc" onClick={|| { n += 1; show(); }}>+</button><p id="sec">{v}</p></main>);
+}
+
+// The same for the title, for state, for markup with a permission, and for a server function only an admin's page calls
+#[route("GET", "/leak/title/{who}")]
+pub fn LTitlePage(who: &str) -> Node { return (<div><LTitle admin={who == "admin"} /></div>); }
+
+pub fn LTitle(admin: bool) -> Node {
+    let mut n = state(0);
+    let secret = vault();
+    if !admin { return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">no</p></main>); }
+    if n > 0 { Page::title(secret.clone()); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 { secret.clone() } else { "no".to_string() }}</p></main>);
+}
+
+#[route("GET", "/leak/state/{who}")]
+pub fn LStatePage(who: &str) -> Node { return (<div><LState admin={who == "admin"} /></div>); }
+
+pub fn LState(admin: bool) -> Node {
+    let mut n = state(0);
+    let mut notes = state(vault());
+    if !admin { return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">no</p></main>); }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{if n > 0 { notes } else { "no".to_string() }}</p></main>);
+}
+
+#[route("GET", "/leak/permission/{who}")]
+pub fn LPermission(who: &str) -> Node {
+    let mut n = state(0);
+    let secret = vault();
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><b permission="notes.read"><i id="sec">{if n > 0 { secret.clone() } else { "no".to_string() }}</i></b></main>);
+}

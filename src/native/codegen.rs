@@ -112,15 +112,70 @@ impl<'a> Gen<'a> {
         for (i, s) in code.stmts.iter().enumerate() {
             out.copy(at, s.span.start);
             match &s.kind {
-                StmtKind::Expr(e, false) if i + 1 == n && !matches!(e.kind, Kind::Return(_)) => {
+                StmtKind::Expr(e, false) if i + 1 == n => {
                     out.due(s.span.start);
-                    self.result(e, out);
+                    self.tail(e, out);
                 }
                 _ => self.stmt(s, out),
             }
             at = s.span.end;
         }
         out.copy(at, code.span.end);
+    }
+
+    /// The end of the body: each end of an `if` or a `match` is what the component returns.
+    fn tail(&mut self, e: &'a Expr, out: &mut Out<'a>) {
+        match &e.kind {
+            Kind::Paren(x) if !matches!(x.kind, Kind::Jsx(_)) => {
+                out.copy(e.span.start, x.span.start);
+                self.tail(x, out);
+                out.copy(x.span.end, e.span.end);
+            }
+            Kind::Return(_) => self.expr(e, out),
+            Kind::Block(b) => self.tail_block(b, out),
+            Kind::If(c, a, Some(b)) => {
+                out.copy(e.span.start, c.span.start);
+                self.expr(c, out);
+                out.copy(c.span.end, a.span.start);
+                self.tail_block(a, out);
+                out.copy(a.span.end, b.span.start);
+                self.tail(b, out);
+            }
+            Kind::Match(s, arms) => {
+                out.copy(e.span.start, s.span.start);
+                self.expr(s, out);
+                let mut at = s.span.end;
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        out.copy(at, g.span.start);
+                        self.expr(g, out);
+                        at = g.span.end;
+                    }
+                    out.copy(at, a.body.span.start);
+                    self.tail(&a.body, out);
+                    at = a.body.span.end;
+                }
+                out.copy(at, e.span.end);
+            }
+            _ => self.result(e, out),
+        }
+    }
+
+    fn tail_block(&mut self, b: &'a Block, out: &mut Out<'a>) {
+        let mut at = b.span.start;
+        let n = b.stmts.len();
+        for (i, s) in b.stmts.iter().enumerate() {
+            out.copy(at, s.span.start);
+            match &s.kind {
+                StmtKind::Expr(e, false) if i + 1 == n => {
+                    out.due(s.span.start);
+                    self.tail(e, out);
+                }
+                _ => self.stmt(s, out),
+            }
+            at = s.span.end;
+        }
+        out.copy(at, b.span.end);
     }
 
     /// What the component returns.

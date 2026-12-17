@@ -1,0 +1,7 @@
+{
+  "sources": { "ui": "app" },
+  "pages": "ui/pages",
+  "public": "public",
+  "navigation": "spa",
+  "bootstrap": "setup.rs"
+}

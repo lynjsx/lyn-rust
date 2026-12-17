@@ -284,7 +284,9 @@ pub struct ServeOptions {
 pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8, String> {
     let env = Env::load_file(dir.join(".env"));
     let production = env.is_production();
-    Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), production)?;
+    if production {
+        Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
+    }
     let builder = Builder::new(dir, production)?;
     let hot = opts.hot && !production;
     let mut app = Running(None);
