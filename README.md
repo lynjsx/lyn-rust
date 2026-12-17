@@ -5,21 +5,21 @@
 Full feature & security parity with **Lyn PHP (`phpeir`)**: reactive `.lynrs` components (0 bytes JS on static pages, fine-grained `lyn.js` hydration + tree-shaken `__pe.rust.*` helpers on islands), zero-`async`/`await` direct Server Functions (RPC), realtime `live()` subscriptions (DB write hooks, ETag 304, native SSE `?stream=1`, Redis RESP2, Mercure), durable SQLite job queue with live UI progress & owner-authorized guards, 5-field Cron Scheduler, multipart `UploadedFile` + hardened `LocalDisk` signed URLs + pure-Rust AWS SigV4 `S3Disk`, Mailer (`.lynrs` HTML emails, smuggling-hardened SMTP, Resend/Postmark/Mailgun APIs, `Mailer::fake()`), PBKDF2-HMAC-SHA256 Auth + OAuth 2.0 PKCE S256 + Fail-Closed Validation + **Granular RBAC Permission Objects** (7 `lyn_*` SQL tables), **Microservices `--split` Mode** with single-use replay-protected HMAC tokens, built-in **LSP 3.17 (`lynrs lsp`)**, `AppTester` & `BrowserSession`, **Application Admin Console (`/_lyn/admin`)** with 9 renderers & RFC-4180 CSV Import, and **Lyn Studio (`/_lyn/studio`)**.
 
 ```rust
-#[service("billing")]
 pub fn add_to_cart(sku: &str, qty: i64) -> i64 {
+    println!("{qty} of {sku}"); // on the server
     qty
 }
 
-#[route("GET", "/")]
-#[permission("shop.view", label = "Browse Catalog", group = "Shop")]
-pub fn ProductCard(sku: &str, name: &str) -> Node {
+#[route("GET", "/shop/{sku}")]
+pub fn ProductPage(sku: &str) -> Node {
     let mut qty = state(1);
     let mut in_cart = state(0);
+    let hint = if qty > 9 { "That is a lot of tea" } else { "" };
 
     return (
-        <article class="card" permission="shop.view">
-            <h2>{name}</h2>
-            <p>Quantity: {qty}</p>
+        <article class="card">
+            <h2>{sku}</h2>
+            <p>Quantity: {qty} {hint}</p>
             <button onClick={|| qty = max(1, qty - 1)}>-</button>
             <button onClick={|| qty += 1}>+</button>
             <button onClick={|| in_cart = add_to_cart(sku, qty)}>Add to cart</button>

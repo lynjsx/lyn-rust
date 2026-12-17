@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use lyn::compiler::LynConfig;
@@ -58,19 +58,36 @@ impl Drop for Server {
 impl Server {
     fn start(env: &[(&str, &str)]) -> Self {
         let (dir, exe) = program();
+        // (one at a time, so that two don't find the same port free)
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..5 {
+            if let Some(s) = Self::try_start(dir, exe, env) {
+                return s;
+            }
+        }
+        panic!("the app didn't start");
+    }
+
+    fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Option<Self> {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut cmd = Command::new(exe);
         cmd.current_dir(dir).args(["--port", &port.to_string()]).stdout(Stdio::null());
         for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
             cmd.env_remove(k);
         }
-        let child = cmd.envs(env.iter().copied()).spawn().unwrap();
+        let mut s = Server { port, child: cmd.envs(env.iter().copied()).spawn().unwrap() };
         let until = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "the app didn't start");
-            std::thread::sleep(Duration::from_millis(20));
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(30));
+            if s.child.try_wait().unwrap().is_some() {
+                return None; // the port was taken
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Some(s);
+            }
         }
-        Server { port, child }
+        None
     }
 
     /// The status, the headers and the body.
@@ -351,6 +368,19 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
     ] {
         let got = problems(src);
         assert!(got.iter().any(|g| g.contains(says)), "{src}\nwant {says}\ngot  {got:#?}");
+    }
+}
+
+/// The code in the README is an app that compiles.
+#[test]
+fn the_readme_compiles() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+    let blocks: Vec<&str> = readme.split("```rust\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
+    assert_eq!(blocks.len(), 2);
+    for b in blocks {
+        let src = format!("pub struct Message {{ pub id: i64, pub subject: String }}\n{b}");
+        let app = translate(vec![("ui/part.lynrs".into(), src)], "ui/pages");
+        assert!(app.problems.is_empty(), "{b}\n{:?}", app.problems);
     }
 }
 
