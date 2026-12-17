@@ -106,6 +106,9 @@ impl Env {
                 secret.len()
             ));
         }
+        if production && secret.bytes().all(|b| b == secret.as_bytes()[0]) {
+            return Err("Signing secret is one character repeated: make one with `lynrs service:keygen`".to_string());
+        }
         Ok(())
     }
 

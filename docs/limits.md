@@ -83,4 +83,4 @@ copy their code.
 ## Platforms
 
 Made on macOS and Linux. `lynrs build` makes a program for [the system it runs on](building-and-deploying.md#build-on-the-same-system). Windows isn't supported: secrets, sessions
-and tokens are made from `/dev/urandom`.
+and tokens are made from `/dev/urandom`, and `lynrs new` fails without it.

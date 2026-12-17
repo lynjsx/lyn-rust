@@ -156,6 +156,10 @@ fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
 }
 
 fn cmd_new(args: &[String], out: &mut dyn Write) -> u8 {
+    new_app(args, random_hex(32), out)
+}
+
+fn new_app(args: &[String], secret: std::io::Result<String>, out: &mut dyn Write) -> u8 {
     let dir = first_positional(args, "");
     if dir.is_empty() {
         let _ = writeln!(out, "Usage: lynrs new <dir> [--minimal|--api|--saas] [--force]");
@@ -180,7 +184,14 @@ fn cmd_new(args: &[String], out: &mut dyn Write) -> u8 {
         }
     }
 
-    let app_secret = random_hex(32).unwrap_or_else(|_| "0".repeat(64));
+    // (never a secret that others could know)
+    let app_secret = match secret {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(out, "[lynrs] could not make a secret for {}/.env: {}", dir, e);
+            return 1;
+        }
+    };
     let _ = fs::create_dir_all(root.join("ui/pages"));
     let _ = fs::create_dir_all(root.join("public"));
     let _ = fs::write(
@@ -1178,4 +1189,20 @@ fn cmd_test(args: &[String], out: &mut dyn Write) -> u8 {
     let mut args = args.to_vec();
     args.push("--full".into());
     cmd_check(&args, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_app_gets_a_secret_that_others_know() {
+        let dir = std::env::temp_dir().join(format!("lyn_new_{}", std::process::id()));
+        let args = [dir.to_string_lossy().into_owned()];
+        let mut out = Vec::new();
+        assert_eq!(new_app(&args, Err(std::io::Error::other("no random numbers")), &mut out), 1);
+        assert!(String::from_utf8_lossy(&out).contains("no random numbers") && !dir.exists());
+        // (and one that was made that way isn't taken in production)
+        assert!(Env::check_secret(&"0".repeat(64), true).is_err());
+    }
 }
