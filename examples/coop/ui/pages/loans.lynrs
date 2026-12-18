@@ -367,6 +367,7 @@ pub fn Loans(req: &Request) -> Node {
                     }}
                 </main>
             </div>
+            <CoMakerCheck />
         </div>
     );
 }

@@ -1,0 +1,26 @@
+pub fn check_co_maker(amount: i64) -> String {
+    if amount >= 5000 { "This loan needs a co-maker".into() } else { "No co-maker needed".into() }
+}
+
+// Asks the server with check_co_maker() and shows the answer: the if follows the state in the browser.
+pub fn CoMakerCheck() -> Node {
+    let mut amount = state(1000);
+    let mut answer = state(String::new());
+
+    if !answer.is_empty() {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={|| answer = String::new()}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Co-maker check:</strong> {amount} to borrow
+            {" "}<button type="button" class="btn btn-sm" disabled={amount <= 1000} onClick={|| amount = amount - 1000}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={|| amount = amount + 1000}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={|| answer = check_co_maker(amount)}>Ask the co-op</button>
+        </div>
+    );
+}

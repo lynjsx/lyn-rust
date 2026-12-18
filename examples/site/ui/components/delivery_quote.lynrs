@@ -1,0 +1,26 @@
+pub fn quote_delivery(items: i64) -> String {
+    if items >= 5 { "Free delivery in 2 days".into() } else { "Delivery in 2 days for $4".into() }
+}
+
+// Asks the server with quote_delivery() and shows the answer: the if follows the state in the browser.
+pub fn DeliveryQuote() -> Node {
+    let mut items = state(1);
+    let mut answer = state(String::new());
+
+    if !answer.is_empty() {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={|| answer = String::new()}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Delivery:</strong> {items} items
+            {" "}<button type="button" class="btn btn-sm" disabled={items <= 1} onClick={|| items = items - 1}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={|| items = items + 1}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={|| answer = quote_delivery(items)}>Ask the shop</button>
+        </div>
+    );
+}

@@ -1,0 +1,26 @@
+pub fn check_shift_length(hours: i64) -> String {
+    if hours >= 9 { "Too long: split this shift".into() } else { "Allowed, with a 30-minute break".into() }
+}
+
+// Asks the server with check_shift_length() and shows the answer: the if follows the state in the browser.
+pub fn ShiftCheck() -> Node {
+    let mut hours = state(4);
+    let mut answer = state(String::new());
+
+    if !answer.is_empty() {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={|| answer = String::new()}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Shift length:</strong> {hours} hours
+            {" "}<button type="button" class="btn btn-sm" disabled={hours <= 4} onClick={|| hours = hours - 1}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={|| hours = hours + 1}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={|| answer = check_shift_length(hours)}>Check the rules</button>
+        </div>
+    );
+}
