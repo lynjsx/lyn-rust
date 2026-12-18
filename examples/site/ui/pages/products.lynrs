@@ -31,6 +31,7 @@ pub fn ProductsPage() -> Node {
                 ))}
             </ul>
             {if items.is_empty() { <p>No products match “{q}”.</p> }}
+            <DeliveryQuote />
         </section>
     );
 }

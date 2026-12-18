@@ -1,0 +1,26 @@
+pub fn check_task_size(points: i64) -> String {
+    if points >= 8 { "Split this task".into() } else { "Fits in one sprint".into() }
+}
+
+// Asks the server with check_task_size() and shows the answer: the if follows the state in the browser.
+pub fn SizeCheck() -> Node {
+    let mut points = state(1);
+    let mut answer = state(String::new());
+
+    if !answer.is_empty() {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={|| answer = String::new()}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Task size:</strong> {points} points
+            {" "}<button type="button" class="btn btn-sm" disabled={points <= 1} onClick={|| points = points - 1}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={|| points = points + 1}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={|| answer = check_task_size(points)}>Check the size</button>
+        </div>
+    );
+}

@@ -131,6 +131,7 @@ pub fn Insights(req: &Request) -> Node {
                     }}
                 </section>
             </div>
+            <SizeCheck />
         </div>
     );
 }
