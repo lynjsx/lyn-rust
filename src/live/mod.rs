@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use crate::cache::RedisClient;
+use crate::cache::{RedisClient, RedisReply};
 use crate::crypto::sha256_hex;
 use crate::db::Connection;
 use crate::http::outbound::{OutboundClient, OutboundRequest};
@@ -44,6 +44,8 @@ pub enum LiveTransport {
 }
 
 struct LiveInner {
+    /// Where the events are, when other processes of the app have them too. (Those of Redis are in Redis.)
+    db: Option<Connection>,
     next_seq: u64,
     events: Vec<LiveEvent>,
     channel_guards: Vec<(String, ChannelGuard)>, // (pattern, guard)
@@ -66,6 +68,7 @@ impl LiveHub {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(LiveInner {
+                db: None,
                 next_seq: 1,
                 events: Vec::new(),
                 channel_guards: Vec::new(),
@@ -75,6 +78,22 @@ impl LiveHub {
         }
     }
 
+    /// Keeps the events in the app's database, so that every process with this database tells of them: several servers, the
+    /// queue's worker, services. An event that is published in a transaction counts when that is committed.
+    pub fn use_database(&self, db: &Connection) -> Result<(), String> {
+        db.exec("CREATE TABLE IF NOT EXISTS _lyn_live (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload TEXT NOT NULL)")?;
+        self.inner.write().unwrap().db = Some(db.clone());
+        Ok(())
+    }
+
+    /// Whether other processes get the events too.
+    pub fn is_shared(&self) -> bool {
+        let g = self.inner.read().unwrap();
+        g.db.is_some() || matches!(g.transport, LiveTransport::Redis(_))
+    }
+
+    /// Keeps the events in Redis, for all servers of the app that use it. Each is also sent to the Redis channel
+    /// `lyn:live:<channel>`, for other programs to listen to.
     pub fn use_redis(&self, client: RedisClient) {
         self.inner.write().unwrap().transport = LiveTransport::Redis(client);
     }
@@ -116,32 +135,33 @@ impl LiveHub {
         }));
     }
 
+    /// Says that something happened on a channel: the number of the event, or 0 if it could not be noted.
     pub fn publish(&self, channel: &str, payload: Json) -> u64 {
-        let (seq, transport) = {
-            let mut g = self.inner.write().unwrap();
-            let seq = g.next_seq;
-            g.next_seq += 1;
-            if g.events.len() >= MAX_HISTORY {
-                g.events.remove(0);
-            }
-            g.events.push(LiveEvent {
-                seq,
-                channel: channel.to_string(),
-                payload: payload.clone(),
-            });
-            (seq, g.transport.clone())
+        let (db, transport) = {
+            let g = self.inner.read().unwrap();
+            (g.db.clone(), g.transport.clone())
         };
-
-        // Fan out to scale-out hub if configured
-        match transport {
-            LiveTransport::Local => {}
-            LiveTransport::Redis(client) => {
-                let mut env = Json::object();
-                env.insert("seq", Json::Int(seq as i64));
-                env.insert("channel", Json::from(channel));
-                env.insert("payload", payload);
-                let _ = client.publish(&format!("lyn:live:{}", channel), &env.to_json_string());
+        let noted = match (&transport, &db) {
+            (LiveTransport::Redis(client), _) => to_redis(client, channel, &payload),
+            (_, Some(db)) => to_database(db, channel, &payload),
+            _ => {
+                let mut g = self.inner.write().unwrap();
+                let seq = g.next_seq;
+                g.next_seq += 1;
+                if g.events.len() >= MAX_HISTORY {
+                    g.events.remove(0);
+                }
+                g.events.push(LiveEvent { seq, channel: channel.to_string(), payload: payload.clone() });
+                Ok(seq)
             }
+        };
+        let seq = noted.unwrap_or_else(|e| {
+            eprintln!("[lyn] nobody hears of the live event on '{}': {}", channel, e);
+            0
+        });
+
+        match transport {
+            LiveTransport::Local | LiveTransport::Redis(_) => {}
             LiveTransport::Mercure {
                 hub_url,
                 jwt,
@@ -162,6 +182,40 @@ impl LiveHub {
         seq
     }
 
+    /// The number of the newest event, and the events after `cursor`.
+    fn after(&self, cursor: u64) -> Result<(u64, Vec<LiveEvent>), String> {
+        let (db, redis) = {
+            let g = self.inner.read().unwrap();
+            let redis = if let LiveTransport::Redis(c) = &g.transport { Some(c.clone()) } else { None };
+            if g.db.is_none() && redis.is_none() {
+                return Ok((g.next_seq.saturating_sub(1), g.events.iter().filter(|e| e.seq > cursor).cloned().collect()));
+            }
+            (g.db.clone(), redis)
+        };
+        let since = i64::try_from(cursor).unwrap_or(i64::MAX);
+        // (the newest first: an event that comes in between is then in the list, and not passed over)
+        if let Some(c) = redis {
+            let newest = c.get(REDIS_SEQ)?.and_then(|n| n.parse().ok()).unwrap_or(0);
+            let RedisReply::List(list) = c.call(&["ZRANGEBYSCORE", REDIS_EVENTS, &format!("({}", since), "+inf"])? else {
+                return Err("Redis: ZRANGEBYSCORE didn't answer with a list".into());
+            };
+            let events: Vec<LiveEvent> = list.iter().filter_map(|e| if let RedisReply::Text(t) = e { event(t) } else { None }).collect();
+            return Ok((events.last().map_or(newest, |e| e.seq.max(newest)), events));
+        }
+        let Some(db) = db else { return Err("there is nowhere to look".into()) };
+        let number = |r: &crate::db::Row, k: &str| r.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as u64;
+        let newest = db.query("SELECT MAX(id) AS n FROM _lyn_live", &[])?.first().map_or(0, |r| number(r, "n"));
+        let events: Vec<LiveEvent> = db
+            .query("SELECT id, channel, payload FROM _lyn_live WHERE id > ? ORDER BY id", &[since.into()])?
+            .iter()
+            .map(|r| {
+                let text = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                LiveEvent { seq: number(r, "id"), channel: text("channel").into(), payload: Json::parse(text("payload")).unwrap_or(Json::Null) }
+            })
+            .collect();
+        Ok((events.last().map_or(newest, |e| e.seq.max(newest)), events))
+    }
+
     /// Evaluates channel authorization (deny-by-default — H-19).
     pub fn authorize(&self, req: &Request, channel: &str) -> bool {
         let guards = self.inner.read().unwrap().channel_guards.clone();
@@ -174,10 +228,11 @@ impl LiveHub {
     }
 
     pub fn stats_json(&self) -> Json {
+        let (newest, events) = self.after(0).unwrap_or_default();
         let g = self.inner.read().unwrap();
         let mut obj = Json::object();
-        obj.insert("cursor", Json::Int(g.next_seq.saturating_sub(1) as i64));
-        obj.insert("bufferedEvents", Json::Int(g.events.len() as i64));
+        obj.insert("cursor", Json::Int(newest as i64));
+        obj.insert("bufferedEvents", Json::Int(events.len() as i64));
         obj.insert("channels", Json::Int(g.channel_guards.len() as i64));
         obj.insert("watchedTables", Json::Int(g.watched_tables.len() as i64));
         obj
@@ -215,17 +270,12 @@ impl LiveHub {
             .unwrap_or(0);
         let is_stream = req.query_param("stream").map(|v| v == "1" || v == "true").unwrap_or(false);
 
-        let (latest_cursor, matching): (u64, Vec<LiveEvent>) = {
-            let g = self.inner.read().unwrap();
-            let max_seq = g.next_seq.saturating_sub(1);
-            let evs = g
-                .events
-                .iter()
-                .filter(|e| e.seq > cursor && requested.iter().any(|ch| *ch == e.channel))
-                .cloned()
-                .collect();
-            (max_seq, evs)
-        };
+        let (latest_cursor, mut matching) = self.after(cursor).unwrap_or_else(|e| {
+            // (the browser asks again from where it was)
+            eprintln!("[lyn] live events can't be read: {}", e);
+            (cursor, Vec::new())
+        });
+        matching.retain(|e| requested.iter().any(|ch| *ch == e.channel));
 
         let mut ev_arr = Vec::with_capacity(matching.len());
         for e in &matching {
@@ -263,6 +313,43 @@ impl LiveHub {
         let _ = res.set_header("Cache-Control", "no-store");
         res
     }
+}
+
+const REDIS_SEQ: &str = "lyn:live:seq";
+const REDIS_EVENTS: &str = "lyn:live:events";
+
+/// Numbers the event and puts it where the others are, in one step: nobody sees a number whose event isn't there yet.
+const REDIS_PUBLISH: &str = "local n = redis.call('INCR', KEYS[1]) \
+local e = '{\"seq\":' .. n .. ',' .. string.sub(ARGV[1], 2) \
+redis.call('ZADD', KEYS[2], n, e) \
+redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[2]) + 1)) \
+redis.call('PUBLISH', ARGV[3], e) \
+return n";
+
+fn to_redis(client: &RedisClient, channel: &str, payload: &Json) -> Result<u64, String> {
+    let mut e = Json::object();
+    e.insert("channel", Json::from(channel));
+    e.insert("payload", payload.clone());
+    let to = format!("lyn:live:{}", channel);
+    match client.call(&["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, &e.to_json_string(), &MAX_HISTORY.to_string(), &to])? {
+        RedisReply::Int(n) => Ok(n as u64),
+        _ => Err("Redis: EVAL didn't answer with a number".into()),
+    }
+}
+
+fn to_database(db: &Connection, channel: &str, payload: &Json) -> Result<u64, String> {
+    let id = db.query("INSERT INTO _lyn_live (channel, payload) VALUES (?, ?) RETURNING id", &[channel.into(), payload.to_json_string().into()])?;
+    let id = id.first().and_then(|r| r.get("id")).and_then(|v| v.as_i64()).unwrap_or(0);
+    if id % 64 == 0 {
+        db.execute("DELETE FROM _lyn_live WHERE id <= ?", &[(id - MAX_HISTORY as i64).into()])?;
+    }
+    Ok(id as u64)
+}
+
+/// An event as it is in Redis.
+fn event(text: &str) -> Option<LiveEvent> {
+    let j = Json::parse(text).ok()?;
+    Some(LiveEvent { seq: j.get("seq")?.as_i64()? as u64, channel: j.get("channel")?.as_str()?.into(), payload: j.get("payload")?.clone() })
 }
 
 /// In-process typed EventBus (pub/sub listeners).
@@ -315,6 +402,48 @@ fn pattern_matches(pattern: &str, channel: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two processes with one database, as their hubs: a page hears of what happens in either.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn events_in_the_database_reach_every_process() {
+        let db = Connection::open_memory().unwrap();
+        let (a, b) = (LiveHub::new(), LiveHub::new());
+        for h in [&a, &b] {
+            h.use_database(&db).unwrap();
+            h.channel("orders", |_, _| true);
+        }
+        let ask = |h: &LiveHub, since: u64| {
+            let r = h.handle_http(&Request::new("GET", format!("/_lyn/live?channels=orders&since={since}").as_str()));
+            let j = Json::parse(&r.body_string()).unwrap();
+            let said: Vec<i64> = j["events"].as_array().unwrap().iter().map(|e| e["payload"].as_i64().unwrap()).collect();
+            (j["cursor"].as_i64().unwrap() as u64, said)
+        };
+        a.publish("orders", Json::Int(1));
+        b.publish("orders", Json::Int(2));
+        a.publish("other", Json::Int(3));
+        assert_eq!((ask(&a, 0), ask(&b, 1)), ((3, vec![1, 2]), (3, vec![2])));
+        assert_eq!(ask(&b, 3), (3, vec![]));
+        // What is rolled back never happened
+        let _ = db.transaction(true, |_| -> Result<(), String> {
+            a.publish("orders", Json::Int(4));
+            Err("no".into())
+        });
+        assert_eq!(ask(&b, 3), (3, vec![]));
+        // A watched table, through either
+        a.watch(&db, "things", "orders");
+        db.exec("CREATE TABLE things (id INTEGER PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO things DEFAULT VALUES", &[]).unwrap();
+        let raw = b.handle_http(&Request::new("GET", "/_lyn/live?channels=orders&since=3")).body_string();
+        assert!(raw.contains("things"), "{raw}");
+        // Old events go, the numbers go on
+        for n in 0..700 {
+            a.publish("orders", Json::Int(n));
+        }
+        let kept = db.query("SELECT COUNT(*) AS n FROM _lyn_live", &[]).unwrap()[0]["n"].as_i64().unwrap();
+        assert!((512..=576).contains(&kept), "{kept}");
+        assert_eq!(ask(&b, 703).0, 704);
+    }
 
     #[test]
     fn live_hub_is_deny_by_default_and_supports_etag_and_sse() {

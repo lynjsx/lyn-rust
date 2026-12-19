@@ -126,6 +126,18 @@ for (const secure of [true, false]) {
                 else if (c === 'GET') s.write(db.has(k) ? bulk(db.get(k)) : '$-1\r\n');
                 else if (c === 'DEL') s.write(`:${db.delete(k) ? 1 : 0}\r\n`);
                 else if (c === 'KEYS') s.write(`*${db.size}\r\n${[...db.keys()].map(bulk).join('')}`);
+                else if (c === 'EVAL') { // what LiveHub::publish asks for
+                    const [, , , seq, events, e, most, to] = args;
+                    const n = +(db.get(seq) ?? 0) + 1, list = db.get(events) ?? [];
+                    db.set(seq, String(n));
+                    db.set(events, [...list, [n, `{"seq":${n},${e.slice(1)}`]].slice(-most));
+                    subscribers.filter(([name, x]) => name === to && !x.destroyed).forEach(([, x]) => x.write(`*3\r\n${bulk('message')}${bulk(to)}${bulk(db.get(events).at(-1)[1])}`));
+                    s.write(`:${n}\r\n`);
+                }
+                else if (c === 'ZRANGEBYSCORE') {
+                    const found = (db.get(k) ?? []).filter(([n]) => n > +v.slice(1)).map(([, e]) => bulk(e));
+                    s.write(`*${found.length}\r\n${found.join('')}`);
+                }
                 else if (c === 'CONNECTIONS') s.write(`:${connections}\r\n`);
                 else if (c === 'SELECT') s.write('+OK\r\n');
                 else if (c === 'PING') s.write(`*2\r\n${bulk('pong')}${bulk('')}`);

@@ -299,6 +299,10 @@ impl ServerRegistry {
         *self.forwarder.write().unwrap() = Some(forwarder);
     }
 
+    pub fn has_service_forwarder(&self) -> bool {
+        self.forwarder.read().unwrap().is_some()
+    }
+
     pub fn list_names(&self) -> Vec<String> {
         self.specs.read().unwrap().keys().cloned().collect()
     }

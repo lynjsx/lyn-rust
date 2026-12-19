@@ -187,3 +187,121 @@ fn a_middleware_that_nobody_made_keeps_the_app_from_starting() {
     let said = String::from_utf8_lossy(&done.stderr);
     assert!(!done.status.success() && said.contains("ui/pages/index.lynrs: Index has #[middleware(\"nowhere\")]"), "{said}");
 }
+
+const KEY: &str = "a-key-for-the-calls-between-processes";
+
+/// A part of the app in a process of its own: it answers the signed calls of the other one, for who that one let in.
+#[test]
+fn a_service_answers_only_the_app() {
+    fresh("split.db");
+    let part = start("split.db", &[("LYN_SERVICE", "reports"), ("INTERNAL_SERVICE_KEY", KEY)]);
+    let nodes = format!("reports=http://127.0.0.1:{}", part.port);
+    let s = start("split.db", &[("LYN_SPLIT_SERVICES", &nodes), ("INTERNAL_SERVICE_KEY", KEY)]);
+    let mut who = Vec::new();
+    for (mail, name) in [("ann@example.com", "Ann"), ("bob@example.com", "Bob")] {
+        assert_eq!(call(&s, "join", &format!(r#"["{mail}","{name}","correct horse"]"#), "").0, 200);
+        who.push(call(&s, "enter", &format!(r#"["{mail}","correct horse"]"#), "").2.expect("a session cookie"));
+    }
+
+    // The app's own guards come first; then the other process does it
+    assert_eq!(call(&s, "report", "[2026]", "").0, 401);
+    assert_eq!(call(&s, "report", "[2026]", &who[1]).0, 403);
+    let (status, body, _) = call(&s, "report", "[2026]", &who[0]);
+    assert!(status == 200 && body.contains(&format!("\"{} for 1 at 127.0.0.1, cookie: false", part.id())), "{body}");
+    let (status, body, _) = call(&s, "report", "[2027]", &who[0]);
+    assert!(status == 422 && body.contains("That year isn't over") && body.contains(r#""field":"year""#), "{body}");
+
+    // Nobody else gets in: not with a session, not for a page, the Console, Studio or a file
+    for cookie in ["", &who[0]] {
+        let (status, body, _) = call(&part, "report", "[2026]", cookie);
+        assert!(status == 401 && body.contains("signed calls only"), "{status} {body}");
+    }
+    for path in ["/", "/team", "/_lyn/admin", "/_lyn/studio", "/_lyn/hmr", "/_lyn/live?channels=team-news", "/_lyn/lyn.js"] {
+        assert_eq!(part.get(path).0, 401, "{path}");
+    }
+    assert_eq!(part.get("/_lyn/health").0, 200);
+    // A signature counts once, and only for its call; a function of another part isn't there
+    let sign = |service: &str, body: &str| lyn::service::ServiceAuth::new(KEY).unwrap().sign("gateway", service, "POST", "/_lyn/rpc", body.as_bytes(), "203.0.113.9", Some("2")).unwrap();
+    let ask = |token: &str, body: &str| {
+        let t = format!("X-Lyn-Service-Auth: {token}");
+        let (status, _, said) = part.ask("POST", "/_lyn/rpc", &["Content-Type: application/json", "X-Lyn-Rpc: 1", "X-Forwarded-For: 198.51.100.1", &t], body);
+        (status, said)
+    };
+    let body = r#"{"fn":"report","args":[2026]}"#;
+    let token = sign("reports", body);
+    let (status, said) = ask(&token, body);
+    assert!(status == 200 && said.contains("for 2 at 203.0.113.9"), "{status} {said}");
+    assert_eq!(ask(&token, body).0, 401);
+    assert_eq!(ask(&sign("other", body), body).0, 401);
+    assert_eq!(ask(&sign("reports", body), r#"{"fn":"report","args":[2025]}"#).0, 401);
+    let other = r#"{"fn":"who_am_i","args":[]}"#;
+    assert_eq!(ask(&sign("reports", other), other).0, 404);
+
+    // What happens there is heard here
+    let live = |since: i64| lyn::Json::parse(&s.ask("GET", &format!("/_lyn/live?channels=team-news&since={since}"), &[&format!("Cookie: {}", who[0])], "").2).unwrap();
+    let before = live(0)["cursor"].as_i64().unwrap();
+    assert_eq!(call(&s, "tell", "[false]", "").0, 200);
+    assert_eq!(live(before)["events"].as_array().unwrap().len(), 1);
+
+    // When it is gone, the rest goes on
+    drop(part);
+    let (status, body, _) = call(&s, "report", "[2026]", &who[0]);
+    assert!(status == 502 && !body.contains("127.0.0.1"), "{status} {body}");
+    assert!(page(&s, "/team", &who[0]).2.contains("Signed in: Ann"));
+}
+
+#[test]
+fn a_split_app_says_what_is_missing() {
+    let (dir, exe) = common::program(APP);
+    for (env, says) in [
+        (vec![("LYN_SERVICE", "reports")], "INTERNAL_SERVICE_KEY, which is missing"),
+        (vec![("LYN_SERVICE", "reports"), ("INTERNAL_SERVICE_KEY", "short")], "INTERNAL_SERVICE_KEY: Weak secret"),
+        (vec![("LYN_SERVICE", "report"), ("INTERNAL_SERVICE_KEY", KEY)], "no function has #[service(\"report\")], which LYN_SERVICE names"),
+        (vec![("LYN_SPLIT_SERVICES", "mail=http://127.0.0.1:1"), ("INTERNAL_SERVICE_KEY", KEY)], "which LYN_SPLIT_SERVICES names"),
+        (vec![("LYN_SPLIT_SERVICES", "reports=127.0.0.1:1"), ("INTERNAL_SERVICE_KEY", KEY)], "looks like this"),
+    ] {
+        let db = format!("{}/says.db", env!("CARGO_TARGET_TMPDIR"));
+        let port = common::free_port().to_string();
+        let out = std::process::Command::new(exe).current_dir(dir).args(["--port", &port]).env("APP_SECRET", SECRET).env("DB_PATH", db).envs(env).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && said.contains(says), "{said}");
+    }
+}
+
+/// `lynrs serve --split`: the app, and two processes for the service, all gone with `lynrs`.
+#[test]
+fn serve_starts_the_services_too() {
+    let (dir, _) = common::program("tests/accounts_app");
+    fresh("serve.db");
+    let path = format!("{}/serve.db", env!("CARGO_TARGET_TMPDIR"));
+    // (three ports in a row)
+    let port = (0..50).map(|_| common::free_port()).find(|p| *p < 65000 && (1..3).all(|n| std::net::TcpListener::bind(("127.0.0.1", p + n)).is_ok())).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
+    cmd.current_dir(dir).args(["serve", "--no-hot", "--split", "--replicas", "2", "--port", &port.to_string()]).envs([("APP_SECRET", SECRET), ("DB_PATH", path.as_str())]);
+    for k in ["LYN_ENV", "APP_ENV", "INTERNAL_SERVICE_KEY"] {
+        cmd.env_remove(k);
+    }
+    let s = Server::wait_for(&mut cmd, port).unwrap();
+    assert_eq!(call(&s, "join", r#"["ann@example.com","Ann","correct horse"]"#, "").0, 200);
+    let ann = call(&s, "enter", r#"["ann@example.com","correct horse"]"#, "").2.unwrap();
+    let ask = || call(&s, "report", "[2026]", &ann).1;
+    let (one, two) = (ask(), ask());
+    assert!(one.contains("for 1 at") && two.contains("for 1 at") && one != two && ask() == one, "{one} {two}");
+    assert_eq!(call(&s, "report", "[2026]", "").0, 401);
+
+    // One that ends is started again; the call that ended it isn't sent to the other one
+    assert_eq!(call(&s, "tell", "[true]", "").0, 502);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let both = |p: &u16| std::net::TcpStream::connect(("127.0.0.1", *p)).is_ok();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    while !(port..port + 3).all(|p| both(&p)) {
+        assert!(std::time::Instant::now() < until, "the service isn't back");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(s);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (port..port + 3).any(|p| both(&p)) {
+        assert!(std::time::Instant::now() < until, "a process goes on without lynrs");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

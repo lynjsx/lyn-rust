@@ -47,6 +47,9 @@ pub struct RequestProfile {
 /// Who is asking: the id that becomes `Request::user_id`.
 pub type IdentityFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
 
+/// What a request must pass before anything else of the app sees it.
+pub type GateFn = Arc<dyn Fn(&mut Request) -> Result<(), Response> + Send + Sync>;
+
 /// The value of a context for a request.
 pub type ContextFn = Arc<dyn Fn(&Request) -> Json + Send + Sync>;
 
@@ -89,6 +92,7 @@ pub struct App {
     events_handler: Arc<RwLock<Option<RouteHandler>>>,
     not_found_handler: Arc<RwLock<Option<RouteHandler>>>,
     identity: Arc<RwLock<Option<IdentityFn>>>,
+    gate: Option<GateFn>,
     profiler_hook: Arc<RwLock<Option<ProfilerHook>>>,
     req_counter: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -121,6 +125,7 @@ impl App {
             events_handler: Arc::new(RwLock::new(None)),
             not_found_handler: Arc::new(RwLock::new(None)),
             identity: Arc::new(RwLock::new(None)),
+            gate: None,
             profiler_hook: Arc::new(RwLock::new(None)),
             req_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
@@ -189,6 +194,11 @@ impl App {
         *self.identity.write().unwrap() = Some(f);
     }
 
+    /// Asked first, for every request but that for the app's health: Studio, the Admin Console and files come after it.
+    pub fn set_gate(&mut self, f: GateFn) {
+        self.gate = Some(f);
+    }
+
     fn identify(&self, req: &mut Request) {
         if req.user_id.is_none() {
             let f = self.identity.read().unwrap().clone();
@@ -219,6 +229,12 @@ impl App {
         req.is_https = req.is_https_effective(&self.trusted_proxies);
         req.contexts = self.contexts.clone();
         req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
+
+        if let Some(gate) = self.gate.as_ref().filter(|_| path != "/_lyn/health") {
+            if let Err(res) = gate(req) {
+                return self.finalize(req, res, started, true);
+            }
+        }
 
         // H-01: Studio & HMR are answered BEFORE global middleware and CORS, and disabled in production
         if path == "/_lyn/studio" || path.starts_with("/_lyn/studio/") {

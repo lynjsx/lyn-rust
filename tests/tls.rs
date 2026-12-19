@@ -247,6 +247,22 @@ fn redis_over_tls_and_without() {
         r.publish("news", "two").unwrap();
         assert_eq!(t.join().unwrap(), ["one", "two"]);
 
+        // Two servers with one Redis
+        let hubs = [0, 1].map(|_| { let h = lyn::live::LiveHub::new(); h.use_redis(r.clone()); h.channel("orders", |_, _| true); h });
+        let (open, opened) = std::sync::mpsc::channel();
+        let sub = r.clone();
+        let t = std::thread::spawn(move || {
+            let mut got = String::new();
+            sub.subscribe("lyn:live:orders", move || open.send(()).unwrap(), |m| { got = m.to_string(); false }).unwrap();
+            got
+        });
+        opened.recv().unwrap();
+        assert_eq!((hubs[0].publish("orders", lyn::Json::Int(5)), hubs[1].publish("orders", lyn::Json::Null)), (1, 2));
+        assert_eq!(t.join().unwrap(), r#"{"seq":1,"channel":"orders","payload":5}"#);
+        let ask = |since| hubs[0].handle_http(&lyn::Request::new("GET", format!("/_lyn/live?channels=orders&since={since}").as_str())).body_string();
+        assert_eq!(ask(1), r#"{"cursor":2,"events":[{"seq":2,"channel":"orders","payload":null}]}"#);
+        assert_eq!(ask(2), r#"{"cursor":2,"events":[]}"#);
+
         let e = RedisClient::new(format!("{scheme}://:wrong@localhost:{}", port(name))).get("x").unwrap_err();
         assert!(e.contains("WRONGPASS") && !e.contains(":wrong@"), "{e}");
     }

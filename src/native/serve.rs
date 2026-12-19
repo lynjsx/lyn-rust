@@ -24,6 +24,7 @@ use crate::json::Json;
 use crate::live::LiveHub;
 use crate::native::settings::load_or_say;
 use crate::queue::Queue;
+use crate::service::Split;
 use crate::schedule::{unix_to_cron_time, Scheduler};
 use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
 
@@ -140,6 +141,7 @@ pub struct Setup<'a> {
     ability: Option<AbilityFn>,
     middlewares: BTreeMap<String, MiddlewareFn>,
     everywhere: Vec<MiddlewareFn>,
+    repeatable: Vec<String>,
 }
 
 impl Setup<'_> {
@@ -185,6 +187,11 @@ impl Setup<'_> {
     /// The app's accounts, for the Console to show in Access Control.
     pub fn users(&mut self, f: impl Fn() -> Vec<crate::admin::ConsoleUser> + Send + Sync + 'static) {
         self.admin.set_users(f);
+    }
+    /// Names `#[service]` functions that may run twice, such as those that only read: when a copy of the service fails
+    /// during such a call, another one gets it.
+    pub fn safe_to_repeat(&mut self, functions: &[&str]) {
+        self.repeatable.extend(functions.iter().map(|f| f.to_string()));
     }
     /// The app's SQLite database: the file `DB_PATH` names (`app.db` in the project's folder without it). Studio shows it.
     pub fn open_db(&mut self) -> Result<Connection, String> {
@@ -265,6 +272,8 @@ struct Shared {
     limits: RateLimiter,
     middlewares: BTreeMap<String, MiddlewareFn>,
     everywhere: Vec<MiddlewareFn>,
+    /// Whether this process answers the calls of another one, which has checked who asks
+    inner: bool,
     /// Where `lynrs serve` says how the last build went
     status: Option<PathBuf>,
 }
@@ -273,6 +282,9 @@ impl Shared {
     fn user(&self, req: &Request) -> Option<String> {
         if req.user_id.is_some() {
             return req.user_id.clone();
+        }
+        if self.inner {
+            return None; // (the connection comes from the app itself, which says nothing about the visitor)
         }
         match &self.user {
             Some(f) => f(req),
@@ -638,7 +650,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
-    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new() };
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new(), repeatable: Vec::new() };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
     }
@@ -665,9 +677,21 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             return Err(format!("{}: {} has #[middleware({:?})], and the setup has no s.middleware({:?}, ...)", file, name, m, m));
         }
     }
+    // Which functions run elsewhere. (An app whose setup passes calls on by itself goes on doing so.)
+    let mut split = if setup.app.rpc.has_service_forwarder() { Split::default() } else { Split::from_env(&env, &dir.join(&config.cache).join("service-calls"))? };
+    split.safe_to_repeat(&setup.repeatable);
+    if let Some(n) = split.service().into_iter().chain(split.named()).find(|n| !spec.rpcs.iter().any(|r| r.service == *n)) {
+        return Err(format!("no function has #[service({:?})], which {} names", n, if split.service().is_some() { "LYN_SERVICE" } else { "LYN_SPLIT_SERVICES" }));
+    }
+    let split = Arc::new(split);
     let schedule = setup.schedule.clone();
     if let Some(db) = &setup.db {
         schedule.use_database(db);
+        if !live.is_shared() {
+            if let Err(e) = live.use_database(db) {
+                eprintln!("[lyn] live updates stay in this process: {}", e);
+            }
+        }
     }
     let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
 
@@ -687,6 +711,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         limits: RateLimiter::new(),
         middlewares,
         everywhere,
+        inner: split.service().is_some(),
         status,
     });
 
@@ -789,19 +814,34 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             }),
         });
     }
+    if split.service().is_some() {
+        let (sp, path) = (split.clone(), app.rpc_path.clone());
+        app.set_gate(Arc::new(move |req| sp.admit(req, &path).map_err(|e| Response::json(401, &object(vec![("ok", Json::Bool(false)), ("error", Json::from(e))])))));
+    }
     for r in spec.rpcs {
-        let s = sh.clone();
+        if split.service().is_some_and(|me| me != r.service) {
+            continue;
+        }
+        let (s, split) = (sh.clone(), split.clone());
         let mut entry = RpcSpec::new(r.name, move |req, args| {
-            s.check(&r.guard, r.name, req).map_err(|x| RpcError::new(x.status, x.message))?;
-            if args.len() > r.params.len() {
-                return Err(RpcError::bad_request(format!("{}() takes {} values", r.name, r.params.len())));
-            }
-            s.around_call(&r.guard, r.name, req, &|req| {
+            let call = |req: &Request| {
+                if args.len() > r.params.len() {
+                    return Err(RpcError::bad_request(format!("{}() takes {} values", r.name, r.params.len())));
+                }
                 catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| {
                     let m = x.downcast_ref::<String>().cloned().or_else(|| x.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                     eprintln!("[lyn] {}() panicked: {}", r.name, m);
                     Err(RpcError::internal(format!("{}() panicked: {}", r.name, m)))
                 })
+            };
+            if s.inner {
+                // The process that signed the call has checked the rest
+                return if req.user_id.is_none() && (r.guard.auth || !r.guard.permissions.is_empty()) { Err(RpcError::unauthorized("Please sign in")) } else { call(req) };
+            }
+            s.check(&r.guard, r.name, req).map_err(|x| RpcError::new(x.status, x.message))?;
+            s.around_call(&r.guard, r.name, req, &|req| match split.elsewhere(r.service) {
+                Some(mesh) => mesh.forward_rpc(r.service, r.name, args, req),
+                None => call(req),
             })
         });
         if !r.service.is_empty() {
@@ -988,11 +1028,15 @@ pub fn main(spec: &'static Spec) -> ExitCode {
         }
     };
     let mode = if app.production { "production" } else { "development" };
-    println!("Lyn-Rust ({}) on http://{}:{}", mode, host, port);
+    if let Some(me) = env.get("LYN_SERVICE").filter(|m| !m.trim().is_empty()) {
+        println!("Service {} on http://{}:{}", me, host, port);
+    } else {
+        println!("Lyn-Rust ({}) on http://{}:{}", mode, host, port);
     if !app.production {
         println!("  Studio: http://{}:{}/_lyn/studio", host, port);
     }
     println!("  Admin:  http://{}:{}/_lyn/admin", host, port);
+    }
     if let Err(e) = serve_blocking(Arc::new(app), ListenOptions { host: host.clone(), port, ..Default::default() }) {
         eprintln!("[lyn] can't listen on {}:{}: {}", host, port, e);
         return ExitCode::FAILURE;
