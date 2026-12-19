@@ -529,6 +529,9 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         perms.assign_role_to_user(ADMIN_USER, role)?;
     }
     let schedule = setup.schedule.clone();
+    if let Some(db) = &setup.db {
+        schedule.use_database(db);
+    }
     let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
 
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
