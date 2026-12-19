@@ -27,7 +27,7 @@ A page that you open meanwhile shows the errors too. The terminal has the same t
 
 ## What starts over
 
-- **The app restarts with each build.** What is in memory is gone: sessions of `AuthManager`, so you are signed out, `MemoryCache`, rate limits, jobs in a `Queue::memory()`. The
+- **The app restarts with each build.** What is in memory is gone: `Cache::memory`, sessions of an `AuthManager` without a database, rate limits, jobs in a `Queue::memory()`. The
   setup file runs again, with its migrations.
 - A component keeps its state by its name and place on the page. A changed first value, `state(5)`, shows after a reload of the page only.
 - `onMount` runs again for elements that were replaced.

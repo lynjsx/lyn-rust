@@ -68,8 +68,11 @@ Passwords are kept as PBKDF2-HMAC-SHA256 with 600,000 rounds. `lyn::crypto` has 
 
 ## Other services
 
-There is no TLS in this version: [HTTP requests](endpoints.md#calling-other-services) and [mail](mail.md#smtp) to other machines aren't encrypted. `https://` addresses and passwords for a remote mail server are
-refused rather than sent openly. Use a proxy or a relay on the same machine.
+| | |
+| --- | --- |
+| [HTTPS](endpoints.md#calling-other-services), [mail](mail.md#smtp), [S3](uploads-and-storage.md#s3), [Redis](cache.md#redis), [OAuth](auth-and-middleware.md#oauth) | Over TLS 1.2 or newer, by the system's library. The certificate and the host in it are checked, and nothing can turn that off |
+| Passwords and keys | For mail and the mail services, OAuth and SMTP, they are refused over plain connections to other computers. `redis://` isn't: use `rediss://` |
+| Addresses that visitors give | `OutboundClient::new().public_only()` connects to public addresses only, whatever a name leads to |
 
 ## Development tools
 

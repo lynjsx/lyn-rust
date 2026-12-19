@@ -51,7 +51,7 @@ fn users_sign_in_and_stay_signed_in() {
         assert!(!body.contains("pbkdf2") && !body.contains("hash"), "{body}");
     }
     let (status, body, _) = call(&s, "join", r#"["ANN@example.com","Other","correct horse"]"#, "");
-    assert!(status >= 400 && !body.contains("UNIQUE"), "{status} {body}");
+    assert!(status == 422 && body.contains("There is an account with this address already"), "{status} {body}");
 
     // Wrong, then right: from a server function, whose answer has the cookie
     let (status, _, cookie) = call(&s, "enter", r#"["ann@example.com","wrong horse"]"#, "");

@@ -154,14 +154,47 @@ assert_eq!(changed, 1);
 
 | | |
 | --- | --- |
-| `where_eq(col, v)`, `where_op(col, op, v)`, `where_in(col, vec![...])`, `where_null(col)` | Joined with `AND`. `op` is `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE` or `NOT LIKE` |
-| `or_where(col, op, v)` | Joined with `OR`. There are no parentheses: `a AND b OR c` means what it means in SQL |
-| `select(&[...])`, `order_by(col, "desc")`, `limit(n)`, `offset(n)` | `offset` needs a `limit` |
-| `get`, `first`, `count` | Read |
-| `insert`, `update`, `delete`, `upsert(&db, &data, &["sku"], &["stock"])` | Write. **Without a `where`, `update` and `delete` change all rows** |
+| `where_eq(col, v)`, `where_op(col, op, v)`, `where_in(col, vec![...])`, `where_not_in`, `where_null(col)`, `where_not_null` | Joined with `AND`. `op` is `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE` or `NOT LIKE` |
+| `or_where(col, op, v)` | Joined with `OR` |
+| `where_group(\|q\| q...)`, `or_where_group(\|q\| q...)` | Conditions in parentheses |
+| `select(&["title", "users.name as author"])`, `distinct()` | The columns |
+| `order_by(col, "desc")`, `limit(n)`, `offset(n)` | |
+| `get`, `get_as::<Note>`, `first`, `count`, `exists` | Read. `count` leaves out `limit` and `offset`, for the number of pages |
+| `pluck(&db, col)`, `value(&db, col)` | One column of all rows, or of the first |
+| `sum(&db, col)`, `avg`, `min`, `max` | One number |
+| `insert`, `update`, `delete`, `upsert(&db, &data, &["sku"], &["stock"])` | Write. **Without a `where`, `update` and `delete` change all rows**; with a `limit`, an order or a join they are an error |
 
-Names of tables and columns can be letters, digits and `_` only, so a sort column from a URL is safe: another one gives `Invalid SQL identifier '...'`. Joins,
-`GROUP BY` and the like need SQL of your own.
+Names of tables and columns can be letters, digits and `_` only, so a sort column from a URL is safe: another one gives `Invalid SQL identifier '...'`.
+
+### Joins, groups and parentheses
+
+```rust
+// in setup()
+use lyn::db::{Connection, QueryBuilder};
+
+let db = Connection::open_memory()?;
+db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, stars INTEGER)")?;
+db.exec("INSERT INTO users VALUES (1, 'Ann'), (2, 'Bob'); INSERT INTO notes VALUES (1, 1, 'tea', 3), (2, 1, 'milk', 5), (3, 2, 'tea', 1)")?;
+
+let best = QueryBuilder::table("notes")
+    .join("users", "users.id", "=", "notes.user_id")
+    .select(&["notes.title", "users.name as author"])
+    .where_eq("users.name", "Ann")
+    .where_group(|q| q.where_eq("title", "tea").or_where("stars", ">", 4))
+    .get(&db)?;
+assert_eq!(best.len(), 2);
+
+let per_user = QueryBuilder::table("notes")
+    .select(&["user_id"])
+    .select_count("notes")
+    .select_sum("stars", "stars")
+    .group_by(&["user_id"])
+    .having("notes", ">", 1)
+    .get(&db)?;
+assert_eq!(per_user[0]["stars"].as_i64(), Some(8));
+```
+
+`left_join` keeps the rows without a partner. Two columns with one name overwrite each other in a row: give one another name with `as`.
 
 ## Transactions
 
@@ -183,6 +216,18 @@ assert_eq!(moved, 200);
 An `Err` or a panic rolls back. `true` takes the write lock at the start: use it when you read first and write after. A transaction inside another one is a
 savepoint.
 
+What others should hear of only when it is saved goes in `after_commit`. It never happens after a rollback:
+
+```rust
+// in setup()
+let db = lyn::db::Connection::open_memory()?;
+db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT)")?;
+db.transaction(true, |db| {
+    let (_, id) = db.execute("INSERT INTO orders (item) VALUES ('tea')", &[])?;
+    db.after_commit(move || println!("order {id} is in: tell the kitchen"))
+})?;
+```
+
 While one is open, other threads wait for it, five seconds at most (`The database is busy: another transaction is still open`). So don't call another service or
 send mail in one.
 
@@ -198,30 +243,44 @@ The `.sql` files in `database/migrations` (or the folder that `"migrations"` in 
 
 In Rust, `lyn::db::Migrator` does the same with SQL from anywhere: `m.add(name, up, down)`, or `Migrator::from_dir(folder)`, then `m.migrate(&db)`, `m.rollback(&db)` and `m.status(&db)`.
 
-For simple tables there is a builder:
+There is a builder for tables, too:
 
 ```rust
 // in setup()
 use lyn::db::{Connection, Schema};
 
 let db = Connection::open_memory()?;
+Schema::create(&db, "shops", |t| {
+    t.id();
+    t.text("name");
+    Ok(())
+})?;
 Schema::create(&db, "products", |t| {
     t.id();
-    t.string("name", false)?;            // not null
-    t.string("note", true)?;             // may be null
-    t.integer("cents", Some(0))?;        // not null, default 0
+    t.varchar("sku", 20).unique();       // at most 20 characters
+    t.text("note").nullable();           // the others can't be null
+    t.int("cents").default(0);
+    t.boolean("on_sale").default(false);
+    t.foreign_id("shop_id", "shops").on_delete("cascade");   // the id of a row of shops, with an index
+    t.index(&["on_sale", "cents"]);
+    t.unique(&["shop_id", "sku"]);
     t.timestamps();                      // created_at, updated_at: seconds since 1970, set on insert
     t.soft_deletes();                    // deleted_at
+    Ok(())
+})?;
+Schema::add(&db, "products", |t| {       // columns that the table doesn't have yet
+    t.text("color").default("white");
     Ok(())
 })?;
 Schema::drop_if_exists(&db, "old_products")?;
 ```
 
-It has no other column types, and no indexes or foreign keys: use SQL for these. Nothing changes `updated_at` later.
+There are also `float`, `decimal(name, digits, after_point)`, `date`, `json` and `blob`. `create` leaves a table that is there as it is. SQLite keeps a `decimal` as a float, so count money in cents. A `ModelRepo` with
+`with_timestamps()` keeps `updated_at`.
 
 ## Models
 
-A `ModelRepo` describes a table for reading and writing rows by id:
+A `ModelRepo` describes a table, what may be written to it, and what belongs to its rows:
 
 ```rust
 // in setup()
@@ -229,27 +288,33 @@ use lyn::db::{Connection, ModelRepo};
 
 let db = Connection::open_memory()?;
 db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT DEFAULT 'member', password_hash TEXT, deleted_at INTEGER)")?;
-db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, item TEXT)")?;
+db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT)")?;
 
 let users = ModelRepo::new("users").fillable(&["name"]).hidden(&["password_hash"]).with_soft_deletes();
-let id = users.create(&db, &[("name", "Ann".into()), ("role", "admin".into())])?;   // role isn't fillable: left out
-let ann = users.find(&db, id)?.expect("just made");
-assert_eq!(ann["role"].as_str(), Some("member"));
-println!("{}", users.to_public_json(&ann).to_json_string());                         // without password_hash
+let notes = ModelRepo::new("notes").fillable(&["title", "user_id"]).belongs_to("user", &users, "user_id");
+let users = users.has_many("notes", &notes, "user_id");
 
-let with_orders = ModelRepo::eager_load_has_many(&db, &[ann], "id", "orders", "user_id")?;
-assert_eq!(with_orders[0].get("orders").and_then(|o| o.as_array()).map(|o| o.len()), Some(0));
+let ann = users.create(&db, &[("name", "Ann".into()), ("role", "admin".into())])?;   // role isn't fillable: left out
+notes.create(&db, &[("title", "Buy tea".into()), ("user_id", ann.into())])?;
 
-users.delete_by_id(&db, id)?;                                                        // sets deleted_at
-assert!(users.find(&db, id)?.is_none());
+let rows = notes.query().order_by("id", "desc").limit(50).get(&db)?;
+let json = notes.with(&db, &rows, &["user"])?;                                       // each note with its user
+assert_eq!(json[0]["user"]["name"].as_str(), Some("Ann"));
+assert!(json[0]["user"].get("password_hash").is_none());
+
+let changed = users.update(&db, ann, &[("name", "Anna".into())]).map_err(|e| e.message)?;
+assert_eq!(changed, ["name"]);                                                       // what is different now
+users.delete_by_id(&db, ann)?;                                                       // sets deleted_at
+assert!(users.find(&db, ann)?.is_none());
+users.restore(&db, ann)?;
 ```
 
-- Without `fillable`, `create` refuses everything: `No mass-assignable attributes provided (check ModelRepo::fillable)`.
-- `find` leaves out soft-deleted rows. Queries of your own don't.
-- There is no update by id: use the query builder.
-- `eager_load_has_many` gives the parents as `Json`, with all their columns, the hidden ones too, and a list of children under the table's name. It is for the server's use:
-  pick the fields before you send them.
-- `find_or_fail` gives an `RpcError` with status 404 for a missing row. When the query itself fails, the error is logged and the visitor sees
+- Without `fillable`, `create` and `update` refuse everything: `No mass-assignable attributes provided (check ModelRepo::fillable)`.
+- `hidden` columns are never in the JSON of `with` and `to_public_json`, also not for rows that came along. A `Row` of your own query still has them.
+- `with(&db, &rows, &["user", "comments.author"])` asks one query for each relation, however many rows there are.
+- `query()`, `find` and relations leave out soft-deleted rows. Queries of your own don't.
+- `update` writes only what differs, and sets `updated_at` if the model has `with_timestamps()`. `changes(&row, &data)` says what would.
+- `find_or_fail` and `update` give an `RpcError` with status 404 for a missing row. When the query itself fails, the error is logged and the visitor sees
   `Internal Server Error`.
 
 ## Errors
@@ -277,5 +342,5 @@ What the visitor sees depends on the type of the error that your function return
 | ``unresolved import `crate::bootstrap::db` `` | `db()` must be `pub` in the setup file, and `"bootstrap"` set in `lyn.json` |
 | `setup() opens the database` in a panic | Something asked for the database before `DB.set(...)` |
 | `no such table: notes` | The migration has a name that already ran. Give it a new name |
-| `near "OFFSET": syntax error` | `offset` without `limit` |
+| `delete() takes the rows of `where` in one table` | A `limit`, an order or a join with `update` or `delete`. Get the ids first, then `where_in("id", ids)` |
 | `UNIQUE constraint failed: ...` | From SQLite. Catch it where you insert, and say something useful |

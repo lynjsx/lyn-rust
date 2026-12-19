@@ -224,15 +224,36 @@ use lyn::http::{OutboundClient, OutboundRequest};
 
 #[route("GET", "/api/rate")]
 pub fn rate() -> Result<Json, RpcError> {
-    let req = OutboundRequest::new("GET", "http://127.0.0.1:9000/rate.json").header("Accept", "application/json").timeout_ms(2000);
+    let req = OutboundRequest::new("GET", "https://rates.example.com/eur.json").header("Accept", "application/json").timeout_ms(2000);
     let res = OutboundClient::new().send(&req).map_err(|e| RpcError::new(502, e))?;
     Json::parse(&res.body_string()).map_err(|_| RpcError::new(502, "That was no JSON"))
 }
 ```
 
-**It speaks plain `http://` only.** An `https://` address is an error, as there is no TLS in this version:
-`HTTPS outbound requires a verified TLS transport (zero-dep build refuses silent plaintext downgrade)`. Reach such services through a proxy on the same machine that
-speaks HTTPS to them, or run a command like `curl` with `std::process::Command`. Redirects aren't followed, and an answer can be 16 MB. One that ends early is an error.
+With `https://`, the certificate and the name in it are checked, with TLS 1.2 or newer; there is no switch to turn that off. Redirects aren't followed, and an answer can be 16 MB (`client.max_response_bytes`).
+
+**An address that a visitor gives** can point into your own network. `public_only()` refuses those:
+
+```rust
+// ui/api/hooks.lynrs
+use lyn::http::{OutboundClient, OutboundRequest};
+
+#[auth]
+#[route("POST", "/api/hook")]
+pub fn try_hook(url: String) -> Result<i64, RpcError> {
+    let req = OutboundRequest::new("POST", url).body(b"{}".to_vec());
+    let res = OutboundClient::new().public_only().send(&req).map_err(|_| RpcError::new(422, "That address doesn't answer"))?;
+    Ok(res.status as i64)
+}
+```
+
+It looks at the address that it connects to, so a name that leads to `127.0.0.1` or `10.0.0.5` is refused too.
+
+| | |
+| --- | --- |
+| Where the checks come from | The system: its TLS library, and the authorities it trusts. Linux needs [two packages](building-and-deploying.md#what-to-copy-to-the-server) |
+| An authority of your own network | `LYN_CA_FILE=ca.pem` in `.env`: its certificate counts as well, for all connections |
+| `The certificate of ... has expired`, `... is for another host` and the like | Nothing was sent. It is for the other side to mend |
 
 ## Working with Json
 

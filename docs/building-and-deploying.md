@@ -34,7 +34,13 @@ cp -r public database release/        # database/ has the migrations
 rsync -a release/ shop@shop.example.com:/srv/shop/
 ```
 
-The server needs SQLite's library (`libsqlite3-0` on Debian and Ubuntu), unless the app is [built without it](#without-sqlite).
+On Debian and Ubuntu, the server needs these libraries of the system:
+
+```bash
+apt install libsqlite3-0 libssl3 ca-certificates
+```
+
+The first is for the database, unless the app is [built without it](#without-sqlite). The others are for connections to [other services](endpoints.md#calling-other-services) over TLS: OpenSSL 3 (or 1.1.1), and the authorities it trusts. An app that makes none runs without them.
 
 ### Build on the same system
 
@@ -119,7 +125,7 @@ Several are separated by commas, and a range is written as `10.0.0.0/8`. In the 
 | Errors in a server function that aren't for the visitor | The message | `Internal Server Error` |
 | `APP_SECRET` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
 | Admin console | Open on this computer | 403 until there is a [password](admin.md#signing-in) |
-| Session cookie of `AuthManager` | `Secure` when you say the request is HTTPS | Always `Secure`, so signing in over plain HTTP doesn't work |
+| Session cookie of `AuthManager` | `Secure` when the request is HTTPS | Always `Secure`, so signing in over plain HTTP doesn't work. `SESSION_SECURE_COOKIE=false` changes that, for a trial on your own network |
 
 The message and the place of every panic are in the program's output in both, so `journalctl -u shop` shows them.
 
@@ -142,8 +148,8 @@ Files are read whole for each request, without `ETag`, ranges or compression. Le
 
 A request gets a thread of its own, up to 512 at a time (the next ones get a 503). An app uses all processor cores.
 
-What is in memory is gone after a restart, and isn't shared with other processes: the sessions and users of
-[`AuthManager`](auth-and-middleware.md#sign-in), rate limits, `MemoryCache`, the events of [`live()`](live.md). Run one process. For an update, replace
+What is in memory is gone after a restart, and isn't shared with other processes: rate limits, `Cache::memory`, the events of [`live()`](live.md), and the sessions of an `AuthManager` without a
+[database](auth-and-middleware.md#sign-in). Run one process. For an update, replace
 the file and restart the service; there is no graceful shutdown, so requests that are running are cut off, and jobs run again
 ([after a minute](queue-and-schedule.md#when-the-app-stops)).
 

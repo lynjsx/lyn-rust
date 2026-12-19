@@ -16,11 +16,11 @@ lynrs build                        # dist/app; run it in the folder with lyn.jso
 lynrs cache && cargo test --manifest-path .lyn-cache/app/Cargo.toml   # tests in #[cfg(test)] modules of .lynrs files
 ```
 
-`lyn.json`: `{"navigation": "spa", "bootstrap": "setup.rs"}`. `setup.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: `let db = s.open_db()?` (`DB_PATH`, or app.db), `s.migrate()?`, `s.open_queue()?`, `s.schedule`, `s.user(|req| ...)`, `s.admins(|req| ...)`, roles (`s.permissions`), middleware (`s.app.pipeline.push`). Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
+`lyn.json`: `{"navigation": "spa", "bootstrap": "setup.rs"}`. `setup.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: `let db = s.open_db()?` (`DB_PATH`, or app.db), `s.migrate()?`, `s.open_queue()?`, `s.schedule`, `s.open_auth()?` (users and sessions in the database), `s.user(|req| ...)`, `s.admins(|req| ...)`, roles (`s.permissions`), `s.context("theme", |req| ...)`, middleware (`s.middleware("name", |req, next| ...)`, `s.middleware_everywhere`). Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
 
 ## A page
 
-`ui/pages/index.lynrs` is `/`, `ui/pages/blog/[slug].lynrs` is `/blog/{slug}`; or put `#[route("GET", "/x/{id}")]` on a component.
+`ui/pages/index.lynrs` is `/`, `ui/pages/blog/[slug].lynrs` is `/blog/{slug}`, `ui/pages/docs/[...path].lynrs` is `/docs/{path*}` (one segment or more); or put `#[route("GET", "/x/{id}")]` on a component.
 
 ```rust
 // ui/pages/index.lynrs
@@ -57,7 +57,7 @@ pub fn Index() -> Node {
 ## Rules
 
 - **Prelude of `.lynrs` files** (no `use`): `Node`, `Page`, `state`, `context`, `live`, `call`, `publish`, `cx`, `is_allowed`, `Request`, `Response`, `RpcError`, `UploadedFile`, `Json`, `ToJson`, `FromJson`, `map`, `filter`, `max`, `min`, `len`, `parse_int`, `parse_float`, `number_format`, `ucfirst`, `url_encode`. `pub` items of other `.lynrs` files need no `use`, so their names must be unique in the app.
-- **State**: `state(x)`, `context("name", x)` (shared by the page's components), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`; `live(format!("job:{id}"), load(id))` is a channel per item).
+- **State**: `state(x)`, `context("name", x)` (shared by the page's components; `let mut theme: String = context("theme");` starts with what `s.context` in the setup gives), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`; `live(format!("job:{id}"), load(id))` is a channel per item).
 - **Requests**: `let (data, status, error, loading, run, progress, error_data, code) = call::<Vec<Row>>(get("/api/rows").initial(vec![]));` (end with `..` for those you don't need). Also `post(url)`, `put`, `patch`, `delete` with `.header(n, v)`, `.body(v)`, `.lazy()`, and `call(|x: i64| save(x))`. `run(value)` in a handler sends JSON or a file.
 - **Conditions on state follow it**: `if`, `if let`, `let else`, `match`, loops, early returns. A component tag can't stand in markup that is rendered again, and can't be given a value that changes or a handler (`LYNRS013`).
 - **Browser code is a subset of Rust**, and the rest is the error `LYNRS012`. Not: `?`, `{:?}`, `.sort_by`, `.split_once`, string slices by byte, `std::time`, `.collect()` without a type, closures that call the server inside `.map`. Move it to the server: a `let` that reads no state, or a server function.
@@ -65,21 +65,22 @@ pub fn Index() -> Node {
 - **Handlers also know** `navigate("/x")`, `load_page("/x")`, `push_url("/x")`, `replace_url("/x")`, `Page::redirect("/x")`, `alert`, `confirm`, `println!`, and the browser through the event: `e.prevent_default()`, `e.target.value`, `e.key`, `window`, `document`; `onMount={|el| ...}`. `<select value={x}>` and `<textarea value={x}>` work like `<input>`.
 - **Endpoints**: `#[route("POST", "/api/x/{id}")]` on a function that doesn't return `Node`. Parameters come by name from the path, query, form or JSON body; `req: &Request` gets the request. Returns a struct, `Vec`, `Json`, text, `Response` or a `Result` of these.
 - **Errors**: `Err(String)` is 422 and `Err(RpcError::not_found("..."))` has its status; the visitor sees the text. `Box<dyn std::error::Error>` is logged, and the visitor sees "Internal Server Error"; so is a database's error that `?` turns into an `RpcError`. Database functions therefore return `Result<_, RpcError>`.
-- **Database**: `db().select::<Row>("SELECT ... WHERE id = ?", &[id.into()])?`, `select_one`, `query`, `execute`, `transaction`, `lyn::db::QueryBuilder`. SQLite only.
-- **Page parameters** come from the path only. Others: `Page::query("q", "")`. A page may return `Result<Node, RpcError>` if it has no state of its own. One `ui/pages/layout.lynrs` (`children: Node`) goes around all pages.
-- **Forms with files or a session cookie** post to an endpoint: `<form method="post" action="/login">`.
+- **Database**: `db().select::<Row>("SELECT ... WHERE id = ?", &[id.into()])?`, `select_one`, `query`, `execute`, `transaction`, `after_commit`, `lyn::db::QueryBuilder` (`join`, `where_group`, `group_by`, `pluck`), `Schema::create`, `ModelRepo` (`fillable`, `hidden`, `belongs_to`, `has_many`, `with`, `update`). SQLite only.
+- **Page parameters** come from the path only. Others: `Page::query("q", "")`, `Page::query("page", 1)`. A page may return `Result<Node, RpcError>` if it has no state of its own. `ui/pages/layout.lynrs` (`children: Node`) goes around all pages, `ui/pages/admin/layout.lynrs` around those of that folder, inside it; each layout function needs a name of its own.
+- **Forms with files** post to an endpoint: `<form method="post" action="/upload" enctype="multipart/form-data">`.
+- **Other services**: `OutboundClient::new().send(&OutboundRequest::new("GET", "https://..."))?`, with `.public_only()` for an address that a visitor gives. `Mailer::smtp(host, 587, user, password, true)`, `Mailer::resend(key)`, `mailer.send_later(&mail)?`; `S3Disk::new("https://...", bucket, region, key, secret)`; `Cache::memory(5_000).remember("key", 600, || ...)?`, `Cache::redis(RedisClient::new("rediss://..."))`. TLS checks certificates, always.
 
 ## Auth and permissions
 
 - `s.user(|req| Option<String>)` says who is asking. Without it, whoever the admin console lets in is the only user.
-- `#[auth]`, `#[auth(redirect = "/login")]`, `#[auth("ability")]`, `#[permission("tasks.edit", label = "Edit tasks", group = "Tasks")]`, `#[rate_limit(max = 10, decay = 60)]` work on pages, endpoints and server functions; `#[permission]` on a component makes it render nothing. Where an attribute would guard nothing it is the error `LYNRS011`. There is no `#[middleware]`.
+- `#[auth]`, `#[auth(redirect = "/login")]`, `#[auth("ability")]`, `#[permission("tasks.edit", label = "Edit tasks", group = "Tasks")]`, `#[rate_limit(max = 10, decay = 60)]` work on pages, endpoints and server functions; `#[permission]` on a component makes it render nothing. Where an attribute would guard nothing it is the error `LYNRS011`. `#[middleware("name")]` runs what `s.middleware("name", ...)` in the setup has, after the other guards.
 - Permission Objects are collected from `#[permission]`. In markup: `permission="tasks.edit"` and `is_allowed("tasks.edit")` (only in components and handlers). Roles: `s.permissions.create_role`, `set_role_permissions`, `assign_role_to_user`, `attach_db`.
-- `lyn::auth::AuthManager` has passwords, sessions (in memory), tokens.
+- `AuthManager` (from `s.open_auth()`, kept in a static): `sign_up(email, name, password)?`, `sign_in(req, email, password)?`, `start_session(req, &id)?`, `sign_out(req)` in server functions and endpoints, then `load_page("/")` in the handler so that the layout shows the new user; `set_password`, `user(req)`, `issue_token`. `OAuthClient` with `callback(&provider, req)?`.
 - `/_lyn/admin`: functions with `#[admin(group = "Orders", kind = "table", title = "...")]`, for who the console lets in (`LYN_ADMIN_PASSWORD` in production). Browser code can't call these functions.
 
 ## Not in this version
 
-No TLS for outgoing requests (so no `https://` calls, remote S3, OAuth providers or mail services without a local proxy), no other crates in apps, no streams, no nested layouts (a second `layout.lynrs` is an error). The apps in `examples/` are written as yours would be.
+No other crates in apps, no databases but SQLite, no streamed responses. The apps in `examples/` are written as yours would be.
 
 ## Guides
 

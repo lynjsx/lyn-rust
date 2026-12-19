@@ -206,32 +206,28 @@ impl AuthManager {
     }
 
     /// A new account: checks the address and that the password has 8 characters or more, and gives the user with its id.
-    /// The errors are for the visitor.
-    pub fn sign_up(&self, email: &str, name: &str, password: &str) -> Result<AuthUser, String> {
+    /// What is wrong with them is an error for the visitor (422); what the database says is for the log.
+    pub fn sign_up(&self, email: &str, name: &str, password: &str) -> Result<AuthUser, RpcError> {
         let email = email.trim();
         let shape = email.split_once('@').is_some_and(|(a, d)| !a.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.') && !d.contains('@'));
         if !shape || email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>,;\"".contains(c)) {
-            return Err("That isn't an email address".into());
+            return Err(RpcError::new(422, "That isn't an email address"));
         }
         check_new_password(password)?;
-        let password_hash = hash_password(password, self.password_rounds).map_err(|e| e.to_string())?;
+        let password_hash = hash_password(password, self.password_rounds).map_err(|e| RpcError::internal(e.to_string()))?;
         let user = AuthUser { id: String::new(), email: email.into(), name: name.trim().into(), password_hash, roles: Vec::new() };
         self.users.add(user).map_err(|e| {
-            if e == store::TAKEN {
-                return e;
-            }
-            eprintln!("[lyn] sign_up: {}", e);
-            "That didn't work. Please try again".into()
+            if e == store::TAKEN { RpcError::new(422, e) } else { RpcError::internal(format!("sign_up: {}", e)) }
         })
     }
 
     /// Gives a user another password, and ends all their sessions but the one of `req`.
-    pub fn set_password(&self, user_id: &str, password: &str, req: Option<&Request>) -> Result<(), String> {
+    pub fn set_password(&self, user_id: &str, password: &str, req: Option<&Request>) -> Result<(), RpcError> {
         check_new_password(password)?;
-        let hash = hash_password(password, self.password_rounds).map_err(|e| e.to_string())?;
+        let hash = hash_password(password, self.password_rounds).map_err(|e| RpcError::internal(e.to_string()))?;
         self.users.set_password_hash(user_id, &hash)?;
         let keep = req.and_then(|r| self.extract_session_id(r));
-        self.sessions.remove_user(user_id, keep.as_deref())
+        Ok(self.sessions.remove_user(user_id, keep.as_deref())?)
     }
 
     /// Ends all sessions of a user.
@@ -545,12 +541,12 @@ impl AuthManager {
     }
 }
 
-fn check_new_password(password: &str) -> Result<(), String> {
+fn check_new_password(password: &str) -> Result<(), RpcError> {
     if password.chars().count() < 8 {
-        return Err("A password needs at least 8 characters".into());
+        return Err(RpcError::new(422, "A password needs at least 8 characters"));
     }
     // (hashing takes longer the longer it is)
-    if password.len() > 1024 { Err("That password is too long".into()) } else { Ok(()) }
+    if password.len() > 1024 { Err(RpcError::new(422, "That password is too long")) } else { Ok(()) }
 }
 
 /// What a store said no to. Nobody is signed in by an error.
@@ -617,7 +613,7 @@ mod tests {
         let mut a = make();
         a.password_rounds = 1000;
         let ann = a.sign_up(" Ann@lyn.test ", "Ann", "correct horse").unwrap();
-        assert_eq!(a.sign_up("ann@LYN.test", "", "battery staple").unwrap_err(), store::TAKEN);
+        assert_eq!(a.sign_up("ann@LYN.test", "", "battery staple").unwrap_err().message, store::TAKEN);
         for (email, password) in [("ann", "correct horse"), ("a b@lyn.test", "correct horse"), ("x@lyn.test", "short")] {
             assert!(a.sign_up(email, "", password).is_err());
         }

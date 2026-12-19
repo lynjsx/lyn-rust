@@ -1,34 +1,16 @@
 # Cache
 
-Keep the result of slow work for a while. There are three caches, all with text as values:
-
-| | Kept | Use it for |
-| --- | --- | --- |
-| `MemoryCache` | In this process, until it ends | Nearly everything |
-| `DatabaseCache` | In a SQLite table | What should survive a restart |
-| `RedisClient` | In Redis | What several processes share |
-
-Make one in the [setup file](getting-started.md#the-setup-file):
+Keep the result of slow work for a while. Make the cache in the [setup file](getting-started.md#the-setup-file):
 
 ```rust
 // setup.rs
 use std::sync::LazyLock;
-use lyn::cache::MemoryCache;
+use lyn::cache::Cache;
 
-static CACHE: LazyLock<MemoryCache> = LazyLock::new(|| MemoryCache::new(5_000));
+static CACHE: LazyLock<Cache> = LazyLock::new(|| Cache::memory(5_000));
 
-pub fn cache() -> &'static MemoryCache {
+pub fn cache() -> &'static Cache {
     &CACHE
-}
-
-/// The value in the cache, or what `make` gives, kept for `seconds`.
-pub fn remember(key: &str, seconds: u64, make: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
-    if let Some(v) = cache().get(key) {
-        return Ok(v);
-    }
-    let v = make()?;
-    cache().put(key, v.clone(), Some(seconds));
-    Ok(v)
 }
 
 pub fn setup(_s: &mut lyn::Setup) -> Result<(), String> {
@@ -38,29 +20,47 @@ pub fn setup(_s: &mut lyn::Setup) -> Result<(), String> {
 
 ```rust
 // ui/pages/report.lynrs
-use crate::bootstrap::{cache, remember};
+use crate::bootstrap::cache;
 
-fn slow_total() -> Result<String, String> {
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    Ok("1250".to_string())
+#[derive(Clone)]
+pub struct Report {
+    pub orders: i64,
+    pub total: f64,
 }
 
-pub fn recount() -> Result<String, String> {
-    cache().forget("report.total");
-    remember("report.total", 600, slow_total)
+fn report() -> Result<Report, String> {
+    cache().remember("report", 600, || {
+        std::thread::sleep(std::time::Duration::from_millis(800)); // a slow query
+        Ok(Report { orders: 12, total: 1250.0 })
+    })
 }
 
-pub fn Report() -> Node {
-    let mut total = state(remember("report.total", 600, slow_total).unwrap_or_default());
-    return (<main><p>Total: {total}</p><button onClick={|| total = recount()}>Count again</button></main>);
+pub fn recount() -> Result<Report, String> {
+    cache().forget("report")?;
+    report()
+}
+
+pub fn ReportPage() -> Node {
+    let mut r: Report = state(report().unwrap_or(Report { orders: 0, total: 0.0 }));
+    return (<main><p>{r.orders} orders, {r.total}</p><button onClick={|| match recount() { Ok(n) => r = n, Err(_) => {} }}>Count again</button></main>);
 }
 ```
 
-When several requests miss at the same moment, each does the work.
+`remember(key, seconds, make)` gives what is in the cache, or what `make` gives, and keeps that. When many requests miss at once, one does the work and the others wait for it (in this process).
+
+| | Kept | Use it for |
+| --- | --- | --- |
+| `Cache::memory(5_000)` | In this process, until it ends | Nearly everything |
+| `Cache::file("storage/cache")?` | In files that only the app's user can read | What should survive a restart |
+| `Cache::database(&db)?` | In the table `_lyn_cache` | The same, with a database |
+| `Cache::redis(RedisClient::new(url))` | In [Redis](#redis) | What several servers share |
+| `Cache::new(yours)` | Where your `impl CacheStore` says | |
+
+All have `get(key)?`, `put(key, text, Some(seconds))?` and `forget(key)?` as well. A value that can't be read any more, after its struct changed, is made again.
 
 ## MemoryCache
 
-`MemoryCache::new(5_000)` keeps at most 5,000 entries. When it is full, expired ones go first, and then the first by key.
+The store in memory by itself has tags too. `MemoryCache::new(5_000)` keeps at most 5,000 entries. When it is full, expired ones go first, and then the first by key.
 
 | | |
 | --- | --- |
@@ -70,66 +70,40 @@ When several requests miss at the same moment, each does the work.
 | `put_tagged(&["teas"], key, value, Some(60))` | With tags |
 | `flush_tag("teas")` | Removes all entries with a tag; gives how many |
 
-Clones share their entries. For a struct of a `.lynrs` file, store its JSON:
-
-```rust
-// ui/pages/teas.lynrs
-use crate::bootstrap::cache;
-
-#[derive(Clone)]
-pub struct Tea {
-    pub id: i64,
-    pub name: String,
-}
-
-fn tea(id: i64) -> Tea {
-    let key = format!("tea.{id}");
-    if let Some(t) = cache().get(&key).and_then(|s| Json::parse(&s).ok()).and_then(|j| Tea::from_json(&j).ok()) {
-        return t;
-    }
-    let t = Tea { id, name: format!("Tea {id}") }; // a slow query
-    cache().put_tagged(&["teas"], &key, t.to_json().to_json_string(), Some(300));
-    t
-}
-
-#[route("GET", "/teas/{id}")]
-pub fn TeaPage(id: i64) -> Node {
-    return (<h1>{tea(id).name}</h1>);
-}
-```
-
-After a change, `cache().flush_tag("teas")` drops them all.
-
-## DatabaseCache
-
 ```rust
 // in setup()
-use lyn::cache::DatabaseCache;
-use lyn::db::Connection;
+use lyn::cache::MemoryCache;
 
-let cache = DatabaseCache::new(Connection::open_memory()?)?; // the app's connection: it makes the table _lyn_cache
-cache.put("rate", "1.08", Some(3600))?;
-assert_eq!(cache.get("rate")?.as_deref(), Some("1.08"));
-cache.forget("rate")?;
+let teas = MemoryCache::new(5_000);
+teas.put_tagged(&["teas"], "tea.1", "Sencha", Some(300));
+assert_eq!(teas.get("tea.1").as_deref(), Some("Sencha"));
+assert_eq!(teas.flush_tag("teas"), 1);
 ```
 
-An expired entry is removed when it is asked for, and otherwise stays in the table. There are no tags.
+Clones share their entries.
+
+## Files and the database
+
+An expired entry is removed when it is asked for, and otherwise stays. For files, `FileCache::new(folder)?.prune()` removes all expired ones, for a [task each night](queue-and-schedule.md).
 
 ## Redis
 
 ```rust
 // in setup()
-use lyn::cache::RedisClient;
+use lyn::cache::{Cache, RedisClient};
 
-let mut redis = RedisClient::new("127.0.0.1:6379");
-redis.password = s.env.get("REDIS_PASSWORD");
-redis.set("rate", "1.08", Some(3600))?;
-let rate = redis.get("rate")?;                  // Option<String>
-let n = redis.command(&["INCR", "visits"])?;    // any command with one value as its answer, as text
+let redis = RedisClient::new(s.env.get_or("REDIS_URL", "redis://127.0.0.1:6379"));
+let shared = Cache::redis(redis.clone());
+if s.production {
+    shared.put("rate", "1.08", Some(3600))?;
+    let visits = redis.command(&["INCR", "visits"])?;   // any command with one value as its answer, as text
+    println!("{visits} visits");
+}
 ```
 
-Each call opens a connection of its own. There is no TLS, so keep Redis on the same machine or a private network. Commands that answer with a list, such as `KEYS`, and
-subscriptions don't work. `redis.timeout_ms` is 3000.
+`rediss://user:password@cache.example.com:6380` uses TLS, with the [same checks](endpoints.md#calling-other-services) as HTTPS. **`redis://` sends everything in the open, the password too**: use it on this computer or a private network.
+
+`redis.call(&["KEYS", "a*"])?` gives a `RedisReply`, for commands that answer with a list. Connections are kept and used again; `redis.timeout_ms` is 3000.
 
 ## The browser's cache
 

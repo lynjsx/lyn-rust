@@ -16,7 +16,7 @@ pub fn mailer() -> &'static Mailer {
 
 pub fn setup(s: &mut Setup) -> Result<(), String> {
     let _ = MAILER.set(if s.production {
-        Mailer::smtp("127.0.0.1", 25, None, None, false)
+        Mailer::smtp("mail.example.com", 587, s.env.get("MAIL_USER"), s.env.get("MAIL_PASSWORD"), true)
     } else {
         Mailer::log_to("storage/mail.log")
     });
@@ -68,7 +68,19 @@ pub fn Index() -> Node {
 
 Mail programs don't run scripts and drop most stylesheets: write styles inline, and full addresses in links. A component for a mail has no state.
 
-`send` waits until the server has taken the message. Do it in a [job](queue-and-schedule.md) when the visitor shouldn't wait.
+## Without waiting
+
+```rust
+// in setup()
+use lyn::mail::{Mailer, Message};
+
+s.open_db()?;
+let queue = s.open_queue()?;
+let mailer = Mailer::log_to("storage/mail.log").with_queue(&queue);
+mailer.send_later(&Message::new("shop@example.com", "ann@example.com", "Your order").text("On its way"))?;
+```
+
+`send` waits until the server has taken the message; `send_later` makes a [job](queue-and-schedule.md) of it, which is tried five times. The message is in the database until it is sent, and is emptied then.
 
 ## The message
 
@@ -88,27 +100,37 @@ Mail programs don't run scripts and drop most stylesheets: write styles inline, 
 | | |
 | --- | --- |
 | `Mailer::log_to("storage/mail.log")` | Adds it to a file, which only the app's user can read. Bodies are in base64 there |
-| `Mailer::smtp(host, port, user, password, require_tls)` | A mail server, **without encryption** |
+| `Mailer::smtp(host, port, user, password, require_tls)` | A [mail server](#smtp) |
+| `Mailer::resend(key)`, `Mailer::postmark(token)`, `Mailer::mailgun(domain, key)` | These services, over HTTPS |
 | `Mailer::fake()` | A list, for [tests](testing.md#mail) |
-| `Mailer::http_api(provider, key, endpoint, OutboundClient::new())` | Resend, Postmark or Mailgun, but only [through a proxy](#mail-services) |
+| `Mailer::http_api(provider, key, endpoint, OutboundClient::new())` | The same services at another address, such as Mailgun in Europe. It must be `https://`, or on this computer |
 
 ### SMTP
 
-There is no TLS in this version. `Mailer::smtp` therefore refuses a user name for another machine, and `require_tls: true` for every machine:
-`SMTP STARTTLS/SMTPS certificate verification required; refusing plaintext AUTH/downgrade (H-28)`.
+```rust
+// in setup()
+use lyn::mail::Mailer;
 
-So hand mail to a mail server on the same machine, which takes it without a password and sends it on over TLS. Postfix, set up with your provider as its `relayhost`, does
-that.
+let user = s.env.get("MAIL_USER");
+let password = s.env.get("MAIL_PASSWORD");
+let usual = Mailer::smtp("mail.example.com", 587, user.clone(), password.clone(), true);  // STARTTLS
+let at_once = Mailer::smtp("mail.example.com", 465, user, password, true);               // TLS from the first byte
+let here = Mailer::smtp("127.0.0.1", 25, None, None, false);                             // Postfix on this computer
+```
 
-### Mail services
+Port 465, or a host written as `smtps://mail.example.com`, starts with TLS; others switch to it with `STARTTLS`. The certificate is checked as for [HTTPS](endpoints.md#calling-other-services).
 
-The HTTP interfaces of Resend, Postmark and Mailgun need HTTPS, which the [client](endpoints.md#calling-other-services) can't speak. With a local proxy that does, give its address as
-`endpoint`: for Mailgun the one that ends in `/messages`. An SMTP relay is the easier way for now.
+| | |
+| --- | --- |
+| `require_tls: true` | No TLS, no mail |
+| `require_tls: false` | Uses TLS when the server offers it, and then checks it just the same. Without a password, mail for a server without TLS goes in the open |
+| A user and password | Never leave this computer without TLS, whatever `require_tls` says |
 
 ## Common mistakes
 
 | What you see | Cause |
 | --- | --- |
 | `SMTP connect failed: Connection refused` | No mail server on that port |
+| `... refusing plaintext AUTH/downgrade` | The server offers no `STARTTLS` on that port. Try 587 or 465 |
 | `Unexpected SMTP reply (expected 250): 550 ...` | The server doesn't accept that address, or not from you |
 | `Invalid recipient address 'ann'` | There must be an `@`, and only one address in each text |

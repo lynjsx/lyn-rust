@@ -106,14 +106,14 @@ lynrs build                        # one optimized program: dist/app
 | Part | | Guide |
 | --- | --- | --- |
 | Components | `state()`, derived values, `if` and `match` that follow state, `context()`, requests and uploads with `call()` | [Components](docs/components.md) |
-| Pages | Files as URLs, parameters, a layout, titles, 404, navigation in place | [Pages](docs/pages.md) |
+| Pages | Files as URLs, parameters, layouts, titles, 404, navigation in place | [Pages](docs/pages.md) |
 | Server functions | Called from handlers, with checked arguments, `#[auth]`, `#[permission]` and `#[rate_limit]` | [Components](docs/components.md#server-functions) |
 | Endpoints | `#[route]`, uploads, `validate`, CORS | [Endpoints](docs/endpoints.md) |
 | Database | SQLite without a crate: queries, transactions, migrations, models | [Database](docs/database.md) |
 | Auth | Passwords, sessions, tokens, roles, permissions in markup: `<button permission="tasks.delete">`, `is_allowed("...")` | [Auth](docs/auth-and-middleware.md) |
 | Live updates | `live()` and `publish()` | [Live Updates](docs/live.md) |
 | Background work | Jobs with progress and retries, tasks at set times | [Jobs](docs/queue-and-schedule.md) |
-| Storage, mail, cache | Local disk, MinIO, mail through a local server, memory and Redis. No TLS to other services yet | [Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Cache](docs/cache.md) |
+| Storage, mail, cache | Local disk and S3, mail servers and services, memory, files and Redis, over the system's TLS | [Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Cache](docs/cache.md) |
 | Admin console | `/_lyn/admin`: functions marked `#[admin]`, roles and Permission Objects | [Admin Console](docs/admin.md) |
 | Tools | Reloading that keeps state, tests beside the code, a language server, Studio, one program for production | [Hot Reloading](docs/hot-reloading.md), [Testing](docs/testing.md), [Editors](docs/editors.md), [Studio](docs/studio.md), [Deploying](docs/building-and-deploying.md) |
 

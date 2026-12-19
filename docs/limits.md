@@ -17,8 +17,7 @@ What version 0.1.1 doesn't do, or does differently than you may expect.
 
 ## Pages
 
-- One layout for all pages. For a part of the site with a frame of its own, use a component: [The layout](pages.md#the-layout).
-- No pattern for several segments. `<html lang="en">` is fixed.
+- `<html lang="en">` is fixed.
 
 ## Requests
 
@@ -36,20 +35,19 @@ What version 0.1.1 doesn't do, or does differently than you may expect.
 
 ## Other services
 
-- **No TLS**: the server can't reach `https://` addresses, as TLS would need a library that Lyn doesn't have yet. So OAuth with the usual providers, S3 at Amazon or Cloudflare, and the mail services only work through a proxy:
-  [Calling other services](endpoints.md#calling-other-services). The browser can reach them, with [`call()`](components.md#requests-call).
+- TLS is the system's: on macOS, connections use TLS 1.2 at most, as its library for C has no 1.3. On Linux it is OpenSSL's, 1.3 included.
+- No HTTP/2, no client certificates and no proxy for outgoing requests.
 
 ## Database
 
 - SQLite only. One connection, so queries run one after another.
-- The builder has no joins, no parentheses and no `GROUP BY`; `Schema` has few column types.
+- The builder has no subqueries. Migrations are SQL files.
 
 ## Users, jobs, mail
 
-- Users and sessions of `AuthManager` are [in memory](auth-and-middleware.md#sign-in), so a restart signs everyone out. Keeping them in the database is too big a change for this version.
-- No middleware for single routes. `#[rate_limit]` counts by address only.
+- Roles of `AuthManager` users in the database are those of [`s.permissions`](auth-and-middleware.md#permissions). Session data has to be JSON.
+- `#[rate_limit]` counts by address only, in memory.
 - Schedules are in UTC. Pages that follow a job with `live()` hear only of jobs that [their own process](queue-and-schedule.md#who-does-the-jobs) does.
-- Mail goes to a server without encryption, so to one on the same machine: [Mail](mail.md).
 
 ## Tools
 
