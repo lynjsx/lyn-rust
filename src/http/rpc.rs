@@ -17,11 +17,12 @@ use crate::http::response::{CookieOptions, Response};
 use crate::json::Json;
 
 thread_local! {
-    static PENDING_RPC_COOKIES: RefCell<Vec<(String, String, CookieOptions)>> = const { RefCell::new(Vec::new()) };
+    /// What the code of a request adds to its answer. `true`: whether it is `Secure` is settled already
+    static PENDING_RPC_COOKIES: RefCell<Vec<(String, String, CookieOptions, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Queues a `Set-Cookie` header to be attached to the outgoing `/_lyn/rpc` HTTP response. It is `Secure` over HTTPS, and
-/// always in production.
+/// Adds a cookie to the answer, in a server function, an endpoint or a page. It is `Secure` over HTTPS, and always in
+/// production.
 pub fn set_rpc_cookie(name: impl Into<String>, value: impl Into<String>, max_age: Option<i64>) {
     let opts = CookieOptions {
         path: "/".to_string(),
@@ -30,18 +31,29 @@ pub fn set_rpc_cookie(name: impl Into<String>, value: impl Into<String>, max_age
         same_site: "Lax".to_string(),
         max_age,
     };
-    PENDING_RPC_COOKIES.with(|c| c.borrow_mut().push((name.into(), value.into(), opts)));
+    PENDING_RPC_COOKIES.with(|c| c.borrow_mut().push((name.into(), value.into(), opts, false)));
+}
+
+/// The same, with options of one's own.
+pub(crate) fn add_cookie(name: &str, value: &str, opts: CookieOptions) {
+    PENDING_RPC_COOKIES.with(|c| c.borrow_mut().push((name.into(), value.into(), opts, true)));
+}
+
+pub(crate) fn drop_pending_cookies() {
+    PENDING_RPC_COOKIES.with(|c| c.borrow_mut().clear());
 }
 
 pub fn clear_rpc_cookie(name: impl Into<String>) {
     set_rpc_cookie(name, "", Some(0));
 }
 
-fn attach_pending_cookies(resp: &mut Response, secure: bool) {
+pub(crate) fn attach_pending_cookies(resp: &mut Response, secure: bool) {
     PENDING_RPC_COOKIES.with(|c| {
         let cookies: Vec<_> = c.borrow_mut().drain(..).collect();
-        for (name, val, mut opts) in cookies {
-            opts.secure = secure;
+        for (name, val, mut opts, settled) in cookies {
+            if !settled {
+                opts.secure = secure;
+            }
             let _ = resp.set_cookie(&name, &val, &opts);
         }
     });

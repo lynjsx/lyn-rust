@@ -340,7 +340,10 @@ impl App {
             req.params = params;
             req.parse_body_fields();
             let handler = route.handler.clone();
-            return handler(req);
+            crate::http::rpc::drop_pending_cookies();
+            let mut res = handler(req);
+            crate::http::rpc::attach_pending_cookies(&mut res, self.production || req.is_https);
+            return res;
         }
 
         // Custom NotFound page/handler or default 404

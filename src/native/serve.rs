@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::auth::AuthManager;
 use super::{object, Comp, Here, HERE};
 pub use crate::admin::AdminParam;
 use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
@@ -165,6 +166,23 @@ impl Setup<'_> {
         q.attach_live(self.live.clone());
         self.queue = Some(q.clone());
         Ok(q)
+    }
+    /// Sign-in with the app's database: users in the table `users`, sessions that outlast a restart. Says who is asking, as
+    /// `user()` does. `auth.sign_in(req, email, password)` in a server function is then all there is to do.
+    pub fn open_auth(&mut self) -> Result<AuthManager, String> {
+        let db = match &self.db {
+            Some(db) => db.clone(),
+            None => self.open_db()?,
+        };
+        let secret = self.env.get("APP_SECRET").unwrap_or_default();
+        let mut auth = AuthManager::with_database(&secret, self.production, &db).map_err(|e| if secret.len() < 32 { format!("open_auth() signs with APP_SECRET: {}", e) } else { e })?;
+        auth = auth.with_permissions(self.permissions.clone());
+        if self.env.get("SESSION_SECURE_COOKIE").is_some() {
+            auth.secure_cookie_override = Some(self.env.get_bool("SESSION_SECURE_COOKIE", true));
+        }
+        let a = auth.clone();
+        self.user(move |req| a.user(req).map(|u| u.id));
+        Ok(auth)
     }
     /// The project's folder.
     pub fn dir(&self) -> &Path {

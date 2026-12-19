@@ -256,19 +256,19 @@ fn redis_over_tls_and_without() {
 /// Waiting for a server in vain doesn't break the connection: a subscription waits for long.
 #[test]
 fn a_connection_goes_on_after_a_timeout() {
-    let mut c = lyn::net::connect_tls("localhost", port("rediss"), Duration::from_secs(5), false).unwrap();
-    c.write_all(b"*2\r\n$4\r\nAUTH\r\n$7\r\nhunter2\r\n").unwrap();
-    let mut buf = [0; 5];
+    let mut c = lyn::net::connect_tls("localhost", port("smtps"), Duration::from_secs(5), false).unwrap();
+    let mut buf = [0; 15];
     c.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"220 mail.test\r\n");
     c.set_timeout(Duration::from_millis(120));
     for _ in 0..2 {
         assert_eq!(c.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
-    c.write_all(b"*1\r\n$11\r\nCONNECTIONS\r\n").unwrap();
+    c.write_all(b"NOOP\r\n").unwrap();
     c.set_timeout(Duration::from_secs(5));
-    let mut one = [0; 1];
-    c.read_exact(&mut one).unwrap();
-    assert_eq!(&one, b":");
+    let mut buf = [0; 8];
+    c.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"250 ok\r\n");
 }
 
 #[test]
