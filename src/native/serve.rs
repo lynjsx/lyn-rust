@@ -452,6 +452,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
     }
     let config = load_or_say(dir)?;
+    // An authority of the app's own network, for its connections to other servers
+    if let Some(file) = env.get("LYN_CA_FILE").filter(|f| !f.is_empty()) {
+        let text = std::fs::read_to_string(dir.join(&file)).map_err(|e| format!("LYN_CA_FILE: {}: {}", file, e))?;
+        crate::net::tls::trust(&text).map_err(|e| format!("LYN_CA_FILE: {}: {}", file, e))?;
+    }
 
     let live = LiveHub::new();
     *HUB.get_or_init(Default::default).write().unwrap() = Some(live.clone());
