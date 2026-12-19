@@ -119,7 +119,7 @@ fn h04_h05_health_and_security_headers() {
     let res = t.get("/_lyn/health");
     res.assert_ok();
     let body = res.text();
-    assert!(!body.contains("0.1.0"));
+    assert!(!body.contains("0.1.1"));
     assert!(!body.to_ascii_lowercase().contains("rust"));
     res.assert_header("X-Content-Type-Options", "nosniff");
     res.assert_header("X-Frame-Options", "SAMEORIGIN");
@@ -419,4 +419,23 @@ fn h32_h33_h34_h35_repo_hygiene_present() {
     assert!(gi.contains("*.db"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("[dependencies]"));
+}
+
+/// A request may hold an object with very many different keys: reading it must not take longer per key.
+#[test]
+fn many_keys_in_an_object_cost_no_time() {
+    let text = format!("{{{}}}", (0..200_000).map(|i| format!("\"k{i}\":{i}")).collect::<Vec<_>>().join(","));
+    let since = std::time::Instant::now();
+    let big = Json::parse(&text).unwrap();
+    assert!(since.elapsed().as_secs() < 5, "took {:?}", since.elapsed());
+    let pairs = big.as_object().unwrap();
+    assert_eq!((pairs.len(), pairs[7].0.as_str(), &pairs[199_999].1), (200_000, "k7", &Json::Int(199_999)));
+
+    // A key that comes twice keeps its first place and its last value, in small and in big objects
+    for n in [3, 15, 16, 17, 40] {
+        let text = format!("{{{},\"k1\":\"last\"}}", (0..n).map(|i| format!("\"k{i}\":{i}")).collect::<Vec<_>>().join(","));
+        let o = Json::parse(&text).unwrap();
+        let pairs = o.as_object().unwrap();
+        assert_eq!((pairs.len(), pairs[1].0.as_str(), pairs[1].1.as_str()), (n, "k1", Some("last")));
+    }
 }

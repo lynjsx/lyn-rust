@@ -4,6 +4,7 @@
 //! - Invalid UTF-8 replacement with U+FFFD (`sanitize_utf8`, H-27)
 //! - Insertion-order preserving object maps (`Vec<(String, Json)>`).
 
+use std::collections::HashMap;
 use std::fmt;
 
 pub const MAX_JSON_DEPTH: usize = 64;
@@ -47,6 +48,36 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
+/// The members of an object while it is built. From 16 on their places are kept in a map (hashed with a
+/// key of this process), so that an object with very many keys, as a request can hold, costs no time.
+#[derive(Default)]
+struct Members {
+    entries: Vec<(String, Json)>,
+    places: HashMap<String, usize>,
+}
+
+impl Members {
+    fn insert(&mut self, key: String, val: Json) {
+        if self.entries.len() >= 16 && self.places.is_empty() {
+            self.places = self.entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+        }
+        let at = if self.places.is_empty() {
+            self.entries.iter().position(|(k, _)| *k == key)
+        } else {
+            self.places.get(&key).copied()
+        };
+        match at {
+            Some(i) => self.entries[i].1 = val,
+            None => {
+                if !self.places.is_empty() {
+                    self.places.insert(key.clone(), self.entries.len());
+                }
+                self.entries.push((key, val));
+            }
+        }
+    }
+}
+
 impl Json {
     pub fn object() -> Self {
         Json::Object(Vec::new())
@@ -61,11 +92,11 @@ impl Json {
         I: IntoIterator<Item = (K, Json)>,
         K: Into<String>,
     {
-        let mut obj = Json::Object(Vec::new());
+        let mut obj = Members::default();
         for (k, v) in pairs {
             obj.insert(k.into(), v);
         }
-        obj
+        Json::Object(obj.entries)
     }
 
     pub fn insert(&mut self, key: impl Into<String>, val: Json) {
@@ -439,11 +470,11 @@ impl<'a> Parser<'a> {
             return Err(JsonError::MaxDepthExceeded);
         }
         self.pos += 1; // '{'
-        let mut obj = Json::Object(Vec::new());
+        let mut obj = Members::default();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(obj);
+            return Ok(Json::Object(obj.entries));
         }
         loop {
             self.skip_ws();
@@ -469,7 +500,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(obj);
+                    return Ok(Json::Object(obj.entries));
                 }
                 Some(c) => return Err(JsonError::UnexpectedChar(c as char, self.pos)),
                 None => return Err(JsonError::UnexpectedEof),
