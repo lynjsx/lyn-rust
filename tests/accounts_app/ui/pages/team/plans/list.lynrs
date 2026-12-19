@@ -1,0 +1,9 @@
+#[middleware("stamp")]
+pub fn List() -> Node {
+    let page: i64 = Page::query("page", 1);
+    let per = Page::query("per", 10);
+    let all = Page::query("all", false);
+    let word = Page::query("word", "none");
+    let mut shown = state(0);
+    return (<div><p>page {page + 1} of {per}, {if all { "all" } else { "some" }}, {word}</p><button onClick={|| shown = Page::query("page", 1) + 1}>{shown}</button></div>);
+}

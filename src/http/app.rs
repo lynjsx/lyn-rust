@@ -10,6 +10,7 @@
 //! 7. Global middleware pipeline + CORS + parameterized `Router` (pages & JSON/multipart endpoints) + custom 404.
 //! 8. Default `SecurityHeaders` applied to every response unless disabled/overridden (H-05).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -46,6 +47,25 @@ pub struct RequestProfile {
 /// Who is asking: the id that becomes `Request::user_id`.
 pub type IdentityFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
 
+/// The value of a context for a request.
+pub type ContextFn = Arc<dyn Fn(&Request) -> Json + Send + Sync>;
+
+/// The contexts that the app gives: by name, whether pages may show it, and its value.
+#[derive(Clone, Default)]
+pub struct Contexts(BTreeMap<String, (bool, ContextFn)>);
+
+impl std::fmt::Debug for Contexts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+impl Contexts {
+    pub fn get(&self, name: &str) -> Option<&(bool, ContextFn)> {
+        self.0.get(name)
+    }
+}
+
 pub type ProfilerHook = Arc<dyn Fn(RequestProfile) + Send + Sync>;
 
 #[derive(Clone)]
@@ -61,6 +81,7 @@ pub struct App {
     pub trusted_proxies: Vec<String>,
     pub trusted_origins: Vec<String>,
     pub rpc_path: String,
+    contexts: Option<Arc<Contexts>>,
     studio_handler: Arc<RwLock<Option<RouteHandler>>>,
     admin_handler: Arc<RwLock<Option<(String, RouteHandler)>>>,
     hmr_handler: Arc<RwLock<Option<RouteHandler>>>,
@@ -92,6 +113,7 @@ impl App {
             trusted_proxies: Vec::new(),
             trusted_origins: Vec::new(),
             rpc_path: "/_lyn/rpc".to_string(),
+            contexts: None,
             studio_handler: Arc::new(RwLock::new(None)),
             admin_handler: Arc::new(RwLock::new(None)),
             hmr_handler: Arc::new(RwLock::new(None)),
@@ -126,6 +148,13 @@ impl App {
 
     pub fn set_public_dir(&mut self, dir: impl Into<PathBuf>) {
         self.public_dir = Some(dir.into());
+    }
+
+    /// The value of the context `name` for each request that asks for it: `Request::context` in the app's code, and
+    /// `context("name")` in components if `shown`, which puts it in the page's source.
+    pub fn provide_context(&mut self, name: impl Into<String>, shown: bool, f: ContextFn) {
+        let all = Arc::make_mut(self.contexts.get_or_insert_with(Default::default));
+        all.0.insert(name.into(), (shown, f));
     }
 
     pub fn mount_studio(&self, handler: RouteHandler) {
@@ -188,6 +217,7 @@ impl App {
         let path = req.path.clone();
         crate::db::watch_queries();
         req.is_https = req.is_https_effective(&self.trusted_proxies);
+        req.contexts = self.contexts.clone();
         req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
 
         // H-01: Studio & HMR are answered BEFORE global middleware and CORS, and disabled in production

@@ -309,14 +309,14 @@ fn pages_are_found_and_fill_their_forms() {
     assert_eq!((status, length, body.as_str()), (200, page.len().to_string().as_str(), ""));
 }
 
-/// There is one layout, and saying so twice is an error.
+/// Browsers tell layouts apart by the names of their functions.
 #[test]
-fn a_second_layout_is_an_error() {
+fn two_layouts_with_one_name_are_an_error() {
     let file = |p: &str, what: &str| (p.to_string(), format!("pub fn {what}(children: Node) -> Node {{ return (<div>{{children}}</div>); }}"));
-    let app = lyn::native::codegen::translate(vec![file("ui/pages/admin/layout.lynrs", "Admin"), file("ui/pages/layout.lynrs", "All")], "ui/pages");
-    let says: Vec<_> = app.problems.iter().map(|p| format!("{} {} {}", p.file, p.code, p.message)).collect();
-    assert_eq!(says.len(), 1, "{says:?}");
-    assert!(says[0].starts_with("ui/pages/layout.lynrs LYNRS010 ui/pages/admin/layout.lynrs is the layout of all pages already"), "{says:?}");
+    let says = |files: Vec<(String, String)>| lyn::native::codegen::translate(files, "ui/pages").problems.iter().map(|p| format!("{} {} {}", p.file, p.code, p.message)).collect::<Vec<_>>();
+    assert_eq!(says(vec![file("ui/pages/admin/layout.lynrs", "Admin"), file("ui/pages/layout.lynrs", "All")]), Vec::<String>::new());
+    let twice = says(vec![file("ui/pages/admin/layout.lynrs", "Layout"), file("ui/pages/layout.lynrs", "Layout")]);
+    assert!(twice.len() == 1 && twice[0].starts_with("ui/pages/layout.lynrs LYNRS010 Layout is also the layout in ui/pages/admin/layout.lynrs"), "{twice:?}");
 }
 
 /// `lynrs` in a folder: its exit code, and what it says.

@@ -1,0 +1,19 @@
+pub fn LeakedPlan() -> Node {
+    let mut plan: String = context("plan");
+    return (<p onClick={|| plan = "x"}>{plan}</p>);
+}
+pub fn Plan() -> Node {
+    return (<LeakedPlan />);
+}
+
+#[route("GET", "/api/plan")]
+#[middleware("stamp")]
+pub fn api_plan(req: &Request) -> Result<String, RpcError> {
+    req.context("plan")
+}
+
+#[route("GET", "/api/team")]
+#[middleware("team")]
+pub fn api_team() -> String {
+    "the team".into()
+}

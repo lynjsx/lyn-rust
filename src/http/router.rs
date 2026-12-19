@@ -86,7 +86,7 @@ impl Router {
         let norm_path = normalize_path(path);
         let method_upper = method.to_ascii_uppercase();
         // Of the patterns that fit, the one with fixed text where the others have a parameter: /blog/new before /blog/{slug}
-        let mut best: Option<(Vec<bool>, &Route, BTreeMap<String, String>)> = None;
+        let mut best: Option<(Vec<u8>, &Route, BTreeMap<String, String>)> = None;
         for route in &self.routes {
             let method_ok = route.method == "ANY"
                 || route.method == method_upper
@@ -95,7 +95,7 @@ impl Router {
                 continue;
             }
             if let Some(params) = match_pattern(&route.pattern, &norm_path) {
-                let loose: Vec<bool> = route.pattern.split('/').filter(|s| !s.is_empty()).map(is_param).collect();
+                let loose: Vec<u8> = route.pattern.split('/').filter(|s| !s.is_empty()).map(|s| if is_rest(s) { 2 } else { is_param(s) as u8 }).collect();
                 if best.as_ref().is_none_or(|b| loose < b.0) {
                     best = Some((loose, route, params));
                 }
@@ -121,6 +121,11 @@ fn is_param(segment: &str) -> bool {
     segment.starts_with(':') || (segment.starts_with('{') && segment.ends_with('}') && segment.len() > 2)
 }
 
+/// `{path*}`: this segment and all after it. Only at the end of a pattern.
+fn is_rest(segment: &str) -> bool {
+    segment.starts_with('{') && segment.ends_with("*}") && segment.len() > 3
+}
+
 /// The parameters of `pattern` in `path`, decoded: `%20` is a space. None when it doesn't fit.
 pub fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, String>> {
     let np = normalize_path(pattern);
@@ -129,10 +134,26 @@ pub fn match_pattern(pattern: &str, path: &str) -> Option<BTreeMap<String, Strin
     }
     let pat_segs: Vec<&str> = np.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     let path_segs: Vec<&str> = path.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let mut params = BTreeMap::new();
+    let (pat_segs, path_segs) = match pat_segs.split_last() {
+        Some((last, before)) if is_rest(last) => {
+            if path_segs.len() < pat_segs.len() {
+                return None;
+            }
+            let (fixed, rest) = path_segs.split_at(before.len());
+            let mut parts = Vec::new();
+            for r in rest {
+                // (it reads like the path of a file, and is used as one sooner or later)
+                parts.push(percent_decode(r).filter(|p| !matches!(p.as_str(), "." | "..") && !p.contains(['/', '\\', '\0']))?);
+            }
+            params.insert(last[1..last.len() - 2].to_string(), parts.join("/"));
+            (before.to_vec(), fixed.to_vec())
+        }
+        _ => (pat_segs, path_segs),
+    };
     if pat_segs.len() != path_segs.len() {
         return None;
     }
-    let mut params = BTreeMap::new();
     for (ps, actual) in pat_segs.iter().zip(path_segs.iter()) {
         if is_param(ps) {
             let name = ps.trim_start_matches(['{', ':']).trim_end_matches('}');
@@ -160,6 +181,23 @@ mod tests {
         assert!(r.match_route("GET", "/products/%zz").is_none() && r.match_route("GET", "/%70roducts/a").is_none());
         assert!(r.match_route("GET", "//evil.test/products/uji-matcha").is_none());
         assert!(r.match_route("GET", "http://evil.test/products/uji-matcha").is_none());
+    }
+
+    #[test]
+    fn a_parameter_can_be_several_segments() {
+        let mut r = Router::new();
+        for p in ["/docs/{path*}", "/docs/{one}", "/docs/intro", "/docs/api/{rest*}"] {
+            r.get(p, |_| Response::text(200, "ok"));
+        }
+        let on = |path: &str| r.match_route("GET", path).map(|(r, p)| (r.pattern.clone(), p.into_values().next().unwrap_or_default()));
+        let is = |p: &str, v: &str| Some((p.to_string(), v.to_string()));
+        assert_eq!(on("/docs/a/b%20c/d"), is("/docs/{path*}", "a/b c/d"));
+        assert_eq!(on("/docs/a"), is("/docs/{one}", "a"));
+        assert_eq!(on("/docs/intro"), is("/docs/intro", ""));
+        assert_eq!(on("/docs/api/x/y"), is("/docs/api/{rest*}", "x/y"));
+        for none in ["/docs", "/docs/a/../b", "/docs/a/%2e%2e/b", "/docs/a/%2E/b", "/docs/a/..%2f..%2fetc/b", "/docs/a/%5c/b", "/docs/a/%00/b", "/docs/a/%zz/b"] {
+            assert_eq!(on(none), None, "{none}");
+        }
     }
 
     #[test]

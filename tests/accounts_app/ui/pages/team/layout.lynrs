@@ -1,0 +1,5 @@
+pub fn TeamLayout(children: Node) -> Node {
+    Page::title("The team");
+    let mut open = state(false);
+    return (<section class="team"><button onClick={|| open = !open}>{if open { "Less" } else { "More" }}</button>{children}</section>);
+}

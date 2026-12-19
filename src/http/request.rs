@@ -172,6 +172,7 @@ pub struct Request {
     pub user_id: Option<String>,
     pub user_email: Option<String>,
     pub user_roles: Vec<String>,
+    pub(crate) contexts: Option<std::sync::Arc<crate::http::app::Contexts>>,
 }
 
 impl Request {
@@ -201,6 +202,7 @@ impl Request {
             user_id: None,
             user_email: None,
             user_roles: Vec::new(),
+            contexts: None,
         }
     }
 
@@ -223,6 +225,13 @@ impl Request {
 
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    /// The value that the app's setup gives for a context, with `s.context()` or `s.server_context()`. The error is for the
+    /// log: a name that the setup doesn't have, or a value of another type.
+    pub fn context<T: crate::native::rt::FromJson>(&self, name: &str) -> Result<T, crate::http::RpcError> {
+        let of = self.contexts.as_ref().and_then(|c| c.get(name)).ok_or_else(|| crate::http::RpcError::internal(format!("The setup gives no context {:?}", name)))?;
+        T::from_json(&(of.1)(self)).map_err(|e| crate::http::RpcError::internal(format!("The context {:?} {}", name, e)))
     }
 
     pub fn cookie(&self, name: &str) -> Option<&str> {

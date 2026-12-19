@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::auth::AuthManager;
-use super::{object, Comp, Here, HERE};
+use super::{object, Comp, Given, Here, HERE};
 pub use crate::admin::AdminParam;
 use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
 use crate::auth::Permissions;
@@ -17,6 +18,7 @@ use crate::core::{escape_html, Node};
 use crate::db::{Connection, Migrator};
 use crate::dev::{render_error_page, Function, Profiler, Studio};
 use crate::http::security::{is_dev_request_allowed, is_local_redirect, trusted_proxies};
+use crate::http::middleware::MiddlewareFn;
 use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
@@ -36,6 +38,8 @@ pub struct Guard {
     pub ability: Option<&'static str>,
     pub redirect: Option<&'static str>,
     pub permissions: &'static [&'static str],
+    /// Names of `s.middleware()`, in the order in which they run
+    pub middleware: &'static [&'static str],
     /// At most so many, in so many seconds; functions with the same name for it (not "") count together
     pub rate: Option<(u32, u64, &'static str)>,
 }
@@ -47,6 +51,16 @@ pub struct Page {
     pub file: &'static str,
     pub render: Render,
     pub guard: Guard,
+    /// Those of `Spec::layouts` that are around it, the outermost first
+    pub layouts: &'static [usize],
+}
+
+/// What is around the pages of a folder.
+pub struct Layout {
+    /// Its function, whose name the browser knows it by
+    pub name: &'static str,
+    pub file: &'static str,
+    pub render: Render,
 }
 
 pub struct Endpoint {
@@ -96,8 +110,10 @@ pub struct Spec {
     pub permissions: &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)],
     /// Each with a function whose data it tells about
     pub channels: &'static [(&'static str, &'static str)],
-    pub layout: Option<Render>,
+    pub layouts: &'static [Layout],
     pub not_found: Option<Render>,
+    /// The layouts around the page that isn't found
+    pub outer: &'static [usize],
     pub setup: Option<fn(&mut Setup) -> Result<(), String>>,
 }
 
@@ -122,9 +138,31 @@ pub struct Setup<'a> {
     migrations: PathBuf,
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
+    middlewares: BTreeMap<String, MiddlewareFn>,
+    everywhere: Vec<MiddlewareFn>,
 }
 
 impl Setup<'_> {
+    /// Code around the pages, endpoints and server functions with `#[middleware("name")]`. It runs after their other guards,
+    /// so `req.user_id` says who is asking. Without `next(req)`, its response is the answer.
+    pub fn middleware(&mut self, name: impl Into<String>, f: impl Fn(&mut Request, &dyn Fn(&mut Request) -> Response) -> Response + Send + Sync + 'static) {
+        self.middlewares.insert(name.into(), Arc::new(f));
+    }
+    /// As `middleware()`, around every page, endpoint and server function. They run in the order in which they are added,
+    /// before those that a function names.
+    pub fn middleware_everywhere(&mut self, f: impl Fn(&mut Request, &dyn Fn(&mut Request) -> Response) -> Response + Send + Sync + 'static) {
+        self.everywhere.push(Arc::new(f));
+    }
+    /// The first value of a context for each request: `context("theme")` in a component starts with it, and it is in the
+    /// page's source. `s.context("theme", |req| req.cookie("theme").unwrap_or("light").to_string())`
+    pub fn context<T: super::ToJson>(&mut self, name: impl Into<String>, f: impl Fn(&Request) -> T + Send + Sync + 'static) {
+        self.app.provide_context(name, true, Arc::new(move |req| f(req).to_json()));
+    }
+    /// A value that the server's code reads with `req.context("plan")`, and that no component can send to the browser as a
+    /// context.
+    pub fn server_context<T: super::ToJson>(&mut self, name: impl Into<String>, f: impl Fn(&Request) -> T + Send + Sync + 'static) {
+        self.app.provide_context(name, false, Arc::new(move |req| f(req).to_json()));
+    }
     /// Who is asking: the id that `#[auth]` needs and permissions are given to. Without it, whoever may use the Admin
     /// Console is the one user there is.
     pub fn user(&mut self, f: impl Fn(&Request) -> Option<String> + Send + Sync + 'static) {
@@ -225,6 +263,8 @@ struct Shared {
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
     limits: RateLimiter,
+    middlewares: BTreeMap<String, MiddlewareFn>,
+    everywhere: Vec<MiddlewareFn>,
     /// Where `lynrs serve` says how the last build went
     status: Option<PathBuf>,
 }
@@ -261,6 +301,45 @@ impl Shared {
         let may = g.permissions.iter().all(|p| self.perms.check(Some(&user), p))
             && g.ability.is_none_or(|a| self.ability.as_ref().is_some_and(|f| f(req, a)) || (self.ability.is_none() && self.user.is_none()));
         if may { Ok(()) } else { Err(Refused { status: 403, message: "Forbidden", retry: 0 }) }
+    }
+
+    /// Runs `last` inside the middlewares of a function. `None` without any: there is nothing to do around it.
+    fn around(&self, g: &Guard, name: &str, req: &mut Request, last: &dyn Fn(&mut Request) -> Response) -> Option<Response> {
+        if self.everywhere.is_empty() && g.middleware.is_empty() {
+            return None;
+        }
+        let mut all = crate::http::Pipeline::new();
+        for f in &self.everywhere {
+            all.push("", f.clone());
+        }
+        for n in g.middleware {
+            match self.middlewares.get(*n) {
+                Some(f) => all.push(*n, f.clone()),
+                // (the app doesn't start with such a name)
+                None => return Some(Response::text(500, "Internal Server Error")),
+            }
+        }
+        Some(catch_unwind(AssertUnwindSafe(|| all.run(req, last))).unwrap_or_else(|e| failed(self.production, &format!("a middleware of {}", name), e)))
+    }
+
+    /// The same for a function that gives a value instead of a response. A middleware that doesn't go on, or that turns the
+    /// answer into an error, is the function's error.
+    fn around_call<T>(&self, g: &Guard, name: &str, req: &Request, call: &dyn Fn(&Request) -> Result<T, RpcError>) -> Result<T, RpcError> {
+        if self.everywhere.is_empty() && g.middleware.is_empty() {
+            return call(req);
+        }
+        let got = std::cell::RefCell::new(None);
+        let res = self.around(g, name, &mut req.clone(), &|r| {
+            let v = call(r);
+            let status = v.as_ref().err().map_or(200, |e| e.status);
+            *got.borrow_mut() = Some((status, v));
+            Response::new(status, Vec::new())
+        });
+        let res = res.unwrap_or_else(|| Response::text(500, "Internal Server Error"));
+        match got.into_inner() {
+            Some((status, v)) if res.status == status || res.status < 400 => v,
+            _ => Err(refusal(&res)),
+        }
     }
 
     /// Whether who asks in the Admin Console has an ability or a permission.
@@ -308,27 +387,44 @@ fn refuse(r: Refused, redirect: Option<&str>, page: bool) -> Response {
     res
 }
 
+/// What a middleware answered, as the error of a server function.
+fn refusal(res: &Response) -> RpcError {
+    let text = std::str::from_utf8(&res.body).unwrap_or("");
+    let kind = res.header("Content-Type").unwrap_or("");
+    let said = if kind.starts_with("application/json") {
+        Json::parse(text).ok().and_then(|j| j.get("error").and_then(Json::as_str).map(str::to_string))
+    } else {
+        kind.starts_with("text/plain").then(|| text.to_string())
+    };
+    let status = if res.status < 400 { 403 } else { res.status };
+    if status >= 500 {
+        return RpcError::new(status, "Internal Server Error");
+    }
+    RpcError::new(status, said.filter(|s| !s.trim().is_empty() && s.len() <= 500).unwrap_or_else(|| if status == 401 { "Please sign in".into() } else { "Forbidden".into() }))
+}
+
 fn failed(production: bool, what: &str, e: Box<dyn std::any::Any + Send>) -> Response {
     let message = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
     eprintln!("[lyn] {} panicked: {}", what, message);
     render_error_page(production, &format!("{} panicked", what), &message, None, None)
 }
 
-fn begin(prefix: &'static str, req: &Request, grants: Vec<String>, slot: Option<Node>) {
-    HERE.with(|h| *h.borrow_mut() = Here { prefix, path: req.path.clone(), query: req.query.clone(), grants, slot, ..Default::default() });
+fn begin(prefix: &'static str, req: &Request, grants: Vec<String>, slot: Option<Node>, given: Option<Rc<Given>>) {
+    HERE.with(|h| *h.borrow_mut() = Here { prefix, path: req.path.clone(), query: req.query.clone(), grants, slot, given, ..Default::default() });
 }
 
 fn end() -> Here {
     HERE.with(|h| std::mem::take(&mut *h.borrow_mut()))
 }
 
-fn page(sh: &Shared, req: &mut Request, render: Render, name: &str, status: u16) -> Response {
+fn page(sh: &Shared, req: &mut Request, render: Render, name: &str, status: u16, layouts: &[usize]) -> Response {
     if let Some(e) = sh.build_error() {
         return build_failed(&e);
     }
     let user = sh.user(req);
     let grants = user.as_deref().map(|u| sh.perms.effective_permissions(u)).unwrap_or_default();
-    begin("i", req, grants.clone(), None);
+    let given = Given::of(req);
+    begin("i", req, grants.clone(), None, given.clone());
     let body = catch_unwind(AssertUnwindSafe(|| render(req)));
     let here = end();
     let body = match body {
@@ -337,34 +433,57 @@ fn page(sh: &Shared, req: &mut Request, render: Render, name: &str, status: u16)
         Ok(Err(r)) => return r,
         Err(e) => return failed(sh.production, name, e),
     };
-    if let Some(to) = &here.redirect {
-        return if is_local_redirect(to) {
-            Response::redirect(to, 302).unwrap_or_else(|e| Response::text(500, e))
-        } else {
-            failed(sh.production, name, Box::new(format!("Page::redirect({:?}) leaves this site: give a path (/...)", to)))
-        };
+    if let Some(r) = sent_away(sh, name, &here) {
+        return r;
     }
-    let has_layout = sh.spec.layout.is_some();
-    let slot = Node::Element { tag: "lyn-slot".into(), attrs: vec![crate::core::Attr::str("data-pe-slot", if has_layout { "Layout" } else { "" })], children: vec![body] };
-    let (tree, outer) = match sh.spec.layout {
-        None => (slot, Here::default()),
-        Some(layout) => {
-            begin("l", req, grants.clone(), Some(slot));
-            let l = catch_unwind(AssertUnwindSafe(|| layout(req)));
-            let outer = end();
-            match l {
-                Ok(Ok(n)) => (n, outer),
-                Ok(Err(r)) => return r,
-                Err(e) => return failed(sh.production, "Layout", e),
-            }
+    let slot = |of: &str, child: Node| Node::Element { tag: "lyn-slot".into(), attrs: vec![crate::core::Attr::str("data-pe-slot", of)], children: vec![child] };
+    // From the page outwards. Each layout is asked after what is in it, as it has that as its `children`
+    let (mut tree, mut inner) = (body, Vec::new());
+    for (depth, i) in layouts.iter().enumerate().rev() {
+        let l = &sh.spec.layouts[*i];
+        const PREFIXES: [&str; 8] = ["l", "la", "lb", "lc", "ld", "le", "lf", "lg"];
+        begin(PREFIXES[depth.min(7)], req, grants.clone(), Some(slot(l.name, tree)), given.clone());
+        let made = catch_unwind(AssertUnwindSafe(|| (l.render)(req)));
+        let of = end();
+        tree = match made {
+            Ok(Ok(n)) => n,
+            Ok(Err(r)) => return r,
+            Err(e) => return failed(sh.production, l.name, e),
+        };
+        if let Some(r) = sent_away(sh, l.name, &of) {
+            return r;
         }
-    };
-    document(sh, tree, here, outer, &grants, status)
+        inner.push(of);
+    }
+    // (what changes when the visitor goes to a page that shares no layout with this one)
+    let root = layouts.first().is_some_and(|i| root_layout(sh.spec, *i));
+    if !root {
+        tree = slot("", tree);
+    }
+    let names: Vec<&str> = layouts.iter().map(|i| sh.spec.layouts[*i].name).collect();
+    inner.reverse();
+    let outer = if root { inner.remove(0) } else { Here::default() };
+    document(sh, tree, here, inner, outer, &names, &grants, status)
+}
+
+/// Whether a layout is around every page, so that its scripts need not come again with each.
+fn root_layout(spec: &Spec, i: usize) -> bool {
+    spec.outer.first() == Some(&i)
+}
+
+/// The answer, when `Page::redirect` said to go elsewhere.
+fn sent_away(sh: &Shared, name: &str, here: &Here) -> Option<Response> {
+    let to = here.redirect.as_ref()?;
+    Some(if is_local_redirect(to) {
+        Response::redirect(to, 302).unwrap_or_else(|e| Response::text(500, e))
+    } else {
+        failed(sh.production, name, Box::new(format!("Page::redirect({:?}) leaves this site: give a path (/...)", to)))
+    })
 }
 
 fn not_found(sh: &Shared, req: &mut Request) -> Response {
     match sh.spec.not_found {
-        Some(r) => page(sh, req, r, "NotFound", 404),
+        Some(r) => page(sh, req, r, "NotFound", 404, sh.spec.outer),
         None => Response::text(404, "Not Found"),
     }
 }
@@ -388,11 +507,19 @@ fn script(js: &str) -> String {
     js.replace("</", "<\\/").replace("<!--", "<\\!--")
 }
 
-fn document(sh: &Shared, tree: Node, here: Here, outer: Here, grants: &[String], status: u16) -> Response {
+/// `outer`: what the layout of all pages needs; `inner`: each layout below it.
+#[allow(clippy::too_many_arguments)]
+fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, layouts: &[&str], grants: &[String], status: u16) -> Response {
     let mut flags = FeatureFlags::default();
     let mut helpers = BTreeSet::new();
     let layout_js = scripts_of(&outer.islands, &mut flags, &mut helpers);
-    let page_js = scripts_of(&here.islands, &mut flags, &mut helpers);
+    let mut below: Vec<&'static Comp> = Vec::new();
+    for c in inner.iter().flat_map(|h| &h.islands).chain(&here.islands) {
+        if !below.iter().any(|b| std::ptr::eq(*b, *c)) {
+            below.push(c);
+        }
+    }
+    let page_js = scripts_of(&below, &mut flags, &mut helpers);
     let body = tree.render();
     let mut scripts = String::new();
     if !layout_js.is_empty() || !page_js.is_empty() || sh.hot {
@@ -422,14 +549,14 @@ fn document(sh: &Shared, tree: Node, here: Here, outer: Here, grants: &[String],
     if sh.spa {
         meta("lyn-navigation", "spa");
         meta("lyn-version", runtime_version());
-        if sh.spec.layout.is_some() {
-            meta("lyn-layouts", "Layout");
+        if !sh.spec.layouts.is_empty() {
+            meta("lyn-layouts", &layouts.join(","));
         }
     }
     if sh.hot {
         meta("lyn-hmr", "/_lyn/hmr");
     }
-    let own: String = outer.head.iter().chain(&here.head).map(|h| format!("{}\n", h)).collect();
+    let own: String = outer.head.iter().chain(inner.iter().flat_map(|h| &h.head)).chain(&here.head).map(|h| format!("{}\n", h)).collect();
     if sh.favicon && !own.contains("rel=\"icon\"") {
         head.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n");
     }
@@ -437,7 +564,7 @@ fn document(sh: &Shared, tree: Node, here: Here, outer: Here, grants: &[String],
         head.push_str(&format!("<link rel=\"stylesheet\" href=\"{}\">\n", css));
     }
     head.push_str(&own);
-    let title = here.title.or(outer.title).unwrap_or_else(|| sh.name.clone());
+    let title = here.title.or(inner.into_iter().rev().find_map(|h| h.title)).or(outer.title).unwrap_or_else(|| sh.name.clone());
     let mut r = Response::html(
         status,
         format!(
@@ -511,7 +638,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
-    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None };
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new() };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
     }
@@ -527,6 +654,16 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             }
         };
         perms.assign_role_to_user(ADMIN_USER, role)?;
+    }
+    let (middlewares, everywhere) = (std::mem::take(&mut setup.middlewares), std::mem::take(&mut setup.everywhere));
+    let named = (spec.pages.iter().map(|p| (p.name, p.file, &p.guard)))
+        .chain(spec.endpoints.iter().map(|e| (e.name, e.file, &e.guard)))
+        .chain(spec.rpcs.iter().map(|r| (r.name, r.file, &r.guard)))
+        .chain(spec.admin.iter().map(|a| (a.name, a.file, &a.guard)));
+    for (name, file, g) in named {
+        if let Some(m) = g.middleware.iter().find(|m| !middlewares.contains_key(**m)) {
+            return Err(format!("{}: {} has #[middleware({:?})], and the setup has no s.middleware({:?}, ...)", file, name, m, m));
+        }
     }
     let schedule = setup.schedule.clone();
     if let Some(db) = &setup.db {
@@ -548,6 +685,8 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         user,
         ability,
         limits: RateLimiter::new(),
+        middlewares,
+        everywhere,
         status,
     });
 
@@ -564,7 +703,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         let s = sh.clone();
         live.channel(*channel, move |req, _| {
             spec.channels.iter().filter(|c| c.0 == *channel).any(|(_, f)| {
-                spec.rpcs.iter().find(|r| r.name == *f).is_some_and(|r| s.check(&Guard { rate: None, ..r.guard }, f, req).is_ok())
+                spec.rpcs.iter().find(|r| r.name == *f).is_some_and(|r| s.check(&Guard { rate: None, ..r.guard }, f, req).is_ok() && s.around_call(&r.guard, f, req, &|_| Ok(())).is_ok())
             })
         });
     }
@@ -598,7 +737,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             handler: Arc::new(move |req, args| match catch_unwind(AssertUnwindSafe(|| {
                 let req = &s.in_console(req);
                 s.check(&a.guard, name, req).map_err(|r| RpcError::new(r.status, r.message))?;
-                call(req, args)
+                s.around_call(&a.guard, name, req, &|r| call(r, args))
             })) {
                 Ok(r) => r.map_err(|e| if e.user_facing || !production { e.message } else { "Internal Server Error".into() }),
                 Err(_) => Err(format!("{}() panicked: the server's log says where", name)),
@@ -615,9 +754,12 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             kind: "page".into(),
             auth_ability: p.guard.ability.map(Into::into),
             permissions: p.guard.permissions.iter().map(|p| p.to_string()).collect(),
-            middlewares: vec![],
+            middlewares: p.guard.middleware.iter().map(|m| m.to_string()).collect(),
             handler: Arc::new(move |req| match s.check(&p.guard, p.name, req) {
-                Ok(()) => page(&s, req, p.render, p.name, 200),
+                Ok(()) => {
+                    let show = |req: &mut Request| page(&s, req, p.render, p.name, 200, p.layouts);
+                    s.around(&p.guard, p.name, req, &show).unwrap_or_else(|| show(req))
+                }
                 Err(r) => refuse(r, p.guard.redirect, true),
             }),
         });
@@ -631,18 +773,19 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             kind: "endpoint".into(),
             auth_ability: e.guard.ability.map(Into::into),
             permissions: e.guard.permissions.iter().map(|p| p.to_string()).collect(),
-            middlewares: vec![],
+            middlewares: e.guard.middleware.iter().map(|m| m.to_string()).collect(),
             handler: Arc::new(move |req| {
                 if let Err(r) = s.check(&e.guard, e.name, req) {
                     return refuse(r, None, false);
                 }
-                match catch_unwind(AssertUnwindSafe(|| (e.call)(req))) {
+                let call = |req: &mut Request| match catch_unwind(AssertUnwindSafe(|| (e.call)(req))) {
                     Ok(Ok(r) | Err(r)) => r,
                     Err(x) => {
                         let _ = failed(s.production, e.name, x);
                         Response::json_raw(500, r#"{"error":"Internal Server Error"}"#)
                     }
-                }
+                };
+                s.around(&e.guard, e.name, req, &call).unwrap_or_else(|| call(req))
             }),
         });
     }
@@ -653,10 +796,12 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             if args.len() > r.params.len() {
                 return Err(RpcError::bad_request(format!("{}() takes {} values", r.name, r.params.len())));
             }
-            catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| {
-                let m = x.downcast_ref::<String>().cloned().or_else(|| x.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-                eprintln!("[lyn] {}() panicked: {}", r.name, m);
-                Err(RpcError::internal(format!("{}() panicked: {}", r.name, m)))
+            s.around_call(&r.guard, r.name, req, &|req| {
+                catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| {
+                    let m = x.downcast_ref::<String>().cloned().or_else(|| x.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                    eprintln!("[lyn] {}() panicked: {}", r.name, m);
+                    Err(RpcError::internal(format!("{}() panicked: {}", r.name, m)))
+                })
             })
         });
         if !r.service.is_empty() {
@@ -700,6 +845,7 @@ fn functions(spec: &'static Spec) -> Vec<Function> {
         if let Some((max, secs, _)) = g.rate {
             guards.push(format!("rate_limit({} in {} s)", max, secs));
         }
+        guards.extend(g.middleware.iter().map(|m| format!("middleware({:?})", m)));
         Function { kind, method: method.into(), path: path.into(), name: name.into(), file: file.into(), guards, open, ..Default::default() }
     };
     let names = |list: &[&str]| list.iter().map(|p| p.to_string()).collect();

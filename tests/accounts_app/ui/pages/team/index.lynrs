@@ -1,0 +1,5 @@
+#[auth(redirect = "/login")]
+#[middleware("team")]
+pub fn TeamHome() -> Node {
+    return (<p>Hello team</p>);
+}

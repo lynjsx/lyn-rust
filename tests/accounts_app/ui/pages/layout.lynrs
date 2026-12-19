@@ -1,0 +1,7 @@
+use crate::bootstrap::auth;
+
+pub fn Layout(children: Node, req: &Request) -> Node {
+    Page::title("Accounts");
+    let who = auth().user(req).map_or("nobody".to_string(), |u| u.name);
+    return (<div class="all"><header>Signed in: {who} <ThemeName /></header>{children}</div>);
+}

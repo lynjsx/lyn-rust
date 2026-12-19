@@ -481,7 +481,13 @@ impl<'a> Scope<'a> {
         }
         let first = first.or(many);
         let wants = if hook == "state" { 1 } else { 2 };
-        if args.len() != wants || (wants == 2 && first.is_none()) {
+        // (`let mut theme: String = context("theme");`: the app's setup has the value)
+        let given = hook == "context" && args.len() == 1 && first.is_some();
+        if given && ty.is_none() {
+            self.errors.push((e.span.start, "LYNRS003", format!("say the type of a context whose first value is the setup's: let mut {}: String = context(...);", name)));
+            return;
+        }
+        if !given && args.len() != wants || (wants == 2 && first.is_none()) {
             let how = if wants == 1 { "state(first value)" } else if hook == "context" { "context(\"name\", first value)" } else { "live(\"channel\", load())" };
             self.errors.push((e.span.start, "LYNRS003", format!("write {}", how)));
             return;
@@ -1009,7 +1015,11 @@ impl<'a> Scope<'a> {
             "map" => Ty::List(Box::new(args.get(1).map_or(Ty::Unknown, |c| self.closure_ty(c)))),
             "from" | "new" if p.len() > 1 && p[p.len() - 2] == "String" => Ty::Str,
             "new" if p.len() > 1 && p[p.len() - 2] == "Vec" => Ty::List(Box::new(Ty::Unknown)),
-            "path" | "query" if p.len() > 1 && p[p.len() - 2] == "Page" => Ty::Str,
+            "path" if p.len() > 1 && p[p.len() - 2] == "Page" => Ty::Str,
+            "query" if p.len() > 1 && p[p.len() - 2] == "Page" => match args.get(1).map_or(Ty::Unknown, |a| self.ty(a)) {
+                t @ (Ty::Int(..) | Ty::Float | Ty::Bool) => t,
+                _ => Ty::Str,
+            },
             _ => Ty::Unknown,
         }
     }
