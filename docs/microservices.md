@@ -32,108 +32,67 @@ pub fn Index() -> Node {
 
 `#[service]` alone changes nothing: the function runs where it is called.
 
-## Split in the setup file
-
-```rust
-// setup.rs
-use std::sync::Arc;
-use lyn::http::Response;
-use lyn::service::{Mesh, ServiceAuth, SERVICE_TOKEN_HEADER};
-use lyn::Setup;
-
-fn signed_in(req: &lyn::Request) -> Option<String> {
-    req.cookie("who").map(str::to_string) // your own check: see the Auth guide
-}
-
-fn split(s: &mut Setup) -> Result<(), String> {
-    let nodes = s.env.get_or("LYN_SPLIT_SERVICES", "");
-    let me = s.env.get("LYN_SERVICE");
-    if nodes.is_empty() && me.is_none() {
-        return Ok(()); // one process
-    }
-    let key = s.env.get("INTERNAL_SERVICE_KEY").ok_or("INTERNAL_SERVICE_KEY is missing")?;
-
-    // Calls of another service's functions go there
-    let mut mesh = Mesh::new(me.clone().unwrap_or_else(|| "gateway".into()), &key)?;
-    mesh.load_split_env(&nodes);
-    mesh.safe_to_repeat(&["yearly_total"]); // functions that only read: see below
-    s.app.rpc.set_service_forwarder(me.clone(), Arc::new(move |service, name, args, req| mesh.forward_rpc(service, name, args, req)));
-
-    let Some(me) = me else { return Ok(()) }; // the gateway
-    // A service: only signed calls come in
-    let auth = ServiceAuth::new(&key)?;
-    s.app.pipeline.push("signed", Arc::new(move |req, next| {
-        let token = req.header(SERVICE_TOKEN_HEADER).unwrap_or("").to_string();
-        match auth.verify(&token, &me, &req.method, &req.path, &req.body) {
-            Ok(call) => {
-                req.user_id = call.user_id;
-                req.visitor_ip = call.client_ip;
-                next(req)
-            }
-            Err(e) => Response::text(401, e),
-        }
-    }));
-    Ok(())
-}
-
-pub fn setup(s: &mut Setup) -> Result<(), String> {
-    s.user(signed_in);
-    split(s)
-}
-```
-
-Keep the order: middleware that you add before `split` sees unsigned requests too.
-
-## Run it
-
-`lynrs split:plan` proposes ports, one for each copy of each service:
+## Try it
 
 ```bash
-lynrs split:plan --replicas 2
-# Gateway: http://127.0.0.1:8080
-# LYN_SPLIT_SERVICES="reports=http://127.0.0.1:8081,http://127.0.0.1:8082"
-#   LYN_SERVICE=reports lynrs serve . --port 8081
-#   LYN_SERVICE=reports lynrs serve . --port 8082
+lynrs serve --split --replicas 2
+# [lynrs] split: reports=http://127.0.0.1:8081,http://127.0.0.1:8082
+# Lyn-Rust (development) on http://127.0.0.1:8080
 ```
 
-Use the [built program](building-and-deploying.md) instead of `lynrs serve`, which can't run twice in one folder:
+This starts the app, and two processes for each service on the ports after the app's. They end with `lynrs`, and one that stops by itself is started again.
+
+## On a server
+
+`lynrs split:plan --replicas 2` proposes the ports. Start the [built program](building-and-deploying.md) once for each process:
 
 ```bash
 lynrs build
 export INTERNAL_SERVICE_KEY=…        # from: lynrs service:keygen
-export LYN_SPLIT_SERVICES="reports=http://127.0.0.1:8081,http://127.0.0.1:8082"
 LYN_SERVICE=reports ./dist/app --port 8081 &
 LYN_SERVICE=reports ./dist/app --port 8082 &
-./dist/app --port 8080
+LYN_SPLIT_SERVICES="reports=http://127.0.0.1:8081,http://127.0.0.1:8082" ./dist/app --port 8080
 ```
 
 | Variable | |
 | --- | --- |
-| `LYN_SPLIT_SERVICES` | `name=address,address;name=address`. Plain `http://` only |
-| `LYN_SERVICE` | Which service this process is. Without it, it is the gateway |
-| `INTERNAL_SERVICE_KEY` | The same everywhere, at least 32 bytes |
+| `LYN_SERVICE` | This process is that service. Without it, it is the app that visitors reach |
+| `LYN_SPLIT_SERVICES` | Where the services are: `name=address,address;name=address`. One that isn't named runs in the app itself |
+| `INTERNAL_SERVICE_KEY` | The same everywhere, at least 32 bytes. A split app doesn't start without it |
 
-Only the setup code above reads these variables. Visitors reach the gateway only; let the services listen on a private address.
+The variables can be in `.env` too. **Over `http://`, others on the network can read the calls**: use it on one computer or a private network, and `https://` addresses elsewhere.
 
 ## What happens in a call
 
-- The browser calls the gateway. The function has `#[service("reports")]`, so the gateway passes the call on, to the copies in turn. When one can't be reached, the next one gets it.
-- The call carries a token for this one request: for this service, path and body, valid for a minute, and once only. A copy of it is refused: `Replayed service token rejected (H-18)`.
-- The guards (`#[auth]`, `#[permission]`, `#[rate_limit]`) run in the service. It gets the id that `s.user` gives in the gateway, as `req.user_id`, and the visitor's address; no cookies or headers. Roles must be known there too: give them in
-  the same setup file, or keep them in a shared database.
+- The browser calls the app. The app checks the guards (`#[auth]`, `#[permission]`, `#[rate_limit]`, `#[middleware]`), then passes the call on, to the copies in turn. When one can't be reached, the next one gets it.
+- The call carries a token for this one request: for this service, path and body, valid for a minute, and once only. The copies of a service in one folder share what they have seen, in `.lyn-cache/service-calls`.
+- A service answers signed calls of its own functions, and `/_lyn/health`. Everything else is a 401: pages, files, Studio, the Admin Console, and calls with a visitor's cookie.
+- The function gets its arguments, `req.user_id` and `req.visitor()`, but no cookies and no headers. So it can't sign anyone in, and `req.context()` gives what a visitor without cookies has.
 - An error of the function reaches the visitor as usual. When no copy answers, it is `This part of the site doesn't answer right now. Please try again`, with status 502; the
-  addresses and the reason are in the gateway's output. When the function may have run all the same, it is `This part of the site didn't answer. Please check whether it was done before you try again`.
-- A call that goes around in a circle ends after 8 steps with a 508.
+  addresses and the reason are in the app's output. When the function may have run all the same, it is `This part of the site didn't answer. Please check whether it was done before you try again`.
 
 **A call runs once.** Another copy gets it when the first couldn't be reached or had no room for it. When a copy fails while it works on the call, or doesn't answer within ten seconds, the function may have run, so the call ends with an error.
-For functions that may run twice, such as those that only read, `mesh.safe_to_repeat(&["yearly_total"])` has the next copy try.
+For functions that may run twice, such as those that only read, say so in the setup file, and the next copy tries:
+
+```rust
+// in setup()
+s.safe_to_repeat(&["yearly_total"]);
+```
 
 Only calls from a browser are passed on. Where your Rust calls the function, as when a page renders, it runs in the same process.
+
+With `s.open_db()`, all processes use the same database file, and [live updates](live.md#several-processes) reach every page whichever process publishes them.
+
+## An app that does this in its setup
+
+An app made for version 0.1.1 has a `Mesh` in its setup file. It goes on working: after `s.app.rpc.set_service_forwarder(...)`, Lyn leaves the variables to your code. Better remove that code, as the above replaces it; then the guards run in the app and no longer in the service.
 
 ## Common mistakes
 
 | What you see | Cause |
 | --- | --- |
-| `LYN_SPLIT_SERVICES has no addresses for service 'reports'` in the output | The name isn't in the variable |
-| `Weak secret: expected at least 32 bytes, got 8` | `INTERNAL_SERVICE_KEY` is too short |
-| `Malformed service token` | Someone asked the service itself, without the gateway |
+| `no function has #[service("report")], which LYN_SERVICE names` | A name is misspelled, or no browser code calls the function |
+| `a split app signs its calls with INTERNAL_SERVICE_KEY, which is missing` | Set it for every process |
+| `INTERNAL_SERVICE_KEY: Weak secret: expected at least 32 bytes, got 8` | It is too short |
+| `This process answers signed calls only` | Someone asked the service itself, or the keys of the two differ |
+| `port 8081 is taken: the processes of --split use the ports after the app's` | Choose another `--port` |

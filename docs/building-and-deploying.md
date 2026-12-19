@@ -148,8 +148,8 @@ Files are read whole for each request, without `ETag`, ranges or compression. Le
 
 A request gets a thread of its own, up to 512 at a time (the next ones get a 503). An app uses all processor cores.
 
-What is in memory is gone after a restart, and isn't shared with other processes: rate limits, `Cache::memory`, the events of [`live()`](live.md), and the sessions of an `AuthManager` without a
-[database](auth-and-middleware.md#sign-in). Run one process. For an update, replace
+What is in memory is gone after a restart, and isn't shared with other processes: rate limits, `Cache::memory`, the events of [`live()`](live.md#several-processes) in an app without a database, and the sessions of an `AuthManager` without a
+[database](auth-and-middleware.md#sign-in). Run one process, or [split](microservices.md) it. For an update, replace
 the file and restart the service; there is no graceful shutdown, so requests that are running are cut off, and jobs run again
 ([after a minute](queue-and-schedule.md#when-the-app-stops)).
 

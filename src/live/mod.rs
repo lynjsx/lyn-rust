@@ -86,6 +86,11 @@ impl LiveHub {
         Ok(())
     }
 
+    /// Whether there is a rule for any channel.
+    pub fn has_channels(&self) -> bool {
+        !self.inner.read().unwrap().channel_guards.is_empty()
+    }
+
     /// Whether other processes get the events too.
     pub fn is_shared(&self) -> bool {
         let g = self.inner.read().unwrap();

@@ -13,7 +13,7 @@
 | [`compile <file>`](#compile-cache-and-clear) | Shows the Rust and the JavaScript made of one file |
 | `cache [folder]`, `clear [folder]` | Writes the app's Rust to `.lyn-cache/app` without building it; deletes `.lyn-cache` |
 | [`make <Name>`](#make) | Writes a component |
-| `make:crud <name>`, `make:migration <name>` | Write a page with a form; a file with SQL |
+| `make:crud <name> [fields]`, `make:migration <name>` | Write a page for a table; a file with SQL |
 | [`migrate`, `migrate:status`, `migrate:rollback`](#migrate) | Run the app's SQL files, list them, or undo the last ones |
 | [`queue:work` and others, `schedule:work` and others](#jobs-and-schedules) | Do the app's jobs and tasks |
 | `ui:list`, `ui:add`, `ui:export`, `ui:install` | [UI components](ui-components.md) |
@@ -126,11 +126,14 @@ Run these in the app's folder. A file that is already there stays as it is, unle
 ```bash
 lynrs make components/Price            # ui/components/Price.lynrs
 lynrs make components/Rating --island  # with a state and a button
-lynrs make:crud product                # ui/pages/product.lynrs: /product, with permissions
+lynrs make:crud product title price:float in_stock:bool 'note:text?'
+                                       # ui/pages/product.lynrs: /product, and the table products
 lynrs make:migration orders            # database/migrations/1797537598_orders.sql
 ```
 
-- `make:crud` writes a page with a form and two server functions that don't store anything yet. Fill in `create_product` and `delete_product`.
+- `make:crud` writes a page that lists, adds, changes and deletes the rows of a table, and the migration that makes the table. Types: `string` (also without a type), `text`, `int`, `float`, `bool` and `date`; with `?` (in quotes, for the shell), it may be empty.
+- Without fields, the page has the columns of a table that is there already, but not those named like passwords or tokens. The page needs the permissions `products.view`, `products.save` and `products.delete`: on your computer you have them, other visitors [get them from you](auth-and-middleware.md#permissions).
+- An app without a setup file gets one, with the function `db()` that the page uses. In a setup file of your own, have one [like it](database.md).
 - `make:migration` writes a SQL file that makes an empty table: see [Migrations](database.md#migrations).
 
 ## migrate

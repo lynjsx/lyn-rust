@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 use super::codegen::{translate, App};
@@ -16,7 +16,7 @@ use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
 use crate::db::{Connection, Migrator};
 use crate::json::Json;
-use crate::service::SplitPlan;
+use crate::service::{is_worker, SplitPlan};
 
 /// The `.lynrs` files of a project: each with its path from the project's folder.
 pub fn sources(dir: &Path, config: &LynConfig) -> Vec<(String, String)> {
@@ -398,7 +398,8 @@ impl SplitRun {
                 }
                 let mut process = self.spawn(&service, port)?;
                 let until = Instant::now() + Duration::from_secs(60);
-                while TcpStream::connect(("127.0.0.1", port)).is_err() {
+                // (not just any program that has come to listen there)
+                while !matches!(is_worker(&format!("http://127.0.0.1:{}", port), &service, &self.key), Ok(true)) {
                     if process.0.as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))) {
                         return Err(format!("service {} ended while it started", service));
                     }

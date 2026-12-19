@@ -21,7 +21,7 @@ These are small starting points, not finished parts:
 
 `ui:add` leaves a file that is there already alone, unless you add `--force`.
 
-`lynrs make:crud product` writes a page `/product` with a form, server functions and permissions, to fill in: see [make](cli.md#make).
+`lynrs make:crud product title price:float` writes a page `/product` that stores its rows, with permissions: see [make](cli.md#make).
 
 ## A table with search, sorting and pages
 

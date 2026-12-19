@@ -274,7 +274,8 @@ fn studios_page_gets_what_it_reads() {
     assert_eq!(is("one"), (true, r#"["rate_limit(3 in 60 s)"]"#.into()));
     assert_eq!(is("admin_orders"), (false, r#"["ability \"orders.see\""]"#.into()));
     let tables = get("db/tables");
-    assert_eq!(tables["tables"].to_json_string(), r#"[{"name":"notes","rows":2,"columns":["id","text"]}]"#);
+    // (and the table of the live events)
+    assert!(tables["tables"].to_json_string().contains(r#"{"name":"notes","rows":2,"columns":["id","text"]}"#), "{}", tables["tables"].to_json_string());
     has(&tables["tables"][0], "tb", &[]);
     assert_eq!(get("db/rows?table=notes&limit=1").to_json_string(), r#"{"table":"notes","columns":["id","text"],"total":2,"rows":[{"id":1,"text":"tea"}]}"#);
     has(&get("migrations"), "m", &["error"]);

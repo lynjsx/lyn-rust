@@ -342,9 +342,11 @@ fn live_values() {
     let page = s.get("/live").1;
     assert!(page.contains(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10]}}"#), "{page}");
     assert_eq!(s.rpc("tick", "[]", &[]).1, r#"{"ok":true,"result":1}"#);
+    // (the events are in the database, with those of an earlier start)
     let (status, body) = s.get("/_lyn/live?channels=ticks&since=0");
     assert!(status == 200 && body.contains(r#""channel":"ticks""#), "{body}");
-    assert!(!s.get("/_lyn/live?channels=ticks&since=1").1.contains(r#""channel":"ticks""#));
+    let cursor = lyn::Json::parse(&body).unwrap()["cursor"].as_i64().unwrap();
+    assert!(cursor >= 1 && !s.get(&format!("/_lyn/live?channels=ticks&since={cursor}")).1.contains(r#""channel":"ticks""#));
     assert_eq!(s.get("/_lyn/live?channels=other").0, 403);
     assert_eq!(s.rpc("ticks", "[10]", &[]).1, r#"{"ok":true,"result":10}"#);
 }

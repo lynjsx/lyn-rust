@@ -687,7 +687,8 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let schedule = setup.schedule.clone();
     if let Some(db) = &setup.db {
         schedule.use_database(db);
-        if !live.is_shared() {
+        // (without a channel nobody can listen)
+        if !live.is_shared() && (!spec.channels.is_empty() || live.has_channels()) {
             if let Err(e) = live.use_database(db) {
                 eprintln!("[lyn] live updates stay in this process: {}", e);
             }

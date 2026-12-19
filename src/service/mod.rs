@@ -503,6 +503,20 @@ impl Split {
     }
 }
 
+/// Whether who answers at `base` is the process of `service` with this key. It is asked for a function that there isn't,
+/// which only that process can say: to anybody else the signature is worth nothing.
+pub(crate) fn is_worker(base: &str, service: &str, key: &str) -> Result<bool, String> {
+    let body = br#"{"fn":"","args":[]}"#;
+    let token = ServiceAuth::new(key)?.sign("gateway", service, "POST", "/_lyn/rpc", body, "127.0.0.1", None)?;
+    let req = OutboundRequest::new("POST", format!("{}/_lyn/rpc", base))
+        .header("Content-Type", "application/json")
+        .header("X-Lyn-Rpc", "1")
+        .header(SERVICE_TOKEN_HEADER, token)
+        .body(body.to_vec());
+    let res = OutboundClient::new().send(&req)?;
+    Ok((res.status == 404 || res.status == 400) && Json::parse(&res.body_string()).is_ok_and(|j| j.get("ok") == Some(&Json::Bool(false))))
+}
+
 #[derive(Debug, Clone)]
 pub struct SplitPlan {
     pub gateway_port: u16,

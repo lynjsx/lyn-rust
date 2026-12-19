@@ -10,6 +10,8 @@ cargo install --path lyn-rust      # not on crates.io: clone the repository and 
 lynrs new my-app && cd my-app
 lynrs serve --port 8080            # builds with cargo, runs, builds again on every change
 lynrs check                        # what can't be translated or followed (LYNRS codes); lynrs check --full: rustc's errors too
+lynrs make:crud product title price:float   # a page that stores its rows, its table, and a setup file if there is none
+lynrs serve --split --replicas 2   # each #[service("name")] in processes of its own
 lynrs list                         # pages, endpoints, server functions, permissions, services
 lynrs migrate                      # runs database/migrations/*.sql on the app's database; also migrate:status, migrate:rollback
 lynrs build                        # dist/app; run it in the folder with lyn.json, public/ and .env

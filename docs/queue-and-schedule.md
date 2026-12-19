@@ -137,7 +137,7 @@ Each job is done by one worker, however many there are: several threads, or seve
 | A thread of the app, as above | The simplest. Pages that follow a job with `live()` hear of it at once |
 | `lynrs queue:work`, or `./app queue:work` with the [built program](building-and-deploying.md) | Does what is due in the queue `default`, or in another one with `--queue mail`, and ends. Start it from `cron`, and leave the thread out of the setup |
 
-Pages hear only of what happens in the process that serves them. Jobs that another process does are in the database too, so the page shows them when it is loaded again.
+Pages that follow a job hear of it in both cases, as [live events](live.md#several-processes) are in the database too.
 
 ### When the app stops
 
