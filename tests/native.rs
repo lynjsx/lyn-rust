@@ -106,6 +106,8 @@ fn generated_code_compiles() {
             lyn::ui::UiKit::add_to_project(&dir, c.name, false).unwrap();
         }
         lyn::ui::UiKit::generate_crud(&dir, "orders", false).unwrap();
+        let fields = ["title", "note:text?", "pieces:int", "price:float", "in_stock:bool", "since:date?"].map(String::from);
+        assert_eq!(lyn::ui::UiKit::generate_crud_with(&dir, "order_item", &fields, false).unwrap().len(), 2); // (the setup is there)
         let mut out = Vec::new();
         let code = lyn::cli::run(&["lynrs".into(), "check".into(), dir.to_string_lossy().into_owned()], &mut out);
         assert_eq!(code, 0, "{preset}: {}", String::from_utf8_lossy(&out));

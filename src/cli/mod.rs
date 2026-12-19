@@ -96,7 +96,8 @@ Commands:
   service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_SECRET
   lsp                                            Start built-in LSP 3.17 stdio Language Server
   make <folder/Name> [--island] [--force]        Write a component: ui/<folder>/<Name>.lynrs
-  make:migration|crud <name> [--force]           Write a migration, or a page with its functions
+  make:migration <name> [--force]                Write a migration
+  make:crud <name> [title price:float ...]       Write a page that lists, adds, changes and deletes, and its table
   ui:list|add|export|install [--force]           Manage built-in & shareable .lyn-ui.json UI Kit components
                                                  (files that are there already stay, unless you say --force)
   version / help                                 Print version or help
@@ -691,9 +692,11 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
     }
     let force = has_flag(args, "--force");
     match cmd {
-        "make:crud" => match UiKit::generate_crud(Path::new("."), name, force) {
-            Ok(p) => {
-                let _ = writeln!(out, "Generated CRUD page -> {}", p);
+        "make:crud" => match UiKit::generate_crud_with(Path::new("."), name, &args.iter().filter(|a| !a.starts_with("--")).skip(1).cloned().collect::<Vec<_>>(), force) {
+            Ok(files) => {
+                for f in files {
+                    let _ = writeln!(out, "Wrote {}", f);
+                }
                 0
             }
             Err(e) => {
