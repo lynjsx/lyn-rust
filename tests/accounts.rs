@@ -305,3 +305,70 @@ fn serve_starts_the_services_too() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// `lynrs new`, `lynrs make:crud`, `lynrs serve`: a page whose rows are in the database, for who may see it.
+#[test]
+fn a_made_page_keeps_its_rows() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("made");
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
+        for k in ["LYN_ENV", "APP_ENV", "DB_PATH", "APP_SECRET", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
+            cmd.env_remove(k);
+        }
+        cmd.args(args);
+        cmd
+    };
+    let says = |args: &[&str]| {
+        let out = run(args).current_dir(&dir).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    assert!(run(&["new", dir.to_str().unwrap()]).output().unwrap().status.success());
+    for (fields, no) in [("type", "no word of Rust"), ("price:money", "there is no type"), ("a-b", "can't be a name"), ("x:int?", "can be empty"), ("x x:int", "two fields x")] {
+        let mut args = vec!["make:crud", "product"];
+        args.extend(fields.split(' '));
+        let (fine, said) = says(&args);
+        assert!(!fine && said.contains(no) && !dir.join("setup.rs").exists(), "{fields}: {said}");
+    }
+    let (fine, said) = says(&["make:crud", "product", "title", "note:text?", "pieces:int", "price:float", "in_stock:bool", "since:date?"]);
+    assert!(fine && said.contains("setup.rs") && said.contains("_create_products.sql"), "{said}");
+    let (fine, said) = says(&["check", "--full"]);
+    assert!(fine, "{said}");
+
+    let port = common::free_port();
+    let s = Server::wait_for(run(&["serve", "--no-hot", "--port", &port.to_string()]).current_dir(&dir), port).unwrap();
+    let save = |args: &str| s.rpc("save_product", args, &[]);
+    assert_eq!(save(r#"[0," Tea ","","3","4.5",true,"2026-01-02"]"#), (200, r#"{"ok":true,"result":[{"id":1,"title":"Tea","note":"","pieces":3,"price":4.5,"in_stock":true,"since":"2026-01-02"}]}"#.into()));
+    for (args, no) in [(r#"[0,"","","3","4",true,""]"#, "Title is missing"), (r#"[0,"a","","x","4",true,""]"#, "Pieces is a whole number"), (r#"[0,"a","","3","inf",true,""]"#, "Price is a number"), (r#"[0,"a","","3","4",true,"soon"]"#, "Since is a date")] {
+        let (status, said) = save(args);
+        assert!(status == 422 && said.contains(no), "{args}: {said}");
+    }
+    assert_eq!(save(r#"[7,"a","","3","4",true,""]"#).0, 404);
+    assert!(save(r#"[1,"Green <tea>","","3","5",false,""]"#).1.contains(r#""price":5,"in_stock":false"#));
+    s.has("/product", &["Green &lt;tea&gt;", "<th>In stock</th>", "<td>no</td>"]);
+    // Nobody from elsewhere may see or change them, until the app has users
+    let far = ["X-Forwarded-For: 203.0.113.9"];
+    assert_eq!((s.ask("GET", "/product", &far, "").0, s.rpc("save_product", r#"[0,"a","","3","4",true,""]"#, &far).0, s.rpc("delete_product", "[1]", &far).0), (401, 401, 401));
+
+    // Studio writes one too, and only here
+    let studio = |head: &[&str], body: &str| s.ask("POST", "/_lyn/studio/api/ui/crud", &[&["Content-Type: application/json"], head].concat(), body);
+    assert_eq!(studio(&[], r#"{"name":"note"}"#).0, 403);
+    assert_eq!(studio(&["X-Lyn-Studio: 1", far[0]], r#"{"name":"note"}"#).0, 403);
+    assert_eq!(studio(&["X-Lyn-Studio: 1"], r#"{"name":"../note"}"#).0, 400);
+    assert_eq!(studio(&["X-Lyn-Studio: 1"], r#"{"name":"note","fields":"body:text, done:bool"}"#).0, 200);
+    assert!(s.rpc("delete_product", "[1]", &[]).1.contains(r#""result":[]"#));
+    drop(s);
+
+    // A table that is there gives the fields, but not those that nobody should see
+    let db = lyn::db::Connection::open_sqlite(dir.join("app.db").to_str().unwrap(), true).unwrap();
+    db.exec("CREATE TABLE members (id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, age INTEGER, api_token TEXT, created_at TEXT)").unwrap();
+    db.exec("CREATE TABLE logins (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL)").unwrap();
+    drop(db);
+    assert!(says(&["make:crud", "member", "name"]).1.contains("is there already"));
+    assert!(says(&["make:crud", "login"]).1.contains("password_hash needs a value"));
+    let (fine, said) = says(&["make:crud", "member"]);
+    let page = std::fs::read_to_string(dir.join("ui/pages/member.lynrs")).unwrap();
+    assert!(fine && !said.contains(".sql") && page.contains("pub age: i64") && !page.contains("token") && !page.contains("created_at"), "{said}");
+    let (fine, said) = says(&["check", "--full"]);
+    assert!(fine, "{said}");
+}
