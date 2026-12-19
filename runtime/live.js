@@ -35,7 +35,8 @@ __lyn.extend('live', ({ lyn, php, report }) => {
       if (!channels.includes(sub.channel) || sub.cursor < since) all = false;
       else if (to > sub.cursor) sub.cursor = to;
     }
-    etag = all && tag ? tag : '';
+    // (without a new tag, the old one goes on as long as nothing moved)
+    if (!all || tag || to > since) etag = all && tag ? tag : '';
   }
 
   function unheard(sub) {
@@ -239,7 +240,7 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     if (!spec || typeof spec !== 'object') return;
     initBroadcast();
     // Without a cursor of its own, as far as the rest of the page
-    const newest = Math.max(0, ...subs.map((s) => s.cursor));
+    const newest = Math.max(0, ...subs.concat(Object.values(spec)).map((s) => (s && typeof s.cursor === 'number' ? s.cursor : 0)));
     for (const varName of Object.keys(spec)) {
       const cfg = spec[varName];
       if (!cfg) continue;
