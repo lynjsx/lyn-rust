@@ -1,22 +1,24 @@
 //! Zero-dependency Mailer: `Message` (CR/LF/NUL header guard, MIME multipart + attachments,
 //! `.lynrs` `Node` HTML rendering), `ArrayTransport` (`Mailer::fake()`), `LogTransport` (`0700`/`0600`),
-//! hardened `SmtpTransport` (CR/LF normalization before dot-stuffing against SMTP smuggling, refuses
-//! plaintext AUTH to non-loopback — H-28), and Resend/Postmark/Mailgun HTTP API drivers (`OutboundClient`, H-31).
+//! hardened `SmtpTransport` (CR/LF normalization before dot-stuffing against SMTP smuggling; TLS by STARTTLS or from the
+//! first byte on port 465, with the certificate checked; no password without it, except to this machine — H-28),
+//! Resend/Postmark/Mailgun HTTP API drivers (`OutboundClient`, H-31), and mail sent by the job queue (`send_later`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::core::Node;
-use crate::crypto::{base64_encode, random_hex};
+use crate::crypto::{base64_decode, base64_encode, random_hex};
 use crate::dates;
 use crate::http::middleware::now_unix;
-use crate::http::outbound::{OutboundClient, OutboundRequest};
+use crate::http::outbound::{is_private_way, OutboundClient, OutboundRequest};
 use crate::http::security::{is_loopback_host, is_safe_header_value, percent_encode_segment};
 use crate::json::Json;
+use crate::net::{self, Stream};
+use crate::queue::{DispatchOptions, Queue};
 
 #[derive(Debug, Clone)]
 pub struct Attachment {
@@ -76,6 +78,45 @@ impl Message {
             bytes,
         });
         self
+    }
+
+    /// The message as a job of the queue has it.
+    fn to_job(&self) -> Json {
+        let list = |l: &[String]| Json::Array(l.iter().map(|s| Json::from(s.as_str())).collect());
+        let maybe = |t: &Option<String>| t.as_deref().map_or(Json::Null, Json::from);
+        let files = self.attachments.iter().map(|a| Json::from_pairs([("name", Json::from(a.filename.as_str())), ("type", Json::from(a.content_type.as_str())), ("data", Json::from(base64_encode(&a.bytes)))]));
+        Json::from_pairs([
+            ("from", Json::from(self.from.as_str())),
+            ("to", list(&self.to)),
+            ("cc", list(&self.cc)),
+            ("bcc", list(&self.bcc)),
+            ("reply_to", maybe(&self.reply_to)),
+            ("subject", Json::from(self.subject.as_str())),
+            ("text", maybe(&self.text)),
+            ("html", maybe(&self.html)),
+            ("attachments", Json::Array(files.collect())),
+        ])
+    }
+
+    fn from_job(j: &Json) -> Result<Self, String> {
+        let text = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).map(str::to_string);
+        let list = |k: &str| j.get(k).and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>();
+        let mut attachments = Vec::new();
+        for a in j.get("attachments").and_then(Json::as_array).unwrap_or(&[]) {
+            let bytes = base64_decode(a.get("data").and_then(Json::as_str).unwrap_or(""))?;
+            attachments.push(Attachment { filename: text(a, "name").unwrap_or_default(), content_type: text(a, "type").unwrap_or_default(), bytes });
+        }
+        Ok(Self {
+            from: text(j, "from").ok_or("this job has no mail in it (it may have been sent already)")?,
+            to: list("to"),
+            cc: list("cc"),
+            bcc: list("bcc"),
+            reply_to: text(j, "reply_to"),
+            subject: text(j, "subject").unwrap_or_default(),
+            text: text(j, "text"),
+            html: text(j, "html"),
+            attachments,
+        })
     }
 
     /// Validates all header fields against CR, LF, and NUL injection (H-08 / H-28).
@@ -278,46 +319,69 @@ pub enum MailTransport {
 #[derive(Clone)]
 pub struct Mailer {
     transport: MailTransport,
+    queue: Option<Queue>,
 }
+
+/// The job that `send_later` makes.
+const MAIL_JOB: &str = "lyn.mail";
 
 impl Mailer {
     pub fn fake() -> (Self, Arc<Mutex<Vec<Message>>>) {
         let store = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                transport: MailTransport::Array(Arc::clone(&store)),
-            },
-            store,
-        )
+        (Self::of(MailTransport::Array(Arc::clone(&store))), store)
+    }
+
+    fn of(transport: MailTransport) -> Self {
+        Self { transport, queue: None }
+    }
+
+    /// Lets the job queue send what `send_later` is given. `lynrs queue:work` does it.
+    pub fn with_queue(mut self, queue: &Queue) -> Self {
+        let sender = self.clone();
+        queue.register(MAIL_JOB, move |job, mail| {
+            sender.send(&Message::from_job(mail)?)?;
+            // (a mail can have a link to sign in with: it doesn't stay in the database)
+            job.forget_payload();
+            Ok(Json::Null)
+        });
+        self.queue = Some(queue.clone());
+        self
+    }
+
+    /// Leaves a message to the queue, and gives the job's id. One that can't be sent is tried again, five times in all.
+    pub fn send_later(&self, msg: &Message) -> Result<i64, String> {
+        msg.validate()?;
+        let queue = self.queue.as_ref().ok_or("send_later needs a queue: make the mailer with .with_queue(&queue)")?;
+        queue.dispatch(MAIL_JOB, msg.to_job(), DispatchOptions { max_attempts: 5, ..Default::default() })
     }
 
     pub fn log_to(path: impl Into<PathBuf>) -> Self {
-        Self {
-            transport: MailTransport::Log(path.into()),
-        }
+        Self::of(MailTransport::Log(path.into()))
     }
 
+    /// A mail server. With port 465, or `smtps://` before the host, TLS is there from the first byte; otherwise it starts when the server offers it
+    /// (STARTTLS), and its certificate has to be right. `require_tls` refuses a server that doesn't offer it, and so does a
+    /// user name, as a password is only sent in the open to this machine.
     pub fn smtp(host: impl Into<String>, port: u16, username: Option<String>, password: Option<String>, require_tls: bool) -> Self {
-        Self {
-            transport: MailTransport::Smtp {
-                host: host.into(),
-                port,
-                username,
-                password,
-                require_tls,
-            },
-        }
+        Self::of(MailTransport::Smtp { host: host.into(), port, username, password, require_tls })
+    }
+
+    pub fn resend(api_key: impl Into<String>) -> Self {
+        Self::http_api(MailApiProvider::Resend, api_key, "https://api.resend.com/emails", OutboundClient::new())
+    }
+
+    pub fn postmark(server_token: impl Into<String>) -> Self {
+        Self::http_api(MailApiProvider::Postmark, server_token, "https://api.postmarkapp.com/email", OutboundClient::new())
+    }
+
+    /// `domain` is the one Mailgun sends for. (A domain in the EU: `http_api` with `https://api.eu.mailgun.net/v3/...`)
+    pub fn mailgun(domain: &str, api_key: impl Into<String>) -> Self {
+        let url = format!("https://api.mailgun.net/v3/{}/messages", percent_encode_segment(domain));
+        Self::http_api(MailApiProvider::Mailgun, api_key, url, OutboundClient::new())
     }
 
     pub fn http_api(provider: MailApiProvider, api_key: impl Into<String>, endpoint: impl Into<String>, outbound: OutboundClient) -> Self {
-        Self {
-            transport: MailTransport::HttpApi {
-                provider,
-                api_key: api_key.into(),
-                endpoint: endpoint.into(),
-                outbound,
-            },
-        }
+        Self::of(MailTransport::HttpApi { provider, api_key: api_key.into(), endpoint: endpoint.into(), outbound })
     }
 
     /// The body of the request to a mail service, and its type.
@@ -410,14 +474,11 @@ impl Mailer {
                 password,
                 require_tls,
             } => {
-                // H-28: Never send AUTH credentials over plaintext to non-loopback hosts or silently downgrade STARTTLS!
-                if *require_tls || (username.is_some() && !is_loopback_host(host)) {
-                    return Err(
-                        "SMTP STARTTLS/SMTPS certificate verification required; refusing plaintext AUTH/downgrade (H-28)"
-                            .to_string(),
-                    );
-                }
-                send_smtp_loopback(host, *port, username.as_deref(), password.as_deref(), msg)
+                let login = match (username.as_deref(), password.as_deref()) {
+                    (Some(u), p) => Some((u, p.unwrap_or(""))),
+                    _ => None,
+                };
+                send_smtp(host, *port, login, *require_tls, msg)
             }
             MailTransport::HttpApi {
                 provider,
@@ -425,6 +486,9 @@ impl Mailer {
                 endpoint,
                 outbound,
             } => {
+                if !is_private_way(endpoint) {
+                    return Err("The address of a mail service has to start with https://, as it gets your key".into());
+                }
                 let (kind, body) = Self::api_body(*provider, msg)?;
                 let mut req = OutboundRequest::new("POST", endpoint).header("Content-Type", kind).body(body);
                 match provider {
@@ -455,53 +519,91 @@ fn bare(text: &str) -> &str {
     address(text).map_or(text, |a| a.1)
 }
 
-fn send_smtp_loopback(
-    host: &str,
-    port: u16,
-    username: Option<&str>,
-    password: Option<&str>,
-    msg: &Message,
-) -> Result<(), String> {
-    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("SMTP connect failed: {}", e))?;
-    let timeout = Duration::from_secs(10);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+const SMTP_CONNECT: Duration = Duration::from_secs(10);
+/// (a server may look at a whole message before it takes it)
+const SMTP_WAIT: Duration = Duration::from_secs(60);
 
-    expect_smtp(&mut reader, "220")?;
-    smtp_cmd(&mut stream, &mut reader, "EHLO localhost\r\n", "250")?;
-    if let (Some(u), Some(p)) = (username, password) {
-        let auth_b64 = base64_encode(format!("\0{}\0{}", u, p).as_bytes());
-        smtp_cmd(&mut stream, &mut reader, &format!("AUTH PLAIN {}\r\n", auth_b64), "235")?;
-    }
-    smtp_cmd(&mut stream, &mut reader, &format!("MAIL FROM:<{}>\r\n", bare(&msg.from)), "250")?;
-    for rcpt in msg.to.iter().chain(msg.cc.iter()).chain(msg.bcc.iter()) {
-        smtp_cmd(&mut stream, &mut reader, &format!("RCPT TO:<{}>\r\n", bare(rcpt)), "250")?;
-    }
-    smtp_cmd(&mut stream, &mut reader, "DATA\r\n", "354")?;
+fn send_smtp(host: &str, port: u16, login: Option<(&str, &str)>, require_tls: bool, msg: &Message) -> Result<(), String> {
     let data = smtp_data_section(&msg.to_mime()?);
-    stream.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = stream.flush();
-    expect_smtp(&mut reader, "250")?;
-    let _ = stream.write_all(b"QUIT\r\n");
+    let (host, from_the_start) = match host.strip_prefix("smtps://") {
+        Some(h) => (h, true),
+        None => (host, port == 465),
+    };
+    let here = is_loopback_host(host);
+    let connected = if from_the_start { net::connect_tls(host, port, SMTP_CONNECT, false) } else { net::connect(host, port, SMTP_CONNECT, false) };
+    let mut smtp = Smtp(BufReader::new(connected.map_err(|e| format!("SMTP: {}", e))?));
+    smtp.expect("220")?;
+    let mut can = smtp.hello()?;
+    // To this machine TLS is only for who asks for it: nobody is in between, and its certificate is rarely for "localhost"
+    if !smtp.0.get_ref().is_tls() && can.iter().any(|c| c == "STARTTLS") && (require_tls || !here) {
+        smtp.say("STARTTLS", "220")?;
+        smtp = smtp.start_tls(host)?;
+        can = smtp.hello()?; // (what it said before TLS doesn't count)
+    }
+    if !smtp.0.get_ref().is_tls() && (require_tls || (login.is_some() && !here)) {
+        return Err(format!("SMTP: {}:{} offers no TLS (STARTTLS), and without it {} (H-28)", host, port, if login.is_some() { "no password is sent" } else { "nothing is sent, as require_tls is true" }));
+    }
+    smtp.0.get_mut().set_timeout(SMTP_WAIT);
+    if let Some((user, password)) = login {
+        let ways: Vec<&str> = can.iter().filter_map(|c| c.strip_prefix("AUTH ")).flat_map(str::split_whitespace).collect();
+        if ways.contains(&"LOGIN") && !ways.contains(&"PLAIN") {
+            smtp.say("AUTH LOGIN", "334")?;
+            smtp.say(&base64_encode(user.as_bytes()), "334")?;
+            smtp.say(&base64_encode(password.as_bytes()), "235")?;
+        } else {
+            smtp.say(&format!("AUTH PLAIN {}", base64_encode(format!("\0{}\0{}", user, password).as_bytes())), "235")?;
+        }
+    }
+    smtp.say(&format!("MAIL FROM:<{}>", bare(&msg.from)), "250")?;
+    for rcpt in msg.to.iter().chain(msg.cc.iter()).chain(msg.bcc.iter()) {
+        smtp.say(&format!("RCPT TO:<{}>", bare(rcpt)), "25")?;
+    }
+    smtp.say("DATA", "354")?;
+    smtp.0.get_mut().write_all(data.as_bytes()).map_err(|e| format!("SMTP: {}", e))?;
+    smtp.expect("250")?;
+    let _ = smtp.0.get_mut().write_all(b"QUIT\r\n");
     Ok(())
 }
 
-fn smtp_cmd<R: BufRead>(stream: &mut TcpStream, reader: &mut R, cmd: &str, expected: &str) -> Result<(), String> {
-    stream.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = stream.flush();
-    expect_smtp(reader, expected)
-}
+struct Smtp(BufReader<Stream>);
 
-fn expect_smtp<R: BufRead>(reader: &mut R, code: &str) -> Result<(), String> {
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if !line.starts_with(code) {
-            return Err(format!("Unexpected SMTP reply (expected {}): {}", code, line.trim()));
+impl Smtp {
+    /// What the server can do: `["STARTTLS", "AUTH PLAIN LOGIN", ...]`, in capitals.
+    fn hello(&mut self) -> Result<Vec<String>, String> {
+        let lines = self.say("EHLO localhost", "250")?;
+        Ok(lines.iter().skip(1).map(|l| l.to_ascii_uppercase()).collect())
+    }
+
+    fn start_tls(self, host: &str) -> Result<Self, String> {
+        // Something that came with the answer to STARTTLS was sent by whoever is in between, to be taken for the server's
+        if !self.0.buffer().is_empty() {
+            return Err("SMTP: the server sent more than its answer to STARTTLS".into());
         }
-        if line.len() < 4 || line.as_bytes()[3] == b' ' {
-            return Ok(());
+        Ok(Self(BufReader::new(self.0.into_inner().start_tls(host).map_err(|e| format!("SMTP: {}", e))?)))
+    }
+
+    /// Sends a line, and gives the lines of the answer. An error doesn't have what was sent, which can be a password.
+    fn say(&mut self, line: &str, code: &str) -> Result<Vec<String>, String> {
+        self.0.get_mut().write_all(format!("{}\r\n", line).as_bytes()).map_err(|e| format!("SMTP: {}", e))?;
+        self.expect(code)
+    }
+
+    fn expect(&mut self, code: &str) -> Result<Vec<String>, String> {
+        let mut lines = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            (&mut self.0).take(4096).read_until(b'\n', &mut line).map_err(|e| format!("SMTP: {}", e))?;
+            if line.last() != Some(&b'\n') || lines.len() > 100 {
+                return Err("SMTP: the server ended the connection, or said too much".into());
+            }
+            let line = String::from_utf8_lossy(&line).trim_end().to_string();
+            if !line.starts_with(code) {
+                return Err(format!("Unexpected SMTP reply (expected {}): {}", code, line));
+            }
+            lines.push(line.get(4..).unwrap_or("").to_string());
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return Ok(lines);
+            }
         }
     }
 }
@@ -521,10 +623,9 @@ mod tests {
         assert!(data.contains("\r\n..hidden\r\n"));
         assert!(!data.contains("\r.\r"));
 
-        // Plaintext AUTH to remote SMTP refused (H-28)
-        let remote = Mailer::smtp("smtp.example.com", 587, Some("user".into()), Some("pass".into()), false);
         let ok = Message::new("a@lyn.test", "b@lyn.test", "Hello").text("World");
-        assert!(remote.send(&ok).is_err());
+        let open = Mailer::http_api(MailApiProvider::Resend, "key", "http://mail.example.com/", OutboundClient::with_mock(|_| panic!("the key was sent in the open")));
+        assert!(open.send(&ok).unwrap_err().contains("https://"));
 
         // Fake mailer records sent messages
         let (fake, sent) = Mailer::fake();
@@ -575,6 +676,24 @@ mod tests {
         let told = told.join().unwrap();
         assert!(told.contains("MAIL FROM:<shop@lyn.test>\r\nRCPT TO:<ann@lyn.test>\r\nRCPT TO:<boss@lyn.test>\r\nDATA\r\n"), "{told}");
         assert!(told.matches("boss@").count() == 1, "nobody sees who else got it");
+    }
+
+    #[test]
+    fn the_queue_sends_mail_later() {
+        let queue = Queue::memory();
+        let (mailer, sent) = Mailer::fake();
+        assert!(mailer.send_later(&Message::new("a@lyn.test", "b@lyn.test", "Hi")).is_err());
+        let mailer = mailer.with_queue(&queue);
+        assert!(mailer.send_later(&Message::new("a@lyn.test", "nobody", "Hi")).is_err(), "it is checked at once");
+        let mut m = Message::new("Shop <a@lyn.test>", "b@lyn.test", "Grüße").html("<b>link</b>").attach("a.bin", "application/pdf", vec![0, 255, 10]);
+        (m.cc, m.bcc, m.reply_to) = (vec!["c@lyn.test".into()], vec!["d@lyn.test".into()], Some("e@lyn.test".into()));
+        let id = mailer.send_later(&m).unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(queue.work("default", 9), 1);
+        let got = sent.lock().unwrap()[0].clone();
+        assert_eq!(format!("{got:?}"), format!("{m:?}"));
+        let job = queue.find(id).unwrap();
+        assert_eq!((job.status.as_str(), job.payload.to_json_string().as_str()), ("completed", "null"));
     }
 
     #[test]

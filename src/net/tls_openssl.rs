@@ -211,6 +211,8 @@ struct Conn {
     wire: Wire,
     /// After an error OpenSSL mustn't be asked for more
     broken: bool,
+    /// Something that had to be sent wasn't
+    stuck: bool,
     open: bool,
 }
 // SAFETY: a connection may move to another thread; `&mut self` keeps it to one at a time
@@ -241,7 +243,7 @@ impl Conn {
             if n <= 0 {
                 return Ok(());
             }
-            self.wire.write_all(&buf[..n as usize])?;
+            self.wire.write_all(&buf[..n as usize]).inspect_err(|_| self.stuck = true)?;
         }
     }
 
@@ -264,7 +266,8 @@ impl Conn {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "the connection has failed"));
         }
         let r = self.steps(step);
-        self.broken |= r.is_err();
+        // (after waiting in vain for the server it can go on)
+        self.broken |= r.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::TimedOut) || self.stuck;
         r
     }
 
@@ -344,7 +347,7 @@ pub(super) fn connect(wire: Wire, host: &Host) -> Result<Box<dyn Session>, Strin
             return Err(fail("make a connection"));
         }
         (api.SSL_set_bio)(ssl, incoming, outgoing);
-        let c = Conn { ssl, incoming, outgoing, api, wire, broken: false, open: false };
+        let c = Conn { ssl, incoming, outgoing, api, wire, broken: false, stuck: false, open: false };
 
         // Who the certificate has to be for: part of the check, so the handshake fails when it isn't
         let param = (api.SSL_get0_param)(ssl);

@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::crypto::{base64url_encode, ct_eq, hex_encode, hmac_sha256, sha256_hex};
 use crate::http::middleware::now_unix;
-use crate::http::outbound::{OutboundClient, OutboundRequest};
+use crate::http::outbound::{OutboundClient, OutboundRequest, OutboundResponse};
 use crate::http::security::{path_within_root, percent_encode_segment, require_secret};
 
 pub const STORAGE_URL_PURPOSE: &str = "lyn-storage-url";
@@ -250,8 +250,13 @@ pub struct S3Disk {
     pub region: String,
     pub access_key: String,
     pub secret_key: String,
+    /// For keys that end after a while (AWS STS)
+    pub session_token: Option<String>,
     pub client: OutboundClient,
 }
+
+/// How large a file of S3 may be to be read: it is in memory as a whole.
+const S3_MAX_FILE: usize = 256 * 1024 * 1024;
 
 impl S3Disk {
     pub fn new(
@@ -261,13 +266,16 @@ impl S3Disk {
         access_key: impl Into<String>,
         secret_key: impl Into<String>,
     ) -> Self {
+        let mut client = OutboundClient::new();
+        client.max_response_bytes = S3_MAX_FILE;
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
             bucket: bucket.into(),
             region: region.into(),
             access_key: access_key.into(),
             secret_key: secret_key.into(),
-            client: OutboundClient::new(),
+            session_token: None,
+            client,
         }
     }
 
@@ -287,6 +295,23 @@ impl S3Disk {
         Ok(format!("/{}/{}", percent_encode_segment(&self.bucket), encoded_key))
     }
 
+    /// The server as the `Host` header names it: without the port that goes without saying.
+    fn host(&self) -> &str {
+        let (scheme, rest) = self.endpoint.split_once("://").unwrap_or(("", &self.endpoint));
+        let host = rest.split('/').next().unwrap_or("");
+        let usual = if scheme.eq_ignore_ascii_case("https") { ":443" } else { ":80" };
+        host.strip_suffix(usual).unwrap_or(host)
+    }
+
+    fn signature(&self, amz_date: &str, scope: &str, canonical_request: &str) -> String {
+        let to_sign = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, sha256_hex(canonical_request.as_bytes()));
+        let mut key = hmac_sha256(format!("AWS4{}", self.secret_key).as_bytes(), amz_date.get(..8).unwrap_or("").as_bytes());
+        for part in [self.region.as_str(), "s3", "aws4_request"] {
+            key = hmac_sha256(&key, part.as_bytes());
+        }
+        hex_encode(&hmac_sha256(&key, to_sign.as_bytes()))
+    }
+
     /// Computes AWS SigV4 Authorization & `x-amz-*` headers for a request.
     pub fn sign_headers(
         &self,
@@ -296,83 +321,148 @@ impl S3Disk {
         payload: &[u8],
         amz_date: &str, // e.g. "20261217T120000Z"
     ) -> Vec<(String, String)> {
-        let date_stamp = &amz_date[..8];
         let payload_hash = sha256_hex(payload);
-        let host = self
-            .endpoint
-            .split("://")
-            .nth(1)
-            .unwrap_or(&self.endpoint)
-            .split('/')
-            .next()
-            .unwrap_or("");
+        let mut signed = vec![("host", self.host()), ("x-amz-content-sha256", payload_hash.as_str()), ("x-amz-date", amz_date)];
+        if let Some(t) = &self.session_token {
+            signed.push(("x-amz-security-token", t.as_str()));
+        }
+        let names = signed.iter().map(|h| h.0).collect::<Vec<_>>().join(";");
+        let lines: String = signed.iter().map(|h| format!("{}:{}\n", h.0, h.1)).collect();
+        let scope = format!("{}/{}/s3/aws4_request", amz_date.get(..8).unwrap_or(""), self.region);
+        let canonical_request = format!("{}\n{}\n{}\n{}\n{}\n{}", method, canonical_uri, query, lines, names, payload_hash);
+        let signature = self.signature(amz_date, &scope, &canonical_request);
+        let auth = format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", self.access_key, scope, names, signature);
+        let mut out: Vec<(String, String)> = signed[1..].iter().map(|h| (h.0.to_string(), h.1.to_string())).collect();
+        out.push(("Authorization".to_string(), auth));
+        out
+    }
 
-        let canonical_headers = format!(
-            "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-            host, payload_hash, amz_date
-        );
-        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-        let canonical_request = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            method, canonical_uri, query, canonical_headers, signed_headers, payload_hash
-        );
-        let scope = format!("{}/{}/s3/aws4_request", date_stamp, self.region);
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            scope,
-            sha256_hex(canonical_request.as_bytes())
-        );
+    /// A link to read a file without keys, for `ttl_secs` (seven days at most).
+    pub fn temporary_url(&self, key: &str, ttl_secs: u64) -> Result<String, String> {
+        self.presigned(key, ttl_secs, &amz_date(now_unix()))
+    }
 
-        let k_date = hmac_sha256(format!("AWS4{}", self.secret_key).as_bytes(), date_stamp.as_bytes());
-        let k_region = hmac_sha256(&k_date, self.region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    fn presigned(&self, key: &str, ttl_secs: u64, amz_date: &str) -> Result<String, String> {
+        if !(1..=604_800).contains(&ttl_secs) {
+            return Err("A link to S3 can last from a second to seven days".into());
+        }
+        let uri = self.canonical_uri(key)?;
+        let scope = format!("{}/{}/s3/aws4_request", amz_date.get(..8).unwrap_or(""), self.region);
+        let mut query = vec![
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
+            ("X-Amz-Credential", format!("{}/{}", self.access_key, scope)),
+            ("X-Amz-Date", amz_date.to_string()),
+            ("X-Amz-Expires", ttl_secs.to_string()),
+        ];
+        query.extend(self.session_token.iter().map(|t| ("X-Amz-Security-Token", t.clone())));
+        query.push(("X-Amz-SignedHeaders", "host".to_string()));
+        let query = canonical_query(&query);
+        let request = format!("GET\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD", uri, query, self.host());
+        Ok(format!("{}{}?{}&X-Amz-Signature={}", self.endpoint, uri, query, self.signature(amz_date, &scope, &request)))
+    }
 
-        let auth = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-            self.access_key, scope, signed_headers, signature
-        );
-        vec![
-            ("x-amz-date".to_string(), amz_date.to_string()),
-            ("x-amz-content-sha256".to_string(), payload_hash),
-            ("Authorization".to_string(), auth),
-        ]
+    fn send(&self, method: &str, uri: &str, query: &str, body: &[u8], amz_date: &str) -> Result<OutboundResponse, String> {
+        let url = format!("{}{}{}{}", self.endpoint, uri, if query.is_empty() { "" } else { "?" }, query);
+        let mut req = OutboundRequest::new(method, url).timeout_ms(30_000).body(body.to_vec());
+        for (k, v) in self.sign_headers(method, uri, query, body, amz_date) {
+            req = req.header(k, v);
+        }
+        self.client.send(&req)
     }
 
     pub fn put_object(&self, key: &str, data: &[u8], amz_date: &str) -> Result<(), String> {
-        let uri = self.canonical_uri(key)?;
-        let headers = self.sign_headers("PUT", &uri, "", data, amz_date);
-        let mut req = OutboundRequest::new("PUT", format!("{}{}", self.endpoint, uri)).body(data.to_vec());
-        for (k, v) in headers {
-            req = req.header(k, v);
-        }
-        let res = self.client.send(&req)?;
-        if res.status == 200 || res.status == 201 {
-            Ok(())
-        } else {
-            Err(format!("S3 PUT failed with HTTP {}", res.status))
+        match self.send("PUT", &self.canonical_uri(key)?, "", data, amz_date)? {
+            r if matches!(r.status, 200 | 201) => Ok(()),
+            r => Err(refused("PUT", &r)),
         }
     }
 
     pub fn get_object(&self, key: &str, amz_date: &str) -> Result<Option<Vec<u8>>, String> {
-        let uri = self.canonical_uri(key)?;
-        let headers = self.sign_headers("GET", &uri, "", b"", amz_date);
-        let mut req = OutboundRequest::new("GET", format!("{}{}", self.endpoint, uri));
-        for (k, v) in headers {
-            req = req.header(k, v);
-        }
-        let res = self.client.send(&req)?;
-        if res.status == 404 {
-            return Ok(None);
-        }
-        if res.status == 200 {
-            Ok(Some(res.body))
-        } else {
-            Err(format!("S3 GET failed with HTTP {}", res.status))
+        match self.send("GET", &self.canonical_uri(key)?, "", b"", amz_date)? {
+            r if r.status == 200 => Ok(Some(r.body)),
+            r if r.status == 404 => Ok(None),
+            r => Err(refused("GET", &r)),
         }
     }
+
+    fn there(&self, key: &str) -> Result<bool, String> {
+        match self.send("HEAD", &self.canonical_uri(key)?, "", b"", &amz_date(now_unix()))? {
+            r if r.status == 200 => Ok(true),
+            r if r.status == 404 => Ok(false),
+            r => Err(refused("HEAD", &r)),
+        }
+    }
+}
+
+impl Disk for S3Disk {
+    fn put(&self, key: &str, data: &[u8]) -> Result<(), String> {
+        self.put_object(key, data, &amz_date(now_unix()))
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.get_object(key, &amz_date(now_unix()))
+    }
+
+    /// Also `false` when the server doesn't answer.
+    fn exists(&self, key: &str) -> bool {
+        self.there(key).unwrap_or(false)
+    }
+
+    fn delete(&self, key: &str) -> Result<bool, String> {
+        if !self.there(key)? {
+            return Ok(false); // (S3 itself doesn't say whether there was one)
+        }
+        match self.send("DELETE", &self.canonical_uri(key)?, "", b"", &amz_date(now_unix()))? {
+            r if matches!(r.status, 200 | 204 | 404) => Ok(r.status != 404),
+            r => Err(refused("DELETE", &r)),
+        }
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let uri = format!("/{}", percent_encode_segment(&self.bucket));
+        let (mut out, mut more) = (Vec::new(), None::<String>);
+        for _ in 0..1000 {
+            let mut query = Vec::new();
+            query.extend(more.take().map(|t| ("continuation-token", t)));
+            query.extend([("list-type", "2".to_string()), ("prefix", prefix.to_string())]);
+            let r = self.send("GET", &uri, &canonical_query(&query), b"", &amz_date(now_unix()))?;
+            if r.status != 200 {
+                return Err(refused("LIST", &r));
+            }
+            let xml = r.body_string();
+            out.extend(xml_texts(&xml, "Key"));
+            more = xml_texts(&xml, "NextContinuationToken").pop().filter(|t| !t.is_empty());
+            if more.is_none() {
+                return Ok(out);
+            }
+        }
+        Err("S3 LIST: there are more than a million files".into())
+    }
+}
+
+/// What S3 said no with: its code, such as `AccessDenied`.
+fn refused(what: &str, r: &OutboundResponse) -> String {
+    let code = xml_texts(&r.body_string(), "Code").pop().filter(|c| c.len() < 80 && c.chars().all(|c| c.is_ascii_alphanumeric()));
+    format!("S3 {} failed with HTTP {}{}", what, r.status, code.map_or(String::new(), |c| format!(" ({})", c)))
+}
+
+/// The texts of all `<tag>`s.
+fn xml_texts(xml: &str, tag: &str) -> Vec<String> {
+    let (open, close) = (format!("<{}>", tag), format!("</{}>", tag));
+    let inside = xml.split(&open).skip(1).filter_map(|p| p.split_once(&close).map(|(t, _)| t));
+    inside.map(|t| t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&#34;", "\"").replace("&amp;", "&")).collect()
+}
+
+/// A query as S3 signs it. `pairs` are in order of their names.
+fn canonical_query(pairs: &[(&str, String)]) -> String {
+    pairs.iter().map(|(k, v)| format!("{}={}", percent_encode_segment(k), percent_encode_segment(v))).collect::<Vec<_>>().join("&")
+}
+
+/// A time as S3 has it: `20261218T093000Z`.
+pub fn amz_date(unix_secs: u64) -> String {
+    let (days, secs) = ((unix_secs / 86_400) as i64, unix_secs % 86_400);
+    let (y, m, d) = crate::dates::civil_from_days(days);
+    format!("{:04}{:02}{:02}T{:02}{:02}{:02}Z", y, m, d, secs / 3600, secs / 60 % 60, secs % 60)
 }
 
 #[cfg(test)]
@@ -423,5 +513,18 @@ mod tests {
         let s3 = S3Disk::new("https://s3.us-east-1.amazonaws.com", "my-bucket", "us-east-1", "AKIA", "SECRET").with_client(mock);
         assert!(s3.put_object("uploads/hello world.txt", b"data", "20261217T120000Z").is_ok());
         assert!(s3.canonical_uri("a/../b").is_err());
+    }
+
+    /// (the signatures themselves are checked by the server in tests/tls_server.mjs, which works them out by itself)
+    #[test]
+    fn s3_hosts_dates_and_answers() {
+        let s3 = |e: &str| S3Disk::new(e, "b", "us-east-1", "AKIA", "SECRET");
+        assert_eq!(s3("https://s3.test:443/").host(), "s3.test");
+        assert_eq!(s3("http://127.0.0.1:9000").host(), "127.0.0.1:9000");
+        assert_eq!(amz_date(1_797_537_598), "20261217T195958Z");
+        assert!(s3("https://s3.test").temporary_url("a", 604_801).is_err());
+        assert_eq!(xml_texts("<a><Key>x&amp;lt;</Key><Key>y</Key></a>", "Key"), ["x&lt;", "y"]);
+        let no = OutboundResponse { status: 403, headers: vec![], body: b"<Error><Code>AccessDenied</Code></Error>".to_vec() };
+        assert_eq!(refused("GET", &no), "S3 GET failed with HTTP 403 (AccessDenied)");
     }
 }

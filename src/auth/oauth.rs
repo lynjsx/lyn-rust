@@ -6,14 +6,15 @@
 //!   so an `Auth::issue_token()` token can NEVER pass as an OAuth state cookie.
 //! - H-20: State is bound to browser cookie + provider, expires in 10 minutes, single-use (nonce cache),
 //!   and ONLY provider-verified emails (`email_verified == true`) are accepted as `OAuthUser.email`.
-//! - H-31: Uses `OutboundClient` (timeouts, TLS verification, NO redirect following).
+//! - H-31: Uses `OutboundClient` (timeouts, TLS verification, NO redirect following), and only `https://` (or this machine)
+//!   for the addresses that get the client's secret and the token.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::crypto::{base64url_decode, base64url_encode, ct_eq, hmac_sha256, pkce_s256_challenge, random_base64url};
 use crate::http::middleware::now_unix;
-use crate::http::outbound::{OutboundClient, OutboundRequest};
+use crate::http::outbound::{is_private_way, OutboundClient, OutboundRequest};
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::http::security::{percent_encode_segment, require_secret};
@@ -23,7 +24,7 @@ pub const OAUTH_STATE_TYPE: &str = "lyn-oauth-state";
 pub const OAUTH_STATE_COOKIE: &str = "lyn_oauth_state";
 pub const OAUTH_STATE_TTL_SECS: u64 = 600; // 10 minutes
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthProviderConfig {
     pub name: String,
     pub client_id: String,
@@ -33,6 +34,12 @@ pub struct OAuthProviderConfig {
     pub userinfo_url: String,
     pub redirect_uri: String,
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for OAuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OAuthProviderConfig({}, {})", self.name, self.client_id)
+    }
 }
 
 impl OAuthProviderConfig {
@@ -227,6 +234,28 @@ impl OAuthClient {
         Ok(verifier.to_string())
     }
 
+    /// The whole way back: reads `code` and `state` of the provider's redirect, and gives who signed in. The state cookie can
+    /// go then: `clear_state_cookie`.
+    pub fn callback(&self, provider: &OAuthProviderConfig, req: &Request) -> Result<OAuthUser, String> {
+        let get = |k: &str| req.query_param(k).filter(|v| !v.is_empty());
+        if let Some(e) = get("error") {
+            // (what is in the address can be from anyone, so only a word of it is shown)
+            let known = e.len() <= 60 && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            return Err(format!("{} didn't sign you in{}", provider.name, if known { format!(" ({})", e) } else { String::new() }));
+        }
+        let (Some(code), Some(state)) = (get("code"), get("state")) else { return Err("OAuth callback without code and state".into()) };
+        self.exchange_and_fetch_user(provider, req, code, state)
+    }
+
+    /// GitHub's profile doesn't say whether an address is confirmed; this list does.
+    fn github_email(&self, provider: &OAuthProviderConfig, token: &str) -> Option<String> {
+        let req = OutboundRequest::new("GET", format!("{}/emails", provider.userinfo_url)).header("Authorization", format!("Bearer {}", token)).header("Accept", "application/json").header("User-Agent", "Lyn-Rust-OAuth");
+        let res = self.outbound.send(&req).ok().filter(|r| r.status == 200)?;
+        let list = Json::parse(&res.body_string()).ok()?;
+        let yes = |e: &Json, k: &str| e.get(k).and_then(Json::as_bool) == Some(true);
+        list.as_array()?.iter().find(|e| yes(e, "primary") && yes(e, "verified"))?.get("email")?.as_str().map(str::to_string)
+    }
+
     /// Exchanges authorization code + PKCE verifier for tokens and fetches the verified user profile (H-20, H-31).
     pub fn exchange_and_fetch_user(
         &self,
@@ -235,6 +264,9 @@ impl OAuthClient {
         code: &str,
         state: &str,
     ) -> Result<OAuthUser, String> {
+        if !is_private_way(&provider.token_url) || !is_private_way(&provider.userinfo_url) {
+            return Err(format!("The addresses of {} have to start with https://", provider.name));
+        }
         let verifier = self.verify_state_cookie(req, &provider.name, state)?;
         let body = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&client_secret={}&code_verifier={}",
@@ -282,6 +314,8 @@ impl OAuthClient {
             .unwrap_or(false);
         let email = if verified {
             raw.get("email").and_then(Json::as_str).map(ToString::to_string)
+        } else if provider.name == "github" {
+            self.github_email(provider, access_token)
         } else {
             None
         };

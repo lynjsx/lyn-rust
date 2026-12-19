@@ -58,6 +58,7 @@ const UTF8: u32 = 0x0800_0100;
 const SERVER_AUTH_COMPLETED: OSStatus = -9841;
 const CLOSED_GRACEFUL: OSStatus = -9805;
 const CLOSED_ABORT: OSStatus = -9806;
+const WOULD_BLOCK: OSStatus = -9803;
 
 /// Something of Core Foundation, given back at the end.
 struct Owned(Ref);
@@ -128,8 +129,10 @@ unsafe extern "C" fn read_wire(line: *mut c_void, data: *mut u8, len: *mut usize
                 }
                 Err(e) => e,
             };
+            // (after a timeout it can go on: what has come so far is kept)
+            let status = if e.kind() == io::ErrorKind::TimedOut { WOULD_BLOCK } else { CLOSED_ABORT };
             line.error = Some(e);
-            return CLOSED_ABORT;
+            return status;
         }
         0
     }
@@ -264,6 +267,11 @@ impl Read for Conn {
         match status {
             _ if done > 0 => Ok(done),
             0 | CLOSED_GRACEFUL => Ok(0),
+            WOULD_BLOCK => {
+                let e = self.failed(WOULD_BLOCK);
+                self.broken = false;
+                Err(e)
+            }
             s => Err(self.failed(s)),
         }
     }

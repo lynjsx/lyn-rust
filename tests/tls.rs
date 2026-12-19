@@ -7,7 +7,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use lyn::auth::{OAuthClient, OAuthProviderConfig};
+use lyn::cache::{Cache, RedisClient, RedisReply};
 use lyn::http::outbound::{never_arrived, OutboundClient, OutboundRequest, OutboundResponse};
+use lyn::http::Request;
+use lyn::mail::{Mailer, Message};
+use lyn::storage::{Disk, S3Disk};
 use lyn::Json;
 
 fn openssl(dir: &Path, args: &str) {
@@ -172,6 +177,143 @@ fn connections_may_be_used_from_many_threads() {
             });
         }
     });
+}
+
+// --- what uses it ---------------------------------------------------------------------------------------------------------
+
+fn said(name: &str) -> Vec<String> {
+    let r = get("localhost", "log", &format!("/said?{name}")).unwrap();
+    Json::parse(&r.body_string()).unwrap().as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect()
+}
+
+/// `localhost` counts as this machine, where TLS isn't asked for: require_tls asks for it.
+fn smtp(name: &str, login: bool, require_tls: bool) -> Result<(), String> {
+    let login = |s: &str| login.then(|| s.to_string());
+    let host = if name == "smtps" { "smtps://localhost" } else { "localhost" };
+    Mailer::smtp(host, port(name), login("ann"), login("hunter2"), require_tls).send(&Message::new("a@lyn.test", "b@lyn.test", "Hi").text("there"))
+}
+
+#[test]
+fn mail_goes_over_tls() {
+    smtp("smtp", true, true).unwrap();
+    let told = said("smtp");
+    assert_eq!(told[..3], ["open EHLO localhost", "open STARTTLS", "tls EHLO localhost"]);
+    assert!(told[3].starts_with("tls AUTH PLAIN ") && told.contains(&"tls mail".to_string()), "{told:?}");
+    assert!(told[2..].iter().all(|l| l.starts_with("tls ")), "{told:?}");
+
+    smtp("smtp-login", true, true).unwrap();
+    assert!(said("smtp-login").contains(&"tls AUTH LOGIN".to_string()));
+    smtp("smtps", true, false).unwrap();
+    assert!(said("smtps").iter().all(|l| l.starts_with("tls ")) && said("smtps").contains(&"tls mail".to_string()));
+}
+
+#[test]
+fn mail_isnt_sent_to_who_cant_prove_its_name() {
+    let e = smtp("smtp-wrong", true, true).unwrap_err();
+    assert!(e.contains("isn't for 'localhost'"), "{e}");
+    assert_eq!(said("smtp-wrong"), ["open EHLO localhost", "open STARTTLS"]);
+    let e = smtp("smtp-open", true, true).unwrap_err();
+    assert!(e.contains("no TLS"), "{e}");
+    assert_eq!(said("smtp-open"), ["open EHLO localhost"]);
+    let e = smtp("smtp-inject", true, true).unwrap_err();
+    assert!(e.contains("more than its answer"), "{e}");
+    assert!(!said("smtp-inject").iter().any(|l| l.contains("AUTH")));
+}
+
+#[test]
+fn redis_over_tls_and_without() {
+    for (name, scheme) in [("rediss", "rediss"), ("redis", "redis")] {
+        let r = RedisClient::new(format!("{scheme}://:hunter2@localhost:{}/0", port(name)));
+        let big = "line\r\n".repeat(50_000);
+        r.set("big", &big, Some(60)).unwrap();
+        assert_eq!(r.get("big").unwrap().as_deref(), Some(big.as_str()));
+        assert_eq!(r.get("nothing").unwrap(), None);
+        assert!(r.call(&["NONSENSE"]).unwrap_err().contains("unknown command"));
+        assert_eq!(r.call(&["KEYS", "*"]).unwrap(), RedisReply::List(vec![RedisReply::Text("big".into())]));
+        assert_eq!(r.command(&["CONNECTIONS"]).unwrap(), "1", "the connection is kept, also after an error");
+        let c = Cache::redis(r.clone());
+        assert_eq!(c.remember("sum", 60, || Ok(3i64)).unwrap(), 3);
+        assert_eq!(c.remember("sum", 60, || -> Result<i64, String> { panic!("it is there") }).unwrap(), 3);
+
+        let (open, opened) = std::sync::mpsc::channel();
+        let sub = r.clone();
+        let t = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            sub.subscribe("news", move || open.send(()).unwrap(), |m| { got.push(m.to_string()); got.len() < 2 }).unwrap();
+            got
+        });
+        opened.recv().unwrap();
+        r.publish("news", "one").unwrap();
+        r.publish("news", "two").unwrap();
+        assert_eq!(t.join().unwrap(), ["one", "two"]);
+
+        let e = RedisClient::new(format!("{scheme}://:wrong@localhost:{}", port(name))).get("x").unwrap_err();
+        assert!(e.contains("WRONGPASS") && !e.contains(":wrong@"), "{e}");
+    }
+    assert!(RedisClient::new(format!("rediss://localhost:{}", port("other"))).get("x").unwrap_err().contains("isn't for"));
+}
+
+/// Waiting for a server in vain doesn't break the connection: a subscription waits for long.
+#[test]
+fn a_connection_goes_on_after_a_timeout() {
+    let mut c = lyn::net::connect_tls("localhost", port("rediss"), Duration::from_secs(5), false).unwrap();
+    c.write_all(b"*2\r\n$4\r\nAUTH\r\n$7\r\nhunter2\r\n").unwrap();
+    let mut buf = [0; 5];
+    c.read_exact(&mut buf).unwrap();
+    c.set_timeout(Duration::from_millis(120));
+    for _ in 0..2 {
+        assert_eq!(c.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+    c.write_all(b"*1\r\n$11\r\nCONNECTIONS\r\n").unwrap();
+    c.set_timeout(Duration::from_secs(5));
+    let mut one = [0; 1];
+    c.read_exact(&mut one).unwrap();
+    assert_eq!(&one, b":");
+}
+
+#[test]
+fn files_at_s3() {
+    let s3 = S3Disk::new(format!("https://localhost:{}", port("s3")), "bucket", "eu-west-1", "key", "secret");
+    let key = "photos/a b+c=ü&'(1)*.txt";
+    assert!(!s3.exists(key) && s3.get(key).unwrap().is_none() && !s3.delete(key).unwrap());
+    s3.put(key, b"hello").unwrap();
+    s3.put("photos/z", b"").unwrap();
+    s3.put("other", b"x").unwrap();
+    assert!(s3.exists(key));
+    assert_eq!(s3.get(key).unwrap().unwrap(), b"hello");
+    assert_eq!(s3.list("photos/").unwrap(), [key, "photos/z"]);
+    let link = s3.temporary_url(key, 60).unwrap();
+    let r = OutboundClient::new().send(&OutboundRequest::new("GET", &link)).unwrap();
+    assert_eq!((r.status, r.body_string().as_str()), (200, "hello"));
+    assert_eq!(OutboundClient::new().send(&OutboundRequest::new("GET", link.replace("photos", "photo"))).unwrap().status, 403);
+    assert!(s3.delete(key).unwrap() && !s3.exists(key));
+    let mut wrong = s3.clone();
+    wrong.secret_key = "other".into();
+    assert!(wrong.put("x", b"").unwrap_err().contains("SignatureDoesNotMatch"));
+    let mut sts = s3.clone();
+    sts.session_token = Some("a/b+c=".into());
+    sts.put("x", b"1").unwrap();
+    assert_eq!(OutboundClient::new().send(&OutboundRequest::new("GET", sts.temporary_url("x", 60).unwrap())).unwrap().body, b"1");
+}
+
+#[test]
+fn signing_in_with_oauth() {
+    let oauth = OAuthClient::new("0123456789abcdef0123456789abcdef", true).unwrap();
+    let at = format!("https://localhost:{}", port("oauth"));
+    let mut p = OAuthProviderConfig::github("cid", "shh", "https://app.test/back");
+    (p.auth_url, p.token_url, p.userinfo_url) = (format!("{at}/authorize"), format!("{at}/token"), format!("{at}/user"));
+    let (url, cookie) = oauth.begin_authorize(&p).unwrap();
+    let back = OutboundClient::new().send(&OutboundRequest::new("GET", url)).unwrap().header("location").unwrap().to_string();
+    let mut req = Request::new("GET", back.strip_prefix("https://app.test").unwrap());
+    req.set_header("Cookie", format!("lyn_oauth_state={cookie}"));
+    let user = oauth.callback(&p, &req).unwrap();
+    assert_eq!((user.id.as_str(), user.email.as_deref()), ("7", Some("ann@x.test")));
+    assert!(oauth.callback(&p, &req).is_err(), "a state works once");
+    assert!(oauth.callback(&p, &Request::new("GET", "/back?error=access_denied")).unwrap_err().contains("access_denied"));
+    let mut open = p.clone();
+    open.token_url = "http://provider.test/token".into();
+    assert!(oauth.callback(&open, &req).unwrap_err().contains("https://"));
+    assert!(!format!("{p:?}").contains("shh"));
 }
 
 /// These tests with OpenSSL, in a process of their own.
