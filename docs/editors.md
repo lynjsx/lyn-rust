@@ -4,7 +4,9 @@
 
 | Feature | What it does |
 | --- | --- |
-| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. Errors of `rustc` aren't found: see [below](#errors-in-rust-code). There is no hover and no go to definition yet |
+| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. Errors of `rustc` aren't found: see [below](#errors-in-rust-code). |
+| Hover | What a name is: the signature, guards and comment of a function, component or type of the project, the `let` of a state, and what Lyn's own words do. It doesn't know the types of Rust expressions |
+| Go to definition | For the same names, in this file or another `.lynrs` file. Not in `.rs` files |
 | Completion | Lyn's functions and attributes. The same list everywhere; names from your code aren't in it |
 | Outline | Components and functions of the file |
 
@@ -71,5 +73,5 @@ Larger pieces of Rust are easier to write in `.rs` files for this reason.
 printf 'Content-Length: 58\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | lynrs lsp
 # Content-Length: 291
 #
-# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.1.1"}}}
+# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.2.0"}}}
 ```

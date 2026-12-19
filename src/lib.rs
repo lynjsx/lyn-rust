@@ -30,6 +30,7 @@ pub mod live;
 pub mod lsp;
 pub mod mail;
 pub mod native;
+pub mod net;
 pub mod queue;
 pub mod runtime;
 pub mod schedule;

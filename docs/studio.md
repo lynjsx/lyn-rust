@@ -13,7 +13,7 @@ It shows the database and the job queue that the [setup file](getting-started.md
 | Routes & Functions | Every page, endpoint, function for the browser and function of the [Admin Console](admin.md): its path, its file, what guards it, and whether it is open to everyone. Also the middleware, and a form that calls a function |
 | Database | Tables with their columns and first rows, an SQL prompt, and [migrations](database.md#migrations): run them, or undo the last batch. "Allow statements that write" is needed for anything but `SELECT`, `PRAGMA` and `EXPLAIN` |
 | Jobs | The latest 200 [jobs](queue-and-schedule.md) with their progress and errors. Run the waiting ones, try failed ones again, or remove them |
-| UI Kit | The [UI components](ui-components.md), to copy into the project |
+| UI Kit | The [UI components](ui-components.md), to copy into the project, and a form that writes a [page for a table](cli.md#make) |
 | Profiler | The last 200 requests: status, time, user, the function that was called, and the SQL that each one ran. It starts empty after each rebuild |
 | Diagnostics | What `lynrs check` says |
 
@@ -46,6 +46,7 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `queue/retry`, `queue/forget` | `{"id": 7}`, or `{"all": true}` for all failed ones |
 | `profiler/clear` | |
 | `ui/add` | `{"name": "Pagination"}` |
+| `ui/crud` | `{"name": "product", "fields": "title price:float"}` |
 
 ## Who can open it
 

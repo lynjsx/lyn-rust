@@ -104,6 +104,10 @@ impl Server {
         None
     }
 
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn runs(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }

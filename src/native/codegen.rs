@@ -300,6 +300,14 @@ impl<'a> Gen<'a> {
                 out.push(", \"idle\", None::<String>, false, (), 0i64, None::<lyn::Json>, 0i64)");
                 out.sync(e.span.end);
             }
+            // `context("theme")`: the setup of the app has its first value
+            Kind::Call(_, args) if args.len() == 1 && hook_of(e).is_some_and(|h| h.0 == "context") => {
+                out.sync(e.span.start);
+                out.push("lyn::rt::given_context(");
+                self.expr(&args[0], out);
+                out.push(")");
+                out.sync(e.span.end);
+            }
             Kind::Call(f, args) if f.name() == Some("cx") => {
                 out.sync(e.span.start);
                 out.push("lyn::cx!(");
@@ -752,13 +760,14 @@ fn guard_text(d: &FunctionDirectives, file: &str) -> String {
     let rate = d.rate_limit.as_ref().map_or("None".into(), |r| format!("Some(({}, {}, {:?}))", r.max, r.decay_seconds, r.key.as_deref().unwrap_or("")));
     let _ = file;
     format!(
-        "lyn::rt::serve::Guard {{ admin: {}, auth: {}, ability: {}, redirect: {}, permissions: &[{}], rate: {} }}",
+        "lyn::rt::serve::Guard {{ admin: {}, auth: {}, ability: {}, redirect: {}, permissions: &[{}], middleware: &{:?}, rate: {} }}",
         // What is made for the Admin Console is for those it lets in, unless it says itself who may
         d.admin.is_some() && d.auth.is_none() && d.permissions.is_empty(),
         d.auth.is_some(),
         opt(&d.auth.as_ref().and_then(|a| a.ability.clone())),
         opt(&d.auth.as_ref().and_then(|a| a.redirect.clone())),
         perms.join(", "),
+        d.middlewares,
         rate
     )
 }
@@ -769,9 +778,6 @@ fn idle_guards(f: &Func, exposed: bool, used: bool) -> Vec<Problem> {
     let d = &f.directives;
     let mut out = Vec::new();
     let mut say = |message: String| out.push(Problem { at: f.at, code: "LYNRS011", message });
-    if let Some(m) = d.middlewares.first() {
-        say(format!("#[middleware({:?})] doesn't run: add middlewares in the app's setup (\"bootstrap\" in lyn.json), for every request", m));
-    }
     if d.admin.is_some() && f.code.is_some() {
         say(format!("#[admin] is for functions that return data: {} returns markup", f.name));
     }
@@ -786,6 +792,8 @@ fn idle_guards(f: &Func, exposed: bool, used: bool) -> Vec<Problem> {
         "#[auth]"
     } else if d.rate_limit.is_some() {
         "#[rate_limit]"
+    } else if !d.middlewares.is_empty() {
+        "#[middleware]"
     } else if !d.permissions.is_empty() && !component {
         "#[permission]" // (a component without it renders nothing)
     } else {
@@ -879,7 +887,7 @@ fn page_of<'a>(f: &'a FileItems, prefix: &str) -> Result<Option<&'a Func>, Vec<&
     }
     let name = stem(&f.path);
     let comps: Vec<&Func> = f.funcs.iter().filter(|x| x.returns_markup() && x.is_pub && x.name.starts_with(char::is_uppercase)).collect();
-    let wanted = name.replace(['_', '-', '[', ']'], "");
+    let wanted = name.replace(['_', '-', '[', ']', '.'], "");
     match comps.as_slice() {
         [] => Ok(None),
         [one] => Ok(Some(*one)),
@@ -1082,6 +1090,9 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             *words.entry(w).or_default() += 1;
         }
     }
+    // Those of the folders above a page are around it, the topmost first
+    let mut layouts: Vec<LayoutFile> = Vec::new();
+    let mut page_files: Vec<usize> = Vec::new();
     let times = |name: &str| words.get(name).copied().unwrap_or(0);
     let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -1100,6 +1111,11 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                     probs.push(Problem { at: p.at, code: "LYNRS011", message: format!("{} is part of every page: put #[permission] on the pages", p.name) });
                 }
                 let layout = name == "layout";
+                if layout {
+                    if let Some(other) = layouts.iter().find(|l| l.name == p.name) {
+                        probs.push(Problem { at: p.at, code: "LYNRS010", message: format!("{} is also the layout in {}: browsers know a layout by its function, so give this one another name", p.name, files[other.file].path) });
+                    }
+                }
                 let mut args = Vec::new();
                 for a in &p.params {
                     if layout && a.name == "children" {
@@ -1112,13 +1128,16 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 }
                 extras[i].push((line_of(&f.source, p.at), format!("pub(crate) fn __page_{}(__req: &mut lyn::Request) -> ::std::result::Result<lyn::Node, lyn::Response> {{ Ok({}({})) }}", p.name, p.name, args.join(", "))));
                 let entry = format!("file{}::__page_{}", i, p.name);
-                let place = if layout { &mut spec.layout } else { &mut spec.not_found };
-                if place.is_some() {
-                    let first = files[..i].iter().find(|o| o.path.starts_with(&prefix) && is_special(&o.path) && (stem(&o.path) == "layout") == layout).map_or("", |o| &o.path);
-                    let (what, instead) = if layout { ("layout", "component with `children: Node`, around the content of the pages it is for") } else { ("not-found page", "component that the pages show") };
-                    probs.push(Problem { at: p.at, code: "LYNRS010", message: format!("{} is the {} of all pages already. Make this a {}", first, what, instead) });
+                if layout {
+                    let dir = f.path.rsplit_once('/').map_or("", |d| d.0).to_string() + "/";
+                    layouts.push(LayoutFile { dir, name: p.name.clone(), file: i });
+                } else {
+                    if spec.not_found.is_some() {
+                        let first = files[..i].iter().find(|o| o.path.starts_with(&prefix) && is_special(&o.path) && stem(&o.path) != "layout").map_or("", |o| &o.path);
+                        probs.push(Problem { at: p.at, code: "LYNRS010", message: format!("{} is the not-found page of all pages already. Make this a component that the pages show", first) });
+                    }
+                    spec.not_found = Some(entry);
                 }
-                *place = Some(entry);
                 problems.extend(probs.into_iter().map(|p| (i, p)));
             }
             continue;
@@ -1146,6 +1165,10 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                     probs.push(Problem { at: func.at, code: "LYNRS010", message: format!("{} {} is already {}", method, path, other) });
                 }
                 let in_path: Vec<String> = path.split('/').filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')).or_else(|| s.strip_prefix(':'))).map(str::to_string).collect();
+                let in_path: Vec<String> = in_path.iter().map(|p| p.strip_suffix('*').unwrap_or(p).to_string()).collect();
+                if path.trim_end_matches('/').split('/').rev().skip(1).any(|s| s.ends_with("*}")) {
+                    probs.push(Problem { at: func.at, code: "LYNRS010", message: format!("{}: a parameter for several segments (`{{name*}}`) can only be the last", path) });
+                }
                 let route = Route { method: method.clone(), path: path.clone(), name: func.name.clone(), file: i };
                 if func.returns_markup() {
                     for p in &func.params {
@@ -1156,7 +1179,8 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                     let (lets, call) = wrap_params(func, "__req", &|n, t| format!("lyn::rt::path_param::<{}>(__req, {:?})?", t, n), &mut probs, "an address");
                     let call = if result_parts(&func.ret).is_some() { format!("lyn::rt::page_result({})", call) } else { format!("Ok({})", call) };
                     extras[i].push((line, format!("pub(crate) fn __page_{}(__req: &mut lyn::Request) -> ::std::result::Result<lyn::Node, lyn::Response> {{ {}{} }}", func.name, lets, call)));
-                    spec.pages.push(format!("lyn::rt::serve::Page {{ method: {:?}, path: {:?}, name: {:?}, file: {:?}, render: file{}::__page_{}, guard: {} }}", method, path, func.name, f.path, i, func.name, guard_text(d, &f.path)));
+                    spec.pages.push(format!("lyn::rt::serve::Page {{ method: {:?}, path: {:?}, name: {:?}, file: {:?}, render: file{}::__page_{}, guard: {}, layouts: ", method, path, func.name, f.path, i, func.name, guard_text(d, &f.path)));
+                    page_files.push(i);
                     app.pages.push(route);
                 } else {
                     let (lets, call) = wrap_params(func, "__req", &|n, t| if strip_ref(t).ends_with("UploadedFile") { format!("lyn::rt::upload(__req, {:?})?", n) } else { format!("lyn::rt::request_value::<{}>(__req, {:?})?", t, n) }, &mut probs, "a request");
@@ -1232,6 +1256,17 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
         app.rust.push(text);
         app.extra_lines.push(lines);
     }
+    layouts.sort_by(|a, b| (a.dir.len(), &a.dir).cmp(&(b.dir.len(), &b.dir)));
+    let around = |path: &str| -> Vec<usize> {
+        // (a page elsewhere, with a #[route], has the one of all pages)
+        let path = if path.starts_with(&prefix) { path } else { &prefix };
+        layouts.iter().enumerate().filter(|(_, l)| path.starts_with(&l.dir)).map(|(n, _)| n).collect()
+    };
+    for (p, i) in spec.pages.iter_mut().zip(&page_files) {
+        p.push_str(&format!("&{:?} }}", around(&files[*i].path)));
+    }
+    spec.outer = around(&prefix);
+    spec.layouts = layouts.iter().map(|l| format!("lyn::rt::serve::Layout {{ name: {:?}, file: {:?}, render: file{}::__page_{} }}", l.name, files[l.file].path, l.file, l.name)).collect();
     app.main = spec.main(&files, &channels);
     for (i, p) in problems {
         let at = loc_at(&files[i].source, p.at);
@@ -1272,6 +1307,13 @@ fn imports(i: usize, files: &[FileItems]) -> String {
     out
 }
 
+struct LayoutFile {
+    /// Its folder, with a / at the end
+    dir: String,
+    name: String,
+    file: usize,
+}
+
 #[derive(Default)]
 struct Spec {
     pages: Vec<String>,
@@ -1279,7 +1321,8 @@ struct Spec {
     rpcs: Vec<String>,
     admin: Vec<String>,
     permissions: Vec<String>,
-    layout: Option<String>,
+    layouts: Vec<String>,
+    outer: Vec<usize>,
     not_found: Option<String>,
 }
 
@@ -1298,7 +1341,7 @@ impl Spec {
         s.push_str(&format!("    admin: &[{}],\n", self.admin.join(",\n        ")));
         s.push_str(&format!("    permissions: &[{}],\n", self.permissions.join(", ")));
         s.push_str(&format!("    channels: &{:?},\n", channels.iter().collect::<Vec<_>>()));
-        s.push_str(&format!("    layout: {},\n    not_found: {},\n    setup: SETUP,\n}};\n", opt(&self.layout), opt(&self.not_found)));
+        s.push_str(&format!("    layouts: &[{}],\n    outer: &{:?},\n    not_found: {},\n    setup: SETUP,\n}};\n", self.layouts.join(", "), self.outer, opt(&self.not_found)));
         s.push_str("fn main() -> std::process::ExitCode {\n    lyn::rt::serve::main(&SPEC)\n}\n");
         s
     }

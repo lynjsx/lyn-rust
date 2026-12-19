@@ -3549,8 +3549,25 @@ impl<'a> Emitter<'a> {
                 }
                 ("Page", "path") => return format!("{}()", self.helper("page_path")),
                 ("Page", "query") => {
+                    let t = args.get(1).map_or(Ty::Unknown, |a| self.sc.ty(a));
                     let l: Vec<String> = args.iter().map(|a| self.js(a)).collect();
-                    return format!("{}({})", self.helper("page_query"), l.join(", "));
+                    let read = self.helper("page_query");
+                    let or = l.get(1).cloned().unwrap_or_else(|| "\"\"".into());
+                    // (by the rules of `QueryOr` in rt.rs)
+                    let typed = match t {
+                        Ty::Int(unsigned, bits) => {
+                            let (lo, hi) = match (unsigned, bits) {
+                                (_, 64..) | (_, 0) => (if unsigned { "0" } else { "-1e15" }.to_string(), "1e15".to_string()),
+                                (true, b) => ("0".into(), ((1u64 << b) - 1).to_string()),
+                                (false, b) => (format!("-{}", 1u64 << (b - 1)), ((1u64 << (b - 1)) - 1).to_string()),
+                            };
+                            format!("/^-?\\d{{1,15}}$/.test(v) && +v >= {} && +v <= {} ? +v : d", lo, hi)
+                        }
+                        Ty::Float => "/^-?\\d+(\\.\\d+)?$/.test(v) && v.length <= 40 ? +v : d".into(),
+                        Ty::Bool => "v === \"true\" || v === \"1\" || v !== \"false\" && v !== \"0\" && d".into(),
+                        _ => return format!("{}({})", read, l.join(", ")),
+                    };
+                    return format!("((v, d) => {})({}({}, \"\"), {})", typed, read, l.first().cloned().unwrap_or_default(), or);
                 }
                 ("Node", "empty") => return "null".into(),
                 ("cmp", "max" | "min") => {}

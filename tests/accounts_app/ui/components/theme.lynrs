@@ -1,0 +1,4 @@
+pub fn ThemeName() -> Node {
+    let mut theme: String = context("theme");
+    return (<button class="theme" onClick={|| theme = "dark"}>{theme}</button>);
+}

@@ -381,11 +381,22 @@ async function renderUi() {
   setMain(`
     <h1>UI Kit <span class="muted" style="font-size:13px;font-weight:400">Copies a component to <code>ui/components</code>, where it is yours to change</span></h1>
     <div id="says"></div>
+    <div class="card"><div class="pad">
+      <strong>A page for a table</strong><div class="muted" style="margin:4px 0 10px">Lists, adds, changes and deletes its rows, with permissions. Without fields it has the columns of a table that is there. Types: string, text, int, float, bool, date; <code>note:text?</code> may be empty</div>
+      <form onsubmit="event.preventDefault(); addCrud(this)" style="display:flex;gap:10px;flex-wrap:wrap">
+        <input name="name" placeholder="product" required><input name="fields" placeholder="title price:float in_stock:bool" style="flex:1;min-width:220px">
+        <button class="btn">Write it</button>
+      </form>
+    </div></div>
     ${d.components.map(c => `<div class="card"><div class="pad" style="display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap">
       <div><strong>${esc(c.name)}</strong> ${badge(c.category, 'b-post')} ${c.installed ? badge('In the project', 'b-get') : ''}<div class="muted" style="margin-top:4px">${esc(c.description)}</div></div>
       ${c.installed ? '' : `<button class="btn" data-name="${esc(c.name)}" onclick="addUi(this.dataset.name)">Add to the project</button>`}
     </div></div>`).join('')}`);
 }
+window.addCrud = async form => {
+  const res = await api('ui/crud', {method:'POST', body: JSON.stringify({name: form.elements.name.value, fields: form.elements.fields.value})});
+  says(res.error ? esc(res.error) : 'Wrote ' + res.files.map(f => `<code>${esc(f)}</code>`).join(', '), !res.error);
+};
 window.addUi = async name => {
   const res = await api('ui/add', {method:'POST', body: JSON.stringify({name})});
   await renderUi();

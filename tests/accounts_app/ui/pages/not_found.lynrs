@@ -1,0 +1,3 @@
+pub fn NotFound() -> Node {
+    return (<p>Nothing here</p>);
+}

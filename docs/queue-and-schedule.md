@@ -137,7 +137,7 @@ Each job is done by one worker, however many there are: several threads, or seve
 | A thread of the app, as above | The simplest. Pages that follow a job with `live()` hear of it at once |
 | `lynrs queue:work`, or `./app queue:work` with the [built program](building-and-deploying.md) | Does what is due in the queue `default`, or in another one with `--queue mail`, and ends. Start it from `cron`, and leave the thread out of the setup |
 
-Pages hear only of what happens in the process that serves them. Jobs that another process does are in the database too, so the page shows them when it is loaded again.
+Pages that follow a job hear of it in both cases, as [live events](live.md#several-processes) are in the database too.
 
 ### When the app stops
 
@@ -189,13 +189,14 @@ std::thread::spawn(move || loop {
 });
 ```
 
-Choose one: with two of them, each task runs twice.
+With the app's database open (`s.open_db()`), a task that is still running isn't started again by another process, and runs once for a minute, also with several servers on one database file. `call` has a parameter for
+that; the others do it always. Without a database, choose one of the two: with both, each task runs twice.
 
 | | |
 | --- | --- |
 | `every_minute(name, f)`, `hourly(name, f)` | `hourly` at minute 0 |
 | `daily_at(name, 6, 30, f)`, `weekdays(name, 6, 30, f)` | Hour and minute; `weekdays` from Monday to Friday |
-| `call(name, "0 3 1 * *", no_overlap, f)` | A cron expression: minute, hour, day, month, weekday (0 or 7 is Sunday). `*`, lists, ranges and steps work; names like `MON` don't |
+| `call(name, "0 3 1 * *", no_overlap, f)` | A cron expression: minute, hour, day, month, weekday (0 or 7 is Sunday). `*`, lists, ranges, steps and names like `MON-FRI` and `JAN` work |
 
 **Times are UTC.** When both a day and a weekday are given, both must fit, unlike in cron.
 
@@ -223,5 +224,6 @@ bus.emit("order.placed", &Json::from(7));
 | --- | --- |
 | Jobs stay `pending` | Nothing works on their queue |
 | `No handler registered for job 'exprt'` | The names in `register` and `dispatch` differ |
-| A task runs twice | Two things run the schedule: [choose one](#schedules) |
+| A task runs twice | Two things run the schedule, and the setup has no `s.open_db()`: see [Schedules](#schedules) |
+| A task doesn't run for a minute or two after a crash | It counts as running until 90 seconds after it was last heard of |
 | A task runs at the wrong hour | Times are UTC |

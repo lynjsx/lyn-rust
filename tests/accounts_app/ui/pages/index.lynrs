@@ -1,0 +1,83 @@
+use crate::bootstrap::{auth, db, notes};
+
+#[rate_limit(max = 100, decay = 60)]
+pub fn join(email: &str, name: &str, password: &str) -> Result<String, RpcError> {
+    Ok(auth().sign_up(email, name, password)?.name)
+}
+
+pub fn enter(email: &str, password: &str, req: &Request) -> Result<String, RpcError> {
+    Ok(auth().sign_in(req, email, password)?.name)
+}
+
+pub fn leave(req: &Request) {
+    auth().sign_out(req);
+}
+
+pub fn who_am_i(req: &Request) -> Option<String> {
+    req.user_id.clone()
+}
+
+#[auth]
+pub fn add_note(title: &str, req: &Request) -> Result<Vec<Json>, RpcError> {
+    let user: i64 = req.user_id.as_deref().unwrap_or("").parse().map_err(|_| RpcError::unauthorized("Please sign in"))?;
+    db().execute("INSERT INTO notes (user_id, title) VALUES (?, ?)", &[user.into(), title.into()])?;
+    let m = notes();
+    Ok(m.with(db(), &m.query().order_by("id", "asc").get(db())?, &["user"])?)
+}
+
+#[auth]
+#[middleware("team", "stamp")]
+pub fn team_secret(req: &Request) -> String {
+    format!("{} for {}", req.params.get("stamp").cloned().unwrap_or_default(), req.user_id.clone().unwrap_or_default())
+}
+
+#[middleware("breaks")]
+pub fn breaks() -> i64 {
+    1
+}
+
+#[middleware("team")]
+pub fn team_news() -> i64 {
+    7
+}
+
+// What another process may do: it knows who asks, and no more
+
+#[auth]
+#[middleware("team")]
+#[service("reports")]
+pub fn report(year: i64, req: &Request) -> Result<String, RpcError> {
+    if year > 2026 {
+        return Err(RpcError::with_data(422, "That year isn't over", Json::from_pairs([("field", Json::from("year"))])));
+    }
+    Ok(format!("{} for {} at {}, cookie: {}", std::process::id(), req.user_id.as_deref().unwrap_or("?"), req.visitor(), req.cookie("lyn_session").is_some()))
+}
+
+#[service("reports")]
+pub fn tell(stop: bool) {
+    if stop {
+        std::process::exit(3);
+    }
+    publish("team-news");
+}
+
+pub fn plan(req: &Request) -> Result<String, RpcError> {
+    req.context("plan")
+}
+
+pub fn Index() -> Node {
+    let mut said = state(String::new());
+    let mut news = live("team-news", team_news());
+    return (
+        <main>
+            <button onClick={|| { match join("a@example.com", "Ann", "long enough") { Ok(n) => said = n, Err(e) => said = e } }}>Join</button>
+            <button onClick={|| { match enter("a@example.com", "long enough") { Ok(n) => said = n, Err(e) => said = e } }}>Enter</button>
+            <button onClick={|| { leave(); said = who_am_i().unwrap_or_default(); }}>Leave</button>
+            <button onClick={|| { match add_note("x") { Ok(l) => said = l.len().to_string(), Err(e) => said = e } }}>Note</button>
+            <button onClick={|| { said = team_secret(); breaks(); tell(false); }}>Team</button>
+            <button onClick={|| { match report(2026) { Ok(r) => said = r, Err(e) => said = e } }}>Report</button>
+            <button onClick={|| { match plan() { Ok(n) => said = n, Err(e) => said = e } }}>Plan</button>
+            <p>{said} {news}</p>
+        </main>
+    );
+}

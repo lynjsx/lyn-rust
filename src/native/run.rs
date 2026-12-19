@@ -5,16 +5,18 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
 
 use super::codegen::{translate, App};
 use super::settings;
 use crate::compiler::Diagnostic;
-use crate::compiler::project::{collect_lynrs_files, LynConfig};
+use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
 use crate::config::Env;
-use crate::crypto::sha256_hex;
+use crate::crypto::{random_hex, sha256_hex};
 use crate::db::{Connection, Migrator};
 use crate::json::Json;
+use crate::service::{is_worker, SplitPlan};
 
 /// The `.lynrs` files of a project: each with its path from the project's folder.
 pub fn sources(dir: &Path, config: &LynConfig) -> Vec<(String, String)> {
@@ -329,7 +331,7 @@ fn fingerprint(dir: &Path, config: &LynConfig) -> String {
     sha256_hex(all.as_bytes())[..16].to_string()
 }
 
-/// Ends the app with `lynrs serve`, whatever ends that.
+/// Ends a process of the app with `lynrs serve`, whatever ends that.
 struct Running(Option<Child>);
 
 impl Running {
@@ -351,6 +353,103 @@ pub struct ServeOptions {
     pub host: String,
     pub port: Option<String>,
     pub hot: bool,
+    /// Each `#[service]` as processes of its own: so many of each
+    pub split: Option<usize>,
+}
+
+/// A process of a service, as `lynrs serve --split` started it.
+struct Worker {
+    service: String,
+    port: u16,
+    process: Running,
+    /// When it started last, and how often it ended soon after
+    since: Instant,
+    failures: u32,
+}
+
+/// What `lynrs serve --split` tells its processes: the environment, so that the key isn't in the list of processes.
+struct SplitRun {
+    key: String,
+    plan: SplitPlan,
+    /// How to start a worker again
+    exe: PathBuf,
+    dir: PathBuf,
+    build: String,
+    workers: Vec<Worker>,
+}
+
+impl SplitRun {
+    fn new(services: &[String], gateway: u16, replicas: usize, env: &Env, dir: &Path, exe: &Path, build: &str) -> Result<Self, String> {
+        let key = match env.get("INTERNAL_SERVICE_KEY").filter(|k| !k.is_empty()) {
+            Some(k) => k,
+            None => random_hex(32).map_err(|e| e.to_string())?,
+        };
+        let plan = SplitPlan::build(services, gateway, replicas)?;
+        Ok(Self { key, plan, exe: exe.into(), dir: dir.into(), build: build.into(), workers: Vec::new() })
+    }
+
+    /// Starts every worker, and waits until it answers: one after the other, as each may have tables to make.
+    fn start(&mut self, out: &mut dyn Write) -> Result<(), String> {
+        for (service, ports) in self.plan.services.clone() {
+            for port in ports {
+                // (who has the port now would get the calls)
+                if TcpListener::bind(("127.0.0.1", port)).is_err() {
+                    return Err(format!("port {} is taken: the processes of --split use the ports after the app's", port));
+                }
+                let mut process = self.spawn(&service, port)?;
+                let until = Instant::now() + Duration::from_secs(60);
+                // (not just any program that has come to listen there)
+                while !matches!(is_worker(&format!("http://127.0.0.1:{}", port), &service, &self.key), Ok(true)) {
+                    if process.0.as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))) {
+                        return Err(format!("service {} ended while it started", service));
+                    }
+                    if Instant::now() > until {
+                        return Err(format!("service {} doesn't answer on port {}", service, port));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                self.workers.push(Worker { service: service.clone(), port, process, since: Instant::now(), failures: 0 });
+            }
+        }
+        let _ = writeln!(out, "[lynrs] split: {}", self.plan.split_env);
+        Ok(())
+    }
+
+    fn spawn(&self, service: &str, port: u16) -> Result<Running, String> {
+        let mut cmd = Command::new(&self.exe);
+        cmd.current_dir(&self.dir).args(["--supervised", "--host", "127.0.0.1", "--port", &port.to_string(), "--build", &self.build]);
+        cmd.env("LYN_SERVICE", service).env("LYN_SPLIT_SERVICES", "").env("INTERNAL_SERVICE_KEY", &self.key);
+        Ok(Running(Some(cmd.stdin(Stdio::piped()).spawn().map_err(|e| format!("could not start {}: {}", self.exe.display(), e))?)))
+    }
+
+    /// Starts the workers again that ended.
+    fn look(&mut self, out: &mut dyn Write) {
+        for i in 0..self.workers.len() {
+            let w = &mut self.workers[i];
+            let Some(Ok(Some(code))) = w.process.0.as_mut().map(Child::try_wait) else {
+                // (after it ended: a little later each time)
+                if w.process.0.is_some() || w.since.elapsed() < Duration::from_secs(1 << w.failures.min(5)) {
+                    continue;
+                }
+                let (service, port) = (w.service.clone(), w.port);
+                let again = self.spawn(&service, port);
+                let w = &mut self.workers[i];
+                w.since = Instant::now();
+                match again {
+                    Ok(p) => w.process = p,
+                    Err(e) => {
+                        let _ = writeln!(out, "[lynrs] {}", e);
+                    }
+                }
+                continue;
+            };
+            w.failures = if w.since.elapsed() > Duration::from_secs(60) { 0 } else { w.failures + 1 };
+            w.since = Instant::now();
+            w.process = Running(None);
+            let _ = writeln!(out, "[lynrs] service {} on port {} ended ({}): it is started again", w.service, w.port, code);
+            let _ = out.flush();
+        }
+    }
 }
 
 /// Builds the app and runs it. In development it is built again when a file changes, unless `hot` is off; while a change
@@ -364,6 +463,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
     let builder = Builder::new(dir, production)?;
     let hot = opts.hot && !production;
     let mut app = Running(None);
+    let mut parts: Option<SplitRun> = None;
     let mut last = String::new();
     let mut first = true;
     // (while lyn.json can't be read, the app that runs goes on with the one it has)
@@ -382,6 +482,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
             match read.and_then(|c| builder.build(&c)) {
                 Ok(exe) => {
                     app.stop();
+                    parts = None;
                     write(&status, &format!("ok {}\n", now))?;
                     // (a copy: the next build replaces the program while this one runs)
                     let run = exe.with_file_name(format!("app-running{}", std::env::consts::EXE_SUFFIX));
@@ -394,6 +495,19 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                     }
                     if hot {
                         cmd.arg("--hot");
+                    }
+                    if let Some(replicas) = opts.split {
+                        let services = CompiledProject::scan_and_compile(&builder.dir).services;
+                        if services.is_empty() {
+                            let _ = writeln!(out, "[lynrs] --split: no function has #[service(\"...\")], so this is one process");
+                        } else {
+                            let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| "8080".into());
+                            let port = port.parse().map_err(|_| "--port needs a number")?;
+                            let mut s = SplitRun::new(&services, port, replicas, &env, &builder.dir, &run, &now)?;
+                            s.start(out)?;
+                            cmd.env("LYN_SERVICE", "").env("LYN_SPLIT_SERVICES", &s.plan.split_env).env("INTERNAL_SERVICE_KEY", &s.key);
+                            parts = Some(s);
+                        }
                     }
                     app.0 = Some(cmd.stdin(Stdio::piped()).spawn().map_err(|e| format!("could not start {}: {}", run.display(), e))?);
                 }
@@ -408,6 +522,9 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
             }
             let _ = out.flush();
             last = now;
+        }
+        if let Some(s) = &mut parts {
+            s.look(out);
         }
         if let Some(c) = &mut app.0 {
             if let Ok(Some(code)) = c.try_wait() {

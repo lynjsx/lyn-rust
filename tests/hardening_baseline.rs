@@ -119,7 +119,7 @@ fn h04_h05_health_and_security_headers() {
     let res = t.get("/_lyn/health");
     res.assert_ok();
     let body = res.text();
-    assert!(!body.contains("0.1.1"));
+    assert!(!body.contains("0.2.0"));
     assert!(!body.to_ascii_lowercase().contains("rust"));
     res.assert_header("X-Content-Type-Options", "nosniff");
     res.assert_header("X-Frame-Options", "SAMEORIGIN");
@@ -385,8 +385,12 @@ fn h28_h29_h30_h31_mail_upload_storage_outbound() {
     let stuffed = smtp_data_section("a\r.\rb\n.c");
     assert!(stuffed.contains("\r\n..\r\n"));
     assert!(stuffed.contains("\r\n..c"));
-    let remote_smtp = Mailer::smtp("mail.example.com", 587, Some("u".into()), Some("p".into()), false);
+    // (a server without TLS is told neither the name nor the password)
+    let (port, heard) = plain_server("220 mail\r\n", "250 hello\r\n");
+    let remote_smtp = Mailer::smtp("127.0.0.1", port, Some("someone".into()), Some("secret-word".into()), true);
     assert!(remote_smtp.send(&Message::new("a@b.c", "d@e.f", "hi").text("x")).is_err());
+    let heard = heard.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert!(heard.contains("EHLO") && !heard.contains("AUTH") && !heard.contains("MAIL"), "{heard}");
 
     // H-29: Upload filename sanitization & sniffed extension
     assert_eq!(UploadedFile::safe_name("..\\..\\.env"), "env");
@@ -400,12 +404,38 @@ fn h28_h29_h30_h31_mail_upload_storage_outbound() {
     assert!(disk.put("../etc/passwd", b"x").is_err());
     let _ = fs::remove_dir_all(&tmp);
 
-    // H-31: OutboundClient rejects CRLF headers, refuses HTTPS silent downgrade, doesn't follow redirects
-    let real_client = OutboundClient::new();
-    assert!(real_client.send(&OutboundRequest::new("GET", "https://example.com")).is_err());
+    // H-31: OutboundClient doesn't go on without TLS where the address says https, and sends nothing in the clear
+    let (port, heard) = plain_server("", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+    let sent = OutboundClient::new().send(&OutboundRequest::new("GET", &format!("https://127.0.0.1:{port}/private-path")));
+    assert!(sent.is_err());
+    let heard = heard.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert!(!heard.contains("private-path") && !heard.contains("GET"), "{heard}");
     let s3 = S3Disk::new("https://s3.example.com", "b", "us-east-1", "k", "s");
     assert!(s3.canonical_uri("a/../b").is_err());
     let _ = Mesh::new("gw", STRONG_SECRET).unwrap();
+}
+
+/// A server on this computer that speaks no TLS: its port, and what it was told once the other side is gone.
+fn plain_server(greeting: &'static str, answer: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = c.write_all(greeting.as_bytes());
+        let (mut all, mut b) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = c.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            all.extend(&b[..n]);
+            let _ = c.write_all(answer.as_bytes());
+        }
+        let _ = tx.send(String::from_utf8_lossy(&all).into_owned());
+    });
+    (port, rx)
 }
 
 #[test]

@@ -263,7 +263,7 @@ impl Studio {
         let Some(action) = sub.strip_prefix("/api/") else {
             return Response::text(404, "Not Found");
         };
-        const CHANGES: [&str; 8] = ["db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "profiler/clear", "ui/add"];
+        const CHANGES: [&str; 9] = ["db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "profiler/clear", "ui/add", "ui/crud"];
         if !CHANGES.contains(&action) {
             return match action {
                 "overview" => self.overview(),
@@ -303,6 +303,14 @@ impl Studio {
                 Ok(path) => ok(vec![("ok", Json::Bool(true)), ("path", Json::from(path))]),
                 Err(e) => error(400, e),
             },
+            "ui/crud" => {
+                let text = |k: &str| body.get(k).and_then(Json::as_str).unwrap_or("");
+                let fields: Vec<String> = text("fields").split([',', ' ', '\n']).filter(|f| !f.is_empty()).map(str::to_string).collect();
+                match UiKit::generate_crud_with(&self.project_dir, text("name"), &fields, false) {
+                    Ok(files) => ok(vec![("ok", Json::Bool(true)), ("files", Json::Array(files.into_iter().map(Json::from).collect()))]),
+                    Err(e) => error(400, e),
+                }
+            }
             _ => self.queue_do(action, &body),
         }
     }

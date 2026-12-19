@@ -106,6 +106,8 @@ fn generated_code_compiles() {
             lyn::ui::UiKit::add_to_project(&dir, c.name, false).unwrap();
         }
         lyn::ui::UiKit::generate_crud(&dir, "orders", false).unwrap();
+        let fields = ["title", "note:text?", "pieces:int", "price:float", "in_stock:bool", "since:date?"].map(String::from);
+        assert_eq!(lyn::ui::UiKit::generate_crud_with(&dir, "order_item", &fields, false).unwrap().len(), 2); // (the setup is there)
         let mut out = Vec::new();
         let code = lyn::cli::run(&["lynrs".into(), "check".into(), dir.to_string_lossy().into_owned()], &mut out);
         assert_eq!(code, 0, "{preset}: {}", String::from_utf8_lossy(&out));
@@ -340,9 +342,11 @@ fn live_values() {
     let page = s.get("/live").1;
     assert!(page.contains(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10]}}"#), "{page}");
     assert_eq!(s.rpc("tick", "[]", &[]).1, r#"{"ok":true,"result":1}"#);
+    // (the events are in the database, with those of an earlier start)
     let (status, body) = s.get("/_lyn/live?channels=ticks&since=0");
     assert!(status == 200 && body.contains(r#""channel":"ticks""#), "{body}");
-    assert!(!s.get("/_lyn/live?channels=ticks&since=1").1.contains(r#""channel":"ticks""#));
+    let cursor = lyn::Json::parse(&body).unwrap()["cursor"].as_i64().unwrap();
+    assert!(cursor >= 1 && !s.get(&format!("/_lyn/live?channels=ticks&since={cursor}")).1.contains(r#""channel":"ticks""#));
     assert_eq!(s.get("/_lyn/live?channels=other").0, 403);
     assert_eq!(s.rpc("ticks", "[10]", &[]).1, r#"{"ok":true,"result":10}"#);
 }
@@ -413,7 +417,9 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("#[auth]\npub fn B() -> Node { return (<p/>); }\n#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<B/>); }", "LYNRS011 #[auth] guards a page"),
         ("#[permission(\"x.y\")]\npub fn helper() -> i64 { 1 }\npub fn A() -> Node { return (<p>{helper()}</p>); }", "LYNRS011 no browser calls helper()"),
         ("#[rate_limit(max = 1, decay = 1)]\npub fn helper() -> i64 { 1 }\npub fn A() -> Node { return (<p>{helper()}</p>); }", "LYNRS011 no browser calls helper()"),
-        ("#[route(\"GET\", \"/\")]\n#[middleware(\"Audit\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[middleware(\"Audit\")] doesn't run"),
+        ("#[middleware(\"audit\")]\npub fn helper() -> i64 { 1 }\npub fn A() -> Node { return (<p>{helper()}</p>); }", "LYNRS011 no browser calls helper(), so #[middleware]"),
+        ("pub fn A() -> Node { let mut t = context(\"theme\"); return (<p onClick={|| t = 1}>{t}</p>); }", "LYNRS003 say the type of a context"),
+        ("#[route(\"GET\", \"/{a*}/b\")]\npub fn A(a: &str) -> Node { return (<p>{a}</p>); }", "LYNRS010 /{a*}/b: a parameter for several segments"),
         ("#[route(\"GET\", \"/\")]\n#[admin(group = \"x\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[admin] is for functions that return data"),
         ("#[admin(group = \"x\")]\npub fn wipe() -> i64 { 1 }\npub fn A() -> Node { let mut n = state(1); return (<p onClick={|| n = wipe()}>{n}</p>); }", "LYNRS011 wipe() has #[admin]"),
         ("#[admin(group = \"x\")]\npub fn all() -> i64 { 1 }\npub fn A() -> Node { let mut n = live(\"all\", all()); return (<p>{n}</p>); }", "LYNRS011 all() has #[admin]"),

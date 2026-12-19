@@ -216,7 +216,11 @@ pub fn infer_route_from_file(rel: &str, pages_prefix: &str) -> String {
             continue;
         }
         if seg.starts_with('[') && seg.ends_with(']') && seg.len() > 2 {
-            segs.push(format!("{{{}}}", &seg[1..seg.len() - 1]));
+            let name = &seg[1..seg.len() - 1];
+            segs.push(match name.strip_prefix("...") {
+                Some(rest) if !rest.is_empty() => format!("{{{}*}}", rest),
+                _ => format!("{{{}}}", name),
+            });
         } else {
             segs.push(lower.replace('_', "-"));
         }
@@ -240,5 +244,6 @@ mod tests {
             infer_route_from_file("ui/pages/products/[slug].lynrs", "ui/pages"),
             "/products/{slug}"
         );
+        assert_eq!(infer_route_from_file("ui/pages/docs/[...path].lynrs", "ui/pages"), "/docs/{path*}");
     }
 }

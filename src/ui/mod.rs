@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::json::Json;
 
+mod crud;
+
 pub const Z_LAYERS: &[(&str, i32)] = &[
     ("base", 0),
     ("sticky", 100),
@@ -257,60 +259,14 @@ impl UiKit {
         Ok(dest.to_string_lossy().into_owned())
     }
 
-    /// Generates a full-stack `.lynrs` CRUD page + Admin + RBAC permissions for a resource.
+    /// Writes a page that lists, adds, changes and deletes the rows of a table, with its migration: gives the page's path.
     pub fn generate_crud(project_dir: &Path, resource: &str, force: bool) -> Result<String, String> {
-        let clean: String = resource
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if clean.is_empty() {
-            return Err("Invalid resource name".to_string());
-        }
-        let lower = clean.to_ascii_lowercase();
-        let comp = format!(
-            "{}{}",
-            clean.chars().next().unwrap().to_ascii_uppercase(),
-            &clean[1..]
-        );
-        let code = format!(
-            r#"use lyn::core::Node;
+        Ok(crud::generate(project_dir, resource, &[], force)?.pop().unwrap_or_default())
+    }
 
-#[permission("{lower}.create", label = "Create {comp}", group = "{comp}")]
-pub fn create_{lower}(title: &str) -> String {{
-    format!("Created {{}}", title)
-}}
-
-#[permission("{lower}.delete", label = "Delete {comp}", group = "{comp}")]
-pub fn delete_{lower}(id: i64) -> i64 {{
-    id
-}}
-
-#[route("GET", "/{lower}")]
-#[permission("{lower}.view", label = "View {comp}", group = "{comp}")]
-pub fn {comp}Page() -> Node {{
-    let mut draft = state("");
-    let mut status = state("Ready");
-    return (
-        <section class="page-stack" permission="{lower}.view">
-            <h1>{comp} Manager</h1>
-            <div class="toolbar">
-                <input value={{draft}} onInput={{|e| draft = e.target.value}} placeholder="New {lower} name..." />
-                <button permission="{lower}.create" onClick={{|| {{ status = create_{lower}(draft); draft = ""; }}}}>Add {comp}</button>
-            </div>
-            <p>{{status}}</p>
-        </section>
-    );
-}}
-"#
-        );
-        let dir = project_dir.join("ui").join("pages");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let dest = dir.join(format!("{}.lynrs", lower));
-        if dest.exists() && !force {
-            return Err(format!("{} is already there (--force writes over it)", dest.display()));
-        }
-        fs::write(&dest, code).map_err(|e| e.to_string())?;
-        Ok(dest.to_string_lossy().into_owned())
+    /// The same with fields, such as `price:float`, for a table that isn't there yet: gives the files it wrote.
+    pub fn generate_crud_with(project_dir: &Path, resource: &str, fields: &[String], force: bool) -> Result<Vec<String>, String> {
+        crud::generate(project_dir, resource, fields, force)
     }
 }
 

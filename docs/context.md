@@ -41,7 +41,47 @@ A component's props can't follow its parent's state, so this is also the way for
   first value, and so does every other tab.
 - The first value comes from the server. When a page opened in place brings another one, the value the browser has stays.
 
-Every component that names a context needs the first value, so load it once, in a function:
+## The first value from the setup file
+
+```rust
+// setup.rs
+use lyn::Setup;
+
+pub fn setup(s: &mut Setup) -> Result<(), String> {
+    s.context("theme", |req| req.cookie("theme").unwrap_or("light").to_string());
+    s.server_context("plan", |req| if req.user_id.is_some() { "pro" } else { "free" });
+    Ok(())
+}
+```
+
+```rust
+// ui/components/theme.lynrs
+pub fn ThemePicker() -> Node {
+    let mut theme: String = context("theme");
+    return (<button class={theme} onClick={|| theme = if theme == "dark" { "light" } else { "dark" }}>{theme}</button>);
+}
+
+pub fn export(req: &Request) -> Result<String, RpcError> {
+    let plan: String = req.context("plan")?;
+    if plan == "pro" { Ok("Here it is".into()) } else { Err(RpcError::new(402, "That needs the pro plan")) }
+}
+
+pub fn ExportButton() -> Node {
+    let mut said = state("");
+    return (<button onClick={|| match export() { Ok(t) => said = t, Err(e) => said = e }}>Export {said}</button>);
+}
+```
+
+With a name alone, `context` starts with what the setup gives for this visitor; write the type, as the name doesn't say it. Each is asked once for a page, so all components show the same.
+
+| In the setup | `context("name")` in a component | `req.context::<T>("name")` on the server |
+| --- | --- | --- |
+| `s.context(name, \|req\| ...)` | Yes, and so in the page's source | Yes |
+| `s.server_context(name, \|req\| ...)` | An error: the page fails | Yes |
+
+## A first value in the component
+
+Or load it in a function that every component with this context calls:
 
 ```rust
 // ui/components/currency.lynrs

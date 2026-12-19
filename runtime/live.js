@@ -10,17 +10,38 @@
  *  - Bundled only on pages that use live() (0 bytes on static/non-live pages)
  */
 __lyn.extend('live', ({ lyn, php, report }) => {
-  const subs = []; // { state, varName, channel, rpc, args, el, inflight }
+  const subs = []; // { state, varName, channel, cursor, rpc, args, el, inflight, again }
   const STEPS = [1500, 3000, 5000, 10000];
   let stepIdx = 0;
   let customIntervalMs = 0;
-  let cursor = 0;
   let etag = '';
   let timer = null;
   let polling = false;
   let visBound = false;
   let eventSource = null;
+  let pushed = null; // what eventSource was opened with, and how far it came: { channels, cursor }
   let bc = null;
+
+  // Everything that this page shows has seen the events up to here
+  function position() {
+    return subs.length ? Math.min(...subs.map((s) => s.cursor)) : 0;
+  }
+
+  // The events after `since` on these channels are in, up to `to`. A subscription that isn't among them, or that still
+  // has to hear something from before, stays where it is: otherwise it would never get what happened in between.
+  function advance(channels, since, to, tag) {
+    let all = true;
+    for (const sub of subs) {
+      if (!channels.includes(sub.channel) || sub.cursor < since) all = false;
+      else if (to > sub.cursor) sub.cursor = to;
+    }
+    // (without a new tag, the old one goes on as long as nothing moved)
+    if (!all || tag || to > since) etag = all && tag ? tag : '';
+  }
+
+  function unheard(sub) {
+    return !pushed.channels.includes(sub.channel) || sub.cursor < pushed.cursor;
+  }
 
   function initBroadcast() {
     if (bc !== null || typeof BroadcastChannel !== 'function') return;
@@ -29,10 +50,12 @@ __lyn.extend('live', ({ lyn, php, report }) => {
       bc.onmessage = (ev) => {
         const msg = ev && ev.data;
         if (!msg || !Array.isArray(msg.events)) return;
-        if (typeof msg.cursor === 'number' && msg.cursor > cursor) cursor = msg.cursor;
-        if (msg.etag) etag = msg.etag;
+        // Another tab may follow other channels, or have started later than this one
+        if (Array.isArray(msg.channels) && typeof msg.since === 'number' && typeof msg.cursor === 'number') {
+          advance(msg.channels, msg.since, msg.cursor, msg.etag);
+        }
         stepIdx = 0;
-        dispatchBatch(msg.events, false);
+        dispatchBatch(msg.events);
         if (!eventSource) scheduleNext();
       };
     } catch (_) {
@@ -78,7 +101,8 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     const matching = subs.filter((s) => s.channel === channel && (!s.el || s.el.isConnected !== false));
     for (const sub of matching) {
       if (sub.rpc) {
-        if (sub.inflight) continue;
+        // (the answer that is on its way may be from before this event)
+        if (sub.inflight) { sub.again = true; continue; }
         sub.inflight = true;
         // Small random jitter (0-150ms) spreads concurrent RPC refreshes across clients
         const jitter = Math.floor(Math.random() * 150);
@@ -90,6 +114,10 @@ __lyn.extend('live', ({ lyn, php, report }) => {
             report(err, null, 'live refresh ' + sub.rpc);
           } finally {
             sub.inflight = false;
+            if (sub.again) {
+              sub.again = false;
+              applyChannel(channel, latestEvent);
+            }
           }
         }, jitter);
       } else if (latestEvent && latestEvent.payload !== null && latestEvent.payload !== undefined) {
@@ -98,10 +126,11 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     }
   }
 
-  async function dispatchBatch(events, broadcast) {
+  // from: { since, cursor, etag, channels } of what the server told this tab, for the other tabs
+  async function dispatchBatch(events, from) {
     if (!events || events.length === 0) return;
-    if (broadcast && bc) {
-      try { bc.postMessage({ cursor, etag, events }); } catch (_) {}
+    if (from && bc) {
+      try { bc.postMessage({ ...from, events }); } catch (_) {}
     }
     const latestByChannel = Object.create(null);
     for (const ev of events) {
@@ -112,8 +141,10 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     }
   }
 
-  function connectHub(hub, token, hubUrl) {
+  function connectHub(hub, token, hubUrl, channels, from) {
     if (typeof EventSource !== 'function' || eventSource) return;
+    pushed = { channels, cursor: from };
+    if (subs.some(unheard)) return; // came during the request: ask again first
     try {
       const target = hubUrl || (hub + '/subscribe?token=' + encodeURIComponent(token || ''));
       const es = new EventSource(target);
@@ -122,17 +153,25 @@ __lyn.extend('live', ({ lyn, php, report }) => {
         clearTimeout(timer);
         timer = null;
       }
+      let opened = false;
+      es.onopen = () => { opened = true; };
       es.onmessage = (e) => {
         try {
           const ev = php.parseJson(e.data);
-          if (ev && typeof ev.id === 'number' && ev.id > cursor) cursor = ev.id;
-          dispatchBatch([ev], true);
+          const since = pushed.cursor;
+          if (ev && typeof ev.id === 'number' && ev.id > since) {
+            pushed.cursor = ev.id;
+            advance(channels, since, ev.id, '');
+          }
+          dispatchBatch([ev], { since, cursor: pushed.cursor, etag: '', channels });
         } catch (_) {}
       };
       es.onerror = () => {
-        // Hub unreachable or token expired: fall back smoothly to cursor polling
+        // Hub unreachable, token expired or connection at its end: fall back smoothly to cursor polling, which
+        // soon gets the next one
         es.close();
         if (eventSource === es) eventSource = null;
+        if (opened) stepIdx = 0;
         scheduleNext();
       };
     } catch (_) {
@@ -153,7 +192,8 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     polling = true;
     try {
       const channels = Array.from(new Set(subs.map((s) => s.channel)));
-      const url = '/_lyn/live?channels=' + encodeURIComponent(channels.join(',')) + '&since=' + encodeURIComponent(String(cursor));
+      const since = position();
+      const url = '/_lyn/live?channels=' + encodeURIComponent(channels.join(',')) + '&since=' + encodeURIComponent(String(since));
       const headers = { Accept: 'application/json' };
       if (etag) headers['If-None-Match'] = etag;
       const res = await fetch(url, { headers, cache: 'no-store' });
@@ -165,19 +205,17 @@ __lyn.extend('live', ({ lyn, php, report }) => {
         if (stepIdx < STEPS.length - 1) stepIdx++;
         return;
       }
-      const nextTag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('ETag') : '';
-      if (nextTag) etag = nextTag;
+      const nextTag = (res.headers && typeof res.headers.get === 'function' ? res.headers.get('ETag') : '') || '';
       const data = php.parseJson(await res.text());
-      if (data && typeof data.cursor === 'number' && data.cursor > cursor) {
-        cursor = data.cursor;
-      }
+      const next = data && typeof data.cursor === 'number' ? Math.max(data.cursor, since) : since;
+      advance(channels, since, next, nextTag);
       if (data && (data.hubUrl || (data.hub && data.token))) {
-        connectHub(String(data.hub || ''), String(data.token || ''), data.hubUrl ? String(data.hubUrl) : '');
+        connectHub(String(data.hub || ''), String(data.token || ''), data.hubUrl ? String(data.hubUrl) : '', channels, next);
       }
       const events = (data && Array.isArray(data.events)) ? data.events : [];
       if (events.length > 0) {
         stepIdx = 0; // active traffic: snap back to fastest interval
-        await dispatchBatch(events, true);
+        await dispatchBatch(events, { since, cursor: next, etag: nextTag, channels });
       } else if (stepIdx < STEPS.length - 1) {
         stepIdx++; // idle: back off smoothly
       }
@@ -201,6 +239,8 @@ __lyn.extend('live', ({ lyn, php, report }) => {
   function bindLive(state, spec, el) {
     if (!spec || typeof spec !== 'object') return;
     initBroadcast();
+    // Without a cursor of its own, as far as the rest of the page
+    const newest = Math.max(0, ...subs.concat(Object.values(spec)).map((s) => (s && typeof s.cursor === 'number' ? s.cursor : 0)));
     for (const varName of Object.keys(spec)) {
       const cfg = spec[varName];
       if (!cfg) continue;
@@ -208,19 +248,18 @@ __lyn.extend('live', ({ lyn, php, report }) => {
         ? cfg.channels
         : (cfg.channel ? [cfg.channel] : []);
       if (list.length === 0) continue;
-      if (typeof cfg.cursor === 'number' && cfg.cursor > cursor) {
-        cursor = cfg.cursor;
-      }
       for (const ch of list) {
         if (!ch) continue;
         subs.push({
           state,
           varName,
           channel: String(ch),
+          cursor: typeof cfg.cursor === 'number' ? cfg.cursor : newest,
           rpc: cfg.rpc ? String(cfg.rpc) : null,
           args: Array.isArray(cfg.args) ? cfg.args : [],
           el,
           inflight: false,
+          again: false,
         });
       }
     }
@@ -232,6 +271,13 @@ __lyn.extend('live', ({ lyn, php, report }) => {
           pollOnce();
         }
       });
+    }
+    etag = '';
+    if (eventSource && subs.some(unheard)) {
+      // The open answer doesn't carry this: ask once, and have a new one opened
+      eventSource.close();
+      eventSource = null;
+      setTimeout(pollOnce, 25);
     }
     if (subs.length > 0 && timer === null && !polling && !eventSource) {
       scheduleNext();

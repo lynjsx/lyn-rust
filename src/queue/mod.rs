@@ -69,6 +69,20 @@ impl JobContext {
     pub fn progress(&self, pct: u8, message: &str, result: Option<Json>) {
         self.queue.update_progress(self.job_id, pct.min(100), message, result);
     }
+
+    /// Takes what the job was given out of the queue, as it has secrets and isn't needed again.
+    pub fn forget_payload(&self) {
+        match &self.queue.inner.db {
+            None => {
+                if let Some(j) = self.queue.jobs().jobs.get_mut(&self.job_id) {
+                    j.payload = Json::Null;
+                }
+            }
+            Some(db) => {
+                or_say(db.execute("UPDATE _lyn_jobs SET payload = 'null' WHERE id = ?", &[SqlValue::Int(self.job_id)]));
+            }
+        }
+    }
 }
 
 pub type JobHandler = Arc<dyn Fn(&JobContext, &Json) -> Result<Json, String> + Send + Sync>;
@@ -359,7 +373,7 @@ impl Queue {
             None => {
                 if let Some(m) = self.jobs().jobs.get_mut(&job.id).filter(|m| m.status == "reserved" && m.attempts == job.attempts) {
                     let failed = j.status != "completed";
-                    *m = JobRecord { progress_pct: if failed { m.progress_pct } else { 100 }, result: if failed { m.result.clone() } else { j.result }, ..j };
+                    *m = JobRecord { progress_pct: if failed { m.progress_pct } else { 100 }, result: if failed { m.result.clone() } else { j.result }, payload: m.payload.clone(), ..j };
                 }
             }
             Some(db) => {

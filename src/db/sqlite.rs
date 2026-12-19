@@ -136,6 +136,7 @@ pub(crate) fn take_queries() -> Vec<QueryLogEntry> {
     WATCHED.with(|w| w.borrow_mut().take()).unwrap_or_default()
 }
 
+type AfterCommit = Box<dyn FnOnce() + Send>;
 pub type WriteHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(feature = "sqlite")]
@@ -224,6 +225,8 @@ struct InnerDb {
     /// The thread whose transaction is open: nobody else's statements may run until it ends
     tx_owner: Option<std::thread::ThreadId>,
     pending_write_tables: Vec<String>,
+    /// What waits for the commit: how deep the transaction was that it came from, and what to do
+    after_commit: Vec<(usize, AfterCommit)>,
     write_hooks: Vec<WriteHook>,
     query_log: Vec<QueryLogEntry>,
 }
@@ -307,6 +310,7 @@ impl Connection {
                 tx_depth: 0,
                 tx_owner: None,
                 pending_write_tables: Vec::new(),
+                after_commit: Vec::new(),
                 write_hooks: Vec::new(),
                 query_log: Vec::new(),
             })),
@@ -378,7 +382,9 @@ impl Connection {
             };
             return Err(msg);
         }
-        notify_possible_write(&mut guard, sql);
+        let told = written(&mut guard, sql);
+        drop(guard); // (what is told may ask the database itself)
+        tell(told);
         Ok(())
     }
 
@@ -434,7 +440,9 @@ impl Connection {
         let last_id = unsafe { ffi::sqlite3_last_insert_rowid(guard.raw) };
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         record_log(&mut guard, sql, elapsed, changes);
-        notify_possible_write(&mut guard, sql);
+        let told = written(&mut guard, sql);
+        drop(guard);
+        tell(told);
         Ok((changes, last_id))
     }
 
@@ -509,28 +517,54 @@ impl Connection {
         };
         self.exec(&commit_sql)?;
         open.done = true;
-        let (hooks, tables) = self.end_transaction(depth, true);
+        let (hooks, tables, after) = self.end_transaction(depth, true);
         for t in &tables {
             for h in &hooks {
                 h(t);
             }
         }
+        for f in after {
+            run_after(f);
+        }
         Ok(val)
     }
 
-    /// Leaves a transaction; after the outermost, other threads may go on. The write hooks to run when it was committed.
-    fn end_transaction(&self, depth: usize, committed: bool) -> (Vec<WriteHook>, Vec<String>) {
+    /// Does something once what was written is there for everyone: after the commit of the outermost transaction that this
+    /// thread has open, or at once without one. It never happens when that transaction is rolled back, or the one inside it
+    /// that asked. A panic in it is logged, as the data is saved already.
+    pub fn after_commit(&self, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        let mut g = self.lock()?;
+        if g.tx_depth > 0 {
+            let depth = g.tx_depth;
+            g.after_commit.push((depth, Box::new(f)));
+            return Ok(());
+        }
+        drop(g);
+        run_after(Box::new(f));
+        Ok(())
+    }
+
+    /// Leaves a transaction; after the outermost, other threads may go on. What to do when it was committed: the write hooks
+    /// with their tables, and what waited for it.
+    fn end_transaction(&self, depth: usize, committed: bool) -> (Vec<WriteHook>, Vec<String>, Vec<AfterCommit>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.tx_depth = depth;
+        if committed {
+            // (from here on it goes with the transaction around it)
+            g.after_commit.iter_mut().for_each(|a| a.0 = a.0.min(depth));
+        } else {
+            g.after_commit.retain(|a| a.0 <= depth);
+        }
         if depth > 0 {
             return Default::default();
         }
         let tables = std::mem::take(&mut g.pending_write_tables);
         let hooks = if committed && !tables.is_empty() { g.write_hooks.clone() } else { Vec::new() };
+        let after = std::mem::take(&mut g.after_commit).into_iter().map(|a| a.1).collect();
         g.tx_owner = None;
         drop(g);
         self.free.notify_all();
-        (hooks, tables)
+        (hooks, tables, after)
     }
 
     pub fn list_tables(&self) -> Result<Vec<String>, String> {
@@ -548,6 +582,12 @@ impl Connection {
     }
 }
 
+fn run_after(f: AfterCommit) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        eprintln!("[lyn] after_commit: what waited for a commit panicked");
+    }
+}
+
 #[cfg(feature = "sqlite")]
 fn record_log(guard: &mut InnerDb, sql: &str, duration_ms: f64, row_count: usize) {
     if guard.query_log.len() >= 200 {
@@ -562,19 +602,23 @@ fn record_log(guard: &mut InnerDb, sql: &str, duration_ms: f64, row_count: usize
     guard.query_log.push(entry);
 }
 
+/// The hooks to run now for a statement that wrote to a table. In a transaction they wait for its end.
 #[cfg(feature = "sqlite")]
-fn notify_possible_write(guard: &mut InnerDb, sql: &str) {
-    if let Some(table) = extract_mutated_table(sql) {
-        if guard.tx_depth > 0 {
-            if !guard.pending_write_tables.contains(&table) {
-                guard.pending_write_tables.push(table);
-            }
-        } else {
-            let hooks = guard.write_hooks.clone();
-            for h in hooks {
-                h(&table);
-            }
-        }
+fn written(guard: &mut InnerDb, sql: &str) -> Option<(Vec<WriteHook>, String)> {
+    let table = extract_mutated_table(sql)?;
+    if guard.tx_depth == 0 {
+        return Some((guard.write_hooks.clone(), table));
+    }
+    if !guard.pending_write_tables.contains(&table) {
+        guard.pending_write_tables.push(table);
+    }
+    None
+}
+
+#[cfg(feature = "sqlite")]
+fn tell(told: Option<(Vec<WriteHook>, String)>) {
+    if let Some((hooks, table)) = told {
+        hooks.iter().for_each(|h| h(&table));
     }
 }
 
@@ -812,5 +856,65 @@ mod tests {
         .unwrap();
         assert_eq!(db.scalar_int("SELECT COUNT(*) FROM items", &[]).unwrap(), 1);
         assert_eq!(*fired.lock().unwrap(), vec!["items".to_string()]);
+    }
+
+    /// A hook that asks the database must not wait for the statement that it is told about.
+    #[test]
+    fn a_hook_can_ask_the_database() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE a (n INTEGER); CREATE TABLE log (what TEXT)").unwrap();
+        let other = db.clone();
+        db.add_write_hook(Arc::new(move |t| {
+            if t != "log" {
+                other.execute("INSERT INTO log VALUES (?)", &[t.into()]).unwrap();
+            }
+        }));
+        let (tx, done) = std::sync::mpsc::channel();
+        let d = db.clone();
+        std::thread::spawn(move || {
+            d.execute("INSERT INTO a VALUES (1)", &[]).unwrap();
+            d.exec("DELETE FROM a").unwrap();
+            tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(5)).expect("the hook and the statement waited for each other");
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM log", &[]).unwrap(), 2);
+    }
+
+    #[test]
+    fn after_commit_waits_and_goes_with_its_transaction() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (n INTEGER)").unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let say = |c: &Connection, what: &'static str| {
+            let (said, c2) = (said.clone(), c.clone());
+            c.after_commit(move || {
+                // (from another thread: it sees only what is committed)
+                let n = std::thread::spawn(move || c2.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap()).join().unwrap();
+                said.lock().unwrap().push((what, n));
+            })
+            .unwrap();
+        };
+        say(&db, "at once");
+        db.transaction(true, |c| {
+            say(c, "outer");
+            c.execute("INSERT INTO t VALUES (1)", &[])?;
+            let undone: Result<(), String> = c.transaction(false, |c| {
+                c.transaction(false, |c| Ok(say(c, "inside what is undone")))?;
+                Err("no".into())
+            });
+            assert!(undone.is_err());
+            c.transaction(false, |c| Ok(say(c, "inner")))?;
+            assert_eq!(said.lock().unwrap().len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        let gone: Result<(), String> = db.transaction(true, |c| {
+            say(c, "rolled back");
+            Err("no".into())
+        });
+        assert!(gone.is_err());
+        db.after_commit(|| panic!("in after_commit")).unwrap();
+        db.transaction(true, |_| Ok(())).unwrap();
+        assert_eq!(*said.lock().unwrap(), [("at once", 0), ("outer", 1), ("inner", 1)]);
     }
 }

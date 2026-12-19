@@ -1,0 +1,3 @@
+pub fn Path(path: &str) -> Node {
+    return (<p>The file {path}</p>);
+}

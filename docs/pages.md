@@ -16,8 +16,10 @@ pub fn About() -> Node {
 | `ui/pages/about.lynrs` | `/about` |
 | `ui/pages/blog/index.lynrs` | `/blog` |
 | `ui/pages/blog/[slug].lynrs` | `/blog/{slug}`: any one segment |
+| `ui/pages/docs/[...path].lynrs` | `/docs/{path*}`: one segment or more |
 | `ui/pages/order_history.lynrs` | `/order-history` |
 | `ui/pages/layout.lynrs` | Around every page: the [layout](#the-layout) |
+| `ui/pages/admin/layout.lynrs` | Around the pages in `admin`, inside the one above |
 | `ui/pages/not_found.lynrs` | The [404 page](#not-found) |
 
 The URL is in small letters, with dashes for underscores. `/about/` gives the same page as `/about`; `/About` is a 404.
@@ -43,7 +45,7 @@ pub fn Product(id: i64, req: &Request) -> Node {
 }
 ```
 
-There is no pattern for several segments.
+`{path*}` at the end takes one segment or more: `/docs/{path*}` gets `guide/start` for `/docs/guide/start`. Segments like `..` are a 404.
 
 A fixed path comes before one with a parameter: `/products/new` is that page and not the product "new", whatever the order of the files and the code.
 
@@ -55,7 +57,7 @@ The parts of the URL fill the parameters of the component, by name. A value that
 | --- | --- |
 | `slug: &str`, `id: i64` | A part of the URL. Another name is the error `LYNRS016`, ``  `tab` isn't in the page's address ``, so a visitor can't set a parameter you didn't mean |
 | `req: &Request` | The [request](endpoints.md#the-request), with cookies and headers |
-| `Page::query("tab", "info")` | A value after the `?`, or the second text. Always a `String` |
+| `Page::query("tab", "info")`, `Page::query("page", 1)`, `Page::query("all", false)` | A value after the `?`, as the second one is: a text, a number or a `bool`. The second when there is none, or it doesn't fit |
 | `Page::path()` | The path, such as `/products/7` |
 
 Text parameters are decoded: in `/tags/green%20tea`, `name` is `green tea`. They can have any characters, also a `/` that was sent as `%2F`, so check
@@ -137,8 +139,17 @@ pub fn Layout(children: Node) -> Node {
 - The layout can take `req: &Request` too, and no other parameters.
 - It can have state, but `children` must stay where they are: markup around them that changes with state is an error.
 
-**There is one layout**, for all pages. A second `layout.lynrs`, in a folder below, is the error `LYNRS010`. For a part of the site with a frame of its
-own, write a component with `children: Node` and put it around the content of those pages.
+A folder can have a layout too. It goes around the pages in that folder, inside the layout above:
+
+```rust
+// ui/pages/admin/layout.lynrs
+pub fn AdminLayout(children: Node) -> Node {
+    Page::title("Administration");
+    return (<div class="admin"><aside><a href="/admin/orders">Orders</a></aside><section>{children}</section></div>);
+}
+```
+
+Give its function a name of its own: browsers know layouts by them, and keep those that two pages share. **A layout guards nothing**: put `#[auth]` on the pages.
 
 ## Not found
 
@@ -216,7 +227,7 @@ Line 12 is line 12 of the `.lynrs` file. Which file `file3` is stands at the top
 | What you see | Cause |
 | --- | --- |
 | `GET /about is already About in ui/pages/about.lynrs` | Two pages with one URL |
-| `ui/pages/layout.lynrs is the layout of all pages already` | [There is one layout](#the-layout) |
+| `Layout is also the layout in ui/pages/layout.lynrs` | Two layouts with one name: call this one `AdminLayout` or the like |
 | The menu still shows the old user after signing in | The layout isn't rendered again after a `navigate`. Use `load_page`, a form, or a link with `data-reload` |
 | `` `tab` isn't in the page's address `` | A parameter of a page is a part of its URL only. Use `Page::query` |
 | `Page::redirect("https://...") leaves this site: give a path (/...)` | For another site, use an [endpoint](endpoints.md#responses) with `Response::redirect_external` |

@@ -76,7 +76,7 @@ Usage:
 
 Commands:
   new <dir> [--minimal|--api] [--force]          Scaffold a new Lyn-Rust application
-  serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot]
+  serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot] [--split [--replicas 1]]
                                                  Build the project's app, run it, and build it again when a file
                                                  changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin).
                                                  With --no-hot, and in production, it builds and runs it once
@@ -96,7 +96,8 @@ Commands:
   service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_SECRET
   lsp                                            Start built-in LSP 3.17 stdio Language Server
   make <folder/Name> [--island] [--force]        Write a component: ui/<folder>/<Name>.lynrs
-  make:migration|crud <name> [--force]           Write a migration, or a page with its functions
+  make:migration <name> [--force]                Write a migration
+  make:crud <name> [title price:float ...]       Write a page that lists, adds, changes and deletes, and its table
   ui:list|add|export|install [--force]           Manage built-in & shareable .lyn-ui.json UI Kit components
                                                  (files that are there already stay, unless you say --force)
   version / help                                 Print version or help
@@ -548,19 +549,39 @@ fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
 fn cmd_serve(args: &[String], out: &mut dyn Write) -> u8 {
     let target = PathBuf::from(first_positional(args, "."));
     let host = flag_value(args, "--host").unwrap_or("127.0.0.1").to_string();
-    let opts = native_run::ServeOptions { host, port: flag_value(args, "--port").map(str::to_string), hot: !has_flag(args, "--no-hot") };
+    let split = match replicas(args) {
+        Ok(n) => has_flag(args, "--split").then_some(n),
+        Err(e) => {
+            let _ = writeln!(out, "[lynrs] {}", e);
+            return 1;
+        }
+    };
+    let opts = native_run::ServeOptions { host, port: flag_value(args, "--port").map(str::to_string), hot: !has_flag(args, "--no-hot"), split };
     native_run::serve(&target, &opts, out).unwrap_or_else(|e| {
         let _ = writeln!(out, "[lynrs] {}", e);
         1
     })
 }
 
+fn replicas(args: &[String]) -> Result<usize, String> {
+    match flag_value(args, "--replicas").map(str::parse) {
+        None => Ok(1),
+        Some(Ok(n @ 1..=64)) => Ok(n),
+        Some(_) => Err("--replicas needs a number from 1 to 64".into()),
+    }
+}
+
 fn cmd_split_plan(args: &[String], out: &mut dyn Write) -> u8 {
     let target = first_positional(args, ".");
     let port: u16 = flag_value(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(8080);
-    let replicas: usize = flag_value(args, "--replicas").and_then(|s| s.parse().ok()).unwrap_or(1);
     let proj = CompiledProject::scan_and_compile(target);
-    let plan = SplitPlan::build(&proj.services, port, replicas);
+    let plan = match replicas(args).and_then(|n| SplitPlan::build(&proj.services, port, n)) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(out, "[lynrs] {}", e);
+            return 1;
+        }
+    };
 
     if has_flag(args, "--json") {
         let obj = Json::from_pairs([
@@ -671,9 +692,11 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
     }
     let force = has_flag(args, "--force");
     match cmd {
-        "make:crud" => match UiKit::generate_crud(Path::new("."), name, force) {
-            Ok(p) => {
-                let _ = writeln!(out, "Generated CRUD page -> {}", p);
+        "make:crud" => match UiKit::generate_crud_with(Path::new("."), name, &args.iter().filter(|a| !a.starts_with("--")).skip(1).cloned().collect::<Vec<_>>(), force) {
+            Ok(files) => {
+                for f in files {
+                    let _ = writeln!(out, "Wrote {}", f);
+                }
                 0
             }
             Err(e) => {

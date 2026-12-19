@@ -127,10 +127,20 @@ s.live.channel("room:*", |req, channel| req.user_id.is_some() && channel != "roo
 {"cursor":4,"events":[{"seq":4,"channel":"team.1","payload":{"text":"hello"}}]}
 ```
 
-## One process
+## Several processes
 
-Events are in the memory of the process, the last 512 of them. With several processes, a page hears only of changes made in the one it asks. `s.live.use_redis(...)` sends events to Redis as well, for other programs
-to read; other processes of the app don't listen there.
+With `s.open_db()`, the last 512 events are in the app's database (the table `_lyn_live`). So a page hears of what happens in every process that uses the same file: another server, `lynrs queue:work`, a [service](microservices.md).
+An event that is published in a transaction counts when that is committed.
+
+Servers on several computers can share the events in Redis instead:
+
+```rust
+// in setup()
+use lyn::cache::RedisClient;
+s.live.use_redis(RedisClient::new(s.env.get_or("REDIS_URL", "redis://127.0.0.1:6379")));
+```
+
+Each event is also sent to the Redis channel `lyn:live:<name>`, for other programs. Without a database and Redis, events are in the memory of the process. When the database or Redis can't be reached, pages hear nothing until it is back; the output says why.
 
 ## Common mistakes
 

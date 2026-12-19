@@ -83,6 +83,24 @@ impl ReplayCache {
         }
     }
 
+    /// Once a minute, removes the files of tokens that ended long ago.
+    fn tidy(&self, dir: &std::path::Path, now: u64) {
+        {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.get("").is_some_and(|&last| now < last + 60) {
+                return;
+            }
+            seen.insert(String::new(), now);
+        }
+        let old = std::time::Duration::from_secs(MAX_SERVICE_TTL_SECS + 4 * SERVICE_LEEWAY_SECS);
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let ours = e.path().extension().is_some_and(|x| x == "jti");
+            if ours && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > old)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+
     /// Records `jti` as used; returns `false` if already seen (replay detected!).
     pub fn check_and_record(&self, jti: &str, expires_at: u64) -> bool {
         if !self.enabled {
@@ -90,20 +108,24 @@ impl ReplayCache {
         }
         let now = now_unix();
         if let Some(dir) = &self.dir {
-            let fname = format!("{}.jti", &sha256_hex(jti.as_bytes())[..32]);
-            let fpath = dir.join(fname);
-            if fpath.exists() {
-                return false;
-            }
-            let _ = fs::write(&fpath, expires_at.to_string());
+            self.tidy(dir, now);
+            // Only one process can make the file. When it can't be made at all, the token isn't taken either.
+            let mut new = fs::OpenOptions::new();
+            new.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&fpath, fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                new.mode(0o600);
             }
-            return true;
+            let made = new.open(dir.join(format!("{}.jti", &sha256_hex(jti.as_bytes())[..32])));
+            if let Err(e) = &made {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    eprintln!("[lyn] {}: {}", dir.display(), e);
+                }
+            }
+            return made.is_ok();
         }
-        let mut map = self.seen.lock().unwrap();
+        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, &mut exp| exp + SERVICE_LEEWAY_SECS >= now);
         if map.contains_key(jti) {
             return false;
@@ -373,11 +395,14 @@ impl Mesh {
                     return Err(RpcError::new(res.status, err_msg));
                 }
                 Ok(res) if res.status >= 400 && res.status < 500 => {
-                    let msg = Json::parse(&res.body_string())
-                        .ok()
+                    let said = Json::parse(&res.body_string()).ok();
+                    let msg = said
+                        .as_ref()
                         .and_then(|j| j.get("error").and_then(Json::as_str).map(ToString::to_string))
                         .unwrap_or_else(|| format!("Service error (HTTP {})", res.status));
-                    return Err(RpcError::new(res.status, msg));
+                    let mut err = RpcError::new(res.status, msg);
+                    err.data = said.and_then(|j| j.get("data").cloned());
+                    return Err(err);
                 }
                 // (503 without an answer of the function: the server had no room for the request)
                 Ok(res) => {
@@ -403,6 +428,95 @@ impl Mesh {
     }
 }
 
+/// Which part of the app this process is: `LYN_SPLIT_SERVICES`, `LYN_SERVICE` and `INTERNAL_SERVICE_KEY`.
+#[derive(Clone, Default)]
+pub struct Split {
+    /// The service that this process is, and what checks the calls it gets
+    me: Option<(String, ServiceAuth)>,
+    /// Where the other services are, for the process that visitors reach
+    mesh: Option<Mesh>,
+}
+
+impl Split {
+    /// `seen` is the folder in which the copies of a service on this computer note the tokens they took.
+    pub fn from_env(env: &crate::config::Env, seen: &std::path::Path) -> Result<Self, String> {
+        let get = |k: &str| env.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let (me, nodes) = (get("LYN_SERVICE"), get("LYN_SPLIT_SERVICES"));
+        if me.is_none() && nodes.is_none() {
+            return Ok(Self::default());
+        }
+        let key = get("INTERNAL_SERVICE_KEY").ok_or("a split app signs its calls with INTERNAL_SERVICE_KEY, which is missing: lynrs service:keygen makes one")?;
+        if let Some(me) = me {
+            let auth = ServiceAuth::new(&key).map_err(|e| format!("INTERNAL_SERVICE_KEY: {}", e))?;
+            let cache = ReplayCache::directory(seen).map_err(|e| format!("{}: {}", seen.display(), e))?;
+            return Ok(Self { me: Some((me, auth.with_replay_cache(cache))), mesh: None });
+        }
+        let mut mesh = Mesh::new("gateway", &key).map_err(|e| format!("INTERNAL_SERVICE_KEY: {}", e))?;
+        let nodes = nodes.unwrap_or_default();
+        mesh.load_split_env(&nodes);
+        let wrong = mesh.services.values().flatten().find(|u| !u.starts_with("http://") && !u.starts_with("https://"));
+        if wrong.is_some() || mesh.services.is_empty() {
+            return Err("LYN_SPLIT_SERVICES looks like this: reports=http://127.0.0.1:8081,http://127.0.0.1:8082;mail=http://127.0.0.1:8083".into());
+        }
+        Ok(Self { me: None, mesh: Some(mesh) })
+    }
+
+    pub fn service(&self) -> Option<&str> {
+        self.me.as_ref().map(|m| m.0.as_str())
+    }
+
+    /// The mesh, if functions of this service run in another process.
+    pub fn elsewhere(&self, service: &str) -> Option<&Mesh> {
+        self.mesh.as_ref().filter(|m| m.services.contains_key(service))
+    }
+
+    /// The services that `LYN_SPLIT_SERVICES` names.
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        self.mesh.iter().flat_map(|m| m.services.keys().map(String::as_str))
+    }
+
+    pub(crate) fn safe_to_repeat(&mut self, functions: &[String]) {
+        if let Some(m) = &mut self.mesh {
+            m.repeatable.extend(functions.iter().cloned());
+        }
+    }
+
+    /// What a service lets in: signed calls, once each. The user and the visitor's address are those that the signature
+    /// covers, whatever the connection says.
+    pub fn admit(&self, req: &mut Request, rpc_path: &str) -> Result<(), &'static str> {
+        let Some((me, auth)) = &self.me else { return Ok(()) };
+        if req.method != "POST" || req.path != rpc_path {
+            return Err("This process answers signed calls only");
+        }
+        let token = req.header(SERVICE_TOKEN_HEADER).unwrap_or("").to_string();
+        match auth.verify(&token, me, &req.method, &req.path, &req.body) {
+            Ok(call) => {
+                req.user_id = call.user_id;
+                req.visitor_ip = call.client_ip;
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("[lyn] service '{}' refused a call: {}", me, e);
+                Err("This process answers signed calls only")
+            }
+        }
+    }
+}
+
+/// Whether who answers at `base` is the process of `service` with this key. It is asked for a function that there isn't,
+/// which only that process can say: to anybody else the signature is worth nothing.
+pub(crate) fn is_worker(base: &str, service: &str, key: &str) -> Result<bool, String> {
+    let body = br#"{"fn":"","args":[]}"#;
+    let token = ServiceAuth::new(key)?.sign("gateway", service, "POST", "/_lyn/rpc", body, "127.0.0.1", None)?;
+    let req = OutboundRequest::new("POST", format!("{}/_lyn/rpc", base))
+        .header("Content-Type", "application/json")
+        .header("X-Lyn-Rpc", "1")
+        .header(SERVICE_TOKEN_HEADER, token)
+        .body(body.to_vec());
+    let res = OutboundClient::new().send(&req)?;
+    Ok((res.status == 404 || res.status == 400) && Json::parse(&res.body_string()).is_ok_and(|j| j.get("ok") == Some(&Json::Bool(false))))
+}
+
 #[derive(Debug, Clone)]
 pub struct SplitPlan {
     pub gateway_port: u16,
@@ -412,9 +526,13 @@ pub struct SplitPlan {
 }
 
 impl SplitPlan {
-    pub fn build(service_names: &[String], base_port: u16, replicas: usize) -> Self {
+    /// Ports for `replicas` processes of each service, after the app's own.
+    pub fn build(service_names: &[String], base_port: u16, replicas: usize) -> Result<Self, String> {
         let reps = replicas.max(1);
-        let mut next_port = base_port + 1;
+        if reps.saturating_mul(service_names.len()) > (u16::MAX - base_port) as usize {
+            return Err(format!("there aren't {} ports for each of {} services after {}", reps, service_names.len(), base_port));
+        }
+        let mut next_port = base_port as u32 + 1;
         let mut services = Vec::new();
         let mut env_parts = Vec::new();
 
@@ -422,7 +540,7 @@ impl SplitPlan {
             let mut ports = Vec::new();
             let mut urls = Vec::new();
             for _ in 0..reps {
-                ports.push(next_port);
+                ports.push(next_port as u16);
                 urls.push(format!("http://127.0.0.1:{}", next_port));
                 next_port += 1;
             }
@@ -430,12 +548,12 @@ impl SplitPlan {
             services.push((name.clone(), ports));
         }
 
-        Self {
+        Ok(Self {
             gateway_port: base_port,
             replicas: reps,
             services,
             split_env: env_parts.join(";"),
-        }
+        })
     }
 }
 
@@ -443,6 +561,27 @@ impl SplitPlan {
 mod tests {
     use super::*;
     use crate::http::outbound::OutboundResponse;
+
+    /// Copies of a service share the folder: what one of them took, no other takes.
+    #[test]
+    fn a_token_counts_once_for_all_copies_on_a_computer() {
+        let dir = std::env::temp_dir().join(format!("lyn-seen-{}", random_hex(8).unwrap()));
+        let copies: Vec<ReplayCache> = (0..4).map(|_| ReplayCache::directory(&dir).unwrap()).collect();
+        for n in 0..50 {
+            let (jti, start) = (format!("token {n}"), std::sync::Barrier::new(copies.len()));
+            let taken: usize = std::thread::scope(|s| {
+                let all: Vec<_> = copies.iter().map(|c| s.spawn(|| { start.wait(); c.check_and_record(&jti, now_unix() + 60) as usize })).collect();
+                all.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!(taken, 1, "{jti}");
+        }
+        for e in fs::read_dir(&dir).unwrap().flatten() {
+            fs::remove_file(e.path()).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        // Without the folder nothing can be noted, so nothing is taken
+        assert!(!copies[0].check_and_record("another", now_unix() + 60));
+    }
 
     #[test]
     fn service_tokens_are_single_use_and_mesh_fails_over_with_fresh_tokens() {

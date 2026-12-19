@@ -188,36 +188,26 @@ expired`. In a real app, `invoice_link` also checks who is asking.
 
 ## S3
 
-`S3Disk` signs requests for the S3 interface, but **can only reach servers by plain `http://`**, as this version has no TLS. That rules out Amazon S3 and Cloudflare R2 themselves; a
-MinIO on your own network works, as does a proxy on the same machine that speaks HTTPS to the service.
-
 ```rust
 // in setup()
-use lyn::storage::S3Disk;
+use lyn::storage::{Disk, S3Disk};
 
-/// The time as S3 wants it: 20261218T093000Z
-fn amz_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let t = lyn::schedule::unix_to_cron_time(secs);
-    let (mut year, mut days) = (1970, secs / 86400);
-    loop {
-        let len = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 366 } else { 365 };
-        if days < len { break; }
-        days -= len;
-        year += 1;
-    }
-    format!("{year}{:02}{:02}T{:02}{:02}{:02}Z", t.month, t.day, t.hour, t.minute, secs % 60)
+let key = s.env.get_or("S3_KEY", "");
+let secret = s.env.get_or("S3_SECRET", "");
+let photos = S3Disk::new("https://s3.eu-central-1.amazonaws.com", "photos", "eu-central-1", key, secret);
+if s.production {
+    photos.put("a/1.txt", b"hello")?;
+    let data: Option<Vec<u8>> = photos.get("a/1.txt")?;
+    let link = photos.temporary_url("a/1.txt", 600)?;      // for ten minutes, seven days at most
+    println!("{} {link}", data.is_some());
 }
-
-let s3 = S3Disk::new("http://127.0.0.1:9000", "photos", "us-east-1", "key", "secret");
-if let Err(e) = s3.put_object("a/1.txt", b"hello", &amz_now()) {
-    println!("{e}");
-}
-let data = s3.get_object("a/1.txt", &amz_now()).unwrap_or(None);
-println!("{data:?}");
 ```
 
-It has `put_object` and `get_object` only, and isn't a `Disk`.
+Amazon S3, Cloudflare R2 (region `auto`), MinIO and others with the same interface. It is a `Disk`, so `put`, `get`, `exists`, `delete` and `list` work as for a `LocalDisk`, and code that takes a `&dyn Disk` takes both.
+
+- `temporary_url` makes a link that works without keys: check who is asking before you give it away.
+- `photos.session_token = Some(...)` is for keys that end after a while.
+- A file is read whole, 256 MB at most.
 
 ## Common mistakes
 

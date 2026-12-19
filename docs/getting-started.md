@@ -19,7 +19,7 @@ The crate isn't on crates.io. Clone the repository and install its command, `lyn
 git clone https://github.com/lynjsx/lyn-rust
 cargo install --path lyn-rust
 lynrs version
-# lynrs v0.1.1 (Lyn-Rust)
+# lynrs v0.2.0 (Lyn-Rust)
 ```
 
 Keep the clone: `lynrs` compiles your app together with the framework's sources. It looks for them where it was built. When you move the
@@ -247,6 +247,9 @@ Lines may start with `export`, values may be quoted, `#` starts a comment, and `
 | `APP_NAME` | The title of pages that don't call `Page::title()`, and of the admin console |
 | `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too |
 | `DB_PATH` | The file of the app's [database](database.md), for `s.open_db()` and `lynrs migrate`. Without it, `app.db` |
+| `LYN_CA_FILE` | A file with certificates (PEM) of your own authority, trusted besides the system's for [connections to other servers](endpoints.md#calling-other-services) |
+| `SESSION_SECURE_COOKIE` | `false` lets [signing in](auth-and-middleware.md#sign-in) work over plain HTTP in production, for a trial |
+| `LYN_SERVICE`, `LYN_SPLIT_SERVICES`, `INTERNAL_SERVICE_KEY` | [Microservices](microservices.md#on-a-server) |
 | `LYN_TRUSTED_PROXIES` | Whose word is taken for the [visitor's address](building-and-deploying.md#https-and-the-proxy) |
 | `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH` | [Admin console](admin.md#signing-in) |
 | `LYN_RUST_ROOT` | Where `lynrs` finds the framework's sources. From the process only |

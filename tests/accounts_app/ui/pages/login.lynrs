@@ -1,0 +1,11 @@
+use crate::bootstrap::auth;
+
+pub fn Login() -> Node {
+    return (<form method="post" action="/login"><input name="email" /><input name="password" type="password" /><button>Sign in</button></form>);
+}
+
+#[route("POST", "/login")]
+pub fn login(email: String, password: String, req: &Request) -> Result<Response, RpcError> {
+    auth().sign_in(req, &email, &password)?;
+    Ok(Response::redirect("/team", 303)?)
+}

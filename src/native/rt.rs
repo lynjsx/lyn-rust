@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use crate::core::{Attr, AttrValue, Node};
 use crate::http::{Request, Response, RpcError};
@@ -732,6 +733,38 @@ pub(crate) struct Here {
     pub query: BTreeMap<String, String>,
     pub grants: Vec<String>,
     pub slot: Option<Node>,
+    pub given: Option<Rc<Given>>,
+}
+
+/// The contexts that the app's setup gives, for one request: each is asked once, so all components show the same.
+pub(crate) struct Given {
+    req: Request,
+    known: RefCell<BTreeMap<String, Json>>,
+}
+
+impl Given {
+    pub fn of(req: &Request) -> Option<Rc<Given>> {
+        req.contexts.as_ref()?;
+        Some(Rc::new(Given { req: req.clone(), known: RefCell::default() }))
+    }
+}
+
+/// `let mut theme: String = context("theme");`: the first value is the one of the app's setup.
+pub fn given_context<T: FromJson>(name: &str) -> T {
+    let given = HERE.with(|h| h.borrow().given.clone());
+    let Some((g, of)) = given.as_ref().and_then(|g| Some((g, g.req.contexts.as_ref()?.get(name)?))) else {
+        panic!("context({0:?}) has no first value: give it one, context({0:?}, ...), or s.context({0:?}, |req| ...) in the app's setup", name);
+    };
+    if !of.0 {
+        panic!("context({0:?}) is for the server only, as s.server_context({0:?}, ...) says: read it with req.context({0:?})", name);
+    }
+    let known = g.known.borrow().get(name).cloned();
+    let v = known.unwrap_or_else(|| {
+        let v = (of.1)(&g.req);
+        g.known.borrow_mut().insert(name.to_string(), v.clone());
+        v
+    });
+    T::from_json(&v).unwrap_or_else(|e| panic!("the context {:?} of the app's setup {}", name, e))
 }
 
 thread_local! {
@@ -757,11 +790,64 @@ impl Page {
     pub fn path() -> String {
         HERE.with(|h| h.borrow().path.clone())
     }
-    /// `?name=value` of the address, or `other`.
-    pub fn query(name: &str, other: &str) -> String {
-        HERE.with(|h| h.borrow().query.get(name).cloned().unwrap_or_else(|| other.to_string()))
+    /// `?name=value` of the address, or `other`: a text, a number or a bool, as `other` is. What isn't one is `other` too.
+    pub fn query<T, D: QueryOr<T>>(name: &str, other: D) -> T {
+        HERE.with(|h| other.or(h.borrow().query.get(name).map(String::as_str)))
     }
 }
+
+/// What `Page::query` reads a value as, by what it gives when there is none.
+#[diagnostic::on_unimplemented(message = "Page::query can't give a `{T}` when `{Self}` is the other value", note = "both are a text, a number or a bool")]
+pub trait QueryOr<T> {
+    fn or(self, v: Option<&str>) -> T;
+}
+impl QueryOr<String> for &str {
+    fn or(self, v: Option<&str>) -> String {
+        v.unwrap_or(self).to_string()
+    }
+}
+impl QueryOr<String> for &String {
+    fn or(self, v: Option<&str>) -> String {
+        v.unwrap_or(self).to_string()
+    }
+}
+impl QueryOr<String> for String {
+    fn or(self, v: Option<&str>) -> String {
+        v.map_or(self, str::to_string)
+    }
+}
+impl QueryOr<bool> for bool {
+    fn or(self, v: Option<&str>) -> bool {
+        match v {
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => self,
+        }
+    }
+}
+// (the browser reads them by the same rules: see `query_js` in emit.rs)
+macro_rules! query_whole {
+    ($($t:ty),*) => {$(
+        impl QueryOr<$t> for $t {
+            fn or(self, v: Option<&str>) -> $t {
+                let digits = |s: &&str| { let d = s.strip_prefix('-').unwrap_or(s); (1..=15).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()) };
+                v.filter(digits).and_then(|s| s.parse().ok()).unwrap_or(self)
+            }
+        }
+    )*};
+}
+query_whole!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+macro_rules! query_float {
+    ($($t:ty),*) => {$(
+        impl QueryOr<$t> for $t {
+            fn or(self, v: Option<&str>) -> $t {
+                let plain = |s: &&str| { let (a, b) = s.strip_prefix('-').unwrap_or(s).split_once('.').unwrap_or((s.strip_prefix('-').unwrap_or(s), "0")); s.len() <= 40 && [a, b].iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) };
+                v.filter(plain).and_then(|s| s.parse().ok()).unwrap_or(self)
+            }
+        }
+    )*};
+}
+query_float!(f32, f64);
 
 /// Whether the visitor has a permission ("tasks.edit").
 pub fn is_allowed(key: &str) -> bool {
@@ -1062,6 +1148,21 @@ pub fn respond_json<T: ToJson>(v: T) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_of_the_address_have_types() {
+        HERE.with(|h| h.borrow_mut().query = [("page", "3"), ("neg", "-2"), ("big", "300"), ("text", "x"), ("plus", "+5"), ("on", "true"), ("f", "-2.5"), ("exp", "1e3"), ("none", "")].map(|(k, v)| (k.to_string(), v.to_string())).into());
+        let page: i64 = Page::query("page", 1);
+        assert_eq!((page, Page::query("page", 1), Page::query("text", 7), Page::query("plus", 7), Page::query("none", 7), Page::query("missing", 7)), (3, 3, 7, 7, 7, 7));
+        assert_eq!((Page::query("neg", 1u32), Page::query("big", 9u8), Page::query("neg", 1)), (1, 9, -2));
+        assert_eq!((Page::query("f", 1.0), Page::query("exp", 1.0), Page::query("page", 1.0), Page::query("f", 4)), (-2.5, 1.0, 3.0, 4));
+        assert_eq!((Page::query("on", false), Page::query("text", true), Page::query("text", "info"), Page::query("missing", "info")), (true, true, "x".to_string(), "info".to_string()));
+        assert!(Page::query("missing", "") == "");
+        end_test();
+    }
+    fn end_test() {
+        HERE.with(|h| *h.borrow_mut() = Here::default());
+    }
 
     #[test]
     fn picks_what_is_read() {

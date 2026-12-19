@@ -1,16 +1,17 @@
 //! Hardened outbound HTTP client (H-08, H-31):
-//! - Explicit connect/read/write timeouts
+//! - `https://` with the certificate and its host checked (`net::tls`); `http://` stays plain
+//! - Connect, handshake, read and write timeouts
+//! - `public_only()` for addresses that come from a user: refuses what isn't on the internet, by the address connected to
 //! - NEVER follows HTTP redirects automatically (prevents forwarding `Authorization`/API keys to redirect targets)
 //! - Validates all request header names and values against CR/LF/NUL injection
-//! - Refuses silent plaintext downgrade on `https://` URLs
 //! - Supports `OutboundClient::with_mock()` for deterministic tests (OAuth, S3, Mailer APIs, Mercure, Mesh).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::http::security::{is_safe_header_value, is_token};
+use crate::http::security::{is_loopback_host, is_safe_header_value, is_token};
+use crate::net::{self, NOT_REACHED};
 
 #[derive(Debug, Clone)]
 pub struct OutboundRequest {
@@ -70,8 +71,6 @@ impl OutboundResponse {
 
 pub type MockTransportFn = Arc<dyn Fn(&OutboundRequest) -> Result<OutboundResponse, String> + Send + Sync>;
 
-const NOT_REACHED: &str = "Outbound connect failed";
-
 /// Whether an error of `send` means that nobody got the request, so it can't have done anything.
 pub fn never_arrived(error: &str) -> bool {
     error.starts_with(NOT_REACHED)
@@ -81,6 +80,7 @@ pub fn never_arrived(error: &str) -> bool {
 pub struct OutboundClient {
     mock: Option<MockTransportFn>,
     pub max_response_bytes: usize,
+    public_only: bool,
 }
 
 impl OutboundClient {
@@ -88,6 +88,7 @@ impl OutboundClient {
         Self {
             mock: None,
             max_response_bytes: 16 * 1024 * 1024,
+            public_only: false,
         }
     }
 
@@ -95,7 +96,15 @@ impl OutboundClient {
         Self {
             mock: Some(Arc::new(handler)),
             max_response_bytes: 16 * 1024 * 1024,
+            public_only: false,
         }
+    }
+
+    /// For addresses that a user of the app can choose, such as webhooks: only servers on the internet are reached, not this
+    /// machine, its network or a cloud's metadata service (SSRF). What counts is the address that the name leads to.
+    pub fn public_only(mut self) -> Self {
+        self.public_only = true;
+        self
     }
 
     /// Sends an outbound HTTP request without following redirects (H-31) and validates headers (H-08).
@@ -117,36 +126,13 @@ impl OutboundClient {
         }
 
         let parsed = parse_url(&req.url)?;
-        if parsed.scheme == "https" {
-            // Never silently downgrade HTTPS to plaintext TCP (H-31)!
-            return Err(
-                "HTTPS outbound requires a verified TLS transport (zero-dep build refuses silent plaintext downgrade)"
-                    .to_string(),
-            );
-        }
-        if parsed.scheme != "http" {
-            return Err(format!("Unsupported outbound URL scheme '{}'", parsed.scheme));
-        }
-
-        let addr_str = format!("{}:{}", parsed.host, parsed.port);
         let timeout = Duration::from_millis(req.timeout_ms.max(100));
-        let mut addrs = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("{}: no address for '{}': {}", NOT_REACHED, addr_str, e))?;
-        let sock_addr = addrs
-            .next()
-            .ok_or_else(|| format!("{}: no address for '{}'", NOT_REACHED, addr_str))?;
-
-        let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
-            .map_err(|e| format!("{}: {}", NOT_REACHED, e))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-
-        let host_hdr = if parsed.port == 80 {
-            parsed.host.clone()
-        } else {
-            format!("{}:{}", parsed.host, parsed.port)
+        let (mut stream, usual) = match parsed.scheme.as_str() {
+            "https" => (net::connect_tls(&parsed.host, parsed.port, timeout, self.public_only)?, 443),
+            "http" => (net::connect(&parsed.host, parsed.port, timeout, self.public_only)?, 80),
+            other => return Err(format!("Unsupported outbound URL scheme '{}'", other)),
         };
+        let host_hdr = if parsed.port == usual { parsed.host.clone() } else { format!("{}:{}", parsed.host, parsed.port) };
 
         let mut wire = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -183,6 +169,12 @@ impl OutboundClient {
     }
 }
 
+/// Whether what is sent to a URL can't be read on the way: `https://`, or a server on this machine.
+pub fn is_private_way(url: &str) -> bool {
+    parse_url(url).is_ok_and(|u| u.scheme == "https" || is_loopback_host(&u.host))
+}
+
+#[derive(Debug)]
 struct ParsedUrl {
     scheme: String,
     host: String,
@@ -196,10 +188,17 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     };
     let scheme = url[..pos].to_ascii_lowercase();
     let rest = &url[pos + 3..];
-    let (authority, path_and_query) = match rest.find('/') {
+    if rest.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+        return Err("Outbound URL has a space or \\ in it: encode them (%20)".to_string());
+    }
+    let rest = rest.split('#').next().unwrap_or("");
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    if authority.contains('@') {
+        return Err("Outbound URL has a user name in it: send an Authorization header instead".to_string());
+    }
     if authority.is_empty() {
         return Err("Outbound URL missing host".to_string());
     }
@@ -207,10 +206,10 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     let (host, port) = if authority.starts_with('[') {
         if let Some(close) = authority.find(']') {
             let h = &authority[..=close];
-            let p = authority[close + 1..]
-                .strip_prefix(':')
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default_port);
+            let p = match &authority[close + 1..] {
+                "" => default_port,
+                p => p.strip_prefix(':').and_then(|s| s.parse().ok()).ok_or("Invalid port in outbound URL")?,
+            };
             (h.to_string(), p)
         } else {
             return Err("Invalid IPv6 host in URL".to_string());
@@ -223,12 +222,11 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     } else {
         (authority.to_string(), default_port)
     };
-    Ok(ParsedUrl {
-        scheme,
-        host,
-        port,
-        path_and_query: path_and_query.to_string(),
-    })
+    if host.is_empty() {
+        return Err("Outbound URL missing host".to_string());
+    }
+    let path_and_query = if path_and_query.starts_with('?') { format!("/{}", path_and_query) } else { path_and_query.to_string() };
+    Ok(ParsedUrl { scheme, host, port, path_and_query })
 }
 
 /// A line without its end, of 64 KB at most.
@@ -334,6 +332,18 @@ mod tests {
         // Returns 302 directly instead of following redirect!
         assert_eq!(res.status, 302);
     }
+
+    #[test]
+    fn urls_mean_one_thing() {
+        let of = |u: &str| parse_url(u).map(|p| format!("{} {} {} {}", p.scheme, p.host, p.port, p.path_and_query));
+        assert_eq!(of("https://api.test?a=1#x").unwrap(), "https api.test 443 /?a=1");
+        assert_eq!(of("http://[::1]:81/a").unwrap(), "http [::1] 81 /a");
+        for bad in ["https://good.test@evil.test/", "https://good.test\\@evil.test/", "http://a b/", "http://a/b c", "http://:80/", "http://[::1]x/", "http:///x", "api.test"] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+        assert!(is_private_way("https://api.test/") && is_private_way("http://127.0.0.1:99/x") && !is_private_way("http://api.test/"));
+    }
+
     #[test]
     fn reads_bodies_as_they_are_sent() {
         let read = |raw: &str| read_response(&mut raw.as_bytes(), false, 20).map(|r| r.body_string());
