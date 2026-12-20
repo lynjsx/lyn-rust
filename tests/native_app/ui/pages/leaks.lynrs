@@ -65,6 +65,15 @@ pub fn LAssign(admin: bool, secret: &str) -> Node {
     return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
 }
 
+#[route("GET", "/leak/computed/{who}")]
+pub fn LComputedPage(who: &str) -> Node { return (<div><LComputed admin={who == "admin"} secret={vault()} /></div>); }
+
+pub fn LComputed(admin: bool, secret: &str) -> Node {
+    let mut n = state(0);
+    let mut v = state("no"); if admin { if n > 0 { v = secret; } }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="sec">{v}</p></main>);
+}
+
 #[route("GET", "/leak/early/{who}")]
 pub fn LEarlyPage(who: &str) -> Node { return (<div><LEarly admin={who == "admin"} secret={vault()} /></div>); }
 

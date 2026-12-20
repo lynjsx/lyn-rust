@@ -48,6 +48,9 @@ pub struct Decl<'a> {
     /// Where it is given a value after its declaration
     pub writes: Vec<usize>,
     pub closure: Option<&'a Expr>,
+    /// Of a `state()`: where the body first changes it, and whether code that runs later (an event handler) does
+    changed_in_body: Option<usize>,
+    changed_later: bool,
     /// What its `let` gives it
     pub init: Option<&'a Expr>,
     pub js: String,
@@ -143,6 +146,12 @@ pub struct Scope<'a> {
     barrier: BTreeSet<usize>,
     loops: usize,
     closures: usize,
+    /// Inside closures that run later than the body: event handlers, and what they call
+    later: usize,
+    /// The `state(...)` at the top, with what each declares
+    states: Vec<(u32, usize)>,
+    /// Those of variables that the body computes: no state, but locals like any other
+    computed: BTreeSet<u32>,
     /// Declarations at the top of the body: the only place for state
     top: bool,
 }
@@ -250,8 +259,40 @@ const CHANGES: &[&str] = &[
     "iter_mut", "as_mut", "get_mut", "entry", "swap_remove", "split_off", "write_str", "set", "update",
 ];
 
+/// Those that a handler can use on a state.
+pub const STATE_CHANGES: &[&str] = &[
+    "push", "push_str", "pop", "clear", "remove", "insert", "retain", "truncate", "reverse", "sort", "extend", "toggle", "push_back",
+    "push_front",
+];
+
+pub fn only_in_handlers(name: &str) -> String {
+    format!("`{}` is a state: it changes in an event handler, not while the component renders", name)
+}
+
 impl<'a> Scope<'a> {
     pub fn new(types: &'a Types, func: &'a Func, src: &'a str) -> Self {
+        let mut s = Self::read(types, func, src, BTreeSet::new());
+        // A `state()` that the body itself changes is computed: read again, `let mut x = state(first)` is `let mut x = first`
+        let mut computed = BTreeSet::new();
+        let mut twice = Vec::new();
+        for (e, d) in &s.states {
+            let d = &s.decls[*d];
+            match d.changed_in_body {
+                Some(at) if d.changed_later => twice.push((at, d.name.clone())),
+                Some(_) => drop(computed.insert(*e)),
+                None => {}
+            }
+        }
+        if !computed.is_empty() {
+            s = Self::read(types, func, src, computed);
+        }
+        for (at, n) in twice {
+            s.errors.push((at, "LYNRS012", format!("state variable `{}` is computed in the component body and also changed in an event handler: change it in one place: compute it in the body, or let handlers change it and compute a second variable from it", n)));
+        }
+        s
+    }
+
+    fn read(types: &'a Types, func: &'a Func, src: &'a str, computed: BTreeSet<u32>) -> Self {
         let mut s = Scope {
             src,
             types,
@@ -265,6 +306,9 @@ impl<'a> Scope<'a> {
             barrier: BTreeSet::new(),
             loops: 0,
             closures: 0,
+            later: 0,
+            states: vec![],
+            computed,
             top: true,
         };
         let Some(code) = &func.code else { return s };
@@ -295,6 +339,8 @@ impl<'a> Scope<'a> {
             needed: false,
             writes: vec![],
             closure: None,
+            changed_in_body: None,
+            changed_later: false,
             init: None,
             js,
             context: None,
@@ -401,8 +447,18 @@ impl<'a> Scope<'a> {
         on
     }
 
+    /// The value a `let` gives: of a computed `state(first)`, the first value.
+    pub fn value_of(&self, value: &'a Option<Expr>) -> Option<&'a Expr> {
+        let e = value.as_ref()?;
+        match &e.kind {
+            Kind::Call(_, args) if self.computed.contains(&e.id) => args.first(),
+            _ => Some(e),
+        }
+    }
+
     fn let_stmt(&mut self, p: &'a Pat, ty: &'a Option<String>, value: &'a Option<Expr>, other: &'a Option<Block>, s: &'a Stmt, end: usize) {
         let top = std::mem::replace(&mut self.top, false);
+        let value = self.value_of(value);
         if let Some(e) = value {
             if let Some((hook, args)) = hook_of(e) {
                 return self.hook(hook, args, p, ty, s, end, top, e);
@@ -417,8 +473,7 @@ impl<'a> Scope<'a> {
             }
         }
         if let Some(b) = other {
-            let mut on = value.as_ref().map_or(BTreeSet::new(), |e| self.reads(e));
-            on.extend(value.iter().flat_map(|e| self.reads(e)));
+            let on = value.map_or(BTreeSet::new(), |e| self.reads(e));
             self.ctl.push(on);
             self.block(b, false);
             self.ctl.pop();
@@ -504,6 +559,7 @@ impl<'a> Scope<'a> {
         }
         let id = self.add(name, DeclKind::State, t, at, s.span.end, end);
         match hook {
+            "state" if top => self.states.push((e.id, id)),
             "context" => self.decls[id].context = first,
             "live" | "live_channel" => match &init.bare().kind {
                 Kind::Call(f, a) if f.name().is_some_and(|n| self.types.fns.contains_key(n)) => {
@@ -622,10 +678,33 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// A `context()`, `live()` or `call()` variable gets its value from elsewhere: the body can't compute it.
+    fn refuse_in_body(&mut self, target: &Expr, pos: usize) {
+        let Some(d) = root_name(target).and_then(|(n, at)| self.resolve(n, at)) else { return };
+        if self.later == 0 && self.decls[d].kind == DeclKind::State && !self.states.iter().any(|s| s.1 == d) {
+            self.errors.push((pos, "LYNRS012", only_in_handlers(&self.decls[d].name)));
+        }
+    }
+
+    /// The variable is given another value at `pos`.
+    fn changes(&mut self, d: usize, pos: usize) {
+        let decl = &mut self.decls[d];
+        if self.later > 0 {
+            decl.changed_later = true;
+        } else {
+            decl.changed_in_body.get_or_insert(pos);
+        }
+    }
+
     fn write(&mut self, target: &Expr, deps: BTreeSet<usize>, pos: usize) {
+        if let Kind::Tuple(es) | Kind::Array(es) = &target.kind {
+            // (a, b) = (b, a)
+            return es.iter().for_each(|e| self.write(e, deps.clone(), pos));
+        }
         let Some((n, at)) = root_name(target) else { return };
         let Some(d) = self.resolve(n, at) else { return };
         let on = self.conditions();
+        self.changes(d, pos);
         let decl = &mut self.decls[d];
         decl.writes.push(pos);
         decl.deps.extend(deps);
@@ -707,7 +786,15 @@ impl<'a> Scope<'a> {
                 for p in ps {
                     self.bind_from(p, &Ty::Unknown, &BTreeSet::new(), p.span.end, e.span.end);
                 }
+                self.later += 1; // (those that a call runs at once are in `arg`)
                 self.closure_body(body);
+                self.later -= 1;
+            }
+            Kind::Ref(true, x) => {
+                self.expr(x);
+                if let Some(d) = root_name(x).and_then(|(n, at)| self.resolve(n, at)) {
+                    self.changes(d, e.span.start);
+                }
             }
             Kind::Block(b) => self.block(b, false),
             Kind::Method(recv, name, _, args) => {
@@ -724,6 +811,15 @@ impl<'a> Scope<'a> {
                             self.decls[d].ty = Ty::List(Box::new(t));
                         }
                     }
+                }
+                if name == "toggle" {
+                    // (the browser's `!x`)
+                    if let Some(d) = root_name(recv).and_then(|(n, at)| self.resolve(n, at)) {
+                        self.changes(d, e.span.start);
+                    }
+                }
+                if STATE_CHANGES.contains(&name.as_str()) {
+                    self.refuse_in_body(recv, e.span.start);
                 }
                 if CHANGES.contains(&name.as_str()) {
                     let mut deps = BTreeSet::new();
@@ -762,6 +858,7 @@ impl<'a> Scope<'a> {
                 self.expr(v);
                 self.expr(target);
                 let deps = self.reads(v);
+                self.refuse_in_body(target, e.span.start);
                 self.write(target, deps, e.span.start);
             }
             Kind::Return(v) => {
@@ -828,7 +925,9 @@ impl<'a> Scope<'a> {
                             d.dynamic = true;
                         }
                     }
+                    self.later += 1;
                     self.closure_body(body);
+                    self.later -= 1;
                 }
                 _ => self.expr(e),
             }

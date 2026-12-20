@@ -18,6 +18,35 @@ pub fn VAssign() -> Node {
     return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{label}</p></main>);
 }
 
+// A `state()` that the body gives a value is computed, as a plain local is (the page after this one)
+#[route("GET", "/v/computed")]
+pub fn VComputed() -> Node {
+    let mut n = state(0);
+    let mut level: String = state("low".into());
+    let mut shown = state(format!("{level}!"));
+    let mut times = state(0);
+    let mut once = state(1);
+    if n > 1 { level = "high".to_string(); times += n; } else { level = "low".to_string(); }
+    if level == "high" { shown = format!("{level}:{times}"); }
+    if n > 2 { shown.push_str("?"); }
+    if once == 1 { once = 2; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{level}</p><p id="shown">{shown}</p><p id="once">{once}</p></main>);
+}
+
+#[route("GET", "/v/computed_plain")]
+pub fn VComputedPlain() -> Node {
+    let mut n = state(0);
+    let mut level: String = "low".into();
+    let mut shown = format!("{level}!");
+    let mut times = 0;
+    let mut once = 1;
+    if n > 1 { level = "high".to_string(); times += n; } else { level = "low".to_string(); }
+    if level == "high" { shown = format!("{level}:{times}"); }
+    if n > 2 { shown.push_str("?"); }
+    if once == 1 { once = 2; }
+    return (<main><button id="inc" onClick={|| n += 1}>+</button><p id="label">{level}</p><p id="shown">{shown}</p><p id="once">{once}</p></main>);
+}
+
 #[route("GET", "/v/declared")]
 pub fn VDeclared() -> Node {
     let mut n = state(0);

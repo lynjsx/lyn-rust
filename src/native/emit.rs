@@ -14,7 +14,7 @@ use super::bdd::{F, FALSE, TRUE};
 use super::flow::{Facts, Read, Sym, What};
 use super::items::Func;
 use super::parse::{is_ident_byte, skip_literal, skip_trivia};
-use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Live, Scope};
+use super::scope::{each_name, has_handlers, hook_of, only_in_handlers, root_name, DeclKind, Live, Scope, STATE_CHANGES};
 use super::ty::{Ty, Types};
 use crate::runtime::FeatureFlags;
 
@@ -708,7 +708,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn let_js(&mut self, p: &'a Pat, value: &'a Option<Expr>, other: &'a Option<Block>, s: &'a Stmt) -> String {
-        if value.as_ref().is_some_and(|e| hook_of(e).is_some()) {
+        let value = self.sc.value_of(value);
+        if value.is_some_and(|e| hook_of(e).is_some()) {
             return match self.inline {
                 true => self.err(s.span.start, "LYNRS003", "state is declared at the top of the component"),
                 false => {
@@ -1652,6 +1653,10 @@ impl<'a> Emitter<'a> {
             }
         }
         let Some((name, at)) = root_name(target) else {
+            if let (false, Some(d)) = (self.inline, self.writes_in(e.span).first()) {
+                let n = self.sc.decls[*d].name.clone();
+                return self.unfollowed(&n, e.span.start);
+            }
             return if self.inline { self.err(target.span.start, "LYNRS012", "the browser can't give this a value") } else { String::new() };
         };
         let Some(d) = self.sc.resolve(name, at) else {
@@ -1661,7 +1666,7 @@ impl<'a> Emitter<'a> {
         match self.sc.decls[d].kind {
             DeclKind::State => {
                 if !self.handler {
-                    return self.err(e.span.start, "LYNRS012", format!("`{}` is a state: it changes in an event handler, not while the component renders", name));
+                    return self.err(e.span.start, "LYNRS012", only_in_handlers(name));
                 }
                 let (tt, vt) = (self.sc.ty(target), self.sc.ty(v));
                 self.check_types(&tt, &vt, name, v);
@@ -1785,7 +1790,7 @@ impl<'a> Emitter<'a> {
 
     /// `x.push(v)` and the like, as `x = ...`. With `ask`, only whether it is one.
     fn change(&mut self, recv: &'a Expr, name: &str, args: &'a [Expr], e: &'a Expr, ask: bool) -> Option<String> {
-        let known = matches!(name, "push" | "push_str" | "pop" | "clear" | "remove" | "insert" | "retain" | "truncate" | "reverse" | "sort" | "extend" | "toggle" | "push_back" | "push_front");
+        let known = STATE_CHANGES.contains(&name);
         let (n, at) = root_name(recv)?;
         let d = self.sc.resolve(n, at)?;
         let state = self.sc.decls[d].kind == DeclKind::State;
@@ -1801,7 +1806,7 @@ impl<'a> Emitter<'a> {
         }
         let n = n.to_string();
         if state && !self.handler {
-            return Some(self.err(e.span.start, "LYNRS012", format!("`{}` is a state: it changes in an event handler, not while the component renders", n)));
+            return Some(self.err(e.span.start, "LYNRS012", only_in_handlers(&n)));
         }
         if !known {
             return Some(if self.inline {
