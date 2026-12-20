@@ -14,7 +14,8 @@ use super::bdd::{F, FALSE, TRUE};
 use super::flow::{Facts, Read, Sym, What};
 use super::items::Func;
 use super::parse::{is_ident_byte, skip_literal, skip_trivia};
-use super::scope::{each_name, has_handlers, hook_of, root_name, DeclKind, Live, Scope};
+use super::sourcemap;
+use super::scope::{each_name, has_handlers, hook_of, only_in_handlers, root_name, DeclKind, Live, Scope, STATE_CHANGES};
 use super::ty::{Ty, Types};
 use crate::runtime::FeatureFlags;
 
@@ -73,6 +74,9 @@ pub struct Plan {
 pub struct Output {
     pub plan: Plan,
     pub js: String,
+    /// The same with marks of where its statements come from, and the event handlers these are in (see `sourcemap.rs`)
+    pub marked: String,
+    pub handlers: Vec<Span>,
     pub helpers: BTreeSet<String>,
     pub rpcs: BTreeSet<String>,
     /// Each with the function that loads what it tells about
@@ -587,7 +591,8 @@ impl<'a> Emitter<'a> {
         let register = format!("window.__lyn.register({}, {{\n{}\n}});\n", js_str(&func.name), parts.join(",\n"));
         let derived = if has_locals { format!("  const __derived = {};\n", derived) } else { String::new() };
         // (an exception in one component's code leaves the others working)
-        self.out.js = format!("window.__lyn && window.__lyn.guard({}, () => {{\n{}{}}});\n", js_str(&func.name), derived, register);
+        self.out.marked = format!("window.__lyn && window.__lyn.guard({}, () => {{\n{}{}}});\n", js_str(&func.name), derived, register);
+        self.out.js = sourcemap::strip(&self.out.marked);
     }
 
     // --- statements ---------------------------------------------------------------------------------------------------
@@ -634,6 +639,15 @@ impl<'a> Emitter<'a> {
         self.sc.rets.iter().any(|r| r.1 >= e.span.start && r.1 < e.span.end)
     }
 
+    /// A statement with the mark of its place. What isn't of a handler and has handlers in it gets a line, but no place: a
+    /// breakpoint there is meant for the handler, and this runs as the page loads.
+    fn marked(&self, at: usize, apart: bool, js: String) -> String {
+        if js.is_empty() {
+            return js;
+        }
+        format!("{}{}", if apart && !self.handler { sourcemap::LINE.to_string() } else { sourcemap::mark(at) }, js)
+    }
+
     fn stmts(&mut self, b: &'a Block, body: bool) -> String {
         let mut out = String::new();
         let n = b.stmts.len();
@@ -642,6 +656,12 @@ impl<'a> Emitter<'a> {
                 self.point = s.span.start;
             }
             let point = self.point;
+            let from = out.len();
+            let apart = match &s.kind {
+                StmtKind::Let(_, _, e, _) => e.as_ref().is_some_and(|e| has_handlers(e) || matches!(e.kind, Kind::Closure(..))),
+                StmtKind::Expr(e, _) => has_handlers(e),
+                StmtKind::Item(_) => false,
+            };
             match &s.kind {
                 StmtKind::Let(p, _, value, other) => out.push_str(&self.let_js(p, value, other, s)),
                 StmtKind::Expr(e, semi) => {
@@ -657,6 +677,8 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            let js = out.split_off(from);
+            out.push_str(&self.marked(s.span.start, apart, js));
             if self.certain && !self.inline {
                 self.point = point;
                 if self.barrier {
@@ -708,7 +730,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn let_js(&mut self, p: &'a Pat, value: &'a Option<Expr>, other: &'a Option<Block>, s: &'a Stmt) -> String {
-        if value.as_ref().is_some_and(|e| hook_of(e).is_some()) {
+        let value = self.sc.value_of(value);
+        if value.is_some_and(|e| hook_of(e).is_some()) {
             return match self.inline {
                 true => self.err(s.span.start, "LYNRS003", "state is declared at the top of the component"),
                 false => {
@@ -834,6 +857,7 @@ impl<'a> Emitter<'a> {
 
     fn closure_let(&mut self, d: usize, c: &'a Expr) -> String {
         let Kind::Closure(ps, body) = &c.kind else { return "null".into() };
+        self.out.handlers.push(c.span);
         let acts = c.any(&mut |x| match &x.kind {
             Kind::Assign(_, t, _) => root_name(t).and_then(|(n, p)| self.sc.resolve(n, p)).is_some_and(|d| self.sc.decls[d].kind == DeclKind::State),
             Kind::Call(f, _) => match f.name() {
@@ -885,9 +909,11 @@ impl<'a> Emitter<'a> {
         }
         list.push_str(&params.join(", "));
         let head = if is_async { "async " } else { "" };
-        let js = match code.strip_prefix("return ").and_then(|c| c.strip_suffix("; ")) {
-            Some(v) if temps.is_empty() => format!("{}({}) => ({})", head, list, v),
-            _ => format!("{}({}) => {{ {}{}}}", head, list, declare(&temps), code),
+        let end = if self.handler { sourcemap::LINE } else { "" };
+        let (place, bare) = sourcemap::split(&code);
+        let js = match bare.strip_prefix("return ").and_then(|c| c.strip_suffix("; ")) {
+            Some(v) if temps.is_empty() => format!("{}({}) => ({}{}{})", head, list, place, v, end),
+            _ => format!("{}({}) => {{ {}{}{}}}", head, list, declare(&temps), code, end),
         };
         (js, is_async)
     }
@@ -918,18 +944,35 @@ impl<'a> Emitter<'a> {
                 let n = b.stmts.len();
                 let pc = self.pc;
                 for (i, s) in b.stmts.iter().enumerate() {
-                    out.push_str(&match &s.kind {
-                        StmtKind::Expr(e, false) if i + 1 == n => self.body_of(e),
+                    let js = match &s.kind {
+                        StmtKind::Expr(e, false) if i + 1 == n => {
+                            out.push_str(&self.body_of(e));
+                            break;
+                        }
                         StmtKind::Expr(e, _) => self.stmt_expr(e),
                         StmtKind::Let(p, _, v, o) => self.let_js(p, v, o, s),
                         StmtKind::Item(_) => self.err(s.span.start, "LYNRS012", "the browser can't run an item declared here: move it to the top of the file"),
-                    });
+                    };
+                    out.push_str(&self.marked_in_handler(s.span.start, js));
                 }
                 self.pc = pc;
                 self.inline = was;
                 out
             }
             Kind::Block(b) => self.body_of(b.only().unwrap()),
+            _ => {
+                let js = self.body_expr(e);
+                self.marked_in_handler(e.span.start, js)
+            }
+        }
+    }
+
+    fn marked_in_handler(&self, at: usize, js: String) -> String {
+        if self.handler { self.marked(at, false, js) } else { js }
+    }
+
+    fn body_expr(&mut self, e: &'a Expr) -> String {
+        match &e.kind {
             Kind::If(_, _, other) if other.is_none() || self.sc.ty(e) == Ty::Unknown && !e.has_markup() => {
                 let was = std::mem::replace(&mut self.inline, true);
                 let js = self.if_stmt(e, End::Value);
@@ -1006,12 +1049,16 @@ impl<'a> Emitter<'a> {
         let mut out = String::new();
         let n = b.stmts.len();
         for (i, s) in b.stmts.iter().enumerate() {
-            out.push_str(&match &s.kind {
-                StmtKind::Expr(e, false) if i + 1 == n => self.body_of(e),
+            let js = match &s.kind {
+                StmtKind::Expr(e, false) if i + 1 == n => {
+                    out.push_str(&self.body_of(e));
+                    break;
+                }
                 StmtKind::Expr(e, _) => self.stmt_expr(e),
                 StmtKind::Let(p, _, v, o) => self.let_js(p, v, o, s),
                 StmtKind::Item(_) => String::new(),
-            });
+            };
+            out.push_str(&self.marked_in_handler(s.span.start, js));
         }
         out
     }
@@ -1652,6 +1699,10 @@ impl<'a> Emitter<'a> {
             }
         }
         let Some((name, at)) = root_name(target) else {
+            if let (false, Some(d)) = (self.inline, self.writes_in(e.span).first()) {
+                let n = self.sc.decls[*d].name.clone();
+                return self.unfollowed(&n, e.span.start);
+            }
             return if self.inline { self.err(target.span.start, "LYNRS012", "the browser can't give this a value") } else { String::new() };
         };
         let Some(d) = self.sc.resolve(name, at) else {
@@ -1661,7 +1712,7 @@ impl<'a> Emitter<'a> {
         match self.sc.decls[d].kind {
             DeclKind::State => {
                 if !self.handler {
-                    return self.err(e.span.start, "LYNRS012", format!("`{}` is a state: it changes in an event handler, not while the component renders", name));
+                    return self.err(e.span.start, "LYNRS012", only_in_handlers(name));
                 }
                 let (tt, vt) = (self.sc.ty(target), self.sc.ty(v));
                 self.check_types(&tt, &vt, name, v);
@@ -1785,7 +1836,7 @@ impl<'a> Emitter<'a> {
 
     /// `x.push(v)` and the like, as `x = ...`. With `ask`, only whether it is one.
     fn change(&mut self, recv: &'a Expr, name: &str, args: &'a [Expr], e: &'a Expr, ask: bool) -> Option<String> {
-        let known = matches!(name, "push" | "push_str" | "pop" | "clear" | "remove" | "insert" | "retain" | "truncate" | "reverse" | "sort" | "extend" | "toggle" | "push_back" | "push_front");
+        let known = STATE_CHANGES.contains(&name);
         let (n, at) = root_name(recv)?;
         let d = self.sc.resolve(n, at)?;
         let state = self.sc.decls[d].kind == DeclKind::State;
@@ -1801,7 +1852,7 @@ impl<'a> Emitter<'a> {
         }
         let n = n.to_string();
         if state && !self.handler {
-            return Some(self.err(e.span.start, "LYNRS012", format!("`{}` is a state: it changes in an event handler, not while the component renders", n)));
+            return Some(self.err(e.span.start, "LYNRS012", only_in_handlers(&n)));
         }
         if !known {
             return Some(if self.inline {
@@ -2190,7 +2241,8 @@ impl<'a> Emitter<'a> {
         let used = std::mem::replace(&mut self.used, used);
         let locals = self.derived_names(&used);
         let list: String = params.iter().map(|p| format!(", {}", p)).collect();
-        format!("async ({}{}) => {{ {}{}{}}}", before, list, declare(&temps), locals, code)
+        self.out.handlers.push(body.span);
+        format!("async ({}{}) => {{ {}{}{}{}}}", before, list, declare(&temps), locals, code, sourcemap::LINE)
     }
 
     /// An event handler: `(__s, __p, e) => { ... }`
@@ -2229,7 +2281,8 @@ impl<'a> Emitter<'a> {
         self.in_body = body;
         let used = std::mem::replace(&mut self.used, used);
         let locals = self.derived_names(&used);
-        format!("{}(__s, __p, {}) => {{ {}{}{}}}", if is_async { "async " } else { "" }, param, declare(&temps), locals, code)
+        self.out.handlers.push(e.span);
+        format!("{}(__s, __p, {}) => {{ {}{}{}{}}}", if is_async { "async " } else { "" }, param, declare(&temps), locals, code, sourcemap::LINE)
     }
 
     // --- markup the browser renders -----------------------------------------------------------------------------------

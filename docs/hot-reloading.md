@@ -43,4 +43,4 @@ A page that you open meanwhile shows the errors too. The terminal has the same t
 | Nothing, for every file | The address isn't `localhost` or `127.0.0.1`. Reloading only answers this computer, not a phone on your network or a tunnel |
 | Nothing, for one file | It is outside the folders in `sources` of `lyn.json` |
 | An old stylesheet | It is in a folder below `public/`. Reload the page |
-| `can't listen on 127.0.0.1:8080: Address already in use` in the terminal | Another app has the port, perhaps another `lynrs serve` |
+| `127.0.0.1:8080 is already in use by another server` in the terminal | Another app has the port, perhaps another `lynrs serve` |

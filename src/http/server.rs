@@ -89,10 +89,13 @@ pub fn spawn(app: Arc<App>, opts: ListenOptions) -> std::io::Result<ServerHandle
 /// Runs the HTTP server in the foreground until interrupted.
 pub fn serve_blocking(app: Arc<App>, opts: ListenOptions) -> std::io::Result<()> {
     let bind_addr = format!("{}:{}", opts.host, opts.port);
-    let listener = TcpListener::bind(&bind_addr)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    serve_listener(listener, app, opts, stop);
+    serve_on(TcpListener::bind(&bind_addr)?, app, opts);
     Ok(())
+}
+
+/// The same on an address that is the app's already.
+pub fn serve_on(listener: TcpListener, app: Arc<App>, opts: ListenOptions) {
+    serve_listener(listener, app, opts, Arc::new(AtomicBool::new(false)));
 }
 
 fn serve_listener(listener: TcpListener, app: Arc<App>, opts: ListenOptions, stop: Arc<AtomicBool>) {

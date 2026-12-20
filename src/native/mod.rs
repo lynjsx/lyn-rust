@@ -10,3 +10,4 @@ pub mod codegen;
 pub mod rt;
 pub mod run;
 pub mod settings;
+pub mod sourcemap;

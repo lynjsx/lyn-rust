@@ -187,10 +187,12 @@ pub fn TodoPage() -> Node {
   `.lynrs` files made of these. An enum must have plain variants (`High`, not `High(3)`). Another type is an error of `rustc`:
   `` `Instant` can't be sent to the browser ``.
 - Write the type when the first value doesn't say it: `let mut open: Option<i64> = state(None);`.
-- It changes in event handlers only, by `=`, `+=` and the like, by a method that changes it (`push`, `retain`, `clear`, ...), or by a field
+- It changes in event handlers, by `=`, `+=` and the like, by a method that changes it (`push`, `retain`, `clear`, ...), or by a field
   (`row.done = true`).
 - **Derived values**: a local computed from state (`open` above) is computed again in the browser when the state changes, and so is the markup. It must be
   code the browser can run: see [Rust in the Browser](browser-stdlib.md).
+- A `state()` variable that the body of the component changes is a derived value too, and handlers can't change it:
+  [Conditions](#conditions-if).
 
 Two components of the same kind have a state each. To share one, use [`context()`](context.md).
 
@@ -231,6 +233,22 @@ pub fn Inbox() -> Node {
     );
 }
 ```
+
+A value that the body chooses may be declared with `state()`, to show who reads the code that it changes on the page:
+
+```rust
+// ui/pages/level.lynrs
+pub fn Level() -> Node {
+    let mut count = state(0);
+    let mut level = state("low");
+    if count > 2 { level = "high"; } else { level = "low"; }
+    return (<button onClick={|| count += 1}>{count}: {level}</button>);
+}
+```
+
+`level` follows `count`. It works like `let mut level = "low";`: if nothing it reads is state, the server computes it once. Change a variable in
+one place, in the body or in handlers: the body would overwrite what a handler gave it, so both together are an error (`LYNRS012`). Let
+handlers change one variable, and compute a second one from it. Variables of `context()`, `live()` and `call()` change in handlers only.
 
 `if`/`else`, `if let`, `let ... else`, `match`, `for`, `while`, early returns, an `if` or `match` at the end, markup in a local, and `Page::title()` in a
 branch all follow state. A condition that reads no state is the server's: it is decided once, with any Rust in it.
@@ -519,6 +537,7 @@ pub fn Toolbar() -> Node {
 | `<Counter> is in markup the browser renders again when the state changes` | A component tag inside an `if` or a list that reads state. Keep it outside, and put the condition in the component |
 | `is no Result, so there is no Ok(...) to match (LYNRS012)` | `match` with `Ok` and `Err` on a server function that doesn't return a `Result` |
 | `` `label` is computed again each time the component renders `` | A handler changes a local that isn't a state. Make it `state(...)` |
-| `` `n` is a state: it changes in an event handler `` | `n += 1` in the body of the component |
+| `` state variable `n` is computed in the component body and also changed in an event handler `` | Both give it a value. Let the handler change `n`, and compute another variable from it |
+| `` `n` is a state: it changes in an event handler `` | The body of the component changes a variable of `context()`, `live()` or `call()` |
 | Nothing happens after a click, and the console says `notes() failed` or shows your error's text | The server function returned an error that the handler doesn't look at. Use `match` |
 | `the browser can't write a value that way: it knows {}, {:.2} of an f64, and widths like {:>8} and {:03}` | `{:?}` in a `format!` that follows state |

@@ -9,12 +9,14 @@
 cargo install --path lyn-rust      # not on crates.io: clone the repository and keep the clone (or set LYN_RUST_ROOT)
 lynrs new my-app && cd my-app
 lynrs serve --port 8080            # builds with cargo, runs, builds again on every change
+lynrs serve --reuse                # ends with 0 when this project's server has the port already; another server there is an error
 lynrs check                        # what can't be translated or followed (LYNRS codes); lynrs check --full: rustc's errors too
 lynrs make:crud product title price:float   # a page that stores its rows, its table, and a setup file if there is none
 lynrs serve --split --replicas 2   # each #[service("name")] in processes of its own
 lynrs list                         # pages, endpoints, server functions, permissions, services
 lynrs migrate                      # runs database/migrations/*.sql on the app's database; also migrate:status, migrate:rollback
 lynrs build                        # dist/app; run it in the folder with lyn.json, public/ and .env
+lynrs build --debug                # .lyn-cache/app/debug/app for a debugger: its lines are those of the .lynrs files
 lynrs cache && cargo test --manifest-path .lyn-cache/app/Cargo.toml   # tests in #[cfg(test)] modules of .lynrs files
 ```
 
@@ -36,7 +38,7 @@ pub fn save(title: &str) -> Result<Item, String> {          // server function, 
 
 pub fn Index() -> Node {
     Page::title("Home");
-    let mut title = state("");                               // top of the component only; changes in handlers only
+    let mut title = state("");                               // top of the component only; changes in handlers
     let mut items: Vec<Item> = state(vec![]);                // write the type when the first value doesn't say it
     let mut error = state("");
     let label = if items.len() > 9 { "many" } else { "few" };  // derived: computed again in the browser
@@ -59,7 +61,7 @@ pub fn Index() -> Node {
 ## Rules
 
 - **Prelude of `.lynrs` files** (no `use`): `Node`, `Page`, `state`, `context`, `live`, `call`, `publish`, `cx`, `is_allowed`, `Request`, `Response`, `RpcError`, `UploadedFile`, `Json`, `ToJson`, `FromJson`, `map`, `filter`, `max`, `min`, `len`, `parse_int`, `parse_float`, `number_format`, `ucfirst`, `url_encode`. `pub` items of other `.lynrs` files need no `use`, so their names must be unique in the app.
-- **State**: `state(x)`, `context("name", x)` (shared by the page's components; `let mut theme: String = context("theme");` starts with what `s.context` in the setup gives), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`; `live(format!("job:{id}"), load(id))` is a channel per item).
+- **State**: `state(x)` (changed in handlers; one that the body assigns, `let mut level = state("low"); if count > 2 { level = "high"; }`, is computed again when `count` changes, and then a handler can't change it: `LYNRS012`), `context("name", x)` (shared by the page's components; `let mut theme: String = context("theme");` starts with what `s.context` in the setup gives), `live("channel", load())` (loaded again after `publish("channel")`; the function returns the value itself, not a `Result`; `live(format!("job:{id}"), load(id))` is a channel per item).
 - **Requests**: `let (data, status, error, loading, run, progress, error_data, code) = call::<Vec<Row>>(get("/api/rows").initial(vec![]));` (end with `..` for those you don't need). Also `post(url)`, `put`, `patch`, `delete` with `.header(n, v)`, `.body(v)`, `.lazy()`, and `call(|x: i64| save(x))`. `run(value)` in a handler sends JSON or a file.
 - **Conditions on state follow it**: `if`, `if let`, `let else`, `match`, loops, early returns. A component tag can't stand in markup that is rendered again, and can't be given a value that changes or a handler (`LYNRS013`).
 - **Browser code is a subset of Rust**, and the rest is the error `LYNRS012`. Not: `?`, `{:?}`, `.sort_by`, `.split_once`, string slices by byte, `std::time`, `.collect()` without a type, closures that call the server inside `.map`. Move it to the server: a `let` that reads no state, or a server function.
@@ -90,4 +92,4 @@ No other crates in apps, no databases but SQLite, no streamed responses. The app
 - [Components](docs/components.md), [Pages](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md), [UI Components](docs/ui-components.md)
 - [Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Auth, Permissions and Middleware](docs/auth-and-middleware.md), [Admin Console](docs/admin.md), [Security](docs/security.md)
 - [Live Updates](docs/live.md), [Jobs and Schedules](docs/queue-and-schedule.md), [Microservices](docs/microservices.md)
-- [Hot Reloading](docs/hot-reloading.md), [Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md), [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)
+- [Hot Reloading](docs/hot-reloading.md), [Studio](docs/studio.md), [Editors](docs/editors.md) (and debugging in VS Code: `lynrs new` writes `.vscode/`), [Testing](docs/testing.md), [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)

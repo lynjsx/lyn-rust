@@ -1,0 +1,40 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "lynrs build --debug",
+      "type": "shell",
+      "command": "lynrs build --debug",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": { "PATH": "${env:HOME}/.cargo/bin:${env:PATH}" }
+      },
+      "problemMatcher": [],
+      "presentation": { "reveal": "silent", "clear": true }
+    },
+    {
+      "label": "lynrs serve",
+      "type": "shell",
+      "command": "lynrs serve --reuse",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": { "PATH": "${env:HOME}/.cargo/bin:${env:PATH}" }
+      },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "lyn",
+        "pattern": {
+          "regexp": "^(__lyn_none__)(\\d+)(.*)$",
+          "file": 1,
+          "line": 2,
+          "message": 3
+        },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^__lyn_none__$",
+          "endsPattern": "Lyn-Rust \\(development\\) (already running )?on http"
+        }
+      }
+    }
+  ]
+}

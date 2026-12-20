@@ -13,6 +13,8 @@ export const cases = [
   T('/v/nothing', ['label'], [null, 'close'], ['inc', null]),
   T('/v/markup', ['label'], [null, 'zero'], ['inc', 'some 1'], ['inc', 'some 2']),
   T('/v/title', ['title', 'label'], [null, 'None', '0'], ['inc', 'One of 3', '1'], ['inc', 'Many', 'many']),
+  T('/v/computed', ['label', 'shown', 'once'], [null, 'low', 'low!', '2'], ['inc', 'low', 'low!', '2'], ['inc', 'high', 'high:2', '2'], ['inc', 'high', 'high:3?', '2']),
+  T('/v/computed_plain', ['label', 'shown', 'once'], [null, 'low', 'low!', '2'], ['inc', 'low', 'low!', '2'], ['inc', 'high', 'high:2', '2'], ['inc', 'high', 'high:3?', '2']),
   T('/v/handler', ['label'], [null, ''], ['look', 'zero'], ['inc', 'zero'], ['look', 'some'], ['reset', 'reset'], ['look', 'zero']),
   T('/v/loop', ['label'], [null, '4.75 Ship <it>, Docs, Tests'], ['inc', '3.25 Docs, Tests'], ['inc', '3 Tests'], ['inc', '0 ']),
   T('/v/select', ['label'], [null, 'Ship <it>DocsTests'], ['row2', 'Docs #2'], ['inc', 'Ship <it>DocsTests'], ['row3', 'Tests #3']),
@@ -53,6 +55,6 @@ export const cases = [
 
 /** The pages of leaks.lynrs: what `#sec` shows an admin after one click; a guest's page never has the secret. */
 export const SECRET = 'S3CRET';
-export const leaks = ['mixed', 'mixed_back', 'either', 'nested', 'matched', 'cond', 'assign', 'early', 'early_mixed', 'flag', 'flag2', 'not',
+export const leaks = ['mixed', 'mixed_back', 'either', 'nested', 'matched', 'cond', 'assign', 'computed', 'early', 'early_mixed', 'flag', 'flag2', 'not',
   'assigned', 'flagelse', 'flagreset', 'flagsteps', 'flagand', 'hide', 'flagearly', 'tern', 'eqtrue', 'truene', 'mode', 'count', 'option',
   'optlet', 'optnone', 'unread', 'text', 'field', 'iflet', 'handler', 'title', 'state', 'permission'];

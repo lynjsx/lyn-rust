@@ -76,15 +76,17 @@ Usage:
 
 Commands:
   new <dir> [--minimal|--api] [--force]          Scaffold a new Lyn-Rust application
-  serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot] [--split [--replicas 1]]
+  serve [target] [--host 127.0.0.1] [--port 8080] [--reuse] [--no-hot] [--split [--replicas 1]]
                                                  Build the project's app, run it, and build it again when a file
                                                  changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin).
-                                                 With --no-hot, and in production, it builds and runs it once
+                                                 With --no-hot, and in production, it builds and runs it once.
+                                                 With --reuse, it ends well if the project is served there already
   check [target] [--full] [--format=text|github|json]
                                                  Check all .lynrs files & routes; with --full, rustc's errors too
   list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
   compile <file|dir> [--out-rs=...] [--out-js=...]  Compile .lynrs files to Rust + JS
   build [target] [--out dist]                    Build the project's app as one optimized program: dist/app
+  build [target] --debug                         Build it for a debugger: .lyn-cache/app/debug/app
   cache [target] / clear [target]                Write the app's Rust into .lyn-cache/app, or delete .lyn-cache/
   test [target]                                  The same as check --full
   migrate[:status|:rollback] [target]            Run the .sql files of database/migrations on the app's database
@@ -159,6 +161,13 @@ fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
     }
     default_val
 }
+
+/// Debugging in VS Code: see docs/editors.md.
+const VSCODE: [(&str, &str); 3] = [
+    ("launch.json", include_str!("vscode/launch.json")),
+    ("tasks.json", include_str!("vscode/tasks.json")),
+    ("settings.json", include_str!("vscode/settings.json")),
+];
 
 fn cmd_new(args: &[String], out: &mut dyn Write) -> u8 {
     new_app(args, random_hex(32), out)
@@ -263,6 +272,15 @@ pub fn Index() -> Node {
 "#,
     };
     write("ui/pages/index.lynrs", index_src);
+    // (a project's own stay, with --force too)
+    for (name, text) in VSCODE {
+        let path = root.join(".vscode").join(name);
+        if !path.exists() {
+            if let Err(e) = write_new(&path, text, false) {
+                failed.push(e);
+            }
+        }
+    }
     if let Some(e) = failed.first() {
         let _ = writeln!(out, "[lynrs] {}", e);
         return 1;
@@ -540,7 +558,8 @@ fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
 fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
     let target = Path::new(first_positional(args, "."));
     let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or("dist"));
-    native_run::build(target, &out_dir, out).unwrap_or_else(|e| {
+    let built = if has_flag(args, "--debug") { native_run::build_debug(target, out) } else { native_run::build(target, &out_dir, out) };
+    built.unwrap_or_else(|e| {
         let _ = writeln!(out, "[lynrs] {}", e);
         1
     })
@@ -556,7 +575,7 @@ fn cmd_serve(args: &[String], out: &mut dyn Write) -> u8 {
             return 1;
         }
     };
-    let opts = native_run::ServeOptions { host, port: flag_value(args, "--port").map(str::to_string), hot: !has_flag(args, "--no-hot"), split };
+    let opts = native_run::ServeOptions { host, port: flag_value(args, "--port").map(str::to_string), hot: !has_flag(args, "--no-hot"), reuse: has_flag(args, "--reuse"), split };
     native_run::serve(&target, &opts, out).unwrap_or_else(|e| {
         let _ = writeln!(out, "[lynrs] {}", e);
         1

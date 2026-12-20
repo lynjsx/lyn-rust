@@ -15,4 +15,4 @@ pub use request::{sniff_mime, Request, UploadedFile, MAX_MULTIPART_FILES, MAX_MU
 pub use response::{CookieOptions, Response};
 pub use router::{Route, RouteHandler, Router};
 pub use rpc::{clear_rpc_cookie, set_rpc_cookie, ArgSpec, ArgType, RpcError, RpcSpec, ServerRegistry, MAX_RPC_BATCH, MAX_RPC_BODY_BYTES};
-pub use server::{serve_blocking, spawn, ListenOptions, ServerHandle};
+pub use server::{serve_blocking, serve_on, spawn, ListenOptions, ServerHandle};

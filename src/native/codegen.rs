@@ -33,6 +33,8 @@ pub struct App {
     pub extra_lines: Vec<Vec<usize>>,
     /// The browser code of each component: its name and the JavaScript
     pub scripts: Vec<(String, String)>,
+    /// What `sourcemap::debug` makes the source maps of `lynrs serve` from: for each of `scripts`, its file and more
+    pub marked: Vec<(usize, String, Vec<Span>)>,
     pub pages: Vec<Route>,
     pub endpoints: Vec<Route>,
     pub rpcs: Vec<(String, usize)>,
@@ -1029,7 +1031,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 out.sync(span.end);
                 continue;
             };
-            let Output { plan, js, helpers, rpcs: calls, channels: chans, features, problems: found } = emit::compile(&f.source, func, known);
+            let Output { plan, js, marked, handlers, helpers, rpcs: calls, channels: chans, features, problems: found } = emit::compile(&f.source, func, known);
             problems.extend(found.into_iter().map(|p| (i, p)));
             let here = f.funcs.iter().position(|x| std::ptr::eq(x, func)).is_some_and(|j| on_pages.contains(&(i, j)));
             for name in calls {
@@ -1075,6 +1077,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                     func.name, func.name, js, helpers.iter().collect::<Vec<_>>(), bits, asks.iter().collect::<Vec<_>>(), send
                 )));
                 app.scripts.push((func.name.clone(), js));
+                app.marked.push((i, marked, handlers));
             }
         }
         out.copy(at, f.source.len());

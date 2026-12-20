@@ -36,7 +36,8 @@ A component's props can't follow its parent's state, so this is also the way for
 
 - The name is a text in quotes, the same in every component that shares the value. Give it the same type and the same first value everywhere; nothing
   checks that.
-- It obeys the rules of `state()`: in a `let mut` at the top of the component, changed in handlers, read anywhere in the component.
+- It obeys the rules of `state()`: in a `let mut` at the top of the component, changed in handlers, read anywhere in the component. The body of the
+  component can't change it, as it can a `state()`.
 - It lives as long as the page is open, also when the visitor goes to other pages of the app [in place](pages.md#navigation). A reload starts over with the
   first value, and so does every other tab.
 - The first value comes from the server. When a page opened in place brings another one, the value the browser has stays.

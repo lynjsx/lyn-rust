@@ -397,7 +397,17 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("return (<button onClick={|| { save(); }}>{n}</button>);", 4, "LYNRS012 save() takes 1 value, and 0 given"),
         ("return (<p>{format!(\"{:?}\", n)}</p>);", 4, "LYNRS012 the browser can't write a value that way"),
         ("let label = if n > 0 { \"a\" } else { \"b\" };\nreturn (<button onClick={|| label = \"c\"}>{label}</button>);", 5, "LYNRS012 `label` is computed again"),
-        ("n += 1;\nreturn (<p>{n}</p>);", 4, "LYNRS012 `n` is a state"),
+        // What the body computes, handlers can't change
+        ("if n > 2 { n = 0; }\nreturn (<p onClick={|| n += 1}>{n}</p>);", 4, "LYNRS012 state variable `n` is computed in the component body and also changed in an event handler: change it in one place"),
+        ("n += 1;\nlet up = || n = 3;\nreturn (<p onClick={up}>{n}</p>);", 4, "LYNRS012 state variable `n` is computed"),
+        ("let mut open = state(false);\nif n > 2 { open = true; }\nreturn (<p onClick={|| { n += 1; open.toggle(); }}>{open}</p>);", 5, "LYNRS012 state variable `open` is computed"),
+        ("let mut list = state(vec![2, 1]);\nlist.sort();\nreturn (<p onClick={|| list.push(n)}>{list.len()}</p>);", 5, "LYNRS012 state variable `list` is computed"),
+        // What has its value from elsewhere, the body can't compute
+        ("let mut t = context(\"theme\", 1);\nt += 1;\nreturn (<p>{t}</p>);", 5, "LYNRS012 `t` is a state: it changes in an event handler"),
+        ("let mut t = context(\"theme\", 1);\nif n > 2 { t = 5; }\nreturn (<p onClick={|| n += 1}>{t}</p>);", 5, "LYNRS012 `t` is a state: it changes in an event handler"),
+        ("let mut l = live(\"rows\", rows());\nif n > 2 { l.clear(); }\nreturn (<p onClick={|| n += 1}>{l.len()}</p>);", 5, "LYNRS012 `l` is a state: it changes in an event handler"),
+        ("let (mut a, _, _, _, run, ..) = call(get(\"/api\"));\na = None;\nreturn (<p onClick={run}>{n}{a}</p>);", 5, "LYNRS012 `a` is a state: it changes in an event handler"),
+        ("let (mut a, mut b) = (1, 2);\nif n > 2 { (a, b) = (3, 4); }\nreturn (<p onClick={|| n += 1}>{a}{b}</p>);", 5, "LYNRS014 `a` depends on state"),
         ("if true { let m = state(1); }\nreturn (<p>{n}</p>);", 4, "LYNRS003 state() must be at the top"),
         ("let (a, b, c) = call(\"/api\", true);\nreturn (<p>{n}</p>);", 4, "LYNRS003 write call(get("),
         ("let (a, b) = call(get(\"/api\"));\nreturn (<p>{n}{b}</p>);", 4, "LYNRS003 call() gives (data, status"),
@@ -429,6 +439,27 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
     ] {
         let got = problems(src);
         assert!(got.iter().any(|g| g.contains(says)), "{src}\nwant {says}\ngot  {got:#?}");
+    }
+}
+
+/// A `state()` that the body gives a value compiles to the same code as a plain local.
+#[test]
+fn what_the_body_computes_is_a_local() {
+    let js = |first: &str, body: &str| {
+        let first = |v: &str| if first.is_empty() { v.to_string() } else { format!("{first}({v})") };
+        let src = format!("pub fn A() -> Node {{\n    let mut n = state(0);\n    let mut a = {};\n    let mut b = {};\n    {body}\n}}\n", first("\"low\""), first("a.len()"));
+        let app = translate(vec![("ui/pages/a.lynrs".into(), src)], "ui/pages");
+        assert!(app.problems.is_empty(), "{body}: {:?}", app.problems);
+        app.scripts.into_iter().map(|s| s.1).collect::<String>()
+    };
+    for body in [
+        "if n > 2 { a = \"high\"; } else { a = \"low\"; }\n if a == \"high\" { b = 9; }\n return (<p onClick={|| n += 1}>{a}{b}</p>);",
+        "if 3 > 2 { a = \"high\"; }\n b += 1;\n return (<p onClick={|| n += 1}>{n}{a}{b}</p>);",
+        "a = \"mid\";\n b = 1;\n return (<p>{a}{b}</p>);",
+    ] {
+        let computed = js("state", body);
+        assert_eq!(computed, js("", body));
+        assert_eq!(computed.contains("__derived"), body.contains("n > 2"), "{computed}");
     }
 }
 

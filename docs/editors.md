@@ -22,6 +22,34 @@ ln -s "$PWD/lyn-rust/editors/vscode" ~/.vscode/extensions/lyn-rust
 
 It doesn't start the language server. An extension for generic language servers can do that: command `lynrs`, argument `lsp`, language `lynrs`.
 
+### Debug in VS Code
+
+`lynrs new` writes `.vscode/launch.json`, `tasks.json` and `settings.json`. Click left of a line in a `.lynrs` file to set a breakpoint, choose one of
+these in **Run and Debug**, and press F5:
+
+| Option | Stops in | Address |
+| --- | --- | --- |
+| **Lyn: full stack (server + browser)** | Both | `http://127.0.0.1:8090` |
+| **Lyn: server only** | What runs on the server: the body of a component, server functions, endpoints | `http://127.0.0.1:8090` |
+| **Lyn: browser only** | Event handlers, and values computed from state | `http://127.0.0.1:8080`, of `lynrs serve` |
+
+- The browser options need Chrome. `browser only` starts `lynrs serve --reuse`: when your app is served there already, it uses that one.
+- The server options need the extension [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). They build the app with
+  `lynrs build --debug` and run it on a port of its own, next to `lynrs serve`. After a change, start the option again.
+- The body of a component runs on the server, and what depends on state runs again in the browser. A breakpoint there can stop in both.
+- Put the code of a handler on lines of its own, as in `onClick={|| {`, a new line, `count += 1;`. The line with `onClick` also holds markup.
+- With Chrome's DevTools open as well, both stop, and you have to continue in both.
+- Pages carry a source map only with hot reloading, never in production. Of your file, it has the text of the event handlers.
+
+A project without `.vscode` gets the files from a new one:
+
+```bash
+lynrs new /tmp/new-app --minimal && cp -R /tmp/new-app/.vscode .
+```
+
+In a terminal, `lynrs build --debug` and then `lldb .lyn-cache/app/debug/app -- --hot --port 8090` work too:
+`breakpoint set -f index.lynrs -l 12`.
+
 ## Neovim
 
 Neovim 0.11 or newer, in `init.lua`:
