@@ -7,15 +7,20 @@
  * Push first: the lyn-hmr binary (in front of the dev server) streams each new fingerprint the moment a
  * file is saved (Server-Sent Events). A server without it answers the stream with one "poll" event (an older
  * one, with plain JSON, which ends the stream at once); the browser then polls that URL twice a second instead.
+ *
+ * While the server is stopped the page asks less and less often (after 1, 2, 4, 8, then every 10 seconds), not
+ * at all in a hidden tab, and at once when the tab is shown or focused again.
  */
 __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
   const { nav, emit, fetchPage, mergeHead, setMeta, runScript, markActiveLinks } = modules.nav;
 
-  const hmr = { url: null, last: null, busy: false, pending: null, overlay: null, timer: null, source: null, mode: null };
+  const hmr = { url: null, last: null, busy: false, pending: null, overlay: null, timer: null, source: null, mode: null, again: null, tries: 0 };
 
   function hot(url) {
     if (!url || hmr.url || typeof fetch !== 'function') return;
     hmr.url = url;
+    document.addEventListener('visibilitychange', hmrNow);
+    global.addEventListener('focus', hmrNow);
     if (typeof global.EventSource === 'function' && !lyn.hmrPoll) hmrStream();
     else hmrPoll();
   }
@@ -25,6 +30,7 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
     const source = new global.EventSource(hmr.url);
     hmr.source = source;
     source.onmessage = (event) => {
+      hmr.tries = 0;
       let fp;
       try {
         fp = JSON.parse(event.data);
@@ -47,11 +53,39 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
       });
     }
     source.onerror = () => {
-      // CONNECTING: the dev server restarts and the browser reconnects by itself. CLOSED: the URL isn't a
-      // stream (no lyn-hmr in front of this server), so poll it.
-      if (source.readyState !== 2 || hmr.source !== source) return;
+      if (hmr.source !== source) return;
+      hmr.source = null;
+      // CONNECTING: the dev server restarts or was stopped. The browser itself would try again every second for
+      // as long as the tab is open, so reconnect from here instead.
+      if (source.readyState !== 2) {
+        source.close();
+        hmrRetry(hmrStream);
+        return;
+      }
+      // CLOSED: the URL isn't a stream (no lyn-hmr in front of this server), so poll it.
       poll();
     };
+  }
+
+  function hmrLater(fn, ms) {
+    clearTimeout(hmr.timer);
+    hmr.timer = setTimeout(fn, ms);
+    if (hmr.timer && typeof hmr.timer.unref === 'function') hmr.timer.unref(); // tests: don't keep Node alive
+  }
+
+  /** The server didn't answer: run again() later, each time after a longer wait. */
+  function hmrRetry(again) {
+    hmr.again = again;
+    hmrLater(hmrNow, Math.min(1000 * 2 ** hmr.tries++, 10000));
+  }
+
+  /** Runs the waiting retry now, unless nobody sees the page: then when it is shown again. */
+  function hmrNow() {
+    const again = hmr.again;
+    if (!again || document.hidden) return;
+    hmr.again = null;
+    clearTimeout(hmr.timer);
+    again();
   }
 
   /** A pushed fingerprint: applied now, or after the update in progress (only the newest is kept). */
@@ -74,16 +108,17 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
   }
 
   function hmrSchedule() {
-    hmr.timer = setTimeout(hmrTick, lyn.hmrInterval || 500);
-    if (hmr.timer && typeof hmr.timer.unref === 'function') hmr.timer.unref(); // tests: don't keep Node alive
+    hmrLater(hmrTick, lyn.hmrInterval || 500);
   }
 
   async function hmrTick() {
     if (!(document.hidden || hmr.busy)) {
       try {
         await hmrCheck();
+        hmr.tries = 0;
       } catch (_) {
-        // the dev server is restarting: try again on the next tick
+        hmrRetry(hmrTick); // the dev server is restarting, or stopped
+        return;
       }
     }
     hmrSchedule();
