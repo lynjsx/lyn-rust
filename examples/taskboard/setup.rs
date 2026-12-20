@@ -17,6 +17,13 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
     s.migrate()?;
     DB.set(db).ok();
 
+    // Defense in depth against a missed output-encoding: a restrictive CSP on every page.
+    // Island/handler scripts are inline, so script-src needs 'unsafe-inline'.
+    s.app.with_security_headers(lyn::http::SecurityHeaders::default().with_override(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+    ));
+
     let role = s.permissions.create_role("Administrator", "admin", "Everything")?;
     s.permissions.set_role_permissions(role.id, vec!["*".into()])?;
     s.permissions.assign_role_to_user("admin@localhost", role.id)

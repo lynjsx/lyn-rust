@@ -1015,8 +1015,8 @@ impl Store {
         Ok(row_to_json_obj(&emp))
     }
 
-    pub fn sign_out_employee(&self) -> Result<Json, RpcError> {
-        self.session.sign_out();
+    pub fn sign_out_employee(&self, req: &Request) -> Result<Json, RpcError> {
+        self.session.sign_out(req);
         Ok(Json::Bool(true))
     }
 

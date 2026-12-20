@@ -22,7 +22,12 @@ impl Session {
             None if production => return Err("APP_SECRET is missing: `lynrs service:keygen` makes one".into()),
             None => "only for development, where nobody else signs in".into(),
         };
-        Ok(Self { cookie, tokens: AuthManager::new(&secret, production)?, demo: !production })
+        let mut tokens = AuthManager::new(&secret, production)?;
+        // Bind tokens to this app. If another Lyn app runs on the same APP_SECRET (a
+        // shared or leaked secret), its token is refused here on the audience check
+        // instead of being accepted and mapped onto this app's user by `sub`.
+        tokens.audience = cookie.to_string();
+        Ok(Self { cookie, tokens, demo: !production })
     }
 
     pub fn user(&self, req: &Request) -> Option<i64> {
@@ -39,7 +44,16 @@ impl Session {
         Ok(())
     }
 
-    pub fn sign_out(&self) {
+    /// Clears the cookie and revokes the presented token server-side, so a captured
+    /// token cannot be replayed after sign-out while this process runs.
+    pub fn sign_out(&self, req: &Request) {
+        if let Some(token) = req.cookie(self.cookie) {
+            if let Ok(claims) = self.tokens.verify_token(token) {
+                if let Some(jti) = claims.get("jti").and_then(|j| j.as_str()) {
+                    self.tokens.revocations.revoke(jti);
+                }
+            }
+        }
         set_rpc_cookie(self.cookie, "nobody", Some((DAYS * 86_400) as i64));
     }
 }

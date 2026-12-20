@@ -1549,8 +1549,8 @@ impl Store {
         Ok(Json::from("/pending"))
     }
 
-    pub fn sign_out(&self) -> Result<Json, RpcError> {
-        self.session.sign_out();
+    pub fn sign_out(&self, req: &Request) -> Result<Json, RpcError> {
+        self.session.sign_out(req);
         Ok(Json::from("/login"))
     }
 
@@ -1724,6 +1724,9 @@ impl Store {
     pub fn loans_quote(&self, req: &Request, cid: i64, prin: f64, term: i64) -> Result<Json, RpcError> {
         if self.require_active_member(req).is_none() {
             return Ok(Json::Null);
+        }
+        if !quote_inputs_ok(prin, term) {
+            return Err(RpcError::bad_request("principal must be 1–100,000,000 and term 1–600 months"));
         }
         let st = self.state.lock().map_err(|_| RpcError::internal("Lock"))?;
         Ok(st.preview_quote(cid, prin, term, 0.0).unwrap_or(Json::Null))
@@ -2529,6 +2532,9 @@ impl Store {
         let cid: i64 = req.query.get("config_id").and_then(|s| s.parse().ok()).unwrap_or(1);
         let prin: f64 = req.query.get("principal").and_then(|s| s.parse().ok()).unwrap_or(20000.0);
         let term: i64 = req.query.get("term_months").and_then(|s| s.parse().ok()).unwrap_or(12);
+        if !quote_inputs_ok(prin, term) {
+            return Response::json(400, &Json::from_pairs([("error", Json::from("principal must be 1–100,000,000 and term 1–600 months"))]));
+        }
         let st = self.state.lock().unwrap();
         match st.preview_quote(cid, prin, term, 0.0) {
             Some(q) => Response::json(200, &q),
@@ -2638,6 +2644,13 @@ fn apply_voucher_step(st: &mut Coop, m: &Json, vid: i64, action: &str, actual_sp
     st.petty_cash.insert("vouchers", Json::Array(vouchers));
     st.log_audit(j_str(m, "name"), "PETTY_CASH", &vno, &format!("Voucher action: {}", action));
     Ok(())
+}
+
+/// A loan quote needs a finite principal in a sane range and a positive term, so
+/// out-of-range or overflow input is refused with a 4xx instead of producing NaN/Inf
+/// fields that serialize to `null`.
+fn quote_inputs_ok(principal: f64, term_months: i64) -> bool {
+    principal.is_finite() && principal >= 1.0 && principal <= 100_000_000.0 && (1..=600).contains(&term_months)
 }
 
 fn compute_quote(config: &Json, principal: f64, term_months: i64, down_payment: f64) -> Json {

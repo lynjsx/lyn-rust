@@ -21,8 +21,8 @@ pub fn sign_in_employee(email: &str, password: &str) -> Result<(), RpcError> {
     store().sign_in_employee(email, password).map(|_| ())
 }
 
-pub fn sign_out_employee() {
-    store().session.sign_out()
+pub fn sign_out_employee(req: &Request) {
+    store().session.sign_out(req)
 }
 
 // The week. What only managers and leads may do, the store refuses to others
