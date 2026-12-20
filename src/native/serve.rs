@@ -19,7 +19,7 @@ use crate::db::{Connection, Migrator};
 use crate::dev::{render_error_page, Function, Profiler, Studio};
 use crate::http::security::{is_dev_request_allowed, is_local_redirect, trusted_proxies};
 use crate::http::middleware::MiddlewareFn;
-use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
+use crate::http::{serve_on, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
 use crate::native::settings::load_or_say;
@@ -276,6 +276,8 @@ struct Shared {
     inner: bool,
     /// Where `lynrs serve` says how the last build went
     status: Option<PathBuf>,
+    /// In development: the browser code of components with its source map, by `script_id`
+    debug: BTreeMap<String, String>,
 }
 
 impl Shared {
@@ -514,6 +516,19 @@ fn scripts_of(islands: &[&'static Comp], flags: &mut FeatureFlags, helpers: &mut
     js
 }
 
+/// The name of a component's code among the source maps.
+pub fn script_id(js: &str) -> String {
+    crate::crypto::sha256_hex(js.as_bytes())[..16].to_string()
+}
+
+/// `lynrs serve --reuse` asks a server for this: which project it serves, without saying where that is.
+pub const PROJECT_HEADER: &str = "X-Lyn-Project";
+
+pub fn project_id(dir: &Path) -> String {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    crate::crypto::sha256_hex(dir.to_string_lossy().as_bytes())[..16].to_string()
+}
+
 /// JavaScript inside `<script>`: nothing in it can end the element.
 fn script(js: &str) -> String {
     js.replace("</", "<\\/").replace("<!--", "<\\!--")
@@ -544,7 +559,14 @@ fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, 
         if !layout_js.is_empty() {
             scripts.push_str(&format!("<script data-lyn-runtime>{}{}</script>\n", extensions, script(&layout_js)));
         }
-        if !page_js.is_empty() {
+        if !sh.debug.is_empty() && !page_js.is_empty() {
+            // Each component as a script of its own, with its source map
+            scripts.push_str(&format!("<script data-lyn-components>{}</script>\n", extensions));
+            for c in outer.islands.iter().chain(&below) {
+                let js = sh.debug.get(&script_id(c.js)).map_or(c.js, String::as_str);
+                scripts.push_str(&format!("<script data-lyn-components>{}</script>\n", script(js)));
+            }
+        } else if !page_js.is_empty() {
             scripts.push_str(&format!("<script data-lyn-components>{}{}</script>\n", extensions, script(&page_js)));
         }
         if sh.spa || sh.hot {
@@ -697,6 +719,12 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
 
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
+    // What `lynrs` wrote beside the program: nothing of it is in the program, and production has no use for it
+    let maps = (hot && !production).then(|| std::fs::read_to_string(dir.join(&config.cache).join("app/browser.json")).ok()).flatten();
+    let debug: BTreeMap<String, String> = match maps.and_then(|t| Json::parse(&t).ok()) {
+        Some(Json::Object(list)) => list.into_iter().filter_map(|(k, v)| Some((k.to_string(), v.as_str()?.to_string()))).collect(),
+        _ => BTreeMap::new(),
+    };
     let sh = Arc::new(Shared {
         spec,
         name: env.get("APP_NAME").unwrap_or_else(|| "Lyn".into()),
@@ -714,6 +742,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         everywhere,
         inner: split.service().is_some(),
         status,
+        debug,
     });
 
     if admin.own_ability().is_some() && sh.user.is_none() {
@@ -922,7 +951,9 @@ fn hot_status(sh: &Shared, build_id: &str, public: &Path, req: &Request) -> Resp
         None => build_id.to_string(),
     };
     let css = crate::crypto::sha256_hex(format!("{:?}", css).as_bytes());
+    let project = std::env::current_dir().map(|d| project_id(&d)).unwrap_or_default();
     let mut r = Response::json(200, &object(vec![("code", Json::from(&code[..code.len().min(16)])), ("css", Json::from(&css[..16]))]));
+    let _ = r.set_header(PROJECT_HEADER, &project);
     let _ = r.set_header("Cache-Control", "no-store");
     r
 }
@@ -1028,6 +1059,14 @@ pub fn main(spec: &'static Spec) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // (who has the address may say so, and nobody else)
+    let listener = match std::net::TcpListener::bind(format!("{}:{}", host, port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[lyn] can't listen on {}:{}: {}", host, port, e);
+            return ExitCode::FAILURE;
+        }
+    };
     let mode = if app.production { "production" } else { "development" };
     if let Some(me) = env.get("LYN_SERVICE").filter(|m| !m.trim().is_empty()) {
         println!("Service {} on http://{}:{}", me, host, port);
@@ -1038,9 +1077,6 @@ pub fn main(spec: &'static Spec) -> ExitCode {
     }
     println!("  Admin:  http://{}:{}/_lyn/admin", host, port);
     }
-    if let Err(e) = serve_blocking(Arc::new(app), ListenOptions { host: host.clone(), port, ..Default::default() }) {
-        eprintln!("[lyn] can't listen on {}:{}: {}", host, port, e);
-        return ExitCode::FAILURE;
-    }
+    serve_on(listener, Arc::new(app), ListenOptions { host, port, ..Default::default() });
     ExitCode::SUCCESS
 }

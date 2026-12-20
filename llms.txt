@@ -9,12 +9,14 @@
 cargo install --path lyn-rust      # not on crates.io: clone the repository and keep the clone (or set LYN_RUST_ROOT)
 lynrs new my-app && cd my-app
 lynrs serve --port 8080            # builds with cargo, runs, builds again on every change
+lynrs serve --reuse                # ends with 0 when this project's server has the port already; another server there is an error
 lynrs check                        # what can't be translated or followed (LYNRS codes); lynrs check --full: rustc's errors too
 lynrs make:crud product title price:float   # a page that stores its rows, its table, and a setup file if there is none
 lynrs serve --split --replicas 2   # each #[service("name")] in processes of its own
 lynrs list                         # pages, endpoints, server functions, permissions, services
 lynrs migrate                      # runs database/migrations/*.sql on the app's database; also migrate:status, migrate:rollback
 lynrs build                        # dist/app; run it in the folder with lyn.json, public/ and .env
+lynrs build --debug                # .lyn-cache/app/debug/app for a debugger: its lines are those of the .lynrs files
 lynrs cache && cargo test --manifest-path .lyn-cache/app/Cargo.toml   # tests in #[cfg(test)] modules of .lynrs files
 ```
 
@@ -90,4 +92,4 @@ No other crates in apps, no databases but SQLite, no streamed responses. The app
 - [Components](docs/components.md), [Pages](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md), [UI Components](docs/ui-components.md)
 - [Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md), [Auth, Permissions and Middleware](docs/auth-and-middleware.md), [Admin Console](docs/admin.md), [Security](docs/security.md)
 - [Live Updates](docs/live.md), [Jobs and Schedules](docs/queue-and-schedule.md), [Microservices](docs/microservices.md)
-- [Hot Reloading](docs/hot-reloading.md), [Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md), [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)
+- [Hot Reloading](docs/hot-reloading.md), [Studio](docs/studio.md), [Editors](docs/editors.md) (and debugging in VS Code: `lynrs new` writes `.vscode/`), [Testing](docs/testing.md), [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)

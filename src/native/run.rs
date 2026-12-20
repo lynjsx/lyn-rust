@@ -2,14 +2,15 @@
 //! framework, and runs it. A compiler's message about the generated Rust is about the same line of the `.lynrs` file.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use super::codegen::{translate, App};
-use super::settings;
+use super::rt::serve::{database_path, project_id, script_id, PROJECT_HEADER};
+use super::{settings, sourcemap};
 use crate::compiler::Diagnostic;
 use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
 use crate::config::Env;
@@ -179,13 +180,22 @@ impl Builder {
     /// Builds the app: its program, or what is wrong with it.
     pub fn build(&self, config: &LynConfig) -> Result<PathBuf, String> {
         let (app, out) = self.write(config)?;
-        let said = self.cargo("build", &app, &out).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
+        let said = self.cargo(if self.release { "build" } else { "rustc" }, &app, &out).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
         // (where it is depends on the target, which the environment or a Cargo config can set)
         let exe = said.lines().filter(|l| l.contains("\"executable\"")).find_map(|l| {
             let j = Json::parse_with_depth(l, 256).ok()?;
             j.get("executable")?.as_str().map(PathBuf::from)
         });
-        exe.ok_or_else(|| "Cargo built the app, and didn't say where its program is".to_string())
+        let exe = exe.ok_or_else(|| "Cargo built the app, and didn't say where its program is".to_string())?;
+        if !self.release {
+            let maps = app.scripts.iter().zip(&app.marked).map(|((name, js), (file, marked, handlers))| {
+                let f = &app.files[*file];
+                (script_id(js), Json::from(sourcemap::debug(marked, name, &f.path, &f.source, handlers)))
+            });
+            let maps: Vec<(String, Json)> = maps.collect();
+            write(&out.join("browser.json"), &Json::from_pairs(maps).to_json_string())?;
+        }
+        Ok(exe)
     }
 
     /// Has `rustc` check the app, without building it.
@@ -203,6 +213,16 @@ impl Builder {
         cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
         if self.release {
             cmd.arg("--release");
+        }
+        if what == "rustc" {
+            // For debuggers, and in what a panic says: the lines are those of the .lynrs files, so these are the files
+            cmd.args(["--bin", "app", "--", "-Cdebuginfo=2"]);
+            for (i, f) in app.files.iter().enumerate() {
+                let path = self.dir.join(&f.path).to_string_lossy().into_owned();
+                if !path.contains('=') {
+                    cmd.arg("--remap-path-prefix").arg(format!("src/file{}.rs={}", i, path));
+                }
+            }
         }
         let done = cmd.stdin(Stdio::null()).output().map_err(|e| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e)))?;
         if done.status.success() {
@@ -238,6 +258,7 @@ impl Builder {
             let file = s.get("file_name")?.as_str()?;
             let line = s.get("line_start")?.as_i64()? as usize;
             let n: Option<usize> = file.strip_prefix("src/file").and_then(|f| f.strip_suffix(".rs")).and_then(|f| f.parse().ok());
+            let n = n.or_else(|| app.files.iter().position(|f| file.ends_with(&f.path) && self.dir.join(&f.path) == Path::new(file)));
             let Some(f) = n.and_then(|n| app.files.get(n).map(|f| (n, f))) else {
                 let rel = Path::new(file).strip_prefix(&self.dir).map_or(file.to_string(), |p| p.to_string_lossy().into_owned());
                 return Some((format!("{}:{}", rel, line), String::new()));
@@ -353,6 +374,8 @@ pub struct ServeOptions {
     pub host: String,
     pub port: Option<String>,
     pub hot: bool,
+    /// Where this project's `lynrs serve` runs already, say so and end
+    pub reuse: bool,
     /// Each `#[service]` as processes of its own: so many of each
     pub split: Option<usize>,
 }
@@ -452,6 +475,34 @@ impl SplitRun {
     }
 }
 
+/// Whether another program listens there.
+fn taken(host: &str, port: u16) -> bool {
+    let Ok(at) = (host, port).to_socket_addrs() else { return false };
+    // (a program on all addresses leaves 127.0.0.1 free to bind on some systems)
+    at.into_iter().any(|a| {
+        TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok() || TcpListener::bind(a).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+/// Whether the server there is the `lynrs serve` of the project in `dir`.
+fn serves_project(host: &str, port: u16, dir: &Path) -> bool {
+    let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+    let ask = || -> std::io::Result<String> {
+        let at = (host, port).to_socket_addrs()?.next().ok_or(std::io::ErrorKind::NotFound)?;
+        let mut s = TcpStream::connect_timeout(&at, Duration::from_secs(3))?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(s, "GET /_lyn/hmr HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", host, port)?;
+        let mut said = Vec::new();
+        let _ = s.take(16 * 1024).read_to_end(&mut said);
+        Ok(String::from_utf8_lossy(&said).into_owned())
+    };
+    let want = project_id(dir);
+    ask().is_ok_and(|r| {
+        let head = r.split("\r\n\r\n").next().unwrap_or("");
+        head.lines().filter_map(|l| l.split_once(':')).any(|(n, v)| n.eq_ignore_ascii_case(PROJECT_HEADER) && v.trim() == want)
+    })
+}
+
 /// Builds the app and runs it. In development it is built again when a file changes, unless `hot` is off; while a change
 /// doesn't build, the app that runs shows what is wrong on its pages.
 pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8, String> {
@@ -462,6 +513,16 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
     }
     let builder = Builder::new(dir, production)?;
     let hot = opts.hot && !production;
+    let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| "8080".into());
+    let port: u16 = port.parse().map_err(|_| "--port needs a number")?;
+    // (before the build, which takes a while)
+    if port != 0 && taken(&opts.host, port) {
+        if opts.reuse && serves_project(&opts.host, port, &builder.dir) {
+            let _ = writeln!(out, "Lyn-Rust (development) already running on http://{}:{}", opts.host, port);
+            return Ok(0);
+        }
+        return Err(format!("{}:{} is already in use by another server: stop it, or choose another port with --port", opts.host, port));
+    }
     let mut app = Running(None);
     let mut parts: Option<SplitRun> = None;
     let mut last = String::new();
@@ -501,8 +562,6 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                         if services.is_empty() {
                             let _ = writeln!(out, "[lynrs] --split: no function has #[service(\"...\")], so this is one process");
                         } else {
-                            let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| "8080".into());
-                            let port = port.parse().map_err(|_| "--port needs a number")?;
                             let mut s = SplitRun::new(&services, port, replicas, &env, &builder.dir, &run, &now)?;
                             s.start(out)?;
                             cmd.env("LYN_SERVICE", "").env("LYN_SPLIT_SERVICES", &s.plan.split_env).env("INTERNAL_SERVICE_KEY", &s.key);
@@ -537,6 +596,26 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+/// `lynrs build --debug`: the program for a debugger, with the code of the `.lynrs` files in it as `lynrs serve` has it.
+pub fn build_debug(dir: &Path, out: &mut dyn Write) -> Result<u8, String> {
+    let builder = Builder::new(dir, false)?;
+    let config = settings::load_or_say(&builder.dir)?;
+    let exe = match builder.build(&config) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = writeln!(out, "{}", e);
+            return Ok(1);
+        }
+    };
+    // (the same place whatever the target is)
+    let to = builder.app_dir(&config).join("debug").join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    fs::create_dir_all(to.parent().unwrap()).map_err(|e| format!("{}: {}", to.display(), e))?;
+    let _ = fs::remove_file(&to);
+    fs::copy(&exe, &to).map_err(|e| format!("{}: {}", to.display(), e))?;
+    let _ = writeln!(out, "Built {} for a debugger. Run it in the project's folder, with --hot", to.display());
+    Ok(0)
 }
 
 /// `lynrs build`: one optimized program.
@@ -597,7 +676,7 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
         return Ok(0);
     }
     let env = Env::load_file(dir.join(".env"));
-    let path = super::rt::serve::database_path(&dir, &env);
+    let path = database_path(&dir, &env);
     if what == "migrate:status" && !path.is_file() {
         let _ = writeln!(out, "{} doesn't exist yet: nothing has run", path.display());
         return Ok(0);

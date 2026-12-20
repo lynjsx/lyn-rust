@@ -214,13 +214,13 @@ always load the page they lead to.
 A panic while a page renders is a 500. `lynrs serve` shows its message, and the terminal its place:
 
 ```text
-thread '<unnamed>' panicked at src/file3.rs:12:17:
+thread '<unnamed>' panicked at /home/ann/shop/ui/pages/order.lynrs:12:17:
 index out of bounds: the len is 0 but the index is 0
 [lyn] OrderPage panicked: index out of bounds: the len is 0 but the index is 0
 ```
 
-Line 12 is line 12 of the `.lynrs` file. Which file `file3` is stands at the top of `.lyn-cache/app/src/main.rs`. In production visitors see
-`500 Internal Server Error`; the log is the same.
+In production visitors see `500 Internal Server Error`, and the log names the file that `lynrs` made: `src/file3.rs:12:17` is line 12 of the `.lynrs`
+file that stands beside `file3` at the top of `.lyn-cache/app/src/main.rs`.
 
 ## Common mistakes
 

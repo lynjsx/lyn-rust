@@ -48,7 +48,7 @@ preview.
 | --- | --- |
 | [Hot Reloading](hot-reloading.md) | What `lynrs serve` picks up |
 | [Lyn Studio](studio.md) | SQL, jobs and requests while developing |
-| [Editors](editors.md) | The language server, VS Code, Neovim, Helix |
+| [Editors](editors.md) | The language server, VS Code and its debugger, Neovim, Helix |
 | [Testing](testing.md) | Tests beside the code, `AppTester` |
 | [Building and Deploying](building-and-deploying.md) | One program, what to copy, production mode |
 | [Limits](limits.md) | What this version doesn't do |

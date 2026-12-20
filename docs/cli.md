@@ -10,6 +10,7 @@
 | `test [folder]` | The same as `check --full`. The app's own tests run with [`cargo test`](testing.md) |
 | [`list [folder]`](#list) | Lists pages, endpoints, server functions, permissions and services |
 | [`build [folder]`](building-and-deploying.md) | Makes one optimized program: `dist/app` |
+| `build [folder] --debug` | Makes the program for a [debugger](editors.md#debug-in-vs-code): `.lyn-cache/app/debug/app` |
 | [`compile <file>`](#compile-cache-and-clear) | Shows the Rust and the JavaScript made of one file |
 | `cache [folder]`, `clear [folder]` | Writes the app's Rust to `.lyn-cache/app` without building it; deletes `.lyn-cache` |
 | [`make <Name>`](#make) | Writes a component |
@@ -29,8 +30,8 @@ lynrs new shop --minimal  # a page with a counter
 lynrs new shop --api      # an endpoint, /api/health, and a page without JavaScript
 ```
 
-It writes `lyn.json`, `.env` with a new `APP_SECRET`, `.gitignore`, `public/style.css` and `ui/pages/index.lynrs`. In a folder that has files it
-refuses (`Directory 'shop' already exists and is not empty (pass --force).`); `--force` writes over those five, `.env` included.
+It writes `lyn.json`, `.env` with a new `APP_SECRET`, `.gitignore`, `public/style.css`, `ui/pages/index.lynrs` and the files to [debug in VS Code](editors.md#debug-in-vs-code). In a folder that has files it
+refuses (`Directory 'shop' already exists and is not empty (pass --force).`); `--force` writes over the first five, `.env` included.
 
 ## serve
 
@@ -43,7 +44,10 @@ lynrs serve ../shop --port 3000 --host 0.0.0.0
 | --- | --- | --- |
 | `--port` | `APP_PORT`, or 8080 | |
 | `--host` | `127.0.0.1` | `0.0.0.0` lets other computers connect. [Studio](studio.md) and the admin console still answer only this one |
+| `--reuse` | | When this project's `lynrs serve` has the port already, says so and ends with 0. Another server there is still an error |
 | `--no-hot` | | Builds the app once and runs it. Changes to files do nothing |
+
+A port that is taken is an error before anything is built: `127.0.0.1:8080 is already in use by another server: stop it, or choose another port with --port`.
 
 When a build fails, `serve` shows the errors and waits for the next change. With `--no-hot` it ends instead. With `LYN_ENV=production` it makes an
 optimized build and works as with `--no-hot`; for a server, use [`lynrs build`](building-and-deploying.md).

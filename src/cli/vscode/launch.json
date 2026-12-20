@@ -1,0 +1,56 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Lyn: full stack (server + browser)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/.lyn-cache/app/debug/app",
+      "args": ["--hot", "--port", "8090"],
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "initCommands": ["settings set target.move-to-nearest-code false"],
+      "preLaunchTask": "lynrs build --debug",
+      "serverReadyAction": {
+        "pattern": "Lyn-Rust \\(development\\) on (https?://\\S+)",
+        "action": "startDebugging",
+        "name": "Lyn: browser for full stack"
+      }
+    },
+    {
+      "name": "Lyn: server only",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/.lyn-cache/app/debug/app",
+      "args": ["--hot", "--port", "8090"],
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "initCommands": ["settings set target.move-to-nearest-code false"],
+      "preLaunchTask": "lynrs build --debug"
+    },
+    {
+      "name": "Lyn: browser only",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8080",
+      "webRoot": "${workspaceFolder}",
+      "sourceMapPathOverrides": {
+        "file://*": "${workspaceFolder}/*"
+      },
+      "preLaunchTask": "lynrs serve",
+      "skipFiles": ["**/_lyn/**"]
+    },
+    {
+      "name": "Lyn: browser for full stack",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8090",
+      "webRoot": "${workspaceFolder}",
+      "sourceMapPathOverrides": {
+        "file://*": "${workspaceFolder}/*"
+      },
+      "presentation": { "hidden": true },
+      "skipFiles": ["**/_lyn/**"]
+    }
+  ]
+}
