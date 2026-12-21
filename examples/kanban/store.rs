@@ -1544,8 +1544,8 @@ impl Store {
         Ok(row_map_to_json(&u))
     }
 
-    pub fn sign_out_user(&self) -> Result<Json, RpcError> {
-        self.session.sign_out();
+    pub fn sign_out_user(&self, req: &Request) -> Result<Json, RpcError> {
+        self.session.sign_out(req);
         Ok(Json::Bool(true))
     }
 

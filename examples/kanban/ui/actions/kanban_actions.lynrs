@@ -21,8 +21,8 @@ pub fn sign_in_user(email: &str, password: &str) -> Result<(), RpcError> {
     store().sign_in_user(email, password).map(|_| ())
 }
 
-pub fn sign_out_user() {
-    store().session.sign_out()
+pub fn sign_out_user(req: &Request) {
+    store().session.sign_out(req)
 }
 
 // The board

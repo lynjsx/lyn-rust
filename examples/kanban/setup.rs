@@ -25,6 +25,13 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
     let store = Store::open(db, s.dir(), s.live.clone(), queue, session)?;
     let store = STORE.get_or_init(|| store);
 
+    // Defense in depth against a missed output-encoding: a restrictive CSP on every page.
+    // Island/handler scripts are inline, so script-src needs 'unsafe-inline'.
+    s.app.with_security_headers(lyn::http::SecurityHeaders::default().with_override(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+    ));
+
     // Users are known by their email, also to the queue (who a job belongs to) and to the roles below
     s.user(|req| Some(store.resolve_user(req)?["email"].as_str()?.to_string()));
     if s.production {

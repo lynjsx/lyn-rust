@@ -35,8 +35,8 @@ pub fn sign_up(name: &str, email: &str, phone: &str, department: &str, address: 
     store().sign_up(name, email, phone, department, address, pledge, password).map(typed)
 }
 
-pub fn sign_out() -> Result<String, RpcError> {
-    store().sign_out().map(typed)
+pub fn sign_out(req: &Request) -> Result<String, RpcError> {
+    store().sign_out(req).map(typed)
 }
 
 // What each page shows its member
