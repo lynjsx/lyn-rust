@@ -26,6 +26,8 @@ use crate::queue::Queue;
 use crate::ui::UiKit;
 
 const STUDIO_HTML: &str = include_str!("studio.html");
+/// The component graph view: one file that every Lyn port carries as it is
+const GRAPH_JS: &str = include_str!("studio-graph.js");
 
 /// Hot Module Reloading SSE & content-hash hub served at `/_lyn/hmr` in dev mode.
 #[derive(Clone)]
@@ -253,7 +255,8 @@ impl Studio {
 
         let sub = req.path.strip_prefix("/_lyn/studio").unwrap_or("");
         if sub.is_empty() || sub == "/" {
-            let mut res = Response::html(200, STUDIO_HTML);
+            let page = STUDIO_HTML.replacen("</body>", &format!("<script>\n{}</script>\n</body>", GRAPH_JS), 1);
+            let mut res = Response::html(200, page);
             let _ = res.set_header("Cache-Control", "no-store");
             let _ = res.set_header("X-Content-Type-Options", "nosniff");
             let _ = res.set_header("X-Frame-Options", "DENY");
@@ -268,6 +271,7 @@ impl Studio {
             return match action {
                 "overview" => self.overview(),
                 "routes" => self.routes(),
+                "graph" => Response::json(200, &crate::native::graph::graph(&self.project_dir)),
                 "db/tables" => self.db_tables(),
                 "db/rows" => self.db_rows(req),
                 "migrations" => self.migrations(),

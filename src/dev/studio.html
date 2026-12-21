@@ -73,6 +73,7 @@
   <nav class="tb-center" aria-label="Primary sections">
     <button class="top-nav active" data-tab="overview">Overview</button>
     <button class="top-nav" data-tab="routes">Routes &amp; Functions</button>
+    <button class="top-nav" data-tab="graph">Components</button>
     <button class="top-nav" data-tab="db">Database</button>
     <button class="top-nav" data-tab="queue">Jobs</button>
     <button class="top-nav" data-tab="ui">UI Kit</button>
@@ -164,11 +165,24 @@ function says(html, ok) {
 async function loadTab(tab, sub = null) {
   if (tab === 'overview') return renderOverview(sub || 'summary');
   if (tab === 'routes') return renderRoutes(sub || 'page');
+  if (tab === 'graph') return renderGraph();
   if (tab === 'db') return renderDb(sub || 'tables');
   if (tab === 'queue') return renderQueue();
   if (tab === 'ui') return renderUi();
   if (tab === 'profiler') return renderProfiler(sub || 'all');
   if (tab === 'diagnostics') return renderDiagnostics();
+}
+
+// --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
+async function renderGraph() {
+  setSidebar('<div class="side-group">Components</div><div class="pad muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>');
+  setMain(`<h1>Component graph ${refresh('renderGraph()')}</h1><div id="lyn-graph"><p class="muted">Reading the project…</p></div>`);
+  let data;
+  try { data = await api('graph'); } catch (e) { data = { error: String(e && e.message || e) }; }
+  const box = document.getElementById('lyn-graph');
+  if (!box) return;
+  if (data.error) { box.innerHTML = `<div class="card"><div class="pad"><span class="badge b-err">Error</span> ${esc(data.error)}</div></div>`; return; }
+  LynGraph.mount(box, data);
 }
 
 // --- OVERVIEW ---

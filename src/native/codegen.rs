@@ -36,6 +36,10 @@ pub struct App {
     pub pages: Vec<Route>,
     pub endpoints: Vec<Route>,
     pub rpcs: Vec<(String, usize)>,
+    /// The layouts, the outermost first: the folder they go around (as `path`), the function, the file
+    pub layouts: Vec<Route>,
+    /// For each of `pages`, the layouts around it (indexes of `layouts`), the outermost first
+    pub page_layouts: Vec<Vec<usize>>,
     pub main: String,
     pub problems: Vec<Diagnostic>,
 }
@@ -810,7 +814,7 @@ fn idle_guards(f: &Func, exposed: bool, used: bool) -> Vec<Problem> {
     out
 }
 
-fn known_of(files: &[FileItems], problems: &mut Vec<(usize, Problem)>) -> Known {
+pub(super) fn known_of(files: &[FileItems], problems: &mut Vec<(usize, Problem)>) -> Known {
     let mut k = Known::default();
     let mut where_is: HashMap<String, (usize, usize)> = HashMap::new();
     let mut types = Types::default();
@@ -1264,7 +1268,9 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     };
     for (p, i) in spec.pages.iter_mut().zip(&page_files) {
         p.push_str(&format!("&{:?} }}", around(&files[*i].path)));
+        app.page_layouts.push(around(&files[*i].path));
     }
+    app.layouts = layouts.iter().map(|l| Route { method: String::new(), path: l.dir.clone(), name: l.name.clone(), file: l.file }).collect();
     spec.outer = around(&prefix);
     spec.layouts = layouts.iter().map(|l| format!("lyn::rt::serve::Layout {{ name: {:?}, file: {:?}, render: file{}::__page_{} }}", l.name, files[l.file].path, l.file, l.name)).collect();
     app.main = spec.main(&files, &channels);
