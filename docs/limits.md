@@ -51,7 +51,7 @@ What version 0.2.0 doesn't do, or does differently than you may expect.
 
 ## Tools
 
-- The VS Code extension has no language server client, and the language server doesn't know Rust errors or the types of Rust: [Editors](editors.md).
+- The language server doesn't know Rust errors or the types of Rust: [Editors](editors.md).
 
 ## Crates
 
