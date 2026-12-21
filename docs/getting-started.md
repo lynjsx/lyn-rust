@@ -19,7 +19,7 @@ The crate isn't on crates.io. Clone the repository and install its command, `lyn
 git clone https://github.com/lynjsx/lyn-rust
 cargo install --path lyn-rust
 lynrs version
-# lynrs v0.2.0 (Lyn-Rust)
+# lynrs v0.3.0 (Lyn-Rust)
 ```
 
 Keep the clone: `lynrs` compiles your app together with the framework's sources. It looks for them where it was built. When you move the
