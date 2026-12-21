@@ -255,6 +255,8 @@ fn studios_page_gets_what_it_reads() {
     };
     let get = |p: &str| send("GET", p, "").1;
     let (_, page) = s.get("/_lyn/studio");
+    // (the component graph's view is the same file in every port, and reads its own data: see studio_draws_the_component_graph)
+    let page = page.split("// Lyn Studio: the component graph.").next().unwrap().to_string();
     let has = |v: &lyn::Json, name: &str, but: &[&str]| {
         let read = reads(&page, name);
         assert!(!read.is_empty(), "the page has no {name}");
@@ -293,6 +295,21 @@ fn studios_page_gets_what_it_reads() {
     has(&get("ui/catalog")["components"][0], "c", &[]);
     assert_eq!(get("diagnostics").to_json_string(), r#"{"files":6,"problems":[]}"#);
     assert_eq!((send("GET", "queue/work", "").0, s.ask("POST", "/_lyn/studio/api/queue/work", &[JSON], "{}").0), (405, 403));
+}
+
+/// The Components tab: the shared graph view is in the page, and the API draws the app's pages.
+#[test]
+fn studio_draws_the_component_graph() {
+    let s = Server::start(APP, &[]);
+    let (_, page) = s.get("/_lyn/studio");
+    assert!(page.contains(r#"data-tab="graph""#), "Studio has the Components tab");
+    assert!(page.contains("window.LynGraph = { mount, layout };"), "Studio's page carries the shared graph view");
+    let (status, _, body) = s.ask("GET", "/_lyn/studio/api/graph", &[], "");
+    assert_eq!(status, 200, "{body}");
+    let g = lyn::Json::parse(&body).unwrap();
+    let pages: Vec<&str> = g["components"].as_array().unwrap().iter().filter(|c| c["kind"].as_str() == Some("page")).filter_map(|c| c["route"].as_str()).collect();
+    assert_eq!(pages, ["/", "/payroll", "/tea/{kind}", "/tea/order"], "by file");
+    assert_eq!((g["contexts"].to_json_string(), g["problems"].to_json_string()), ("[]".into(), "[]".into()));
 }
 
 #[test]
