@@ -1,8 +1,0 @@
-{
-  "lsp": {
-    "lynrs-lsp": {
-      "binary": { "path": "lynrs", "arguments": ["lsp"] }
-    }
-  },
-  "file_types": { "Rust": ["lynrs"] }
-}

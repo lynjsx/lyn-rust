@@ -23,7 +23,7 @@ Security fixes are made on the latest release line only.
 ## Scope
 
 This policy covers the `lyn-rust` crate (`src/`, the `lynrs` CLI), the browser runtime in `runtime/`,
-the DevTools extension in `devtools/`, and the editor extensions in `editors/`. The apps in `examples/`
+and the DevTools extension in `devtools/`. Editor plugins are in [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors). The apps in `examples/`
 are demos: report problems in them too, but they are not supported releases.
 
 Security-relevant defaults and verification against the common Lyn hardening baseline (H-01..H-35) are
