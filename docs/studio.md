@@ -9,9 +9,9 @@ It shows the database and the job queue that the [setup file](getting-started.md
 
 | Screen | What it is for |
 | --- | --- |
-| Overview | How many pages, endpoints, functions and tables there are, requests with an error, problems in the code, and the variables of `.env` with secrets hidden |
+| Overview | How many pages, endpoints, functions and tables there are, requests with an error, problems in the code, and the variables of `.env`. The value of a secret (a key with `SECRET`, `KEY`, `PASS`, `TOKEN`, `AUTH`, `PRIVATE`, `CREDENTIAL`, `DSN` or `COOKIE` in it) comes with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST env/reveal`, which only Studio's own page can call and which only gives values loaded from `.env`, not the process environment |
 | Routes & Functions | Every page, endpoint, function for the browser and function of the [Admin Console](admin.md): its path, its file, what guards it, and whether it is open to everyone. Also the middleware, and a form that calls a function |
-| Database | Tables with their columns and first rows, an SQL prompt, and [migrations](database.md#migrations): run them, or undo the last batch. "Allow statements that write" is needed for anything but `SELECT`, `PRAGMA` and `EXPLAIN` |
+| Database | Tables with their columns and first rows, an SQL prompt whose result shows as a table, one column per field (`NULL` marked, JSON values shown inline; **JSON** shows the raw response), and [migrations](database.md#migrations): run them, or undo the last batch. "Allow statements that write" is needed for anything but `SELECT`, `PRAGMA` and `EXPLAIN` |
 | Jobs | The latest 200 [jobs](queue-and-schedule.md) with their progress and errors. Run the waiting ones, try failed ones again, or remove them |
 | UI Kit | The [UI components](ui-components.md), to copy into the project, and a form that writes a [page for a table](cli.md#make) |
 | Profiler | The last 200 requests: status, time, user, the function that was called, and the SQL that each one ran. It starts empty after each rebuild |
@@ -29,7 +29,7 @@ curl $S/db/tables
 # {"connected":true,"tables":[{"name":"notes","rows":1,"columns":["id","text"]}]}
 ```
 
-`GET`: `overview`, `routes`, `db/tables`, `db/rows?table=notes&limit=50`, `migrations`, `queue`, `live` (numbers about [live updates](live.md)), `profiler`, `ui/catalog` and `diagnostics`.
+`GET`: `overview` (its `env` is a list of `{"key", "value", "masked"}`), `routes`, `db/tables`, `db/rows?table=notes&limit=50`, `migrations`, `queue`, `live` (numbers about [live updates](live.md)), `profiler`, `ui/catalog` and `diagnostics`.
 
 Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`:
 
@@ -41,6 +41,7 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `POST` | Body |
 | --- | --- |
 | `db/query` | `{"sql": "..."}`. For a statement that writes, add `"allowWrite": true` |
+| `env/reveal` | `{"key": "APP_KEY"}`. Gives `{"key", "value"}` for a variable loaded from `.env`, or 404 |
 | `migrations/run`, `migrations/rollback` | |
 | `queue/work` | Runs the jobs that are due, at most 50 of each queue |
 | `queue/retry`, `queue/forget` | `{"id": 7}`, or `{"all": true}` for all failed ones |

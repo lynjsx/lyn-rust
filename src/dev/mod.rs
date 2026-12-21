@@ -263,7 +263,7 @@ impl Studio {
         let Some(action) = sub.strip_prefix("/api/") else {
             return Response::text(404, "Not Found");
         };
-        const CHANGES: [&str; 9] = ["db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "profiler/clear", "ui/add", "ui/crud"];
+        const CHANGES: [&str; 10] = ["db/query", "env/reveal", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "profiler/clear", "ui/add", "ui/crud"];
         if !CHANGES.contains(&action) {
             return match action {
                 "overview" => self.overview(),
@@ -293,6 +293,8 @@ impl Studio {
         };
         match action {
             "db/query" => self.db_query(&body),
+            // A secret's full value: a POST from Studio's own page only, so no other site can read it
+            "env/reveal" => self.env_reveal(&body),
             "migrations/run" => self.migrate(Migrator::migrate),
             "migrations/rollback" => self.migrate(Migrator::rollback),
             "profiler/clear" => {
@@ -333,7 +335,9 @@ impl Studio {
             ("tables", int(self.db.as_ref().and_then(|d| d.list_tables().ok()).map_or(0, |t| t.len()))),
             ("requests", int(seen.len())),
             ("failedRequests", int(seen.iter().filter(|r| r.status >= 400).count())),
-            ("env", Json::from_pairs(self.env.masked().into_iter().map(|(k, v)| (k, Json::from(v))))),
+            ("env", Json::Array(self.env.partly_masked().into_iter().map(|(k, v, masked)| {
+                Json::from_pairs([("key", Json::from(k)), ("value", Json::from(v)), ("masked", Json::Bool(masked))])
+            }).collect())),
         ])
     }
 
@@ -391,6 +395,15 @@ impl Studio {
                 ("rows", Json::Array(rows.iter().map(row_to_json).collect())),
             ]),
             (Err(e), _) | (_, Err(e)) => error(400, e),
+        }
+    }
+
+    /// The full value of a variable loaded from `.env` (not the process environment).
+    fn env_reveal(&self, body: &Json) -> Response {
+        let key = body.get("key").and_then(Json::as_str).unwrap_or("");
+        match self.env.get_local(key).filter(|_| !key.is_empty()) {
+            Some(value) => ok(vec![("key", Json::from(key)), ("value", Json::from(value))]),
+            None => error(404, "Unknown .env variable"),
         }
     }
 
