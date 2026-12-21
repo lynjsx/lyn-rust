@@ -82,6 +82,41 @@ fn h01_dev_tools_gating() {
     t_prod.get("/_lyn/hmr").assert_status(404);
 }
 
+/// Studio's .env view gets a secret with its middle hidden; the full value only through a POST from Studio's own page.
+#[test]
+fn studio_env_masks_the_middle_and_reveals_on_request() {
+    let app = App::new();
+    let mut env = Env::new();
+    env.set("APP_KEY", STRONG_SECRET);
+    env.set("APP_NAME", "Notes");
+    let studio = Studio::new(Arc::new(app.clone()), Profiler::new(), ".", env);
+    app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
+
+    let overview = AppTester::new(&app).get("/_lyn/studio/api/overview");
+    overview.assert_ok().assert_not_contains(STRONG_SECRET);
+    let data = overview.json();
+    let rows = data["env"].as_array().unwrap();
+    let row = |k: &str| rows.iter().find(|r| r["key"].as_str() == Some(k)).unwrap().clone();
+    assert_eq!((row("APP_KEY")["value"].as_str(), row("APP_KEY")["masked"].as_bool()), (Some("0123••••••••cdef"), Some(true)));
+    assert_eq!((row("APP_NAME")["value"].as_str(), row("APP_NAME")["masked"].as_bool()), (Some("Notes"), Some(false)));
+
+    let key = |k: &str| Json::from_pairs([("key", Json::from(k))]);
+    let mut page = AppTester::new(&app).with_header("X-Lyn-Studio", "1");
+    let shown = page.post_json("/_lyn/studio/api/env/reveal", &key("APP_KEY"));
+    shown.assert_ok();
+    assert_eq!(shown.json()["value"].as_str(), Some(STRONG_SECRET));
+    page.get("/_lyn/studio/api/env/reveal").assert_status(405);
+    AppTester::new(&app).post_json("/_lyn/studio/api/env/reveal", &key("APP_KEY")).assert_status(403);
+    AppTester::new(&app)
+        .with_header("X-Lyn-Studio", "1")
+        .with_header("Sec-Fetch-Site", "cross-site")
+        .post_json("/_lyn/studio/api/env/reveal", &key("APP_KEY"))
+        .assert_status(403);
+    // Only values loaded from .env, not the process environment
+    page.post_json("/_lyn/studio/api/env/reveal", &key("PATH")).assert_status(404);
+    page.post_json("/_lyn/studio/api/env/reveal", &key("")).assert_status(404);
+}
+
 #[test]
 fn h02_h03_production_and_secrets() {
     let mut env = Env::new();

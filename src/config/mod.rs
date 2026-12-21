@@ -129,22 +129,20 @@ impl Env {
         self.vars
             .iter()
             .map(|(k, v)| {
-                let upper = k.to_ascii_uppercase();
-                let is_secret = upper.contains("SECRET")
-                    || upper.contains("KEY")
-                    || upper.contains("PASS")
-                    || upper.contains("TOKEN")
-                    || upper.contains("AUTH")
-                    || upper.contains("PRIVATE")
-                    || upper.contains("CREDENTIAL")
-                    || upper.contains("DSN")
-                    || upper.contains("COOKIE");
-                let shown = if is_secret && !v.is_empty() {
-                    "••••••••".to_string()
-                } else {
-                    v.clone()
-                };
+                let shown = if is_secret_key(k) && !v.is_empty() { "••••••••".to_string() } else { v.clone() };
                 (k.clone(), shown)
+            })
+            .collect()
+    }
+
+    /// The `.env` entries for Studio's view: a secret's value has its middle hidden (`sk_l••••••••3f9a`), and the
+    /// `bool` says so. The full value is only sent when asked for, through [`Env::get_local`].
+    pub fn partly_masked(&self) -> Vec<(String, String, bool)> {
+        self.vars
+            .iter()
+            .map(|(k, v)| {
+                let secret = is_secret_key(k) && !v.is_empty();
+                (k.clone(), if secret { mask_middle(v) } else { v.clone() }, secret)
             })
             .collect()
     }
@@ -152,6 +150,26 @@ impl Env {
     pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
         self.vars.iter()
     }
+}
+
+/// Whether the value of this `.env` key is a secret that Studio hides.
+pub fn is_secret_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["SECRET", "KEY", "PASS", "TOKEN", "AUTH", "PRIVATE", "CREDENTIAL", "DSN", "COOKIE"].iter().any(|w| upper.contains(w))
+}
+
+/// Hides the middle of a value, keeping a few characters at each end so two values can be told apart. Values under 8
+/// characters are hidden whole, so the ends never give most of them away. Counts characters, not bytes.
+pub fn mask_middle(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let n = chars.len();
+    if n < 8 {
+        return "••••••••".to_string();
+    }
+    let keep = if n >= 16 { 4 } else { 2 };
+    let start: String = chars[..keep].iter().collect();
+    let end: String = chars[n - keep..].iter().collect();
+    format!("{start}••••••••{end}")
 }
 
 pub fn is_production_value(v: &str) -> bool {
@@ -310,6 +328,17 @@ DB_URL="sqlite://${APP_NAME}.db"
         let masked: BTreeMap<_, _> = env.masked().into_iter().collect();
         assert_eq!(masked.get("APP_SECRET").map(String::as_str), Some("••••••••"));
         assert_eq!(masked.get("APP_NAME").map(String::as_str), Some("Lyn Rust"));
+
+        // Studio's view hides only the middle of a secret, and short values whole
+        assert_eq!(mask_middle("sk_live_0123456789abcdef3f9a"), "sk_l••••••••3f9a");
+        assert_eq!(mask_middle("abcdefxyyz"), "ab••••••••yz");
+        assert_eq!(mask_middle("short"), "••••••••");
+        assert_eq!(mask_middle("ééabcdefüü"), "éé••••••••üü", "multibyte characters are not cut");
+        assert_eq!(mask_middle("ééééééé"), "••••••••", "7 characters, 14 bytes: hidden whole");
+        let rows: BTreeMap<_, _> = env.partly_masked().into_iter().map(|(k, v, m)| (k, (v, m))).collect();
+        assert_eq!(rows["APP_SECRET"], ("0123••••••••cdef".to_string(), true));
+        assert_eq!(rows["APP_NAME"], ("Lyn Rust".to_string(), false));
+        assert_eq!(env.get_local("PATH"), None, "only .env values, not the process environment");
     }
 
     #[test]

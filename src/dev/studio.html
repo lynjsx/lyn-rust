@@ -57,6 +57,8 @@
   .btn{background:var(--accent);color:var(--btn-text);border:none;padding:7px 13px;border-radius:3px;font:600 12px/1 "Fira Sans",ui-sans-serif,system-ui;cursor:pointer}
   .btn:hover{filter:brightness(1.08)} .btn.sec{background:var(--panel2);border:1px solid var(--border);color:var(--text)}
   .btn.danger{background:var(--err);color:#fff}
+  .btn.sm{padding:4px 9px;font-size:11px}
+  .env-val{word-break:break-all} .env-actions{white-space:nowrap;text-align:right;width:1%}
   .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
   input,textarea,select{background:var(--code-bg);border:1px solid var(--border);color:var(--text);border-radius:3px;padding:7px 10px;font:13px ui-monospace,monospace}
   textarea{width:100%;min-height:80px;resize:vertical}
@@ -173,6 +175,63 @@ async function loadTab(tab, sub = null) {
   if (tab === 'diagnostics') return renderDiagnostics();
 }
 
+// --- .env values: a secret arrives with its middle hidden; its full value is fetched only for Unmask or Copy ---
+let envShown = [];
+function envRowsFrom(list) {
+  envShown = Array.isArray(list)
+    ? list.map(ev => ({ key: ev.key, value: ev.value, masked: !!ev.masked, full: ev.masked ? null : ev.value, open: false }))
+    : Object.entries(list || {}).map(([key, value]) => ({ key, value, masked: false, full: value, open: false }));
+  return envShown;
+}
+async function envFull(ev) {
+  if (ev.full !== null) return ev.full;
+  const res = await api('env/reveal', { method: 'POST', body: JSON.stringify({ key: ev.key }) });
+  if (typeof res.value !== 'string') throw new Error(res.error || 'Could not read the value');
+  ev.full = res.value;
+  return ev.full;
+}
+window.toggleEnv = async i => {
+  const ev = envShown[i];
+  const val = document.getElementById('env-val-' + i);
+  const eye = document.getElementById('env-eye-' + i);
+  if (!ev || !val || !eye) return;
+  try {
+    ev.open = !ev.open;
+    val.textContent = ev.open ? await envFull(ev) : ev.value;
+    eye.textContent = ev.open ? 'Mask' : 'Unmask';
+  } catch (err) {
+    ev.open = false;
+    eye.textContent = 'Unmask';
+    val.textContent = ev.value + ' (' + err.message + ')';
+  }
+};
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  const done = document.execCommand('copy');
+  area.remove();
+  return done ? Promise.resolve() : Promise.reject(new Error('Copy is blocked by the browser'));
+}
+window.copyEnv = async i => {
+  const ev = envShown[i];
+  const btn = document.getElementById('env-copy-' + i);
+  if (!ev || !btn) return;
+  try {
+    await copyText(await envFull(ev));
+    btn.textContent = 'Copied';
+  } catch (err) {
+    btn.textContent = 'Copy failed';
+    btn.title = err.message;
+  }
+  setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+};
+
 // --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
 async function renderGraph() {
   setSidebar('<div class="side-group">Components</div><div class="pad muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>');
@@ -189,15 +248,17 @@ async function renderGraph() {
 async function renderOverview(sub) {
   activeSub = sub;
   const ov = await api('overview');
-  const vars = Object.entries(ov.env);
+  const vars = envRowsFrom(ov.env);
   setSidebar(`
     <div class="side-group">Overview</div>
     ${nav('Summary', sub === 'summary', "renderOverview('summary')")}
     ${nav('Environment (.env)', sub === 'env', "renderOverview('env')", vars.length)}
   `);
   if (sub === 'env') {
-    setMain(`<h1>Environment (.env, secrets hidden) ${refresh("renderOverview('env')")}</h1>
-      <div class="card">${table(['Key', 'Value'], vars.map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td><code>${esc(v)}</code></td></tr>`), 'There is no .env, or it is empty')}</div>`);
+    setMain(`<h1>Environment (.env, the middle of secrets hidden) ${refresh("renderOverview('env')")}</h1>
+      <div class="card">${table(['Key', 'Value', ''], vars.map((ev, i) => `<tr><td><code>${esc(ev.key)}</code></td>
+        <td><code id="env-val-${i}" class="env-val">${esc(ev.value)}</code></td>
+        <td class="env-actions">${ev.masked ? `<button class="btn sec sm" id="env-eye-${i}" onclick="toggleEnv(${i})">Unmask</button> ` : ''}<button class="btn sec sm" id="env-copy-${i}" onclick="copyEnv(${i})">Copy</button></td></tr>`), 'There is no .env, or it is empty')}</div>`);
     return;
   }
   const stat = (label, value, click, color = '') => `<div class="stat" style="cursor:pointer" onclick="${esc(click)}"><div class="label">${label}</div><div class="val" ${color ? `style="color:var(--${color})"` : ''}>${esc(value)}</div></div>`;
@@ -315,7 +376,7 @@ async function renderDb(sub) {
         <div class="pad">
           <textarea id="sql-input" placeholder="SELECT * FROM members LIMIT 20"></textarea>
           <div class="row" style="margin-top:8px"><button class="btn" onclick="runSql()">Run</button></div>
-          <pre id="sql-out" style="margin-top:10px" class="muted">The result comes here</pre>
+          <div id="sql-out" style="margin-top:10px" class="muted">The result comes here</div>
         </div>
       </div>`);
     return;
@@ -336,8 +397,54 @@ async function renderDb(sub) {
 window.runSql = async () => {
   const sql = document.getElementById('sql-input').value;
   const allowWrite = document.getElementById('sql-write').checked;
-  const res = await api('db/query', {method:'POST', body: JSON.stringify({sql, allowWrite})});
-  document.getElementById('sql-out').textContent = JSON.stringify(res, null, 2);
+  const out = document.getElementById('sql-out');
+  out.className = 'muted';
+  out.textContent = 'Running...';
+  let res;
+  try {
+    res = await api('db/query', {method:'POST', body: JSON.stringify({sql, allowWrite})});
+  } catch (err) {
+    res = { error: err.message };
+  }
+  sqlResult = res;
+  showSqlResult('table');
+};
+// The last result, shown as a table of its rows, or as the JSON the server sent
+let sqlResult = null;
+function sqlCell(v) {
+  if (v === null || v === undefined) return '<span class="muted">NULL</span>';
+  if (typeof v === 'object') return `<code>${esc(JSON.stringify(v))}</code>`;
+  const s = String(v);
+  return s.length > 300 ? `<span title="${esc(s)}">${esc(s.slice(0, 300))}…</span>` : esc(s);
+}
+function sqlTable(rows) {
+  const cols = [];
+  rows.forEach(row => Object.keys(row || {}).forEach(k => { if (!cols.includes(k)) cols.push(k); }));
+  if (!cols.length) return '<div class="muted">No rows.</div>';
+  const head = cols.map(col => `<th>${esc(col)}</th>`).join('');
+  const body = rows.map(row => `<tr>${cols.map(col => `<td>${sqlCell((row || {})[col])}</td>`).join('')}</tr>`).join('');
+  return `<div class="card" style="margin:0"><div style="overflow:auto;max-height:60vh"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
+}
+window.showSqlResult = view => {
+  const out = document.getElementById('sql-out');
+  const res = sqlResult;
+  if (!out || !res) return;
+  out.className = '';
+  if (res.error) {
+    out.innerHTML = `${badge('Error', 'b-err')} ${esc(res.error)}`;
+    return;
+  }
+  if (res.affected !== undefined) {
+    out.innerHTML = `${badge('OK', 'b-get')} ${esc(res.affected)} row(s) affected`;
+    return;
+  }
+  const rows = Array.isArray(res.rows) ? res.rows : [];
+  const views = `<div class="row" style="gap:6px">
+      <button class="btn sm ${view === 'table' ? '' : 'sec'}" onclick="showSqlResult('table')">Table</button>
+      <button class="btn sm ${view === 'json' ? '' : 'sec'}" onclick="showSqlResult('json')">JSON</button></div>`;
+  out.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <span class="muted">${esc(rows.length)} row(s)</span>${views}</div>`
+    + (view === 'json' ? `<pre>${esc(JSON.stringify(res, null, 2))}</pre>` : sqlTable(rows));
 };
 window.migrations = async what => {
   const res = await api('migrations/' + what, {method:'POST'});
