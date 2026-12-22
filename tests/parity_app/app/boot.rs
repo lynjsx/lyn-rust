@@ -34,6 +34,7 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
     if s.env.get("ABILITY").is_some() {
         s.admin_ability("console.open");
     }
+    s.admin.auto_discover(s.env.get("ONLY_MARKED").is_none());
     let _ = DB.set(db.clone());
 
     let q = Queue::with_sqlite(db)?;

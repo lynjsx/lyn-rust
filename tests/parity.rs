@@ -557,6 +557,41 @@ mod app {
         shape(&d, "ok sections");
         assert_eq!(list(&d["sections"]).iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["quickstart", "discovery", "attributes", "groups", "types", "fields", "csv", "rbac", "security"]);
         list(&d["sections"]).iter().for_each(|x| shape(x, "id label icon keywords html"));
+
+        // auto_discover(false): only what has #[admin], and what code registered
+        let s = start("marked", &[("ONLY_MARKED", "1")]);
+        let a = Admin::new(&s, "ada@example.com", "analytical engine");
+        let c = a.get("schema");
+        let found: Vec<&str> = list(&c["items"]).iter().filter_map(|i| i["discovery"].as_str()).collect();
+        assert!(found.contains(&"attribute") && found.contains(&"registered") && !found.contains(&"convention"), "{found:?}");
+        assert_eq!((c["counts"]["total"].as_i64(), a.invoke("endpoint:GET:/api/admin/stats", "{}").0), (Some(found.len() as i64), 404));
+        assert_eq!(s.get("/api/admin/stats").0, 200, "it is the app's endpoint as before");
+    }
+
+    /// Each section says what lyn-php's says, in the same order, with every live value and table in it.
+    #[test]
+    fn the_docs_have_what_the_page_fills_in() {
+        let docs = lyn::Json::parse(include_str!("../src/dev/admin-docs.json")).unwrap();
+        let tokens = [
+            ("quickstart", "count:total count:endpoints count:rpcsAll count:groups mode prefix copy"),
+            ("discovery", "count:total widget:discoveryRows prefix rpcPath copy"),
+            ("attributes", "copy"),
+            ("groups", "copy"),
+            ("types", "copy"),
+            ("fields", "prefix copy"),
+            ("csv", "copy"),
+            ("rbac", "copy"),
+            ("security", "prefix copy"),
+        ];
+        for (id, wanted) in tokens {
+            let html = named(&docs["sections"], "id", id)["html"].as_str().unwrap();
+            for t in wanted.split(' ') {
+                assert!(html.contains(&format!("{{{{{t}}}}}")), "{id} has no {{{{{t}}}}}");
+            }
+            for php in ["&lt;?php", ".lyn<", "$app", "$this", "::class", "composer", "php "] {
+                assert!(!html.contains(php), "{id} still has {php}");
+            }
+        }
     }
 
     #[test]

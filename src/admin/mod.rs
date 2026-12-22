@@ -54,6 +54,8 @@ struct AdminHooks {
     /// `LYN_ADMIN_EMAIL` or `LYN_ADMIN_USER`: who signs in with `LYN_ADMIN_PASSWORD`
     name: Option<String>,
     hosts: Vec<String>,
+    /// What is found by its address, name or folder is left out
+    only_marked: bool,
 }
 
 #[derive(Clone)]
@@ -335,6 +337,18 @@ impl AdminPanel {
     /// The same, with what is known of a function of a `.lynrs` file.
     pub fn register_found(&self, item: AdminItem, more: ItemMore) {
         self.items.write().unwrap().push((item, more));
+    }
+
+    /// `false` leaves out what the Console finds by its address, name, folder or `#[auth]`: then only functions with
+    /// `#[admin]` and what `register` adds are in it.
+    pub fn auto_discover(&self, on: bool) {
+        self.own.write().unwrap().only_marked = !on;
+    }
+
+    /// What is in the Console, before anybody's abilities are asked.
+    fn shown(&self) -> Vec<(AdminItem, ItemMore)> {
+        let only_marked = self.own.read().unwrap().only_marked;
+        self.items.read().unwrap().iter().filter(|(_, m)| !only_marked || m.found != "convention").cloned().collect()
     }
 
     /// What an item asks for in its form.

@@ -1,4 +1,4 @@
-//! The code in README.md, llms.txt and docs/*.md is compiled, so the guides can't drift from the framework.
+//! The code in README.md, llms.txt, docs/*.md and the Admin Console's Docs tab is compiled, so the guides can't drift from the framework.
 //!
 //! - A ```rust block whose first line is `// some/path.lynrs` or `// some/path.rs` is that file of a small app. The same
 //!   path again in a guide starts a new version of the app: the files so far, with that one replaced.
@@ -21,6 +21,12 @@ struct App {
     files: BTreeMap<String, String>,
     bodies: Vec<String>,
 }
+
+/// What the samples of the Docs tab find in `crate::bootstrap`.
+const DB: &str = "use std::sync::OnceLock;
+static DB: OnceLock<lyn::db::Connection> = OnceLock::new();
+pub fn db() -> &'static lyn::db::Connection { DB.get().unwrap() }
+pub fn setup(s: &mut lyn::Setup) -> Result<(), String> { let _ = DB.set(s.open_db()?); Ok(()) }";
 
 fn apps_of(guide: &str) -> Vec<App> {
     let mut apps = vec![App::default()];
@@ -52,6 +58,19 @@ fn apps_of(guide: &str) -> Vec<App> {
     apps
 }
 
+/// The samples of the Docs tab (`src/dev/admin-docs.json`), as a guide of their own.
+fn console_docs(root: &Path) -> String {
+    let doc = lyn::Json::parse(&fs::read_to_string(root.join("src/dev/admin-docs.json")).unwrap()).unwrap();
+    let mut guide = String::new();
+    for section in doc["sections"].as_array().unwrap() {
+        for sample in section["html"].as_str().unwrap().split("<pre>").skip(1) {
+            let code = sample.split("</pre>").next().unwrap().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+            guide.push_str(&format!("\n```rust\n{code}\n```\n"));
+        }
+    }
+    guide
+}
+
 /// Writes the app and returns its `main.rs`.
 fn write(dir: &Path, app: &App) -> Result<PathBuf, String> {
     let _ = fs::remove_dir_all(dir);
@@ -66,12 +85,13 @@ fn write(dir: &Path, app: &App) -> Result<PathBuf, String> {
     if !app.files.keys().any(|f| f.ends_with(".lynrs")) {
         put("ui/pages/index.lynrs", "pub fn Index() -> Node { return (<p>hello</p>); }\n");
     }
-    let mut setup = app.files.get("setup.rs").cloned().unwrap_or_else(|| "pub fn setup(_: &mut lyn::Setup) -> Result<(), String> { Ok(()) }\n".into());
+    let boot = if app.files.contains_key("setup.rs") { "setup.rs" } else { "app/boot.rs" };
+    let mut setup = app.files.get(boot).cloned().unwrap_or_else(|| "pub fn setup(_: &mut lyn::Setup) -> Result<(), String> { Ok(()) }\n".into());
     for (i, b) in app.bodies.iter().enumerate() {
         setup.push_str(&format!("\nmod body{i} {{ use super::*; use lyn::rt::prelude::*;\npub fn body(s: &mut lyn::Setup) -> Result<(), String> {{\n{b}\nOk(()) }} }}\n"));
     }
-    put("setup.rs", &setup);
-    put("lyn.json", r#"{ "sources": { "ui": "app" }, "bootstrap": "setup.rs" }"#);
+    put(boot, &setup);
+    put("lyn.json", &format!(r#"{{ "bootstrap": "{boot}" }}"#));
     let (_, out) = Builder::new(dir, false)?.write(&LynConfig::load(dir))?;
     Ok(out.join("src/main.rs"))
 }
@@ -87,10 +107,16 @@ fn the_code_in_the_guides_compiles() {
     let mut manifest = String::from("[package]\nname = \"guides\"\nversion = \"0.0.0\"\nedition = \"2024\"\nautobins = false\n\n[workspace]\n\n[dependencies]\n");
     manifest.push_str(&format!("lyn-rust = {{ path = {:?} }}\n", root.to_string_lossy()));
     let mut problems = Vec::new();
-    for g in &guides {
-        let of = if g.parent() == Some(root) { "root-" } else { "" };
-        let name = format!("{}{}", of, g.file_stem().unwrap().to_string_lossy().to_lowercase());
-        for (i, app) in apps_of(&fs::read_to_string(g).unwrap()).iter().enumerate() {
+    let mut texts: Vec<(String, String)> = guides
+        .iter()
+        .map(|g| {
+            let of = if g.parent() == Some(root) { "root-" } else { "" };
+            (format!("{}{}", of, g.file_stem().unwrap().to_string_lossy().to_lowercase()), fs::read_to_string(g).unwrap())
+        })
+        .collect();
+    texts.push(("admin-docs-tab".into(), format!("\n```rust\n// app/boot.rs\n{DB}\n```\n{}", console_docs(root))));
+    for (name, text) in &texts {
+        for (i, app) in apps_of(text).iter().enumerate() {
             let name = if i == 0 { name.clone() } else { format!("{name}-{}", i + 1) };
             match write(&tmp.join(&name), app) {
                 Ok(main) => manifest.push_str(&format!("\n[[bin]]\nname = {name:?}\npath = {:?}\n", main.to_string_lossy())),

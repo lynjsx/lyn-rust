@@ -135,7 +135,7 @@ impl AdminPanel {
         let params = self.params.read().unwrap().clone();
         // (without a rule about who may use the Console, everything is shown, and `invoke` says what somebody lacks)
         let some = self.has_guard() || self.ability().is_some();
-        let mut items: Vec<(AdminItem, ItemMore, String)> = self.items.read().unwrap().iter().filter(|(i, _)| !some || self.may_use(req, i)).map(|(i, m)| (i.clone(), m.clone(), full_id(i, m))).collect();
+        let mut items: Vec<(AdminItem, ItemMore, String)> = self.shown().into_iter().filter(|(i, _)| !some || self.may_use(req, i)).map(|(i, m)| { let id = full_id(&i, &m); (i, m, id) }).collect();
         for (i, _, _) in &mut items {
             if i.title.trim().is_empty() {
                 i.title = humanize(&i.id);
@@ -265,7 +265,7 @@ impl AdminPanel {
             return refused(400, "Specify an admin item id");
         }
         // (by the name of its function too, for a program that calls it)
-        let items = self.items.read().unwrap().clone();
+        let items = self.shown();
         let found = items.iter().find(|(i, m)| full_id(i, m) == id).or_else(|| items.iter().find(|(i, _)| i.id == id || i.fn_name == id));
         let Some((item, more)) = found else {
             return refused(404, format!("Unknown admin action '{}'", id));
