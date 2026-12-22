@@ -1,8 +1,9 @@
 //! `lynrs serve` and `lynrs build` for an app: writes it as a Cargo package in `.lyn-cache/app`, builds it with the
 //! framework, and runs it. A compiler's message about the generated Rust is about the same line of the `.lynrs` file.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::net::TcpListener;
@@ -65,6 +66,45 @@ pub fn check_file(file: &Path, text: &str) -> Vec<Diagnostic> {
     translate(all, &pages_dir(&config)).problems.into_iter().filter(|p| p.file == rel).collect()
 }
 
+/// Whether a host check could not run: Rust or the sources of lyn-rust aren't there. Not about the app.
+#[derive(Debug)]
+pub struct CannotCheck(pub String);
+
+/// What `rustc` says is wrong in one file of a project, with `cargo check` of the app: the editor's text of the files
+/// it has open (`open`, by path) in place of what is on disk. Only when Lyn finds nothing wrong in the project itself,
+/// and only errors that are about a line of this file. The package is in the project's cache, in `lsp`, so the checks
+/// after the first are quick.
+pub fn rust_errors(file: &Path, open: &BTreeMap<PathBuf, String>, limit: Duration) -> Result<Vec<RustError>, CannotCheck> {
+    let Some(dir) = project_of(file) else { return Ok(Vec::new()) };
+    let Ok(config) = settings::load(&dir) else { return Ok(Vec::new()) };
+    let rel = file.strip_prefix(&dir).unwrap_or(file).to_string_lossy().replace('\\', "/");
+    let mut all = sources(&dir, &config);
+    for (path, text) in &mut all {
+        if let Some(t) = open.get(&dir.join(&*path)) {
+            *text = t.clone();
+        }
+    }
+    if !all.iter().any(|s| s.0 == rel) {
+        match open.get(file) {
+            Some(t) => all.push((rel.clone(), t.clone())),
+            None => return Ok(Vec::new()),
+        }
+    }
+    let app = translate(all, &pages_dir(&config));
+    if !app.problems.is_empty() {
+        return Ok(Vec::new());
+    }
+    let b = Builder::new(&dir, false).map_err(CannotCheck)?;
+    let out = b.dir.join(&config.cache).join("lsp");
+    b.write_to(&config, &app, &out).map_err(CannotCheck)?;
+    match b.cargo("check", &app, &out, Some(limit)) {
+        Ok(_) => Ok(Vec::new()),
+        // (one error without a place: Cargo itself, not the app)
+        Err(e) if e.len() == 1 && e[0].file.is_empty() && e[0].snippet.is_empty() && e[0].code.is_empty() => Err(CannotCheck(e[0].message.clone())),
+        Err(e) => Ok(e.into_iter().filter(|e| e.file == rel).collect()),
+    }
+}
+
 pub fn show(d: &Diagnostic) -> String {
     format!("{}:{}:{}: [{}] {}: {}", d.file, d.line, d.col, d.code, d.severity.as_str(), d.message)
 }
@@ -97,6 +137,8 @@ pub struct RustError {
     pub message: String,
     /// All of it, as the terminal shows it
     pub text: String,
+    /// The code it is about, as `rustc` marks it in the generated line
+    pub snippet: String,
 }
 
 impl RustError {
@@ -151,6 +193,12 @@ impl Builder {
             return Err(app.problems.iter().map(show).collect::<Vec<_>>().join("\n"));
         }
         let out = self.app_dir(config);
+        self.write_to(config, &app, &out)?;
+        Ok((app, out))
+    }
+
+    /// Writes the package of a translated app into the folder `out`.
+    fn write_to(&self, config: &LynConfig, app: &App, out: &Path) -> Result<(), String> {
         let (module, setup) = match &config.bootstrap {
             None => (String::new(), "None"),
             Some(b) => {
@@ -173,13 +221,13 @@ impl Builder {
                 self.root.to_string_lossy(), features
             ),
         )?;
-        Ok((app, out))
+        Ok(())
     }
 
     /// Builds the app: its program, or what is wrong with it.
     pub fn build(&self, config: &LynConfig) -> Result<PathBuf, String> {
         let (app, out) = self.write(config)?;
-        let said = self.cargo("build", &app, &out).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
+        let said = self.cargo("build", &app, &out, None).map_err(|e| e.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n"))?;
         // (where it is depends on the target, which the environment or a Cargo config can set)
         let exe = said.lines().filter(|l| l.contains("\"executable\"")).find_map(|l| {
             let j = Json::parse_with_depth(l, 256).ok()?;
@@ -190,21 +238,49 @@ impl Builder {
 
     /// Has `rustc` check the app, without building it.
     pub fn check(&self, config: &LynConfig) -> Result<(), Vec<RustError>> {
-        let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
+        let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text, snippet: String::new() }];
         let (app, out) = self.write(config).map_err(one)?;
-        self.cargo("check", &app, &out).map(|_| ())
+        self.cargo("check", &app, &out, None).map(|_| ())
     }
 
-    /// Runs Cargo on the app's package: what it said, or the errors.
-    fn cargo(&self, what: &str, app: &App, out: &Path) -> Result<String, Vec<RustError>> {
+    /// Runs Cargo on the app's package: what it said, or the errors. With `limit`, it is stopped after so long.
+    fn cargo(&self, what: &str, app: &App, out: &Path, limit: Option<Duration>) -> Result<String, Vec<RustError>> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
+        let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text, snippet: String::new() }];
         let mut cmd = Command::new(&cargo);
         cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
         if self.release {
             cmd.arg("--release");
         }
-        let done = cmd.stdin(Stdio::null()).output().map_err(|e| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e)))?;
+        let ran = |e: io::Error| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e));
+        let done = match limit {
+            None => cmd.stdin(Stdio::null()).output().map_err(ran)?,
+            Some(limit) => {
+                let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(ran)?;
+                // (read while it runs: a full pipe would stop it)
+                let pipe = |r: Option<Box<dyn io::Read + Send>>| std::thread::spawn(move || {
+                    let mut all = Vec::new();
+                    if let Some(mut r) = r {
+                        let _ = r.read_to_end(&mut all);
+                    }
+                    all
+                });
+                let (stdout, stderr) = (pipe(child.stdout.take().map(|r| Box::new(r) as _)), pipe(child.stderr.take().map(|r| Box::new(r) as _)));
+                let until = Instant::now() + limit;
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(s)) => break s,
+                        Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(one(format!("{} {} took more than {} s", cargo, what, limit.as_secs())));
+                        }
+                    }
+                };
+                std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() }
+            }
+        };
         if done.status.success() {
             return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
         }
@@ -280,7 +356,10 @@ impl Builder {
                     Some((p, _)) => out.push_str(&format!("\n  {}: {}", p, l)),
                     None => {
                         out.push_str(&format!("\n  {}", l));
-                        whole.push_str(&format!(": {}", l));
+                        // (`cannot find value x in this scope: not found in this scope` says it twice)
+                        if l != "not found in this scope" {
+                            whole.push_str(&format!(": {}", l));
+                        }
                     }
                 }
             }
@@ -292,7 +371,15 @@ impl Builder {
                 }
             }
         }
-        Some(RustError { file, line: line_no, code: code.trim_matches(['[', ']']).to_string(), message: whole, text: out })
+        // (what the primary span marks in its line)
+        let snippet = at.as_ref().and_then(|s| {
+            let t = s.get("text")?.as_array()?.first()?;
+            let line = t.get("text")?.as_str()?;
+            let (a, b) = (t.get("highlight_start")?.as_i64()? as usize, t.get("highlight_end")?.as_i64()? as usize);
+            let chars: Vec<char> = line.chars().collect();
+            (a >= 1 && a <= b && b <= chars.len() + 1).then(|| chars[a - 1..b - 1].iter().collect::<String>())
+        });
+        Some(RustError { file, line: line_no, code: code.trim_matches(['[', ']']).to_string(), message: whole, text: out, snippet: snippet.unwrap_or_default() })
     }
 }
 
