@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Access Denied — __ADMIN_TITLE__</title>
+<script>(()=>{try{const t=localStorage.getItem('lyn_studio_theme')||(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark');document.documentElement.dataset.theme=t;}catch{}})();</script>
+<style>
+  :root{--bg:#262626;--panel:#303030;--border:#444444;--text:#e6e6e6;--muted:#a6a6a6;--err:#f43f5e;--accent:#8892bf;color-scheme:dark}
+  :root[data-theme="light"]{--bg:#f2f2f2;--panel:#ffffff;--border:#cccccc;--text:#333333;--muted:#666666;--err:#cc2244;--accent:#4f5b93;color-scheme:light}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Fira Sans",ui-sans-serif,system-ui,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+  .card{max-width:440px;width:100%;background:var(--panel);border:1px solid var(--border);border-top:3px solid var(--err);border-radius:3px;padding:22px}
+  h1{margin:0 0 8px;font-size:19px;display:flex;align-items:center;gap:8px}
+  p{margin:0 0 18px;color:var(--muted)}
+  .row{display:flex;gap:10px;flex-wrap:wrap}
+  .btn{background:var(--accent);color:#fff;border:none;padding:8px 14px;border-radius:3px;font:600 13px/1 inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+  .btn.sec{background:transparent;border:1px solid var(--border);color:var(--text)}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <span>403 — Access Denied</span>
+    </h1>
+    <p>__REASON__</p>
+    <div class="row">
+      <button class="btn" id="switch-account">Sign Out &amp; Switch Account</button>
+      <a class="btn sec" href="/">Back to App</a>
+    </div>
+  </div>
+<script>
+document.getElementById('switch-account').onclick = async () => {
+  await fetch(__BASE_JSON__ + '/api/logout', { method: 'POST', headers: { 'X-Lyn-Admin': '1' } });
+  window.location.href = __BASE_JSON__;
+};
+</script>
+</body>
+</html>
