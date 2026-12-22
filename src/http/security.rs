@@ -74,6 +74,12 @@ pub fn passed_on(req: &Request) -> Option<&str> {
     })
 }
 
+/// For a refusal: which header says that the request was made for somebody elsewhere, when one does.
+pub(crate) fn passed_on_by(req: &Request) -> String {
+    let of = |name: &str| format!(". This request is from another computer, or came through a proxy or a tunnel ({}: {}): open it at localhost, on the port that `lynrs serve` shows", name, req.header(name).unwrap_or("").chars().take(100).collect::<String>());
+    passed_on(req).map(of).unwrap_or_default()
+}
+
 fn unquoted(s: &str) -> &str {
     s.trim_matches([' ', '\t', '"'])
 }
@@ -480,6 +486,9 @@ mod tests {
         (r.remote_addr, r.visitor_ip) = ("192.168.1.20".into(), "127.0.0.1".into());
         r.set_header("X-Forwarded-For", "127.0.0.1");
         assert_eq!(dev_request_refusal(&r), Some(DevRefusal::NotLoopbackPeer));
+        assert_eq!(passed_on_by(&r), "");
+        r.set_header("X-Real-IP", format!("203.0.113.9 {}", "🫖".repeat(200)));
+        assert!(passed_on_by(&r).contains("(x-real-ip: 203.0.113.9 🫖") && passed_on_by(&r).chars().count() < 300, "{}", passed_on_by(&r));
         for headers in [&[][..], &[("Host", "abc.example-tunnel.dev")], &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")], &[("X-Requested-With", "x"), ("Via", "1.1 caddy"), ("X-Forwarded-Proto", "http"), ("X-Forwarded-Port", "80"), ("X-Forwarded-Server", "mine"), ("Accept", "*/*")]] {
             assert_eq!(asked("::1", headers), None, "{headers:?}");
         }

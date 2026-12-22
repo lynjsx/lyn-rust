@@ -11,7 +11,7 @@ const UI: [(&str, &str); 5] = [
     ("studio.html", "3776d6deeff10f5fd40b8dc81bd443c0c27f824defcc4ae16db61a1179f2940d"),
     ("studio-graph.js", "69291bbca5b3c031b65b1c10d7aaad0e07db6b8586d3515fb286b7e72dd87d3c"),
     ("admin.html", "e927c948e6e49327b034ca443c6d42137931a48a15de495912d6897e5975b58a"),
-    ("admin-login.html", "f92e55dad619f09053b25af3b759faf66d543e9278ca42db04a70e4a3ea6d4d5"),
+    ("admin-login.html", "6bf88d207a20a44813e0b7640e2326c5bbe7a8d5819b4a17a820387a6501e530"),
     ("admin-forbidden.html", "c0b658c5f8856905640bf945a088e5dd4a6d3075995d7f436e794ab0940e8bcc"),
 ];
 

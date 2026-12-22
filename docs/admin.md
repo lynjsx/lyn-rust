@@ -192,7 +192,7 @@ With `admin_login` and with an account, the Console's functions run for that use
 
 In development, the sign-in page lists the administrators' accounts of `s.open_auth()`, for signing in with one click and without a password. Production has no such list, and refuses the call behind it. As it asks for no password, it is only for you, at this computer:
 
-- The address in the browser has to be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_ADMIN_HOSTS` doesn't count.
+- The address in the browser has to be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_ADMIN_HOSTS` doesn't count, since it may be a tunnel's: the sign-in page then says to open it at `localhost`.
 - It is off once `LYN_ADMIN_PASSWORD` (or its hash), `s.admin_ability(...)`, `s.admin_login(...)` or `s.admins(...)` says who may come in: sign in with that instead. Whoever came in with a click before is asked too.
 - A visitor of a tunnel or a proxy doesn't get it, though those connect from `127.0.0.1` too: a request whose headers name another address (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded` and others like them) or another host (`X-Forwarded-Host`) isn't this computer's. Without a password or a rule of the app, the same goes for the whole Console.
 
@@ -294,7 +294,7 @@ The session cookie is `Secure` in production, so `curl` sends it over HTTPS only
 | --- | --- |
 | `Missing X-Lyn-Admin header` | A call to the API without it, or its address opened in a browser |
 | `Only for the Admin Console` | Not signed in to the Console, or the session has ended |
-| `Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured` | Development without one of the ways to sign in, from another computer, or through a proxy or a tunnel |
+| `Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured` | Development without one of the ways to sign in, from another computer, or through a proxy or a tunnel: then the message goes on with the header that says so |
 | `Lyn Admin does not answer to Host 'shop.test'. Add LYN_ADMIN_HOSTS=shop.test to .env.` | Another host name than localhost in development, or than the ones that `LYN_ADMIN_HOSTS` lists |
 | `This account isn't an administrator's (...)` | An account of `s.open_auth()` without an administrator's role: give it one, or name an ability with `s.admin_ability(...)` |
 | `Forbidden` | Your rule in `s.admins(...)` said no, or the user hasn't got the `ability` of the item |

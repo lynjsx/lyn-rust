@@ -386,7 +386,10 @@ impl AdminPanel {
 
     pub(super) fn login_page(&self, req: &Request) -> String {
         let accounts = if self.is_one_click(req) { self.administrators().iter().map(Person::to_json).collect() } else { Vec::new() };
-        let login = Json::from_pairs([("studioUrl", Json::from(self.studio_url())), ("devAccounts", Json::Array(accounts))]);
+        let mut login = Json::from_pairs([("studioUrl", Json::from(self.studio_url())), ("devAccounts", Json::Array(accounts))]);
+        if self.is_at_another_name(req) {
+            login.insert("openAtLocalhost", Json::Bool(true));
+        }
         port::login_page(self.opts.prefix.trim_end_matches('/'), &self.opts.title, &login)
     }
 

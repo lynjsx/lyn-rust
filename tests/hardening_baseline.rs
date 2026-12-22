@@ -67,12 +67,20 @@ fn h01_dev_tools_gating() {
 
     // 5. Proxied request (X-Forwarded-For) rejected even from 127.0.0.1
     let mut t_proxy = AppTester::new(&app).with_header("X-Forwarded-For", "1.2.3.4");
-    t_proxy.get("/_lyn/studio").assert_status(403);
+    let said = t_proxy.get("/_lyn/studio").assert_status(403).inner.body_string();
+    assert!(said.contains("(x-forwarded-for: 1.2.3.4): open it at localhost"), "{said}");
+    let mut t_junk = AppTester::new(&app).with_header("X-Real-IP", "\"},{<b>\u{fffd}\0");
+    let said = t_junk.get("/_lyn/studio/api/overview").assert_status(403).inner.body_string();
+    assert!(lyn::Json::parse(&said).is_ok_and(|j| j.get("error").is_some()), "{said}");
+    for host in ["localhost\0", "localhost\u{fffd}", "127.0.0.1\0.evil.test"] {
+        AppTester::new(&app).with_host(host).get("/_lyn/studio").assert_status(403);
+    }
     t_proxy.get("/_lyn/hmr").assert_status(403);
 
     // 6. Remote socket peer rejected
     let mut t_remote = AppTester::new(&app).from_ip("203.0.113.50");
-    t_remote.get("/_lyn/studio").assert_status(403);
+    let said = t_remote.get("/_lyn/studio").assert_status(403).inner.body_string();
+    assert!(said.contains("localhost in development mode\""), "{said}");
 
     // 7. Production disables Studio & HMR entirely
     let mut prod_app = app.clone();

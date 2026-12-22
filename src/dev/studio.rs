@@ -23,7 +23,7 @@ use crate::http::fields::{Fields, Wrong};
 use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::Response;
-use crate::http::security::{is_dev_request_allowed_as, is_own_origin};
+use crate::http::security::{is_dev_request_allowed_as, is_own_origin, passed_on_by};
 use crate::json::Json;
 use crate::live::LiveHub;
 use crate::queue::{JobRecord, Queue};
@@ -136,7 +136,7 @@ impl Studio {
     pub fn handle_http(&self, req: &Request) -> Response {
         // H-01 & H-02: Never available in production; always require local non-proxied same-site request
         if self.production || self.app.production || !is_dev_request_allowed_as(req, &self.app.studio_hosts) {
-            return error(403, "Lyn Studio is restricted to localhost in development mode");
+            return error(403, format!("Lyn Studio is restricted to localhost in development mode{}", passed_on_by(req)));
         }
         if !is_own_origin(req) {
             return error(403, "Cross-origin requests to Lyn Studio are not allowed");

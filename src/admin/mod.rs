@@ -30,7 +30,7 @@ use crate::http::fields::Wrong;
 use crate::http::middleware::RateLimiter;
 use crate::http::request::Request;
 use crate::http::response::Response;
-use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, DevRefusal};
+use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, passed_on_by, DevRefusal};
 use crate::json::Json;
 
 pub type AdminInvokeFn = Arc<dyn Fn(&Request, &Json) -> Result<Json, String> + Send + Sync>;
@@ -408,6 +408,11 @@ impl AdminPanel {
         self.local_only() && is_dev_request_allowed(req)
     }
 
+    /// Whether it is the developer, at a name such as my-app.test: one click works at localhost for them.
+    fn is_at_another_name(&self, req: &Request) -> bool {
+        self.local_only() && self.is_local(req) && !self.is_one_click(req) && self.has_accounts()
+    }
+
     pub fn handle_http(&self, req: &Request) -> Response {
         with_admin_headers(self.answer(req))
     }
@@ -485,7 +490,7 @@ impl AdminPanel {
         if self.local_only() {
             return dev_request_refusal_as(req, &hosts).map(|why| match why {
                 DevRefusal::ForeignHost => other,
-                _ => "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured".into(),
+                _ => format!("Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured{}", passed_on_by(req)),
             });
         }
         // While the app is developed, a password doesn't change what this is for: another site's page that reaches here

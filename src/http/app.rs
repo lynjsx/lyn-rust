@@ -21,7 +21,7 @@ use crate::http::request::{Request, MAX_UPLOAD_BYTES_DEFAULT};
 use crate::http::response::Response;
 use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
-use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, path_within_root, sanitize_static_rel_path};
+use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, passed_on_by, path_within_root, sanitize_static_rel_path};
 use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
@@ -325,12 +325,8 @@ impl App {
                 return self.finalize(req, Response::json_raw(404, r#"{"error":"Not Found"}"#), started, false);
             }
             if !is_dev_request_allowed_as(req, &self.studio_hosts) {
-                return self.finalize(
-                    req,
-                    Response::json_raw(403, r#"{"error":"Lyn Studio is restricted to localhost in development mode"}"#),
-                    started,
-                    false,
-                );
+                let said = format!("Lyn Studio is restricted to localhost in development mode{}", passed_on_by(req));
+                return self.finalize(req, Response::json(403, &Json::from_pairs([("error", Json::from(said))])), started, false);
             }
             let h = self.studio_handler.read().unwrap().clone();
             let res = match h {

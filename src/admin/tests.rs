@@ -328,6 +328,18 @@ fn one_click_is_for_the_developer_only() {
         far.remote_addr = "192.168.1.20".into();
         assert_eq!(p.handle_http(&far).status, 403, "from the network");
     }
+    // The developer at another name of this computer is told where it works. A tunnel's visitor isn't: it doesn't work for them
+    let p = with(AdminOptions { allowed_hosts: vec!["my-app.test".into(), "abc.example-tunnel.dev".into()], ..Default::default() });
+    let told = |p: &AdminPanel, h: &[(&str, &str)]| to(p, "GET", "/login", h, "").body_string().contains(r#""openAtLocalhost":true"#);
+    assert_eq!((told(&p, &[("Host", "my-app.test:8080")]), told(&p, &[]), told(&p, away[0])), (true, false, false));
+    let sealed = with(AdminOptions { allowed_hosts: vec!["my-app.test".into()], admin_password: Some("open sesame".into()), ..Default::default() });
+    assert!(!told(&sealed, &[("Host", "my-app.test")]), "a password decides");
+    let nobody = AdminPanel::new(AdminOptions { allowed_hosts: vec!["my-app.test".into()], ..Default::default() });
+    assert!(!told(&nobody, &[("Host", "my-app.test")]), "no accounts");
+    // Without a Host, as HTTP/1.0 has it, the connection decides
+    let mut bare = request("POST", "/api/dev-login", r#"{"id":"ada"}"#);
+    bare.headers.remove("host");
+    assert_eq!(p.handle_http(&bare).status, 200);
     // Where a password or a rule of the app decides, a click doesn't, and what was picked before is over
     let hash = crate::crypto::hash_password("open sesame", 10_000).unwrap();
     let password = |p: Option<&str>, h: Option<&str>| AdminOptions { admin_password: p.map(str::to_string), admin_password_hash: h.map(str::to_string), ..Default::default() };
