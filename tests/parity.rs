@@ -962,6 +962,7 @@ mod app {
     /// What no page of ours sends: bodies that are too long, that aren't what they say, and that are no text.
     #[test]
     fn bodies_that_no_page_sends() {
+        use std::io::{Read, Write};
         let s = start("bodies", &[]);
         let a = Admin::new(&s, "ada@example.com", "analytical engine");
         for path in ["/_lyn/studio/api/ui/bundle", "/_lyn/studio/api/db/query", "/_lyn/admin/api/invoke", "/_lyn/admin/api/login", "/_lyn/admin/api/rbac/roles"] {
@@ -973,7 +974,6 @@ mod app {
             assert!((400..=422).contains(&ask(&format!("{}1", "[".repeat(5000)), JSON)), "{path}: too deep");
             assert!((400..=422).contains(&ask("\u{fffd}{", "Content-Type: text/plain")), "{path}");
             // (it is refused by its length, before anything of it is read)
-            use std::io::{Read, Write};
             let mut c = std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap();
             write!(c, "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Lyn-Studio: 1\r\nX-Lyn-Admin: 1\r\n{}\r\nContent-Type: application/json\r\nContent-Length: 99999999999\r\n\r\n{{", a.1).unwrap();
             let mut head = [0; 12];
@@ -981,6 +981,19 @@ mod app {
             assert_eq!(&head, b"HTTP/1.1 413", "{path}");
         }
         assert_eq!(s.get("/").0, 200, "it is still there");
+        // Heads that are too long, and what isn't a request. The server goes on
+        let here: (std::net::IpAddr, u16) = ([127, 0, 0, 1].into(), s.port);
+        let long = "x".repeat(70_000);
+        for (status, got) in [raw(here, "GET /", &[format!("X-A: {long}").as_bytes()], ""), raw(here, &format!("GET /{long}"), &[], "")] {
+            assert!(status == 431 || got.is_empty(), "{got}"); // (Linux can drop the answer when there is more to read)
+        }
+        let mut c = std::net::TcpStream::connect(here).unwrap();
+        c.write_all(b"GET\r\n\r\n").unwrap();
+        let mut head = [0; 12];
+        c.read_exact(&mut head).unwrap();
+        assert_eq!((&head, s.get("/").0), (b"HTTP/1.1 400", 200));
+        let (status, why) = Studio(&s).send("db/query", r#"{"sql":"SELECT 1\u0000; DROP TABLE orders"}"#);
+        assert!(matches!(status, 400 | 403) && why["error"].as_str().is_some(), "{status} {}", why.to_json_string());
     }
 
     /// In production there is no Studio at all, whoever asks and however.

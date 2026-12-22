@@ -11,9 +11,9 @@ import { join, relative, resolve } from 'node:path';
 
 // Percent of lines that must be run: a little under what was measured. `parts` are files or folders of src/.
 const MINIMUM = {
-  all: 85,
+  all: 86,
   // Studio, the Admin Console and the UI kit; the project's settings and layout
-  parts: { 'admin dev ui': 95, 'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 95 },
+  parts: { 'admin dev ui': 98, 'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 97.5 },
 };
 
 const root = resolve(import.meta.dirname, '..');
@@ -44,15 +44,16 @@ if (!args.some(a => ['--report', '--lines', '--all-lines'].includes(a))) {
 const report = join(target, 'lcov.info');
 if (!args.includes('--lines') && !args.includes('--all-lines')) writeFileSync(report, measure());
 
-// Every program that was measured: the tests, lynrs, and the apps in target/coverage/tmp
+// Every program that was measured: the tests, lynrs, and the apps in target/coverage/tmp. (Cargo has them in deps/, and
+// since 1.100 in build/<package>/<hash>/out/)
 function measure() {
   const programs = [];
   const look = dir => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, e.name);
       if (e.isDirectory()) {
-        if (!['build', 'incremental', 'profiles', '.fingerprint'].includes(e.name)) look(path);
-      } else if (e.isFile() && !/\./.test(e.name) && statSync(path).mode & 0o111 && /\/(deps|debug|release)$/.test(dir)) programs.push(path);
+        if (!['incremental', 'profiles', '.fingerprint'].includes(e.name)) look(path);
+      } else if (e.isFile() && !/\.|^build[-_]script/.test(e.name) && statSync(path).mode & 0o111 && /\/(deps|debug|release|out)$/.test(dir)) programs.push(path);
     }
   };
   look(target);

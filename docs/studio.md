@@ -96,7 +96,7 @@ is the first value as written, and an `Option` prop's is `None`. A tag that is n
 
 A number that JavaScript can't hold (more than 2^53) comes as text. `db/tables` has an `error` for a table that can't be read, and the others are all there.
 
-Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`. The body is a JSON object; another one, or a field of a wrong type, is a 400:
+Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`. The body is a JSON object: anything else is a 400, and a field of a wrong type a 422 that names it:
 
 ```bash
 curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) AS n FROM notes"}' $S/db/query
