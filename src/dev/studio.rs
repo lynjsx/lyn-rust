@@ -158,6 +158,11 @@ impl Studio {
         let mut res = self.action(action, req).unwrap_or_else(|Refused(status, message)| {
             if action == "ui/remote/demo" { Response::text(status, message) } else { error(status, message) }
         });
+        if action == "ui/remote/demo" {
+            for (name, value) in demo::HEADERS {
+                let _ = res.set_header(name, value);
+            }
+        }
         if res.header("Cache-Control").is_none() {
             let _ = res.set_header("Cache-Control", "no-store");
         }
@@ -778,15 +783,12 @@ impl Studio {
             return Err(no(400, "Both file and demo parameters are required"));
         }
         let (repo, branch) = remote_of(req);
-        let (component, example) = (self.remote.preview(of("file"), &repo, &branch)?, self.remote.preview(of("demo"), &repo, &branch)?);
+        // (the branch may move between the two: both are of one commit)
+        let component = self.remote.preview(of("file"), &repo, &branch)?;
+        let example = self.remote.preview(of("demo"), &repo, &component.commit)?;
         let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
-        let html = demo::page(&self.project_dir, &component.source, &example.source)?;
-        let html = html.replacen("<body>", "<body style=\"margin:0;padding:16px;background:#f8fafc;font-family:ui-sans-serif,system-ui,sans-serif\">", 1);
-        let mut res = Response::html(200, html);
-        for (name, value) in [("Cache-Control", "no-store"), ("X-Frame-Options", "SAMEORIGIN"), ("X-Content-Type-Options", "nosniff")] {
-            let _ = res.set_header(name, value);
-        }
-        Ok(res)
+        let name = of("file").rsplit('/').next().unwrap_or("").trim_end_matches(".lynrs");
+        Ok(Response::html(200, demo::page(&self.project_dir, &component.source, &example.source, &format!("{} Demo", name))?))
     }
 
     fn ui_remote_install(&self, body: &Json) -> Answer {

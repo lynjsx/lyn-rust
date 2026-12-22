@@ -260,10 +260,12 @@ mod app {
     const JSON: &str = "Content-Type: application/json";
     const PRODUCTION: [(&str, &str); 2] = [("LYN_ENV", "production"), ("APP_KEY", "0123456789abcdef0123456789abcdef")];
 
+    const DOT_ENV: &str = "APP_NAME=Shop\nMAIL_PASSWORD=a-long-secret-value\nAPP_KEY=abcdefabcdefabcdefabcdefabcdefab\n";
+
     /// The app, with a database of its own.
     fn start(name: &str, env: &[(&str, &str)]) -> Server {
         let (dir, _) = program(APP);
-        std::fs::write(dir.join(".env"), "APP_NAME=Shop\nMAIL_PASSWORD=a-long-secret-value\nAPP_KEY=abcdefabcdefabcdefabcdefabcdefab\n").unwrap();
+        std::fs::write(dir.join(".env"), DOT_ENV).unwrap();
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(dir.join(format!("database/{name}.sqlite{end}")));
         }
@@ -1003,44 +1005,76 @@ mod app {
         assert_eq!(s.ask("GET", "/api/secret", &["Cookie: lyn_studio_as=MQ.1.x"], "").0, 401);
     }
 
-    /// A component of a repository and its demo are an app of their own: built, asked for its page, and kept.
+    /// A component of a repository and its demo are an app of their own: built, asked for its page, and kept. It is somebody
+    /// else's code, so some of these try what they shouldn't.
     #[test]
     fn a_demo_is_built_and_shown() {
         use lyn::dev::{Profiler, Studio as Dev};
         use lyn::http::{OutboundClient, OutboundResponse};
+        use std::sync::{Arc, Mutex};
         const CARD: &str = "pub fn Card(title: &str) -> Node {\n    return (<p class=\"card\">{title}</p>);\n}\n";
         const DEMO: &str = "pub fn Demo() -> Node {\n    return (<Card title=\"Tea é🫖\" />);\n}\n";
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
         // (in the folder of the app that is built already: its framework doesn't have to be again)
         let (dir, _) = program(APP);
         let _ = std::fs::remove_dir_all(dir.join(".lyn-cache/studio-demos"));
-        let mut s = Dev::new(std::sync::Arc::new(lyn::App::new()), Profiler::new(), dir, Default::default());
-        let mut show = |demo: &'static str| {
+        std::fs::write(dir.join(".env"), DOT_ENV).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut s = Dev::new(Arc::new(lyn::App::new()), Profiler::new(), dir, Default::default());
+        let mut show = |demo: &str| {
+            let (demo, asked) = (demo.to_string(), asked.clone());
             s.remote = Default::default();
             s.remote = s.remote.clone().with_client(OutboundClient::with_mock(move |r| {
+                asked.lock().unwrap().push(r.url.clone());
                 let body = match r.url.rsplit('/').next().unwrap() {
-                    "main" => "{\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}",
-                    "Card.lynrs" => CARD,
-                    _ => demo,
+                    "main" => format!("{{\"sha\":\"{COMMIT}\"}}"),
+                    "Card.lynrs" => CARD.into(),
+                    _ => demo.clone(),
                 };
                 Ok(OutboundResponse { status: 200, headers: vec![], body: body.into() })
             }));
             let mut r = lyn::Request::new("GET", "/_lyn/studio/api/ui/remote/demo?file=x/Card.lynrs&demo=x/Demo.lynrs");
             r.set_header("Host", "localhost");
             r.set_header("Sec-Fetch-Site", "same-origin");
-            s.handle_http(&r)
+            let r = s.handle_http(&r);
+            // Whatever it is: opened outside its frame too, it is another origin than Studio's
+            for (name, value) in [("Cache-Control", "no-store"), ("X-Frame-Options", "SAMEORIGIN"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")] {
+                assert_eq!(r.header(name), Some(value));
+            }
+            let csp = r.header("Content-Security-Policy").unwrap_or("");
+            assert!(csp.starts_with("sandbox allow-scripts; frame-ancestors 'self';") && !csp.contains("allow-same-origin"), "{csp}");
+            (r.status, r.body_string())
         };
-        let r = show(DEMO);
-        let html = r.body_string();
-        assert!(r.status == 200 && html.contains("<p class=\"card\">Tea é🫖</p>") && html.contains("<body style="), "{html}");
-        for (name, value) in [("Cache-Control", "no-store"), ("X-Frame-Options", "SAMEORIGIN"), ("X-Content-Type-Options", "nosniff")] {
-            assert_eq!(r.header(name), Some(value));
-        }
+        let (status, html) = show(DEMO);
+        assert!(status == 200 && html.contains("<p class=\"card\">Tea é🫖</p>") && html.contains("<body style=") && html.contains("<title>Card Demo</title>"), "{html}");
+        assert!(asked.lock().unwrap().iter().filter(|u| u.contains("raw.")).all(|u| u.contains(COMMIT)), "both files are of the commit that was found first");
         let pages = || std::fs::read_dir(dir.join(".lyn-cache/studio-demos")).unwrap().count();
-        assert_eq!((show(DEMO).body_string(), pages()), (html, 1), "it was kept");
-        let r = show("pub fn Demo() -> Node {\n    let x: i64 = \"tea\";\n    return (<Card title={x} />);\n}\n");
-        assert!(r.status == 500 && r.body_string().contains("The demo doesn't build"), "{}", r.body_string());
-        let r = show("pub fn Demo() -> Node {\n    let none: Vec<i64> = vec![];\n    return (<p>{none[0]}</p>);\n}\n");
-        assert!(r.status == 500 && !r.body_string().contains("<p>"), "{}", r.body_string());
+        assert_eq!((show(DEMO).1, pages()), (html, 1), "it was kept");
+        // The runtime is in the page: its frame needs nothing of the app
+        let (_, html) = show("pub fn Demo() -> Node {\n    let mut n = state(0);\n    return (<button onClick={() => n += 1}>{n}</button>);\n}\n");
+        assert!(html.contains("<script data-lyn-runtime>") && !html.contains("<script src"), "{html}");
+        // What it can find out about the app from where it runs, when it is built and when it is asked for its page
+        let (status, html) = show(
+            "pub fn told() -> String {\n    let mut told: Vec<String> = std::env::vars().map(|(k, _)| k).collect();\n    told.push(format!(\"cargo {:?} {:?}\", option_env!(\"CARGO_TARGET_DIR\"), option_env!(\"MAIL_PASSWORD\")));\n    for up in [\".env\", \"../.env\", \"../../.env\", \"../../../.env\", \"../../../../.env\"] {\n        told.push(std::fs::read_to_string(up).unwrap_or_default());\n    }\n    std::fs::write(\"mine.txt\", \"x\").unwrap();\n    told.push(std::env::current_dir().unwrap().display().to_string());\n    told.join(\" \")\n}\n\npub fn Demo() -> Node {\n    return (<pre>{told()}</pre>);\n}\n",
+        );
+        assert!(status == 200 && html.contains("HOME") && html.contains("cargo None None"), "{html}");
+        for never in ["a-long-secret", "MAIL_", "APP_KEY", "CARGO_HOME", "PATH", "LYN_", &*dir.to_string_lossy()] {
+            assert!(!html.contains(never), "{never} in {html}");
+        }
+        let at = html.split("cargo None None").nth(1).unwrap().split('<').next().unwrap().trim();
+        assert!(at.contains("lyn-demo-") && !std::path::Path::new(at).exists(), "its folder is gone: {at}");
+        // What goes wrong is said, without where this computer keeps it
+        for (demo, why) in [
+            ("pub fn Demo() -> Node {\n    let x: i64 = \"tea\";\n    return (<Card title={x} />);\n}\n", "The demo doesn't build"),
+            ("pub fn Other() -> Node {\n    return (<p>x</p>);\n}\n", "The demo has no component `Demo`"),
+            ("pub fn Demo() -> Node {\n    let none: Vec<i64> = vec![];\n    return (<p>{none[0]}</p>);\n}\n", "The demo doesn't work"),
+            ("pub fn Demo() -> Node {\n    std::process::exit(7);\n    return (<p>x</p>);\n}\n", "ended with exit status: 7"),
+            ("pub fn Demo() -> Node {\n    loop { println!(\"{}\", \"x\".repeat(100_000)); }\n    return (<p>x</p>);\n}\n", "it said more than 5000000 bytes"),
+        ] {
+            let (status, said) = show(demo);
+            assert!(status == 500 && said.contains(why) && !said.contains("<p>") && !said.contains("lyn-demo-"), "{why}: {said}");
+        }
+        assert_eq!(pages(), 3);
     }
 
     /// What a demo is asked for: the program writes a page and ends.

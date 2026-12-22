@@ -37,7 +37,11 @@ pub fn customer(req: &Request) -> Option<String> {
 ## Components of others
 
 The Online Explorer shows the components that a repository on GitHub shares: by default `lynjsx/rust-components`, which is empty so far, or one that you name. Its page has the list, the code, the documentation and a demo of
-each, which is built and rendered on your computer, without the app's `.env`. Read the code before you install a component: it becomes part of your app.
+each. Read the code before you install a component: it becomes part of your app.
+
+A demo is somebody else's code, built and run on your computer. It is a program of its own, in a temporary folder that is removed afterwards, and gets nothing of the app's `.env` or environment. It has four minutes to build, ten seconds to run
+and 5 MB for its page; then everything it started is ended. The page is shown in a sandboxed frame without access to Studio or the app. That isn't a container: the program runs as you, so it could read your files and use the network.
+Studio asks before it runs a demo of a repository other than the default one: only say yes to code you trust.
 
 A branch can move between the moment you look and the moment you install, so each call first asks which commit the branch is at, and reads the files of that commit. `lyn-ui.lock.json` beside `lyn.json` records what was
 installed: repository, branch, commit, and the SHA-256 of what was read and written. Commit it with your code. The same commit must give the same bytes later, or nothing is written.
