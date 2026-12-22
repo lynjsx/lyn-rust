@@ -884,14 +884,14 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             permissions: e.guard.permissions.iter().map(|p| p.to_string()).collect(),
             middlewares: e.guard.middleware.iter().map(|m| m.to_string()).collect(),
             handler: Arc::new(move |req| {
-                if let Some(a) = of_console {
+                if of_console.is_some() {
                     s.from_console(req);
-                    if a.ability.is_some_and(|x| !s.has(req, x)) {
-                        return refuse(Refused { status: 403, message: "Forbidden", retry: 0 }, None, false);
-                    }
                 }
                 if let Err(r) = s.check(&e.guard, e.name, req) {
                     return refuse(r, None, false);
+                }
+                if of_console.is_some_and(|a| a.ability.is_some_and(|x| !s.has(req, x))) {
+                    return refuse(Refused { status: 403, message: "Forbidden", retry: 0 }, None, false);
                 }
                 let call = |req: &mut Request| match catch_unwind(AssertUnwindSafe(|| (e.call)(req))) {
                     Ok(Ok(r) | Err(r)) => r,

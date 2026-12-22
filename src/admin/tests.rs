@@ -488,7 +488,7 @@ fn where_a_permission_comes_from() {
     perms.define("orders.refund", "Refund", "Orders", "", "app/boot.rs");
     perms.define("orders.see", "", "", "", "app/boot.rs");
     p.attach_permissions(perms.clone());
-    p.set_permission_sources(vec![PermissionSource { key: "orders.see", kind: "function_attr", tag: "#[can]", component: "list", file: "ui/a.lynrs", line: 3 }, PermissionSource { key: "tea:pour", kind: "jsx_tag", tag: "Can", component: "Tea", file: "ui/b.lynrs", line: 9 }]);
+    p.set_permission_sources(vec![PermissionSource { key: "orders.see", kind: "function_attr", tag: "#[can]", component: "list", file: "ui/a.lynrs", line: 3 }, PermissionSource { key: "tea:pour", kind: "jsx_tag", tag: "Can", component: "Tea", file: "ui/b.lynrs", line: 9 }, PermissionSource { key: "*", kind: "jsx_flow", tag: "is_allowed()", component: "Tea", file: "ui/b.lynrs", line: 11 }, PermissionSource { key: "solo", kind: "jsx_flow", tag: "is_allowed()", component: "Tea", file: "ui/b.lynrs", line: 12 }]);
     post(&p, "rbac/permissions", r#"{"key":"Mine.Own"}"#);
     let (_, all) = get(&p, "rbac");
     let of = |key: &str| all["permissions"].as_array().unwrap().iter().find(|o| o["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("no {key}")).clone();
@@ -496,6 +496,8 @@ fn where_a_permission_comes_from() {
     assert_eq!(summary("orders.refund"), ("Refund".into(), "Orders".into(), false, "defined".into()));
     assert_eq!(summary("orders.see"), ("Orders — See".into(), "Orders".into(), false, "function_attr".into()));
     assert_eq!(summary("tea:pour"), ("Tea — Pour".into(), "Tea".into(), false, "jsx_tag".into()));
+    assert_eq!(summary("*"), ("Full Access (All Permissions)".into(), "System".into(), false, "jsx_flow".into()));
+    assert_eq!(summary("solo"), ("Solo".into(), "General".into(), false, "jsx_flow".into()));
     assert_eq!(summary("mine.own"), ("Mine — Own".into(), "Mine".into(), true, "custom".into()));
     // The code's can't be made or taken away here
     let a = post(&p, "rbac/permissions", r#"{"key":"orders.refund","label":"Mine"}"#);

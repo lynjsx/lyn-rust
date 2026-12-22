@@ -450,7 +450,8 @@ fn in_folders(files: &[&str], repo: &str, commit: &str) -> Vec<Json> {
 
 /// `data-tables` as `Data Tables`.
 fn words(s: &str) -> String {
-    s.split(['-', '_']).filter(|w| !w.is_empty()).map(|w| format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])).collect::<Vec<_>>().join(" ")
+    let big = |w: &str| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>();
+    s.split(['-', '_']).filter(|w| !w.is_empty()).map(big).collect::<Vec<_>>().join(" ")
 }
 
 fn stem(file: &str) -> String {
@@ -588,6 +589,57 @@ mod tests {
         }
         fs::write(dir.join(LOCK_FILE), "not json").unwrap();
         assert!(r.install(&dir, "x/card.lynrs", "a/b", "main", None, true).unwrap_err().contains("not a Lyn UI lock file"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder has more than what is installed, and names that aren't for us.
+    #[test]
+    fn a_repository_of_folders() {
+        let r = github(&[
+            ("/commits/main", 200, r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#),
+            ("/registry.json", 200, "junk"),
+            ("?recursive=1", 200, r#"{"tree":[{"type":"blob","path":"Card/component/Card.lyn-ui.json"},{"type":"blob","path":"Card/component/More.lynrs"},{"type":"blob","path":"Card/demo/x.txt"},{"type":"blob","path":"Card/demo/Demo.lynrs"},{"type":"blob","path":"Card/docs/README.md"},{"type":"blob","path":"Card/faq/FAQ.md"},{"type":"blob","path":"Card/preview/a.html"},{"type":"blob","path":"Card/preview/Card.svg"},{"type":"blob","path":"é🫖/Tea.lynrs"},{"type":"blob","path":"é🫖/component/Tea.lynrs"},{"type":"blob","path":"Alone.lynrs"},{"type":"blob"},{"type":"blob","path":7},null]}"#),
+        ]);
+        let l = r.list("ann/b", "main", false).unwrap();
+        let items = l["items"].as_array().unwrap();
+        let card = &items[0];
+        assert_eq!((text(card, "file"), text(card, "kind"), text(card, "demo"), text(card, "docs"), text(card, "faq"), text(card, "image")), ("Card/component/Card.lyn-ui.json", "bundle", "Card/demo/Demo.lynrs", "Card/docs/README.md", "Card/faq/FAQ.md", "Card/preview/Card.svg"));
+        assert_eq!((card["tags"].to_json_string().as_str(), text(card, "website"), text(card, "version")), (r#"["components","bundle","demo","docs","faq"]"#, "https://github.com/ann", "1.0.0"));
+        assert_eq!(items[1..].iter().map(|i| format!("{} {}", text(i, "category"), text(i, "name"))).collect::<Vec<_>>(), ["É🫖 Tea", "Component Tea", "General Alone"]);
+        // GitHub says no, or something else
+        let with = |status: u16, body: &'static str| {
+            let files: &'static [(&str, u16, &str)] = Box::leak(Box::new([("/commits/main", 200, r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#), ("?recursive=1", status, body)]));
+            github(files).list("a/b", "main", false)
+        };
+        assert!(with(403, "rate limit").unwrap_err().contains("HTTP 403") && with(200, "<html>").unwrap_err().contains("can't be read"));
+        assert_eq!((with(404, "").unwrap()["empty"].as_bool(), with(200, "[]").unwrap()["items"].to_json_string()), (Some(true), "[]".into()));
+    }
+
+    #[test]
+    fn a_bundle_of_a_repository_and_odd_lock_files() {
+        let dir = std::env::temp_dir().join(format!("lyn_remote_bundle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lyn.json"), "{}").unwrap();
+        let r = github(&[
+            ("/x/Tea.lyn-ui.json", 200, r#"{"schema":"lyn-ui/v1","name":"Tea","source":"pub fn Tea() -> Node { return (<p>é🫖</p>); }"}"#),
+            ("/x/Bad.lyn-ui.json", 200, "{"),
+            ("/x/1st.lynrs", 200, CARD),
+        ]);
+        let install = |file: &str, commit: Option<&str>| r.install(&dir, file, "a/b", "main", commit, true);
+        assert!(install("x/Tea.lyn-ui.json", Some("main")).unwrap_err().contains("Not a commit SHA"), "a branch moves");
+        assert!(install("x/1st.lynrs", Some(SHA)).unwrap_err().contains("Invalid component filename"));
+        let p = r.preview("x/Tea.lyn-ui.json", "a/b", SHA).unwrap();
+        assert_eq!((p.kind, p.source.as_str(), p.bundle.is_some()), ("bundle", "pub fn Tea() -> Node { return (<p>é🫖</p>); }", true));
+        let p = r.preview("x/Bad.lyn-ui.json", "a/b", SHA).unwrap();
+        assert_eq!((p.kind, p.source.as_str(), p.bundle.is_none()), ("bundle", "{", true));
+        assert!(install("x/Bad.lyn-ui.json", Some(SHA)).is_err() && !dir.join(LOCK_FILE).exists());
+        // (lyn-php writes an empty list where there is nothing yet)
+        fs::write(dir.join(LOCK_FILE), r#"{"lockfileVersion":1,"components":[]}"#).unwrap();
+        let done = install("x/Tea.lyn-ui.json", Some(SHA)).unwrap();
+        assert!(done.path.ends_with("ui/components/Tea.lynrs") && fs::read_to_string(dir.join(LOCK_FILE)).unwrap().contains("\"ui/components/Tea.lynrs\": {"));
+        fs::write(dir.join(LOCK_FILE), r#"{"components":["x"]}"#).unwrap();
+        assert!(install("x/Tea.lyn-ui.json", Some(SHA)).unwrap_err().contains("not a Lyn UI lock file"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

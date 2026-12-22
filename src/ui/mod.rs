@@ -438,6 +438,17 @@ mod tests {
         let text = bundle.to_json_string();
         assert!(UiKit::install_text(&dir, &text, false).unwrap_err().contains("already there"));
         UiKit::install_text(&dir, &text, true).unwrap();
+        // As a file: one of the project, one of the kit that isn't in it, and none
+        let file = dir.join("Shared é.lyn-ui.json");
+        fs::write(UiKit::place(&dir, "Modal"), "pub fn Modal() -> Node { return (<p>mine</p>); }").unwrap();
+        assert_eq!(UiKit::export_bundle(&dir, "Modal", &file).unwrap(), file.to_string_lossy());
+        assert!(fs::read_to_string(&file).unwrap().contains("mine"), "the project's own, not the kit's");
+        assert!(UiKit::install_bundle(&dir, &file, true).is_ok());
+        UiKit::export_bundle(&dir, "DataTable", &file).unwrap();
+        assert!(UiKit::install_bundle(&dir, &file, false).unwrap().ends_with("ui/components/DataTable.lynrs"));
+        assert!(UiKit::export_bundle(&dir, "Nothing", &file).is_err() && UiKit::install_bundle(&dir, &dir.join("gone"), false).is_err());
+        fs::write(dir.join("ui/components/helpers.lynrs"), "fn helper() {}").unwrap();
+        assert!(UiKit::export(&dir.join("ui/components/helpers.lynrs"), &Json::Null).unwrap_err().contains("has no component"));
         // One that 0.3 wrote
         let old = Json::from_pairs([("format", Json::from("lyn-ui-v1")), ("name", Json::from("Old")), ("source", Json::from("pub fn Old() -> Node { return (<p>Old</p>); }"))]);
         assert!(UiKit::install_text(&dir, &old.to_json_string(), false).unwrap().ends_with("ui/components/Old.lynrs"));

@@ -712,3 +712,32 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
     }
     Ok(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What isn't the project's own gets so much time and no more, and nothing of this process's environment.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_doesnt_end() {
+        let ran = |script: &str, limit: u64| output(Command::new("sh").args(["-c", script]), Some(Duration::from_millis(limit)));
+        let start = Instant::now();
+        assert!(ran("sleep 30", 200).unwrap_err().contains("took more than"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let o = ran("i=0; while [ $i -lt 9000 ]; do echo 0123456789; i=$((i+1)); done; echo no >&2; exit 3", 20_000).unwrap();
+        assert_eq!((o.status.code(), o.stdout.len(), o.stderr.as_slice()), (Some(3), 99_000, &b"no\n"[..]), "more than a pipe holds");
+        assert!(output(&mut Command::new("/no/such/program"), Some(Duration::from_secs(1))).is_err());
+
+        let dir = std::env::temp_dir().join(format!("lyn run é {}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let b = Builder::new(&dir, false).unwrap();
+        let run = |script: &str| b.run(Path::new("/bin/sh"), &["-c", script], Duration::from_secs(20));
+        let env = run("/usr/bin/env").unwrap();
+        assert!(!env.contains("HOME=") && !env.contains("CARGO"), "{env}");
+        assert!(run("pwd").unwrap().trim().ends_with(&*dir.file_name().unwrap().to_string_lossy()));
+        assert_eq!(run("echo why >&2; exit 1").unwrap_err(), "why");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(Builder::new(&dir, false).err().unwrap().contains("there is no folder"));
+    }
+}

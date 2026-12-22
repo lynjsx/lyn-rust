@@ -90,6 +90,124 @@ fn a_new_app_has_the_standard_layout() {
     assert_eq!((lynrs(&dir, &["new", "other", "--nonsense"]).0, dir.join("other").exists()), (1, false));
 }
 
+/// Where a new app can go, and where it can't: then nothing is written.
+#[test]
+fn where_a_new_app_goes() {
+    let dir = folder("new where");
+    let count = |d: &str| std::fs::read_dir(dir.join(d)).map_or(0, |l| l.count());
+    let (code, says, _) = lynrs(&dir, &["new"]);
+    assert!(code == 1 && says.starts_with("Usage: lynrs new"), "{says}");
+    std::fs::write(dir.join("file"), "mine").unwrap();
+    for at in ["file", "file/app"] {
+        let (code, says, _) = lynrs(&dir, &["new", at]);
+        assert!(code == 1 && says.contains("[lynrs]") && says.contains("file"), "{at}: {says}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "mine");
+    std::fs::create_dir_all(dir.join("full/.git")).unwrap();
+    let (code, says, _) = lynrs(&dir, &["new", "full"]);
+    assert!(code == 1 && says.contains("not empty") && count("full") == 1, "{says}");
+    assert_eq!((lynrs(&dir, &["new", "full", "--force", "--minimal"]).0, count("full") > 5), (0, true));
+    // An empty folder, one whose parents aren't there, and names with spaces, quotes and other letters
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    let odd = "deep/er/my \"tea\" é🫖 $(x)";
+    for at in ["empty", odd, "./"] {
+        let here = if at == "./" { dir.join("empty2") } else { dir.clone() };
+        std::fs::create_dir_all(&here).unwrap();
+        let (code, says, _) = lynrs(&here, &["new", at]);
+        assert_eq!(code, 0, "{at}: {says}");
+        assert_eq!(lynrs(&here, &["check", at]).0, 0, "{at}");
+    }
+    let env = std::fs::read_to_string(dir.join(odd).join(".env")).unwrap();
+    assert!(env.starts_with("APP_NAME=\"My Tea") && !env.contains("$("), "{env}");
+    assert!(std::fs::read_to_string(dir.join("empty2/.env")).unwrap().starts_with("APP_NAME=\"Empty2\""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        symlink("real", dir.join("link")).unwrap();
+        assert_eq!((lynrs(&dir, &["new", "link"]).0, dir.join("real/lyn.json").is_file()), (0, true));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(locked.join("x"), "").is_err() {
+            // (root may write everywhere)
+            let (code, says, _) = lynrs(&dir, &["new", "locked/app"]);
+            assert!(code == 1 && says.contains("locked/app") && count("locked") == 0, "{says}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Every command says where lyn.json is wrong, and does nothing with half of it.
+#[test]
+fn a_broken_lyn_json_stops_every_command() {
+    let dir = folder("broken settings");
+    let app = |text: &str| std::fs::write(dir.join("lyn.json"), text).unwrap();
+    std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+    std::fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node { return (<p>x</p>); }").unwrap();
+    for (text, says) in [("{\n  \"pages\": \"ui/pages\",\n}", "lyn.json:2:"), ("{\r\n \"port\": \"80\"\r\n}", "must be a number from 1 to 65535"), ("{\"page\": \"ui\"}", "no setting \"page\""), ("[]", "must be an object")] {
+        app(text);
+        for args in [&["check"][..], &["serve", "--port", "1", "--no-hot"], &["build"]] {
+            let (code, out, err) = lynrs(&dir, args);
+            assert!(code == 1 && format!("{out}{err}").contains(says), "{args:?} {text}: {out}{err}");
+        }
+    }
+    assert!(!dir.join(".lyn-cache/app/src").exists() && !dir.join("dist").exists(), "nothing was built");
+    // An old name and its new one together: the new one counts, and nobody has to be told
+    app("{\"navigation\": \"mpa\", \"database\": \"data/new.sqlite\"}");
+    std::fs::write(dir.join("app.db"), "").unwrap();
+    std::fs::write(dir.join(".env"), "APP_KEY=abcdefabcdefabcdefabcdefabcdefab\nAPP_SECRET=older-older-older-older-older-older\nAPP_ENV=development\nLYN_ENV=production\n").unwrap();
+    let (code, _, warns) = lynrs(&dir, &["check"]);
+    assert_eq!((code, warns.as_str()), (0, ""));
+    let env = lyn::config::Env::load_file(dir.join(".env"));
+    assert_eq!((env.app_key().as_deref(), env.is_production()), (Some("abcdefabcdefabcdefabcdefabcdefab"), true), "production when one of them says so");
+}
+
+#[test]
+fn an_app_that_cant_be_run_or_built() {
+    let dir = folder("not run");
+    std::fs::write(dir.join("lyn.json"), "{}").unwrap();
+    let said = |args: &[&str]| { let (code, out, err) = lynrs(&dir, args); (code, format!("{out}{err}")) };
+    for args in [&["build"][..], &["serve", "--port", "1", "--no-hot"]] {
+        let (code, says) = said(args);
+        assert!(code == 1 && says.contains("there are no .lynrs files"), "{args:?}: {says}");
+    }
+    let (code, says) = said(&["build", "nowhere"]);
+    assert!(code == 1 && says.contains("there is no folder"), "{says}");
+    // In production never with a secret that others could know
+    for env in ["APP_ENV=production\n", "APP_ENV=production\nAPP_KEY=short\n", "LYN_ENV=production\nAPP_SECRET=changeme\n"] {
+        std::fs::write(dir.join(".env"), env).unwrap();
+        let (code, says) = said(&["serve", "--port", "1"]);
+        assert!(code == 1 && says.contains("APP_KEY"), "{env}: {says}");
+    }
+}
+
+/// Files of a Windows editor: the same app, and the same places in what is said about it.
+#[test]
+fn windows_line_endings() {
+    let dir = folder("windows");
+    assert_eq!(lynrs(&dir, &["new", "shop", "--api"]).0, 0);
+    let app = dir.join("shop");
+    fn all(at: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
+        for e in std::fs::read_dir(at).unwrap().flatten() {
+            if e.path().is_dir() { all(&e.path(), f) } else { f(&e.path()) }
+        }
+    }
+    let key = lyn::config::Env::load_file(app.join(".env")).app_key();
+    all(&app, &mut |f| {
+        let text = std::fs::read_to_string(f).unwrap();
+        std::fs::write(f, text.replace('\n', "\r\n")).unwrap();
+    });
+    let (code, says, warns) = lynrs(&dir, &["check", "shop"]);
+    assert!(code == 0 && warns.is_empty(), "{says}{warns}");
+    let env = lyn::config::Env::load_file(app.join(".env"));
+    assert_eq!((env.app_key(), env.get("APP_NAME").as_deref(), env.is_production()), (key, Some("Shop"), false));
+    assert_eq!(lyn::compiler::LynConfig::load(&app).name.as_deref(), Some("Shop"));
+    std::fs::write(app.join("ui/pages/bad.lynrs"), "pub fn Bad() -> Node {\r\n    // é\r\n    return (\r\n        <p>x</b>\r\n    );\r\n}\r\n").unwrap();
+    let (code, says, warns) = lynrs(&dir, &["check", "shop"]);
+    assert!(code == 1 && format!("{says}{warns}").contains("ui/pages/bad.lynrs:4:"), "{says}{warns}");
+}
+
 /// The generators write where lyn.json says, and only in the project.
 #[test]
 fn generators_use_the_folders_of_lyn_json() {
@@ -146,10 +264,15 @@ mod app {
     fn start(name: &str, env: &[(&str, &str)]) -> Server {
         let (dir, _) = program(APP);
         std::fs::write(dir.join(".env"), "APP_NAME=Shop\nMAIL_PASSWORD=a-long-secret-value\nAPP_KEY=abcdefabcdefabcdefabcdefabcdefab\n").unwrap();
-        let db = dir.join(format!("database/{name}.sqlite")).to_string_lossy().into_owned();
         for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{db}{end}"));
+            let _ = std::fs::remove_file(dir.join(format!("database/{name}.sqlite{end}")));
         }
+        start_again(name, env)
+    }
+
+    /// Another process of it, with the same database.
+    fn start_again(name: &str, env: &[(&str, &str)]) -> Server {
+        let db = program(APP).0.join(format!("database/{name}.sqlite")).to_string_lossy().into_owned();
         Server::start(APP, &[&[("DB_PATH", db.as_str())], env].concat())
     }
 
@@ -295,7 +418,7 @@ mod app {
         assert_eq!((o["framework"]["id"].as_str(), o["framework"]["fileExt"].as_str(), o["framework"]["version"].as_str()), (Some("lyn-rust"), Some(".lynrs"), Some(env!("CARGO_PKG_VERSION"))));
         assert_eq!(list(&o["features"]).iter().map(|f| f.as_str().unwrap()).collect::<Vec<_>>(), STUDIO_FEATURES.split_whitespace().collect::<Vec<_>>());
         shape(&o["text"], "envEmpty cacheEmpty servicesEmpty rpcPlaceholder middlewareEmpty accountsEmpty dbNotConnected queueEmpty queueProgressEmpty crudAuthLabel bundlePlaceholder");
-        assert_eq!((o["filesCount"].as_i64(), o["pagesCount"].as_i64(), o["dbConnected"].as_bool(), o["dbDriver"].as_str()), (Some(3), Some(1), Some(true), Some("sqlite")));
+        assert_eq!((o["filesCount"].as_i64(), o["pagesCount"].as_i64(), o["dbConnected"].as_bool(), o["dbDriver"].as_str()), (Some(4), Some(1), Some(true), Some("sqlite")));
         let secret = named(&o["env"], "key", "MAIL_PASSWORD");
         assert!(secret["masked"].as_bool() == Some(true) && !secret["value"].as_str().unwrap().contains("secret"), "{}", secret.to_json_string());
         assert_eq!(named(&o["env"], "key", "APP_NAME").to_json_string(), r#"{"key":"APP_NAME","value":"Shop","masked":false}"#);
@@ -332,7 +455,7 @@ mod app {
         assert_eq!(named(&m["routes"], "target", "/api/orders")["protected"].as_bool(), Some(false));
 
         let d = st.get("diagnostics");
-        assert_eq!(d.to_json_string(), r#"{"files":3,"problems":[]}"#);
+        assert_eq!(d.to_json_string(), r#"{"files":4,"problems":[]}"#);
     }
 
     #[test]
@@ -522,7 +645,7 @@ mod app {
         shape(&c["text"], "emptyTitle emptyIntro emptyCode discoveryAttribute discoveryRegistered groupSnippet permissionAttr rbacDbWarn rbacNoPermissions");
         shape(&c["rbacSummary"], "permissions roles groups");
         shape(&c["counts"], "total groups endpoints rpcs adminRpcs byType");
-        assert_eq!((c["counts"]["total"].as_i64(), c["counts"]["endpoints"].as_i64()), (Some(8), Some(4)));
+        assert_eq!((c["counts"]["total"].as_i64(), c["counts"]["endpoints"].as_i64()), (Some(10), Some(5)));
         let shop = named(&c["groups"], "name", "Shop");
         shape(shop, "name slug icon order description count types");
         assert_eq!((shop["slug"].as_str(), shop["order"].as_i64(), shop["count"].as_i64()), (Some("shop"), Some(5), Some(3)));
@@ -552,6 +675,11 @@ mod app {
         assert_eq!((clear["type"].as_str(), clear["danger"].as_bool(), clear["autoLoad"].as_bool(), clear["confirm"].as_str().is_some()), (Some("action"), Some(true), Some(false), true));
         assert_eq!((upload["hasUpload"].as_bool(), upload["params"][0]["source"].as_str(), upload["autoLoad"].as_bool()), (Some(true), Some("file"), Some(false)));
         assert_eq!(item("registered:ping")["discovery"].as_str(), Some("registered"));
+        // What a page calls keeps its name, and is found by its folder
+        let notes = item("rpc:list_notes");
+        assert_eq!((notes["kind"].as_str(), notes["type"].as_str(), notes["discovery"].as_str(), notes["ability"].as_str(), notes["autoLoad"].as_bool()), (Some("rpc"), Some("table"), Some("convention"), None, Some(false)));
+        let inputs: Vec<String> = list(&notes["params"]).iter().map(|p| format!("{} {} {}", p["valueType"].to_string_value(), p["input"].to_string_value(), p["required"].to_string_value())).collect();
+        assert_eq!(inputs, ["string text true", "bool checkbox false", "float number true"]);
 
         let d = a.get("docs");
         shape(&d, "ok sections");
@@ -613,9 +741,27 @@ mod app {
         assert!(status == 500 && j["error"].as_str() == Some("break_it() panicked: a secret of the inside"), "{}", j.to_json_string());
         assert_eq!((a.ask("POST", "invoke", "{}").0, a.invoke("admin_rpc:nothing", "{}").0, a.ask("GET", "invoke", "").0), (400, 404, 405));
         assert_eq!(a.ask("POST", "invoke", "{}").1.to_json_string(), r#"{"ok":false,"error":"Specify an admin item id"}"#);
+        // One that pages call too, and one with an address and a JSON body
+        let (status, j) = a.invoke("rpc:list_notes", r#"{"about":"é🫖 </script>","pinned":null,"least":0.5}"#);
+        assert_eq!((status, j["result"][0].as_str()), (200, Some("é🫖 </script> None 0.5")), "{}", j.to_json_string());
+        assert_eq!((a.invoke("rpc:list_notes", r#"{"least":"many"}"#).0, a.invoke("rpc:list_notes", "{}").0), (422, 422));
+        let (status, j) = a.invoke("endpoint:POST:/api/notes", r#"{"text":"9007199254740993","stars":null,"tags":["a\u0000b"]}"#);
+        assert_eq!((status, j["result"].as_str()), (200, Some("9007199254740993 None Some([\"a\\0b\"])")), "{}", j.to_json_string());
+        assert_eq!(a.invoke("endpoint:POST:/api/notes", r#"{"text":"x","stars":[]}"#).0, 400, "as the endpoint itself answers");
         let live = start("invoke2", &PRODUCTION);
         let (status, j) = Admin::new(&live, "ada@example.com", "analytical engine").invoke("admin_rpc:break_it", "{}");
         assert_eq!((status, j["error"].as_str()), (500, Some("Internal Server Error")), "nobody is told what is inside");
+        // Signed in to the Console alone, one may call at their own addresses what the Console has; its abilities count there
+        let console = &a.1.split("; ").find(|c| c.contains("lyn_admin_session")).map(|c| format!("Cookie: {}", c.trim_start_matches("Cookie: "))).unwrap();
+        assert_eq!(s.rpc("list_notes", r#"["tea",true,1]"#, &[console]), (200, r#"{"ok":true,"result":["tea Some(true) 1"]}"#.into()));
+        assert_eq!(s.ask("POST", "/api/notes", &[JSON, console], r#"{"text":"x"}"#).0, 200);
+        assert_eq!(s.ask("POST", "/api/notes", &[JSON], r#"{"text":"x"}"#).0, 401);
+        // (somebody of the app whom the Console lets in, without the ability of the function)
+        let (_, r) = a.ask("POST", "rbac/roles", r#"{"name":"Console only","permissions":["console.open"]}"#);
+        a.ask("POST", "rbac/groups", &format!(r#"{{"name":"Lookers","roleIds":[{}],"memberIds":["2"]}}"#, r["role"]["id"].to_json_string()));
+        let open = start_again("invoke", &[("ABILITY", "1")]);
+        let bob = Admin::new(&open, "bob@example.com", "a cup of coffee");
+        assert_eq!((open.ask("POST", "/api/notes", &[JSON, &bob.1], r#"{"text":"x"}"#).0, bob.invoke("endpoint:POST:/api/notes", r#"{"text":"x"}"#).0), (403, 403));
         // What the Console has at an address of its own is for whom the Console lets in there too
         assert_eq!((s.get("/api/admin/orders/x").0, s.ask("GET", "/api/admin/orders/x", &[&a.1], "").0), (401, 200));
     }
@@ -702,6 +848,69 @@ mod app {
         assert_eq!(a.ask("DELETE", "rbac/groups", &format!(r#"{{"id":{group}}}"#)).1.to_json_string(), r#"{"ok":true,"deleted":true}"#);
         assert_eq!(b.ask("GET", "schema", "").0, 403, "his ability went with the group");
         assert_eq!((a.ask("DELETE", "rbac/roles", &format!(r#"{{"id":{role}}}"#)).0, a.ask("DELETE", "rbac/roles", "{}").0, a.ask("GET", "rbac/roles", "").0), (200, 400, 405));
+    }
+
+    /// The port of lyn.json counts when nothing else says one; one that is taken is said, and the app ends.
+    #[test]
+    fn ports() {
+        let (dir, exe) = program(APP);
+        let port = super::common::free_port();
+        let at = super::folder("port of lyn json");
+        std::fs::write(at.join("lyn.json"), format!("{{\"port\": {port}, \"migrations\": {}}}", Json::from(dir.join("database/migrations").to_string_lossy().into_owned()).to_json_string())).unwrap();
+        std::fs::write(at.join(".env"), "APP_KEY=abcdefabcdefabcdefabcdefabcdefab\nLYN_ADMIN_PASSWORD=open sesame\nLYN_ADMIN_USER=\" Grace \"\n").unwrap();
+        let mut run = std::process::Command::new(exe);
+        for k in ["APP_PORT", "LYN_ENV", "APP_ENV", "DB_PATH"] {
+            run.env_remove(k);
+        }
+        run.current_dir(&at).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+        let s = Server::wait_for(run.arg("--supervised"), port).expect("it runs on the port of lyn.json");
+        assert_eq!(s.get("/api/orders").0, 200);
+        assert!(at.join("database/app.sqlite").is_file(), "the folder of the database was made");
+        // LYN_ADMIN_USER says who signs in with the password
+        let login = |name: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], &format!(r#"{{"username":"{name}","password":"open sesame"}}"#)).0;
+        assert_eq!((login("grace"), login("admin")), (200, 401));
+        let again = std::process::Command::new(exe).current_dir(&at).args(["--port", &port.to_string()]).output().unwrap();
+        let why = String::from_utf8_lossy(&again.stderr);
+        assert!(!again.status.success() && why.contains(&format!("can't listen on 127.0.0.1:{port}")), "{why}");
+        let bad = std::process::Command::new(exe).current_dir(&at).args(["--port", "99999"]).output().unwrap();
+        assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("--port needs a number"));
+    }
+
+    /// What no page of ours sends: bodies that are too long, that aren't what they say, and that are no text.
+    #[test]
+    fn bodies_that_no_page_sends() {
+        let s = start("bodies", &[]);
+        let a = Admin::new(&s, "ada@example.com", "analytical engine");
+        for path in ["/_lyn/studio/api/ui/bundle", "/_lyn/studio/api/db/query", "/_lyn/admin/api/invoke", "/_lyn/admin/api/login", "/_lyn/admin/api/rbac/roles"] {
+            let ask = |body: &str, more: &str| s.ask("POST", path, &["X-Lyn-Studio: 1", "X-Lyn-Admin: 1", more, &a.1], body).0;
+            for body in ["", "{", "null", "[1]", "\0", "{\"id\":{\"id\":[]}}"] {
+                let status = ask(body, JSON);
+                assert!((400..=422).contains(&status) || status == 500 && path.contains("studio"), "{path} {body:?}: {status}");
+            }
+            assert!((400..=422).contains(&ask(&format!("{}1", "[".repeat(5000)), JSON)), "{path}: too deep");
+            assert!((400..=422).contains(&ask("\u{fffd}{", "Content-Type: text/plain")), "{path}");
+            // (it is refused by its length, before anything of it is read)
+            use std::io::{Read, Write};
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Lyn-Studio: 1\r\nX-Lyn-Admin: 1\r\n{}\r\nContent-Type: application/json\r\nContent-Length: 99999999999\r\n\r\n{{", a.1).unwrap();
+            let mut head = [0; 12];
+            c.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 413", "{path}");
+        }
+        assert_eq!(s.get("/").0, 200, "it is still there");
+    }
+
+    /// In production there is no Studio at all, whoever asks and however.
+    #[test]
+    fn nothing_of_studio_in_production() {
+        let s = start("off", &PRODUCTION);
+        for (method, path) in [("GET", ""), ("GET", "/"), ("GET", "/api/overview"), ("GET", "/api/graph"), ("GET", "/api/db/tables"), ("POST", "/api/db/query"), ("POST", "/api/env/reveal"), ("POST", "/api/impersonate"), ("GET", "/api/ui/remote/demo?file=x/A.lynrs&demo=x/B.lynrs"), ("POST", "/api/ui/add")] {
+            let (status, _, body) = s.ask(method, &format!("/_lyn/studio{path}"), &["X-Lyn-Studio: 1", JSON], "{}");
+            assert!(status == 404 && !body.contains("Studio"), "{method} {path}: {status} {body}");
+        }
+        assert_eq!(s.ask("POST", "/_lyn/admin/api/dev-login", &["X-Lyn-Admin: 1", JSON], r#"{"id":"1"}"#).0, 403);
+        // (a cookie of development, signed with the same key, says nothing here)
+        assert_eq!(s.ask("GET", "/api/secret", &["Cookie: lyn_studio_as=MQ.1.x"], "").0, 401);
     }
 
     /// A component of a repository and its demo are an app of their own: built, asked for its page, and kept.
