@@ -827,8 +827,9 @@ mod tests {
         std::fs::write(dir.join("ui/bad.lynrs"), "pub fn Bad() -> Node {\n    return (<div html={x}><span>bad</span></div>);\n}\n").unwrap();
         assert_eq!(check(&alone).len(), 0);
         std::fs::remove_file(dir.join("ui/bad.lynrs")).unwrap();
-        // A check that takes too long is stopped, and says it can't check
-        let slow = crate::native::run::rust_errors(&file, &alone, Duration::from_millis(1)).map(|_| ()).unwrap_err();
+        // A check that takes too long is stopped, and says it can't check (no time at all: a Cargo that has nothing to
+        // do again ends in a few milliseconds)
+        let slow = crate::native::run::rust_errors(&file, &alone, Duration::ZERO).map(|_| ()).unwrap_err();
         assert!(slow.0.contains("took more than 0 s"), "{}", slow.0);
         // A file that isn't one of the project's sources: only when it is open
         let notes = dir.join("notes.lynrs");
@@ -890,7 +891,7 @@ mod tests {
 
         // A check that can't run says nothing (and the log says why, once)
         let (out, inbox) = mpsc::channel();
-        let mut srv = LspServer::with_host_checks_limit(out, Duration::from_millis(1));
+        let mut srv = LspServer::with_host_checks_limit(out, Duration::ZERO);
         open(&mut srv, &undefined);
         assert!(inbox.recv_timeout(QUIET * 10).is_err());
         open(&mut srv, &undefined.replace("nosuchvar", "nosuchva2"));
