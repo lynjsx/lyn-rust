@@ -411,5 +411,20 @@ mod tests {
     fn finds_the_requests_values() {
         assert_eq!(server_reads("let a: String = req.context(\"a\")?; let b = req.context::<Vec<i64>>( \"b\").ok(); // req.context(\"c\")\nreq.context_of(\"d\")"), ["a", "b"]);
         assert_eq!(setup_contexts("s.context(\"t\", |r| 1);\n s.server_context(\"p\", |r| 2);"), [("t".to_string(), false), ("p".to_string(), true)]);
+        // What only looks like one: no call, a name that isn't there to read, a type that doesn't end
+        for (code, names) in [
+            ("let f = s.context; s.context (\"a\")", &["a"][..]), ("s.context(NAME); s.context(\"\"); s.context(\"b\\n\"); s.context(\"c", &[]), ("s.context::<(i64, i64)>(\"d\"); s.context::<Vec<i64; s.context(\"e\")", &["e"]),
+            ("s.context::<Option<Vec<String>>>(\n    \"f\",\n)", &["f"]), ("s.context(\"g\"); s.context(\"g\")", &["g"]), ("s.context", &[]),
+        ] {
+            assert_eq!(server_reads(code), names, "{code}");
+        }
+        // One that both have: the browser's and the server's
+        let both = "s.server_context(\"plan\", |_| 1); s.context(\"plan\", |_| 1);";
+        let g = graph_of(src(&[("ui/components/card.lynrs", CARD)]), "ui/pages", Some(("setup.rs".into(), both.into())));
+        assert_eq!(["client:plan", "server:plan"].map(|id| find(&g["contexts"], id)["writers"].to_json_string()), [r#"["setup.rs"]"#; 2].map(String::from));
+        // The first value, when it is written another way
+        let odd = "pub fn Odd() -> Node {\n    let (a, b) = context(\"pair\", (1, 2));\n    let mut c: i64 = context(\"alone\");\n    return (<p>{a}{b}{c}</p>);\n}\n";
+        let g = graph_of(src(&[("ui/components/odd.lynrs", odd)]), "ui/pages", None);
+        assert!(g["contexts"].as_array().is_some() && g["components"][0]["id"].as_str() == Some("Odd"), "{g:?}");
     }
 }

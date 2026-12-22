@@ -340,5 +340,55 @@ mod tests {
         // Unknown rule fails closed (H-23)
         let err = validate(&data, &[("age", "required|nonexistent_rule")]).unwrap_err();
         assert_eq!(err.to_rpc_error().status, 422);
+        assert_eq!(err.to_string(), "ValidationError: Unknown validation rule 'nonexistent_rule' on field 'age'");
+    }
+
+    /// Each rule with what it takes and what it refuses.
+    #[test]
+    fn every_rule() {
+        let fits: &[(&str, &[&str], &[&str])] = &[
+            ("required", &[r#""a""#, "0", "false", "[0]", "{}"], &["null", r#""""#, r#"" \n""#, "[]"]),
+            ("string", &[r#""""#, r#""é""#], &["1", "null", "[]"]),
+            ("integer", &["7", "-1", r#"" 12 ""#], &["1.5", r#""1.5""#, r#""x""#, "true", "9223372036854775808"]),
+            ("numeric", &["7", "1.5", r#""1.5""#], &[r#""x""#, "true", "null", "[1]"]),
+            ("boolean", &["true", "0", "1", r#""false""#, r#""1""#], &["2", r#""yes""#, "null", "[]"]),
+            ("array", &["[]", "[1]"], &["{}", r#""a""#]),
+            ("email", &[r#""ann@example.com""#, r#""zoë@bücher.example""#], &[r#""ann""#, r#""ann@local""#, r#""a b@example.com""#, r#""ann@example.com\n""#, "7"]),
+            ("url", &[r#""https://lynjsx.com""#, r#""http://a""#], &[r#""javascript:alert(1)""#, r#""ftp://a""#, r#""""#, "7"]),
+            ("min:2", &[r#""éé""#, "[1,2]", r#"{"a":1,"b":2}"#], &[r#""é""#, "[1]", "7"]),
+            ("max:2", &[r#""éé""#, "[]", "7"], &[r#""abc""#, "[1,2,3]"]),
+            ("integer|max:2", &["2", r#""2""#], &["3", r#""3""#, r#""x""#]),
+            ("numeric|min:0.5", &["0.5"], &["0.4", "true"]),
+            ("between:1, 3", &[r#""a""#, "[1,2,3]"], &[r#""""#, r#""abcd""#]),
+            ("numeric|between:1,3", &["1", "2.5", r#""3""#], &["0", "3.1", r#""x""#]),
+            ("in:red, green,1", &[r#""red""#, r#""green""#, "1"], &[r#""blue""#, r#""Red""#, r#""""#]),
+            ("not_in:root,admin", &[r#""ann""#], &[r#""root""#, r#""admin""#]),
+            ("alpha", &[r#""Zoë""#], &[r#""a1""#, r#""a b""#]),
+            ("alpha_num", &[r#""Zoë1""#], &[r#""a-b""#]),
+            ("uuid", &[r#""123e4567-e89b-12d3-a456-426614174000""#], &[r#""123e4567e89b12d3a456426614174000""#, r#""123e4567-e89b-12d3-a456-42661417400g""#, r#""x""#]),
+            ("min:x", &[], &["1"]), ("max", &[], &["1"]), ("between:1", &[], &["1"]), ("between:a,b", &[], &["1"]),
+        ];
+        let with = |rule: &str, value: &str| validate(&Json::parse(&format!(r#"{{"f":{value}}}"#)).unwrap(), &[("f", rule)]);
+        for (rule, right, wrong) in fits {
+            for v in *right {
+                assert_eq!(with(rule, v).map(|m| m["f"].clone()).map_err(|e| e.message), Ok(Json::parse(v).unwrap()), "{rule} {v}");
+            }
+            for v in *wrong {
+                let e = with(rule, v).unwrap_err();
+                assert!(e.message.contains(" f ") || e.message.ends_with(" f"), "{rule} {v}: {}", e.message);
+            }
+        }
+        // A field that isn't there: only `required` minds, and what may be left out stays out
+        let none = Json::object();
+        assert!(validate(&none, &[("f", "string|integer|email|url|min:3|uuid")]).unwrap().is_empty());
+        assert!(validate(&none, &[("f", "sometimes|required")]).unwrap().is_empty());
+        assert_eq!(validate(&none, &[("f", "nullable|required|string")]).unwrap()["f"], Json::Null);
+        assert_eq!(validate(&none, &[("f", "required")]).unwrap_err().message, "The f field is required.");
+        // The same value twice, and each field's errors with all it broke
+        let twice = Json::parse(r#"{"p":"abc","p_confirmation":"abc","q":"abc","q_confirmation":"abd"}"#).unwrap();
+        assert!(validate(&twice, &[("p", "confirmed")]).is_ok());
+        let e = validate(&twice, &[("p", "integer|min:5"), ("q", "confirmed|max:2")]).unwrap_err();
+        assert_eq!((e.errors["p"].len(), e.errors["q"].len(), e.message.as_str()), (2, 2, "The p field must be an integer."));
+        assert_eq!(e.to_rpc_error().data.unwrap()["q"][0].as_str(), Some("The q confirmation does not match."));
     }
 }

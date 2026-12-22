@@ -113,6 +113,8 @@ const say = (what, of, minimum) => {
   const ok = p.percent >= minimum && p.all > 0;
   low ||= !ok;
   console.log(`${p.percent.toFixed(2)}%  ${p.done} of ${p.all}  ${what}${minimum ? ` (at least ${minimum}%)${ok ? '' : ' TOO LOW'}` : ''}`);
+  // (in CI there is no other way to see which)
+  if (!ok && what !== 'src/') for (const r of of) for (const n of r.not) console.log(`  ${r.name}:${n}  ${r.text[n - 1]}`);
 };
 console.log('');
 for (const [part, minimum] of Object.entries(MINIMUM.parts)) say(part, rows.filter(r => part.split(' ').some(p => r.name === p || r.name.startsWith(p.replace(/\/?$/, '/')))), minimum);

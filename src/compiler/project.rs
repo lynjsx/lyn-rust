@@ -263,6 +263,9 @@ mod tests {
         assert_eq!((c.problems.len(), c.sources.len(), c.notices.len()), (5, 1, 1), "{:?}", c.problems);
         let c = load("not json");
         assert_eq!((c.pages.as_deref(), c.port), (Some("ui/pages"), None));
+        // What stands in the way of a build, and what only says something
+        let wrong = |text: &str| { load(text); CompiledProject::scan_and_compile(&dir).has_errors() };
+        assert_eq!([wrong("not json"), wrong(r#"{"port": "x"}"#), wrong(r#"{"more": 1}"#), wrong("{}")], [true, true, false, false]);
         // Old: "ssr", and a database beside lyn.json. One line for each
         fs::write(dir.join("app.db"), "").unwrap();
         let c = load(r#"{"sources": {"ui": "app"}, "navigation": "SSR"}"#);
@@ -285,5 +288,8 @@ mod tests {
             "/products/{slug}"
         );
         assert_eq!(infer_route_from_file("ui/pages/docs/[...path].lynrs", "ui/pages"), "/docs/{path*}");
+        // (one of another folder, and one of another case, as macOS has it)
+        assert_eq!(infer_route_from_file("app/about.lynrs", "ui/pages"), "/app/about");
+        assert_eq!(infer_route_from_file("UI/Pages/about.lynrs", "/ui/pages/"), "/about");
     }
 }
