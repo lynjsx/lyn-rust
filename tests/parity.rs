@@ -1,0 +1,560 @@
+//! Studio and the Admin Console as every Lyn port has them: the same pages, byte for byte, and the same API
+//! (lyn-php's docs/studio-api.md). The app is `tests/parity_app`, which has the standard folders.
+
+mod common;
+
+use lyn::crypto::sha256_hex;
+
+const UI: [(&str, &str); 5] = [
+    ("studio.html", "18136b00fac241a9c38bb8352c265a16e8da3c09d256f6bf4f479a3464d09d50"),
+    ("studio-graph.js", "71d0298774f8b8eef55f4b50b224fe12932a836da0423ee31b69691ea014965b"),
+    ("admin.html", "772b71a19cf9163d590966d125b33591aff79c19c3789fba5a34605f84ee336f"),
+    ("admin-login.html", "6ec58299edf61010c0d5f6d60b669fe87d29d733fedf72f6148bfcea0823a644"),
+    ("admin-forbidden.html", "f3c1a9a6bf00745ce78b66305f3e0f0d41d7d054f67c0551dfe97d77e8636311"),
+];
+
+/// The pages are lyn-php's (`src/Dev/ui`), and never edited here: change them there and copy them again.
+#[test]
+fn the_pages_are_lyn_phps() {
+    for (file, sum) in UI {
+        let bytes = std::fs::read(format!("{}/src/dev/ui/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(sha256_hex(&bytes), sum, "{file}");
+    }
+}
+
+#[cfg(feature = "sqlite")]
+mod app {
+    use super::common::{program, Server};
+    use lyn::Json;
+
+    const APP: &str = "tests/parity_app";
+    const JSON: &str = "Content-Type: application/json";
+    const PRODUCTION: [(&str, &str); 2] = [("LYN_ENV", "production"), ("APP_KEY", "0123456789abcdef0123456789abcdef")];
+
+    /// The app, with a database of its own.
+    fn start(name: &str, env: &[(&str, &str)]) -> Server {
+        let (dir, _) = program(APP);
+        std::fs::write(dir.join(".env"), "APP_NAME=Shop\nMAIL_PASSWORD=a-long-secret-value\nAPP_KEY=abcdefabcdefabcdefabcdefabcdefab\n").unwrap();
+        let db = dir.join(format!("database/{name}.sqlite")).to_string_lossy().into_owned();
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{db}{end}"));
+        }
+        Server::start(APP, &[&[("DB_PATH", db.as_str())], env].concat())
+    }
+
+    /// The object has exactly these names (those with `?` may be missing).
+    #[track_caller]
+    fn shape(v: &Json, names: &str) {
+        let has: Vec<&str> = v.as_object().unwrap_or_else(|| panic!("no object: {}", v.to_json_string())).iter().map(|(k, _)| k.as_str()).collect();
+        let want: Vec<&str> = names.split(' ').collect();
+        for n in &want {
+            assert!(n.ends_with('?') || has.contains(n), "there is no {n} in {}", v.to_json_string());
+        }
+        for h in has {
+            assert!(want.iter().any(|n| n.trim_end_matches('?') == h), "{h} isn't one of the contract's in {}", v.to_json_string());
+        }
+    }
+
+    fn list(v: &Json) -> &[Json] {
+        v.as_array().unwrap_or_else(|| panic!("no list: {}", v.to_json_string()))
+    }
+
+    fn named<'a>(v: &'a Json, key: &str, value: &str) -> &'a Json {
+        list(v).iter().find(|x| x[key].as_str() == Some(value)).unwrap_or_else(|| panic!("no {key} {value} in {}", v.to_json_string()))
+    }
+
+    fn parsed(b: &str) -> Json {
+        Json::parse(b).unwrap_or_else(|e| panic!("{e}: {b}"))
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().find_map(|l| l.split_once(": ").filter(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1))
+    }
+
+    fn cookie(head: &str) -> String {
+        format!("Cookie: {}", header(head, "Set-Cookie").unwrap().split(';').next().unwrap())
+    }
+
+    struct Studio<'a>(&'a Server);
+
+    impl Studio<'_> {
+        #[track_caller]
+        fn get(&self, what: &str) -> Json {
+            let (status, _, b) = self.0.ask("GET", &format!("/_lyn/studio/api/{what}"), &[], "");
+            assert_eq!(status, 200, "{what}: {b}");
+            parsed(&b)
+        }
+        fn send(&self, what: &str, body: &str) -> (u16, Json) {
+            let (status, _, b) = self.0.ask("POST", &format!("/_lyn/studio/api/{what}"), &["X-Lyn-Studio: 1", JSON], body);
+            (status, parsed(&b))
+        }
+        #[track_caller]
+        fn done(&self, what: &str, body: &str) -> Json {
+            let (status, j) = self.send(what, body);
+            assert_eq!(status, 200, "{what}: {}", j.to_json_string());
+            j
+        }
+    }
+
+    const STUDIO_FEATURES: &str = "overview.summary overview.env overview.cache routes.pages routes.endpoints routes.rpc routes.services routes.playground graph auth.impersonation auth.matrix \
+        auth.global auth.builtin db.tables db.sql db.migrations db.queue ui.catalog ui.remote ui.crud ui.export ui.install profiler diagnostics";
+
+    /// What is served is the file, with its placeholders filled in and nothing else changed.
+    #[test]
+    fn the_pages_are_the_files() {
+        let s = start("pages", &[]);
+        let ui = |f: &str| std::fs::read_to_string(format!("{}/src/dev/ui/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (status, head, page) = s.ask("GET", "/_lyn/studio", &[], "");
+        assert_eq!(status, 200);
+        assert_eq!(page, ui("studio.html").replace("__STUDIO_GRAPH_JS__", &ui("studio-graph.js")));
+        for (name, value) in [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")] {
+            assert_eq!(header(&head, name), Some(value), "{head}");
+        }
+        assert_eq!(s.ask("GET", "/_lyn/studio/", &[], "").2, page);
+
+        let filled = |f: &str, values: &[(&str, &str)]| values.iter().fold(ui(f), |t, (k, v)| t.replace(k, v));
+        let both = [("__BASE_JSON__", "\"/_lyn/admin\""), ("__ADMIN_TITLE__", "Parity Admin"), ("__ADMIN_PREFIX__", "/_lyn/admin")];
+        // (this app has accounts, so its Console asks for one)
+        let (status, head, login) = s.ask("GET", "/_lyn/admin/login", &[], "");
+        assert_eq!(status, 200);
+        let dev = r#"{"studioUrl":"/_lyn/studio","devAccounts":[{"id":"1","name":"Ada","email":"ada@example.com","role":"admin"}]}"#;
+        assert_eq!(login, filled("admin-login.html", &[&both[..], &[("__LOGIN_JSON__", dev)]].concat()));
+        for (name, value) in [
+            ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Content-Security-Policy", "frame-ancestors 'none'"),
+            ("Cross-Origin-Resource-Policy", "same-origin"), ("Referrer-Policy", "no-referrer"),
+        ] {
+            assert_eq!(header(&head, name), Some(value), "{head}");
+        }
+        let ada = Admin::sign_in(&s, "ada@example.com", "analytical engine");
+        assert_eq!(s.ask("GET", "/_lyn/admin", &[&ada], "").2, filled("admin.html", &both));
+
+        let s = start("pages2", &[PRODUCTION[0], PRODUCTION[1], ("ABILITY", "1")]);
+        assert!(s.get("/_lyn/admin/login").1.contains(r#"{"studioUrl":null,"devAccounts":[]}"#));
+        assert_eq!(s.get("/_lyn/studio").0, 404);
+        // Bob is a user of the app, and may not use the Console
+        let (_, head, _) = s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], r#"{"email":"bob@example.com","password":"a cup of coffee"}"#);
+        assert!(header(&head, "Set-Cookie").is_none());
+    }
+
+    #[test]
+    fn studio_is_for_this_computer_and_its_own_page() {
+        let s = start("guards", &[("LYN_STUDIO_HOSTS", "my-machine")]);
+        let ask = |method: &str, path: &str, h: &[&str]| s.ask(method, &format!("/_lyn/studio{path}"), h, "{}").0;
+        for path in ["", "/api/overview", "/api/routes", "/api/db/tables", "/api/profiler", "/api/ui/remote"] {
+            for h in ["Host: evil.example.com", "X-Forwarded-For: 203.0.113.9", "Sec-Fetch-Site: cross-site", "Origin: https://evil.example.com"] {
+                assert_eq!(ask("GET", path, &["X-Lyn-Studio: 1", h]), 403, "{path} {h}");
+            }
+        }
+        assert_eq!((ask("GET", "/api/overview", &["Host: my-machine"]), ask("GET", "/api/overview", &["Host: app.localhost:3"])), (200, 200));
+        for what in [
+            "impersonation/start", "impersonation/stop", "env/reveal", "db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "cache/forget", "cache/flush",
+            "profiler/clear", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install",
+        ] {
+            let path = format!("/api/{what}");
+            let (status, head, _) = s.ask("GET", &format!("/_lyn/studio{path}"), &["X-Lyn-Studio: 1"], "");
+            assert_eq!((status, header(&head, "Allow")), (405, Some("POST")), "{what}");
+            assert_eq!(ask("POST", &path, &[JSON]), 403, "{what} without the header");
+            assert_eq!(ask("POST", &path, &[JSON, "X-Lyn-Studio: 1", "Sec-Fetch-Site: same-site"]), 403, "{what}");
+            assert_eq!(ask("POST", &path, &[JSON, "X-Lyn-Studio: 1", "Origin: http://127.0.0.1:1"]), 403, "{what}");
+        }
+        for what in ["ui/remote", "ui/remote/preview"] {
+            assert_eq!(ask("GET", &format!("/api/{what}"), &[]), 403, "{what}");
+        }
+        // The page of a demo is only for Studio's own frame
+        for h in ["X: y", "Sec-Fetch-Site: none", "Sec-Fetch-Site: same-site", "Sec-Fetch-Site: cross-site"] {
+            assert_eq!(ask("GET", "/api/ui/remote/demo?file=a&demo=b", &["X-Lyn-Studio: 1", h]), 403, "{h}");
+        }
+        assert_eq!(ask("GET", "/api/nothing", &[]), 404);
+        assert_eq!(s.ask("GET", "/_lyn/studio/api/nothing", &[], "").2, r#"{"error":"Unknown studio endpoint"}"#);
+        assert_eq!(ask("GET", "/elsewhere", &[]), 404);
+    }
+
+    #[test]
+    fn studio_answers_as_the_contract_says() {
+        let s = start("studio", &[]);
+        let st = Studio(&s);
+        assert!(s.get("/").1.contains("<h1>Orders</h1>"));
+        assert_eq!(s.call("greet", r#"["you"]"#).as_str(), Some("Hello, you"));
+
+        let o = st.get("overview");
+        shape(&o, "root navigation filesCount componentsCount interactiveComponentsCount staticComponentsCount pagesCount endpointsCount serverFunctionsCount dbConnected dbDriver tablesCount recentRequests \
+            recentErrors lastCompile refreshMs env framework features text");
+        shape(&o["lastCompile"], "durationMs compiledFiles totalFiles time timestamp");
+        shape(&o["framework"], "name id lang version fileExt runtime runtimeVersion componentsRepo keywords");
+        assert_eq!((o["framework"]["id"].as_str(), o["framework"]["fileExt"].as_str(), o["framework"]["version"].as_str()), (Some("lyn-rust"), Some(".lynrs"), Some(env!("CARGO_PKG_VERSION"))));
+        assert_eq!(list(&o["features"]).iter().map(|f| f.as_str().unwrap()).collect::<Vec<_>>(), STUDIO_FEATURES.split_whitespace().collect::<Vec<_>>());
+        shape(&o["text"], "envEmpty cacheEmpty servicesEmpty rpcPlaceholder middlewareEmpty accountsEmpty dbNotConnected queueEmpty queueProgressEmpty crudAuthLabel bundlePlaceholder");
+        assert_eq!((o["filesCount"].as_i64(), o["pagesCount"].as_i64(), o["dbConnected"].as_bool(), o["dbDriver"].as_str()), (Some(3), Some(1), Some(true), Some("sqlite")));
+        let secret = named(&o["env"], "key", "MAIL_PASSWORD");
+        assert!(secret["masked"].as_bool() == Some(true) && !secret["value"].as_str().unwrap().contains("secret"), "{}", secret.to_json_string());
+        assert_eq!(named(&o["env"], "key", "APP_NAME").to_json_string(), r#"{"key":"APP_NAME","value":"Shop","masked":false}"#);
+        assert_eq!(st.done("env/reveal", r#"{"key":"MAIL_PASSWORD"}"#).to_json_string(), r#"{"key":"MAIL_PASSWORD","value":"a-long-secret-value"}"#);
+        assert_eq!((st.send("env/reveal", r#"{"key":"PATH"}"#).0, st.send("env/reveal", "{}").0), (404, 404), "only what .env says");
+
+        let r = st.get("routes");
+        shape(&r, "pages endpoints serverFunctions");
+        let page = named(&r["pages"], "path", "/");
+        shape(page, "method path component layouts attributes");
+        assert!(page["component"].as_str() == Some("Home") && page["attributes"].to_json_string().contains(r##"#[middleware(\"stamp\")]"##), "{}", page.to_json_string());
+        let secret = named(&r["endpoints"], "path", "/api/secret");
+        shape(secret, "method path function params attributes");
+        assert!(secret["attributes"].to_json_string().contains(r##"#[auth(\"orders.see\")]"##), "{}", secret.to_json_string());
+        let greet = named(&r["serverFunctions"], "function", "greet");
+        shape(greet, "function path line callers params signature attributes");
+        assert_eq!((greet["signature"].as_str(), greet["callers"].to_json_string().as_str()), (Some("greet(name: String) -> String"), r#"["Home"]"#));
+        assert_eq!(greet["params"].to_json_string(), r#"[{"name":"name","type":"String","optional":false}]"#);
+
+        let g = st.get("graph");
+        shape(&g, "components contexts problems");
+        let home = named(&g["components"], "name", "Home");
+        shape(home, "id name file line kind route layouts props renders contexts");
+        assert_eq!((home["kind"].as_str(), home["renders"][0]["tag"].as_str()), (Some("page"), Some("OrderRow")));
+
+        let v = st.get("services");
+        shape(&v, "self services");
+        let m = st.get("middlewares");
+        shape(&m, "global builtin routes");
+        assert!(m["global"].to_json_string().contains("closure (app/boot.rs:"), "{}", m["global"].to_json_string());
+        list(&m["builtin"]).iter().for_each(|b| shape(b, "name usage description"));
+        list(&m["routes"]).iter().for_each(|r| shape(r, "kind method target symbol middlewares protected"));
+        assert_eq!(named(&m["routes"], "target", "/api/secret")["protected"].as_bool(), Some(true));
+        assert_eq!(named(&m["routes"], "target", "/api/orders")["protected"].as_bool(), Some(false));
+
+        let d = st.get("diagnostics");
+        assert_eq!(d.to_json_string(), r#"{"files":3,"problems":[]}"#);
+    }
+
+    #[test]
+    fn studio_knows_the_database() {
+        let s = start("database", &[]);
+        let st = Studio(&s);
+        let t = st.get("db/tables");
+        shape(&t, "connected driver tables");
+        let orders = named(&t["tables"], "name", "orders");
+        shape(orders, "name rows columns");
+        assert_eq!((orders["rows"].as_i64(), orders["columns"][1]["name"].as_str()), (Some(3), Some("title")));
+        let r = st.get("db/rows?table=orders&page=2&perPage=2");
+        shape(&r, "items total page perPage lastPage? from? to? hasMore? columns table?");
+        assert_eq!((r["items"].to_json_string().as_str(), r["total"].as_i64(), r["page"].as_i64(), r["perPage"].as_i64()), (r#"[{"id":3,"title":"Bread","total":3}]"#, Some(3), Some(2), Some(2)));
+        assert_eq!(st.get("db/rows?table=orders&perPage=5000")["perPage"].as_i64(), Some(100));
+        assert_eq!(s.ask("GET", "/_lyn/studio/api/db/rows?table=nothing", &[], "").0, 404);
+
+        let q = st.done("db/query", r#"{"sql":"SELECT title FROM orders WHERE id = 1"}"#);
+        shape(&q, "type rows count durationMs columns?");
+        assert_eq!((q["type"].as_str(), q["rows"].to_json_string().as_str(), q["count"].as_i64()), (Some("select"), r#"[{"title":"Tea"}]"#, Some(1)));
+        for sql in ["DELETE FROM orders", "SELECT 1; DROP TABLE orders", "WITH x AS (SELECT 1) DELETE FROM orders", "PRAGMA user_version = 7", "/* a */ UPDATE orders SET total = 0", "ATTACH 'x' AS y"] {
+            let (status, j) = st.send("db/query", &format!(r#"{{"sql":"{sql}"}}"#));
+            let why = j["error"].as_str().unwrap();
+            assert!(status == 403 && why.starts_with("Not run, because ") && why.ends_with("To run it anyway, enable \"Allow write queries\""), "{sql}: {status} {why}");
+        }
+        let w = st.done("db/query", r#"{"sql":"UPDATE orders SET total = 1 WHERE id < 3","allowWrite":true}"#);
+        shape(&w, "type affected durationMs");
+        assert_eq!((w["type"].as_str(), w["affected"].as_i64()), (Some("statement"), Some(2)));
+
+        let m = st.get("migrations");
+        shape(&m, "connected directory migrations");
+        shape(&m["migrations"][0], "migration status batch ran_at");
+        assert_eq!((m["migrations"][0]["migration"].as_str(), m["migrations"][0]["status"].as_str()), (Some("001_orders"), Some("ran")));
+        let back = st.done("migrations/rollback", "{}");
+        shape(&back, "ok rolledBack migrations");
+        assert_eq!((back["rolledBack"].to_json_string().as_str(), back["migrations"][0]["status"].as_str()), (r#"["001_orders"]"#, Some("pending")));
+        let on = st.done("migrations/run", "{}");
+        shape(&on, "ok applied migrations");
+        assert_eq!((on["applied"].to_json_string().as_str(), st.get("db/rows?table=orders")["total"].as_i64()), (r#"["001_orders"]"#, Some(3)));
+    }
+
+    #[test]
+    fn studio_works_the_queue_and_the_cache() {
+        let s = start("queue", &[]);
+        let st = Studio(&s);
+        let q = st.get("queue");
+        shape(&q, "connected initialized stats jobs failed progress");
+        shape(&q["stats"], "pending delayed reserved failed completed? queues");
+        shape(&q["jobs"][0], "id queue name payload attempts maxAttempts priority availableAt reservedAt reservedBy uniqueKey lastError createdAt");
+        assert_eq!((q["stats"]["pending"].as_i64(), q["stats"]["queues"]["slow"].as_i64()), (Some(2), Some(1)));
+        // The app's own handlers run
+        let w = st.done("queue/work", "{}");
+        shape(&w, "ok processed stats");
+        assert_eq!((w["processed"].as_i64(), w["stats"]["pending"].as_i64(), w["stats"]["failed"].as_i64()), (Some(2), Some(0), Some(1)));
+        let q = st.get("queue");
+        let failed = &q["failed"][0];
+        shape(failed, "id queue name payload exception_class error_message failed_at? attempts? job_id?");
+        assert_eq!((failed["queue"].as_str(), failed["error_message"].as_str()), (Some("slow"), Some("No paper")));
+        let done = named(&q["progress"], "status", "completed");
+        shape(done, "jobId queue name status progress message error updatedAt");
+        assert_eq!((done["progress"].as_i64(), done["message"].as_str()), (Some(100), Some("Completed")));
+        let id = failed["id"].to_json_string();
+        let r = st.done("queue/retry", &format!(r#"{{"id":{id}}}"#));
+        shape(&r, "ok retried jobId? stats");
+        assert_eq!((r["retried"].as_i64(), r["stats"]["pending"].as_i64()), (Some(1), Some(1)));
+        st.done("queue/work", r#"{"queue":"slow","maxJobs":5}"#);
+        let f = st.done("queue/forget", r#"{"all":true}"#);
+        shape(&f, "ok removed stats");
+        assert_eq!((f["removed"].as_i64(), f["stats"]["failed"].as_i64()), (Some(1), Some(0)));
+
+        s.call("greet", r#"["you"]"#);
+        let c = st.get("cache");
+        shape(&c, "store listed entries now error");
+        shape(&c["entries"][0], "key bytes expiresAt");
+        assert!(c["entries"][0]["key"].as_str() == Some("greeting") && !c.to_json_string().contains("Hello"), "the keys, and no values");
+        assert_eq!((st.send("cache/forget", "{}").0, st.done("cache/forget", r#"{"key":"greeting"}"#)["ok"].as_bool(), list(&st.get("cache")["entries"]).len()), (422, Some(true), 0));
+        s.call("greet", r#"["you"]"#);
+        st.done("cache/flush", "{}");
+        assert_eq!(list(&st.get("cache")["entries"]).len(), 0);
+    }
+
+    #[test]
+    fn studio_acts_as_an_account_and_profiles() {
+        let s = start("people", &[]);
+        let st = Studio(&s);
+        let i = st.get("impersonation");
+        shape(&i, "currentUser isImpersonating impersonatorId accounts");
+        assert_eq!((list(&i["accounts"]).len(), i["accounts"][0]["email"].as_str(), i["isImpersonating"].as_bool()), (3, Some("ada@example.com"), Some(false)));
+        assert_eq!((st.send("impersonation/start", "{}").0, s.get("/api/secret").0), (400, 401));
+        let (status, head, b) = s.ask("POST", "/_lyn/studio/api/impersonation/start", &["X-Lyn-Studio: 1", JSON], r#"{"email":"bob@example.com"}"#);
+        assert_eq!(status, 200, "{b}");
+        let j = parsed(&b);
+        shape(&j, "ok currentUser isImpersonating impersonatorId");
+        assert_eq!((j["currentUser"]["id"].as_str(), j["isImpersonating"].as_bool()), (Some("2"), Some(true)));
+        assert!(header(&head, "Set-Cookie").unwrap().contains("HttpOnly"));
+        let bob = cookie(&head);
+        assert_eq!(s.ask("GET", "/api/secret", &[&bob], "").0, 403, "Bob is known, and may not");
+        // The cookie is nothing from elsewhere, nor in production
+        assert_eq!(s.ask("GET", "/api/secret", &[&bob, "X-Forwarded-For: 203.0.113.9"], "").0, 401);
+        let live = start("people2", &PRODUCTION);
+        assert_eq!(live.ask("GET", "/api/secret", &[&bob], "").0, 401);
+        let (_, head, b) = s.ask("POST", "/_lyn/studio/api/impersonation/stop", &["X-Lyn-Studio: 1", JSON, &bob], "{}");
+        assert!(parsed(&b)["isImpersonating"].as_bool() == Some(false) && header(&head, "Set-Cookie").unwrap().contains("Max-Age=0"), "{b}");
+
+        s.ask("POST", "/_lyn/rpc?token=hush", &[JSON, "X-Lyn-Rpc: 1", "Authorization: Bearer hush"], r#"{"fn":"greet","args":["you"]}"#);
+        s.ask("GET", "/api/orders?first=2&password=hush", &[&bob], "");
+        let p = st.get("profiler");
+        shape(&p, "entries");
+        let e = &p["entries"][0];
+        shape(e, "id time timestamp method uri path ip status durationMs memoryMb route params headers context response queryCount totalSqlMs queries error");
+        shape(&e["route"], "kind pattern handler params");
+        shape(&e["params"], "query route body rpc");
+        shape(&e["context"], "user isImpersonating values");
+        shape(&e["response"], "status size headers preview");
+        shape(&e["queries"][0], "sql bindings rows durationMs");
+        assert_eq!((e["path"].as_str(), e["queryCount"].as_i64(), e["queries"][0]["bindings"].to_json_string().as_str(), e["context"]["isImpersonating"].as_bool()), (Some("/api/orders"), Some(1), "[2]", Some(true)));
+        assert!(p.to_json_string().contains("greet") && !p.to_json_string().contains("hush"), "secrets stay out: {}", p.to_json_string());
+        st.done("profiler/clear", "{}");
+        assert_eq!(list(&st.get("profiler")["entries"]).len(), 0);
+    }
+
+    #[test]
+    fn studio_writes_components() {
+        let s = start("kit", &[]);
+        let st = Studio(&s);
+        let (dir, _) = program(APP);
+        let c = st.get("ui/catalog");
+        shape(&c, "catalog componentsDir componentsNamespace tables files");
+        list(&c["catalog"]).iter().for_each(|x| shape(x, "name version category description tags installed"));
+        assert_eq!(c["componentsDir"].as_str(), Some("ui/components"));
+        assert!(c["tables"].to_json_string().contains("\"orders\"") && c["files"].to_json_string().contains("ui/components/order_row.lynrs"), "{}", c.to_json_string());
+
+        let e = st.done("ui/export", r#"{"file":"ui/components/order_row.lynrs","name":"OrderRow","version":"1.2.0","author":"Ada","description":"A row"}"#);
+        shape(&e, "ok bundle");
+        assert_eq!((e["bundle"]["schema"].as_str(), e["bundle"]["version"].as_str()), (Some("lyn-ui/v1"), Some("1.2.0")));
+        for file in ["../lyn.json", ".env", "lyn.json", "app/boot.rs", "database/kit.sqlite", "/etc/hosts"] {
+            assert!(matches!(st.send("ui/export", &format!(r#"{{"file":"{file}"}}"#)).0, 400..=422), "{file}");
+        }
+        let there = st.send("ui/install", &lyn::Json::from_pairs([("bundle", Json::from(e["bundle"].to_json_string()))]).to_json_string());
+        assert!(there.0 >= 400 && there.1["error"].as_str().unwrap().contains("OrderRow is also in ui/components/order_row.lynrs"), "{}", there.1.to_json_string());
+        assert_eq!((st.send("ui/install", "{}").0, st.send("ui/add", "{}").0), (400, 400));
+        // (another folder, as the other tests build this one)
+        assert!(dir.join("ui/components/order_row.lynrs").is_file());
+    }
+
+    struct Admin<'a>(&'a Server, String);
+
+    impl<'a> Admin<'a> {
+        #[track_caller]
+        fn sign_in(s: &Server, name: &str, password: &str) -> String {
+            let (status, head, b) = s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], &format!(r#"{{"email":"{name}","password":"{password}"}}"#));
+            assert_eq!(status, 200, "{b}");
+            let j = parsed(&b);
+            shape(&j, "ok user");
+            shape(&j["user"], "id name email role");
+            assert!(header(&head, "Set-Cookie").unwrap().contains("HttpOnly"));
+            // (signing in to the Console signs in to the app too)
+            let all: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("Set-Cookie: ")).map(|c| c.split(';').next().unwrap()).collect();
+            format!("Cookie: {}", all.join("; "))
+        }
+        fn new(s: &'a Server, name: &str, password: &str) -> Self {
+            Self(s, Self::sign_in(s, name, password))
+        }
+        fn ask(&self, method: &str, what: &str, body: &str) -> (u16, Json) {
+            let (status, _, b) = self.0.ask(method, &format!("/_lyn/admin/api/{what}"), &["X-Lyn-Admin: 1", JSON, &self.1], body);
+            (status, parsed(&b))
+        }
+        #[track_caller]
+        fn get(&self, what: &str) -> Json {
+            let (status, j) = self.ask("GET", what, "");
+            assert_eq!(status, 200, "{what}: {}", j.to_json_string());
+            j
+        }
+        fn invoke(&self, id: &str, args: &str) -> (u16, Json) {
+            self.ask("POST", "invoke", &format!(r#"{{"id":"{id}","args":{args}}}"#))
+        }
+    }
+
+    #[test]
+    fn the_console_describes_the_app() {
+        let s = start("schema", &[]);
+        let a = Admin::new(&s, "ada@example.com", "analytical engine");
+        let c = a.get("schema");
+        shape(&c, "ok title prefix rpcPath studioUrl mode loggedIn loginAvailable user framework features text rbacSummary counts groups items");
+        assert_eq!((c["title"].as_str(), c["prefix"].as_str(), c["mode"].as_str(), c["loggedIn"].as_bool(), c["user"]["email"].as_str()), (Some("Parity Admin"), Some("/_lyn/admin"), Some("dev-loopback"), Some(true), Some("ada@example.com")));
+        assert_eq!(c["features"].to_json_string(), r#"["groups","login","devLogin","rbac","rbac.inspect","docs","csv.import","csv.export"]"#);
+        shape(&c["text"], "emptyTitle emptyIntro emptyCode discoveryAttribute discoveryRegistered groupSnippet permissionAttr rbacDbWarn rbacNoPermissions");
+        shape(&c["rbacSummary"], "permissions roles groups");
+        shape(&c["counts"], "total groups endpoints rpcs adminRpcs byType");
+        assert_eq!((c["counts"]["total"].as_i64(), c["counts"]["endpoints"].as_i64()), (Some(8), Some(4)));
+        let shop = named(&c["groups"], "name", "Shop");
+        shape(shop, "name slug icon order description count types");
+        assert_eq!((shop["slug"].as_str(), shop["order"].as_i64(), shop["count"].as_i64()), (Some("shop"), Some(5), Some(3)));
+        for i in list(&c["items"]) {
+            shape(i, "id kind group groupSlug groupOrder type title description icon order ability method path fn placeholders hasUpload params columns attributes source confirm danger autoLoad submitLabel discovery");
+            list(&i["params"]).iter().for_each(|p| shape(p, "name label valueType input source required nullable default placeholder help options min max step rows"));
+        }
+        let item = |id: &str| named(&c["items"], "id", id);
+        let orders = item("endpoint:GET:/api/admin/orders/{shop}");
+        assert_eq!((orders["kind"].as_str(), orders["type"].as_str(), orders["placeholders"].to_json_string().as_str(), orders["columns"].to_json_string().as_str()), (Some("endpoint"), Some("table"), r#"["shop"]"#, r#"["id","title"]"#));
+        assert_eq!((orders["autoLoad"].as_bool(), orders["submitLabel"].as_str(), orders["description"].as_str(), orders["discovery"].as_str()), (Some(false), Some("Load"), Some("What the shop sold."), Some("attribute")));
+        assert!(orders["source"].as_str().unwrap().starts_with("ui/admin/orders.lynrs:"), "{}", orders.to_json_string());
+        let sources: Vec<String> = list(&orders["params"]).iter().map(|p| format!("{} {} {} {}", p["name"].to_string_value(), p["valueType"].to_string_value(), p["source"].to_string_value(), p["required"].to_string_value())).collect();
+        assert_eq!(sources, ["shop string path true", "search string query false", "limit int query false"]);
+        let make = item("admin_rpc:make_order");
+        assert_eq!((make["ability"].as_str(), make["submitLabel"].as_str(), make["method"].as_str()), (Some("orders.make"), Some("Submit"), Some("POST")));
+        let status = named(&make["params"], "name", "status");
+        assert_eq!(status["options"].to_json_string(), r#"[{"value":"new","label":"Just made"},{"value":"paid","label":"paid"}]"#);
+        assert_eq!((status["label"].as_str(), status["input"].as_str(), status["help"].as_str(), status["default"].as_str()), (Some("State"), Some("select"), Some("Where it is"), Some("new")));
+        let pieces = named(&make["params"], "name", "pieces");
+        assert_eq!((pieces["min"].as_i64(), pieces["max"].as_i64(), pieces["step"].as_str(), pieces["placeholder"].as_str()), (Some(1), Some(9), Some("1"), Some("How many")));
+        let import = item("admin_rpc:import_orders");
+        assert_eq!((import["type"].as_str(), import["params"][0]["name"].as_str(), import["submitLabel"].as_str()), (Some("import"), Some("csv"), Some("Import CSV")));
+        // Found by their addresses: what only reads is shown at once, what deletes asks first
+        let (stats, clear, upload) = (item("endpoint:GET:/api/admin/stats"), item("endpoint:DELETE:/api/admin/log"), item("endpoint:POST:/api/admin/orders/upload"));
+        assert_eq!((stats["type"].as_str(), stats["discovery"].as_str(), stats["autoLoad"].as_bool()), (Some("stats"), Some("convention"), Some(true)));
+        assert_eq!((clear["type"].as_str(), clear["danger"].as_bool(), clear["autoLoad"].as_bool(), clear["confirm"].as_str().is_some()), (Some("action"), Some(true), Some(false), true));
+        assert_eq!((upload["hasUpload"].as_bool(), upload["params"][0]["source"].as_str(), upload["autoLoad"].as_bool()), (Some(true), Some("file"), Some(false)));
+        assert_eq!(item("registered:ping")["discovery"].as_str(), Some("registered"));
+
+        let d = a.get("docs");
+        shape(&d, "ok sections");
+        assert_eq!(list(&d["sections"]).iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["quickstart", "discovery", "attributes", "groups", "types", "fields", "csv", "rbac", "security"]);
+        list(&d["sections"]).iter().for_each(|x| shape(x, "id label icon keywords html"));
+    }
+
+    #[test]
+    fn the_console_runs_the_apps_functions() {
+        let s = start("invoke", &[]);
+        let a = Admin::new(&s, "ada@example.com", "analytical engine");
+        let (status, j) = a.invoke("endpoint:GET:/api/admin/orders/{shop}", r#"{"shop":"west/1","search":"Green tea","limit":7}"#);
+        shape(&j, "ok status result durationMs");
+        assert_eq!((status, j["result"].to_json_string().as_str()), (200, r#"[{"id":"west/1/7","title":"Green tea"}]"#));
+        let (_, j) = a.invoke("admin_rpc:make_order", r#"{"title":"Tea","status":"new","pieces":2,"gift":true,"note":null,"more":[1,2]}"#);
+        assert_eq!(j["result"].as_str(), Some("Tea new 2 true - 2"));
+        let (status, j) = a.invoke("admin_rpc:make_order", r#"{"title":"","status":"new","pieces":2,"gift":true}"#);
+        shape(&j, "ok status error errors durationMs");
+        assert_eq!((status, j["errors"].to_json_string().as_str()), (422, r#"{"title":["Title is missing"]}"#));
+        assert_eq!(a.invoke("admin_rpc:make_order", r#"{"title":"Tea","pieces":"many"}"#).0, 422);
+        assert_eq!(a.invoke("admin_rpc:import_orders", r#"{"csv":"title,total\nTea,4\nMilk,2","dry_run":false}"#).1["result"].as_i64(), Some(2));
+        assert_eq!((a.invoke("registered:ping", "{}").1["result"].as_str(), a.invoke("endpoint:GET:/api/admin/stats", "{}").1["result"]["orders"].as_i64()), (Some("pong"), Some(3)));
+        let (status, j) = a.invoke("admin_rpc:break_it", "{}");
+        assert!(status == 500 && j["error"].as_str() == Some("break_it() panicked: a secret of the inside"), "{}", j.to_json_string());
+        assert_eq!((a.ask("POST", "invoke", "{}").0, a.invoke("admin_rpc:nothing", "{}").0, a.ask("GET", "invoke", "").0), (400, 404, 405));
+        assert_eq!(a.ask("POST", "invoke", "{}").1.to_json_string(), r#"{"ok":false,"error":"Specify an admin item id"}"#);
+        let live = start("invoke2", &PRODUCTION);
+        let (status, j) = Admin::new(&live, "ada@example.com", "analytical engine").invoke("admin_rpc:break_it", "{}");
+        assert_eq!((status, j["error"].as_str()), (500, Some("Internal Server Error")), "nobody is told what is inside");
+        // What the Console has at an address of its own is for whom the Console lets in there too
+        assert_eq!((s.get("/api/admin/orders/x").0, s.ask("GET", "/api/admin/orders/x", &[&a.1], "").0), (401, 200));
+    }
+
+    #[test]
+    fn who_may_use_the_console() {
+        let s = start("access", &PRODUCTION);
+        let ask = |method: &str, what: &str, h: &[&str], body: &str| { let a = s.ask(method, &format!("/_lyn/admin{what}"), h, body); (a.0, a.1, a.2) };
+        let ada = Admin::sign_in(&s, "ada@example.com", "analytical engine");
+        for what in ["schema", "docs", "rbac", "rbac/inspect?userId=1", "nothing"] {
+            let path = format!("/api/{what}");
+            assert_eq!(ask("GET", &path, &[&ada], "").0, 403, "{what} without X-Lyn-Admin");
+            assert_eq!(ask("GET", &path, &["X-Lyn-Admin: 1"], "").0, 401, "{what} without a session");
+            for h in ["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site", "Origin: https://evil.example.com"] {
+                assert_eq!(ask("GET", &path, &["X-Lyn-Admin: 1", &ada, h], "").0, 403, "{what} {h}");
+            }
+        }
+        assert_eq!(ask("GET", "/api/nothing", &["X-Lyn-Admin: 1", &ada], "").0, 404);
+        assert!(ask("GET", "", &[], "").2.contains("Parity Admin"), "the sign-in page");
+        let (status, head, _) = ask("POST", "/login", &[], "");
+        assert_eq!((status, header(&head, "Allow")), (405, Some("GET, HEAD")));
+        let login = |body: &str| ask("POST", "/api/login", &["X-Lyn-Admin: 1", JSON], body);
+        assert_eq!((login("{}").0, login(r#"{"email":"ada@example.com","password":"no"}"#).0, login(r#"{"email":"bob@example.com","password":"a cup of coffee"}"#).0), (422, 401, 403));
+        assert_eq!(ask("POST", "/api/login", &[JSON], r#"{"email":"ada@example.com","password":"analytical engine"}"#).0, 403, "from another page");
+        assert_eq!(ask("POST", "/api/dev-login", &["X-Lyn-Admin: 1", JSON], r#"{"id":"1"}"#).0, 403, "never in production");
+        assert_eq!(ask("POST", "/api/logout", &["X-Lyn-Admin: 1", JSON, &ada], "{}").2, r#"{"ok":true}"#);
+        assert_eq!(ask("GET", "/api/schema", &["X-Lyn-Admin: 1", &ada], "").0, 401);
+
+        let s = start("access2", &[]);
+        let pick = |id: &str| s.ask("POST", "/_lyn/admin/api/dev-login", &["X-Lyn-Admin: 1", JSON], &format!(r#"{{"id":"{id}"}}"#));
+        assert_eq!((pick("2").0, pick("9").0, pick("").0), (403, 403, 422), "one who isn't an administrator can't be picked");
+        let (status, head, body) = pick("1");
+        assert!(status == 200 && body.contains(r#""email":"ada@example.com""#), "{body}");
+        assert_eq!(s.ask("GET", "/_lyn/admin/api/schema", &["X-Lyn-Admin: 1", &cookie(&head)], "").0, 200);
+    }
+
+    #[test]
+    fn access_control() {
+        let s = start("rbac", &[("ABILITY", "1")]);
+        // (with an ability, somebody has to have it)
+        let refused = s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], r#"{"email":"bob@example.com","password":"a cup of coffee"}"#);
+        assert!(refused.0 == 403 && refused.2.contains("'console.open'"), "{}", refused.2);
+        let a = Admin::new(&s, "ada@example.com", "analytical engine");
+        let r = a.get("rbac");
+        shape(&r, "ok dbAvailable permissions roles groups users");
+        assert_eq!(r["dbAvailable"].as_bool(), Some(true));
+        let refund = named(&r["permissions"], "key", "orders.refund");
+        shape(refund, "key label category description sources isCustom custom");
+        assert_eq!((refund["label"].as_str(), refund["category"].as_str()), (Some("Orders — Refund"), Some("Orders")));
+        shape(&refund["sources"][0], "kind tag component file line");
+        assert_eq!((refund["sources"][0]["kind"].as_str(), refund["sources"][0]["file"].as_str()), (Some("jsx_tag"), Some("ui/components/order_row.lynrs")));
+        assert_eq!(named(&r["users"], "id", "2").to_json_string(), r#"{"id":"2","name":"Bob","email":"bob@example.com","role":"member"}"#);
+
+        let (status, p) = a.ask("POST", "rbac/permissions", r#"{"key":"Reports.View","label":"","category":"","description":"To look"}"#);
+        assert_eq!((status, p["permission"]["key"].as_str(), p["permission"]["label"].as_str(), p["permission"]["custom"].as_bool()), (200, Some("reports.view"), Some("Reports — View"), Some(true)));
+        assert_eq!((a.ask("POST", "rbac/permissions", r#"{"key":"a b"}"#).0, a.ask("DELETE", "rbac/permissions", r#"{"key":"orders.refund"}"#).1["deleted"].as_bool()), (422, Some(false)));
+        let (_, r) = a.ask("POST", "rbac/roles", r#"{"name":"Office","description":"","permissions":["console.open","admin.rbac","orders.see"]}"#);
+        shape(&r, "ok role");
+        shape(&r["role"], "id slug name description permissions permissionCount groupIds groupCount");
+        let role = r["role"]["id"].as_i64().unwrap();
+        assert_eq!((r["role"]["slug"].as_str(), r["role"]["permissions"].to_json_string().as_str()), (Some("office"), r#"["admin.rbac","console.open","orders.see"]"#));
+        let (_, g) = a.ask("POST", "rbac/groups", &format!(r#"{{"name":"Staff","description":"","roleIds":[{role}],"memberIds":["2"]}}"#));
+        shape(&g["group"], "id slug name description roleIds memberIds memberCount roles effectivePermissions");
+        let group = g["group"]["id"].as_i64().unwrap();
+        let i = a.get("rbac/inspect?userId=2&check=orders.see");
+        shape(&i, "ok user roles groups permissions effectivePermissions check");
+        assert_eq!((i["check"].to_json_string().as_str(), i["roles"][0]["sources"].to_json_string().as_str()), (r#"{"key":"orders.see","allowed":true}"#, r#"["group: Staff"]"#));
+        assert_eq!(a.ask("GET", "rbac/inspect", "").0, 400);
+
+        // Bob may hand out what he holds, and no more; Eve may not even look
+        let b = Admin::new(&s, "bob@example.com", "a cup of coffee");
+        assert_eq!(b.ask("POST", "rbac/roles", r#"{"name":"Readers","permissions":["orders.see"]}"#).0, 200);
+        let (status, no) = b.ask("POST", "rbac/roles", r#"{"name":"Boss","permissions":["*"]}"#);
+        assert_eq!((status, no["error"].as_str()), (403, Some("This needs the '*' permission, which your account doesn't have.")));
+        assert_eq!(b.ask("POST", "rbac/roles", r#"{"name":"Shop","permissions":["orders.*"]}"#).0, 403);
+        let ids: Vec<&str> = Vec::from_iter(["admin_rpc:make_order", "admin_rpc:import_orders"].into_iter().filter(|id| b.get("schema").to_json_string().contains(id)));
+        assert_eq!((ids, b.invoke("admin_rpc:make_order", r#"{"title":"Tea"}"#).0), (vec!["admin_rpc:import_orders"], 403), "what he may not do isn't shown");
+        let (_, viewer) = a.ask("POST", "rbac/roles", r#"{"name":"Viewer","permissions":["console.open"]}"#);
+        a.ask("POST", "rbac/groups", &format!(r#"{{"name":"Viewers","roleIds":[{}],"memberIds":["3"]}}"#, viewer["role"]["id"].to_json_string()));
+        let e = Admin::new(&s, "eve@example.com", "a cup of coffee");
+        let (status, no) = e.ask("GET", "rbac", "");
+        assert!(status == 403 && no["error"].as_str().unwrap().contains("'admin.rbac'"), "{}", no.to_json_string());
+
+        assert_eq!(a.ask("DELETE", "rbac/groups", &format!(r#"{{"id":{group}}}"#)).1.to_json_string(), r#"{"ok":true,"deleted":true}"#);
+        assert_eq!(b.ask("GET", "schema", "").0, 403, "his ability went with the group");
+        assert_eq!((a.ask("DELETE", "rbac/roles", &format!(r#"{{"id":{role}}}"#)).0, a.ask("DELETE", "rbac/roles", "{}").0, a.ask("GET", "rbac/roles", "").0), (200, 400, 405));
+    }
+}

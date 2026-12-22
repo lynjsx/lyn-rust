@@ -1,0 +1,12 @@
+{
+  "name": "Parity",
+  "pages": "ui/pages",
+  "components": "ui/components",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "bootstrap": "app/boot.rs",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
+}

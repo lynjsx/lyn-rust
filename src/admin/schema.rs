@@ -133,7 +133,9 @@ impl AdminPanel {
             return only("GET");
         }
         let params = self.params.read().unwrap().clone();
-        let mut items: Vec<(AdminItem, ItemMore, String)> = self.items.read().unwrap().iter().filter(|(i, _)| self.may_use(req, i)).map(|(i, m)| (i.clone(), m.clone(), full_id(i, m))).collect();
+        // (without a rule about who may use the Console, everything is shown, and `invoke` says what somebody lacks)
+        let some = self.has_guard() || self.ability().is_some();
+        let mut items: Vec<(AdminItem, ItemMore, String)> = self.items.read().unwrap().iter().filter(|(i, _)| !some || self.may_use(req, i)).map(|(i, m)| (i.clone(), m.clone(), full_id(i, m))).collect();
         for (i, _, _) in &mut items {
             if i.title.trim().is_empty() {
                 i.title = humanize(&i.id);

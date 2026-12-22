@@ -254,8 +254,10 @@ impl AdminPanel {
     }
 
     /// Where the app has its accounts, for signing in and for Access Control.
-    pub fn set_people(&self, people: People) {
-        *self.people.write().unwrap() = people;
+    pub fn set_people(&self, mut people: People) {
+        let mut old = self.people.write().unwrap();
+        people.auth = people.auth.or(old.auth.take()); // (what `attach_auth` gave)
+        *old = people;
     }
 
     /// Keeps the sessions of the Console in the app's database: a restart signs nobody out, and several processes share

@@ -470,8 +470,12 @@ fn refusal(res: &Response) -> RpcError {
     RpcError::new(status, said.filter(|s| !s.trim().is_empty() && s.len() <= 500).unwrap_or_else(|| if status == 401 { "Please sign in".into() } else { "Forbidden".into() }))
 }
 
+fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+}
+
 fn failed(production: bool, what: &str, e: Box<dyn std::any::Any + Send>) -> Response {
-    let message = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+    let message = panic_text(&*e);
     eprintln!("[lyn] {} panicked: {}", what, message);
     note_error(&format!("{} panicked: {}", what, message));
     render_error_page(production, &format!("{} panicked", what), &message, None, None)
@@ -843,10 +847,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             group_order: a.group_order,
             asks: a.guard.ability.or(a.guard.permissions.first().copied()).map(Into::into),
             call: Some(Arc::new(move |req, args| {
-                catch_unwind(AssertUnwindSafe(|| run_for_console(&s, a, &mut s.in_console(req), args))).unwrap_or_else(|e| {
-                    let _ = failed(production, a.name, e);
-                    Err(RpcError::internal(format!("{}() panicked: the server's log says where", a.name)))
-                })
+                run_for_console(&s, a, &s.in_console(req), args)
             })),
         };
         admin.register_found(item, more);
@@ -979,7 +980,16 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
 }
 
 /// Runs a function for the Console, with the values of its form by their names.
-fn run_for_console(s: &Shared, a: &'static Admin, req: &mut Request, args: &Json) -> Result<AdminAnswer, RpcError> {
+fn run_for_console(s: &Shared, a: &'static Admin, req: &Request, args: &Json) -> Result<AdminAnswer, RpcError> {
+    // (in production the Console only says that it went wrong)
+    fn safely<T>(name: &str, f: impl FnOnce() -> Result<T, RpcError>) -> Result<T, RpcError> {
+        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|e| {
+            let why = format!("{}() panicked: {}", name, panic_text(&*e));
+            eprintln!("[lyn] {}", why);
+            note_error(&why);
+            Err(RpcError::internal(why))
+        })
+    }
     let here = |name: &str, file: &str| a.name == name && a.file == file;
     // (an endpoint and a server function guard themselves; so does the page, when it calls them where they are)
     if let Some(e) = s.spec.endpoints.iter().find(|e| here(e.name, e.file)) {
@@ -996,15 +1006,15 @@ fn run_for_console(s: &Shared, a: &'static Admin, req: &mut Request, args: &Json
         }
         s.check(&e.guard, e.name, &r).map_err(|x| RpcError::new(x.status, x.message))?;
         let call = |r: &mut Request| (e.call)(r).unwrap_or_else(|r| r);
-        return Ok(AdminAnswer::Response(s.around(&e.guard, e.name, &mut r, &call).unwrap_or_else(|| call(&mut r))));
+        return safely(a.name, || Ok(AdminAnswer::Response(s.around(&e.guard, e.name, &mut r, &call).unwrap_or_else(|| call(&mut r)))));
     }
     s.check(&a.guard, a.name, req).map_err(|r| RpcError::new(r.status, r.message))?;
     if let Some(r) = s.spec.rpcs.iter().find(|r| here(r.name, r.file)) {
         let list: Vec<Json> = r.params.iter().map(|p| args.get(p).cloned().unwrap_or(Json::Null)).collect();
-        return s.around_call(&r.guard, r.name, req, &|req| (r.call)(req, &list)).map(AdminAnswer::Value);
+        return s.around_call(&r.guard, r.name, req, &|req| safely(r.name, || (r.call)(req, &list))).map(AdminAnswer::Value);
     }
     let call = a.call.ok_or_else(|| RpcError::internal(format!("{} has no function", a.name)))?;
-    s.around_call(&a.guard, a.name, req, &|r| call(r, args)).map(AdminAnswer::Value)
+    s.around_call(&a.guard, a.name, req, &|r| safely(a.name, || call(r, args))).map(AdminAnswer::Value)
 }
 
 /// The app's pages and functions, for Studio.

@@ -20,6 +20,12 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
     // An app whose own users include its admins
     if s.env.get("BOSS").is_some() {
         s.admins(|req| req.cookie("who") == Some("boss"));
+        // (whom the Console lets in isn't an administrator yet: who may give roles says so with a permission)
+        if s.env.get("BOSS").as_deref() == Some("rbac") {
+            let role = s.permissions.create_role("Boss", "boss", "")?;
+            s.permissions.set_role_permissions(role.id, vec!["admin.rbac".into()])?;
+            s.permissions.assign_role_to_user("boss", role.id)?;
+        }
     }
 
     // (there is none in a build without SQLite)

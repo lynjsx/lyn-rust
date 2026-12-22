@@ -35,7 +35,7 @@ fn runs_the_apps_own_rust() {
     assert_eq!(renamed, r#"{"ok":true,"result":{"id":1,"title":"b","points":2,"level":"Low","tags":[]}}"#);
     for (f, args, status, says) in [
         ("shout", "[3]", 422, "text must be a string"),
-        ("shout", r#"["a","b"]"#, 400, "takes 1 values"),
+        ("shout", r#"["a","b"]"#, 400, "expected at most 1 arguments"),
         ("rename", r#"[{"id":1.5},"b"]"#, 422, "task id must be a whole number"),
         ("half", "[3]", 422, "3 is odd"),
         // No browser code calls this one, so no browser can
@@ -158,7 +158,7 @@ fn the_admin_console_and_its_functions_are_closed() {
         let invoke = {
             let mut h = h.clone();
             h.push("Content-Type: application/json");
-            s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#)
+            s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"admin_rpc:forget_all","args":{}}"#)
         };
         [{ let a = s.ask("GET", "/api/everyone", who, ""); (a.0, a.2) }, { let a = s.ask("GET", "/_lyn/admin/api/schema", &h, ""); (a.0, a.2) }, (invoke.0, invoke.2)]
     };
@@ -182,7 +182,7 @@ fn the_admin_console_and_its_functions_are_closed() {
         assert_eq!(dev.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, 403);
     }
     // One with a permission of its own asks for that too, and the Console is the only way to it
-    let readers = |who: &str| dev.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json", who], r#"{"id":"for_readers","args":{}}"#);
+    let readers = |who: &str| dev.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json", who], r#"{"id":"admin_rpc:for_readers","args":{}}"#);
     assert!(readers("Cookie: who=ann").2.contains("41"));
     for who in ["Cookie: who=bob", "X-Nobody: 1"] {
         assert!(!readers(who).2.contains("41"), "{who}");
@@ -196,7 +196,7 @@ fn the_admin_console_and_its_functions_are_closed() {
                 assert!(matches!(status, 401 | 403), "{who:?} {status} {body}");
             }
         }
-        let login = |password: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"password":"{password}"}}"#));
+        let login = |password: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"username":"admin","password":"{password}"}}"#));
         assert_eq!(login("guess").0, 401);
         let (status, head, _) = login("open sesame");
         assert_eq!(status, 200);
@@ -215,7 +215,7 @@ fn the_admin_console_and_its_functions_are_closed() {
 #[test]
 fn the_admin_callback_keeps_ordinary_users_out() {
     for production in [false, true] {
-        let mut env = vec![("BOSS", "1")];
+        let mut env = vec![("BOSS", "rbac")];
         if production {
             env.extend([("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]);
         }
@@ -225,18 +225,23 @@ fn the_admin_callback_keeps_ordinary_users_out() {
             [
                 s.ask("GET", "/_lyn/admin/api/schema", &h, "").0,
                 s.ask("GET", "/_lyn/admin/api/rbac", &h, "").0,
-                s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#).0,
+                s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"admin_rpc:forget_all","args":{}}"#).0,
                 s.ask("GET", "/api/everyone", &h, "").0,
             ]
         };
         assert_eq!(all("Cookie: who=boss"), [200; 4]);
+        env[0].1 = "1";
+        let roles = Server::start(APP, &env).ask("GET", "/_lyn/admin/api/rbac", &["X-Lyn-Admin: 1", "Cookie: who=boss"], "");
+        assert!(roles.0 == 403 && roles.2.contains("'admin.rbac'"), "{}", roles.2);
         for who in ["Cookie: who=ann", "Cookie: who=bob", "Cookie: who=admin@localhost", "X-Nobody: 1"] {
             assert!(all(who).iter().all(|s| matches!(s, 401 | 403)), "{who} {:?} production: {production}", all(who));
         }
         // (ann may read notes: she is signed in, just not an admin)
         assert_eq!(s.rpc("notes", "[]", &["Cookie: who=ann"]).0, 200);
         let h = ["X-Lyn-Admin: 1", "Content-Type: application/json", "Cookie: who=ann"];
-        assert_eq!(s.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, if production { 403 } else { 200 });
+        // Picking an administrator without a password is for accounts that are one's
+        let pick = |body: &str| s.ask("POST", "/_lyn/admin/api/dev-login", &h, body).0;
+        assert_eq!((pick("{}"), pick(r#"{"id":"ann"}"#), pick(r#"{"id":"boss"}"#)), if production { (403, 403, 403) } else { (422, 403, 403) });
     }
 }
 
@@ -294,7 +299,7 @@ fn jobs_and_tasks_are_the_apps() {
     let after = s.ask("POST", "/api/visits", &["Content-Type: application/json"], r#"{"page":"/jobs"}"#).2;
     assert_eq!(after, (before + 1).to_string());
     assert!(app(&["schedule:list"]).contains("tidy"));
-    let db = lyn::db::Connection::open_sqlite(dir.join("app.db").to_str().unwrap(), true).unwrap();
+    let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     let queue = lyn::queue::Queue::with_sqlite(db).unwrap();
     queue.dispatch("mark", lyn::Json::from_pairs([("page", lyn::Json::from("/jobs"))]), Default::default()).unwrap();
     assert_eq!(app(&["queue:work"]), "1 job(s) done\n");

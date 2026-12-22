@@ -1,0 +1,27 @@
+#[route("GET", "/")]
+#[middleware("stamp")]
+pub fn Home() -> Node {
+    let mut said = state("");
+    return (
+        <main>
+            <h1>Orders</h1>
+            <OrderRow title="Tea" total={4.5} />
+            <button onClick={|| said = greet("you")}>Greet</button>
+            <p>{said}</p>
+        </main>
+    );
+}
+
+/// Said to whoever asks.
+pub fn greet(name: String) -> String {
+    crate::bootstrap::cache().remember("greeting", 60, || Ok(lyn::Json::from("Hello"))).unwrap().to_string_value() + ", " + &name
+}
+
+#[route("GET", "/api/orders")]
+pub fn orders(first: Option<i64>) -> Result<i64, String> {
+    crate::bootstrap::db().scalar_int("SELECT COUNT(*) FROM orders WHERE id >= ?", &[first.unwrap_or(0).into()])
+}
+
+#[route("GET", "/api/secret")]
+#[auth("orders.see")]
+pub fn secret() -> i64 { 42 }
