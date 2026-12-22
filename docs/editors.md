@@ -4,7 +4,7 @@
 
 | Feature | What it does |
 | --- | --- |
-| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. Errors of `rustc` aren't found: see [below](#errors-in-rust-code). |
+| Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. When it finds nothing, `rustc`'s errors too: names that aren't declared, types that don't fit. See [below](#errors-in-rust-code). |
 | Hover | What a name is: the signature, guards and comment of a function, component or type of the project, the `let` of a state, and what Lyn's own words do. It doesn't know the types of Rust expressions |
 | Go to definition | For the same names, in this file or another `.lynrs` file. Not in `.rs` files |
 | Completion | Lyn's functions and attributes. The same list everywhere; names from your code aren't in it |
@@ -53,7 +53,14 @@ comment-token = "//"
 
 ## Errors in Rust code
 
-rust-analyzer doesn't read `.lynrs` files. Keep `lynrs serve` in a terminal: it shows `rustc`'s errors a second or two after you save, with the line in your file. `lynrs check --full` shows them once.
+rust-analyzer doesn't read `.lynrs` files. The language server has `rustc` check the app instead, as `lynrs check --full`
+does, with the text in the editor: a moment after you stop typing, and only when Lyn itself finds nothing wrong. Its errors
+are shown at their line of the `.lynrs` file, on the name they are about. The package it checks is in `.lyn-cache/lsp`: the
+first check compiles lyn-rust too and takes a while (as long as a first `cargo check`), the ones after it a second or two.
+It needs Rust, and the sources of lyn-rust that `lynrs serve` needs; without them the server says so once in its log and
+shows Lyn's errors only. `LYN_LSP_RUSTC=0` turns it off.
+
+`lynrs serve` in a terminal shows the same errors after you save. `lynrs check --full` shows them once.
 
 The setup file and its modules are plain Rust. For completion in them, open the package that Lyn makes of the app, `.lyn-cache/app`, as a second folder in your editor: it names your setup file by its
 path, so rust-analyzer finds it. `lynrs serve` or `lynrs cache` must have run once. In VS Code, add it to the settings instead:

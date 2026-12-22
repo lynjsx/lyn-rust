@@ -1,10 +1,19 @@
 //! Built-in LSP 3.17 stdio Language Server (`lynrs lsp`) for `.lynrs` files.
 //! Supports `initialize`, `didOpen`, `didChange`, `didClose` (publishing live compile diagnostics),
 //! `completion`, `hover`, `definition` and `documentSymbol` across VS Code, Neovim, Zed, Helix, and Sublime.
+//!
+//! Lyn's own errors are published at once. When there are none, `cargo check` of the app (as `lynrs check --full`
+//! does it) runs on another thread a moment after the last change, and what `rustc` says about the file is published
+//! with them: names that aren't declared, types that don't fit, and the like.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use crate::compiler::DiagnosticSeverity;
 use crate::json::Json;
@@ -28,6 +37,136 @@ const LYN_WORDS: [(&str, &str); 12] = [
 pub struct LspServer {
     docs: BTreeMap<String, String>,
     shutdown: bool,
+    /// The checks with `rustc`, if this server makes them
+    host: Option<HostChecks>,
+}
+
+/// How long the editor is to be still before `rustc` checks, and how long a check may take at most (the first builds
+/// lyn-rust too).
+const QUIET: Duration = Duration::from_millis(400);
+const LIMIT: Duration = Duration::from_secs(300);
+
+/// The thread that has `rustc` check the open files, and how far each file has come.
+struct HostChecks {
+    jobs: Sender<Job>,
+    /// For each open file, how often it has changed: a check of an older text says nothing
+    turns: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+struct Job {
+    uri: String,
+    turn: u64,
+    /// What Lyn said about it, published again with what `rustc` says
+    lyn: Vec<Json>,
+    /// The open files, as the editor has them
+    docs: BTreeMap<String, String>,
+}
+
+impl HostChecks {
+    /// Starts the thread; what it publishes goes to `out`.
+    fn start(out: Sender<Json>) -> Self {
+        let (jobs, todo) = mpsc::channel::<Job>();
+        let turns = Arc::new(Mutex::new(BTreeMap::new()));
+        let seen = Arc::clone(&turns);
+        thread::spawn(move || host_thread(&todo, &seen, &out));
+        Self { jobs, turns }
+    }
+
+    /// One more text of a file: the turn of it.
+    fn changed(&self, uri: &str) -> u64 {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let n = turns.entry(uri.to_string()).or_insert(0);
+        *n += 1;
+        *n
+    }
+}
+
+fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: &Sender<Json>) {
+    // (that it can't check is said once, on stderr, which editors keep as the server's log)
+    static SAID: AtomicBool = AtomicBool::new(false);
+    while let Ok(first) = todo.recv() {
+        let mut latest = BTreeMap::new();
+        latest.insert(first.uri.clone(), first);
+        while let Ok(j) = todo.recv_timeout(QUIET) {
+            latest.insert(j.uri.clone(), j);
+        }
+        for (uri, job) in latest {
+            let current = |turns: &BTreeMap<String, u64>| turns.get(&uri) == Some(&job.turn);
+            if !current(&turns.lock().unwrap_or_else(|e| e.into_inner())) {
+                continue;
+            }
+            let open: BTreeMap<PathBuf, String> = job.docs.iter().map(|(u, t)| (path_of(u), t.clone())).collect();
+            let found = match crate::native::run::rust_errors(&path_of(&uri), &open, LIMIT) {
+                Ok(found) => found,
+                Err(crate::native::run::CannotCheck(why)) => {
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        eprintln!("[lynrs lsp] rustc does not check the files: {}", why);
+                    }
+                    continue;
+                }
+            };
+            if found.is_empty() {
+                continue;
+            }
+            let text = job.docs.get(&uri).map_or("", String::as_str);
+            let mut all = job.lyn;
+            all.extend(found.iter().map(|e| rustc_diagnostic(text, e)));
+            let turns = turns.lock().unwrap_or_else(|e| e.into_inner());
+            if current(&turns) {
+                let _ = out.send(publish(&uri, all));
+            }
+        }
+    }
+}
+
+/// An error of `rustc` as the editor shows it: on what it marks, when that is in the line, or else on the line. (The
+/// names that the browser's code of a closure uses are checked on the closure's first line: a name that is there only
+/// once below it is shown where it is.)
+fn rustc_diagnostic(text: &str, e: &crate::native::run::RustError) -> Json {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let n = e.line.saturating_sub(1).min(lines.len().saturating_sub(1));
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (where it is in a line, as a whole)
+    let places = |line: &str| -> Vec<usize> {
+        if e.snippet.trim().is_empty() {
+            return Vec::new();
+        }
+        line.match_indices(e.snippet.as_str())
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                let (b, s) = (line.as_bytes(), e.snippet.as_bytes());
+                !(word(s[0]) && at > 0 && word(b[at - 1])) && !(word(s[s.len() - 1]) && b.get(at + s.len()).is_some_and(|c| word(*c)))
+            })
+            .collect()
+    };
+    let here = places(lines.get(n).copied().unwrap_or(""));
+    let found = match here.as_slice() {
+        [at] => Some((n, *at)),
+        [] => {
+            let below: Vec<(usize, usize)> = lines.iter().enumerate().skip(n + 1).flat_map(|(i, l)| places(l).into_iter().map(move |at| (i, at))).collect();
+            (below.len() == 1 && e.snippet.bytes().all(word)).then(|| below[0])
+        }
+        _ => None,
+    };
+    let (n, start, end) = match found {
+        Some((n, at)) => (n, at, at + e.snippet.len()),
+        None => {
+            let line = lines.get(n).copied().unwrap_or("");
+            (n, line.len() - line.trim_start().len(), line.trim_end().len())
+        }
+    };
+    let line = lines.get(n).copied().unwrap_or("");
+    let at = |c: usize| Json::from_pairs([("line", Json::Int(n as i64)), ("character", Json::Int(line[..c].encode_utf16().count() as i64))]);
+    let mut item = Json::from_pairs([
+        ("range", Json::from_pairs([("start", at(start)), ("end", at(end.max(start)))])),
+        ("severity", Json::Int(1)),
+        ("source", Json::from("rustc")),
+        ("message", Json::from(e.message.as_str())),
+    ]);
+    if !e.code.is_empty() {
+        item.insert("code", Json::from(e.code.as_str()));
+    }
+    item
 }
 
 impl Default for LspServer {
@@ -37,29 +176,69 @@ impl Default for LspServer {
 }
 
 impl LspServer {
+    /// A server of Lyn's own errors only.
     pub fn new() -> Self {
         Self {
             docs: BTreeMap::new(),
             shutdown: false,
+            host: None,
         }
+    }
+
+    /// A server that has `rustc` check the files too: what it says later is sent to `out`.
+    pub fn with_host_checks(out: Sender<Json>) -> Self {
+        Self { host: Some(HostChecks::start(out)), ..Self::new() }
     }
 
     pub fn run_stdio(&mut self) -> io::Result<()> {
         let stdin = io::stdin();
-        let stdout = io::stdout();
         let mut reader = BufReader::new(stdin.lock());
-        let mut writer = stdout.lock();
+        // (one thread writes, as the checks publish what they find while a request is answered)
+        let (out, outbox) = mpsc::channel::<Json>();
+        let writer = thread::spawn(move || -> io::Result<()> {
+            let stdout = io::stdout();
+            let mut w = stdout.lock();
+            for m in outbox {
+                write_lsp_message(&mut w, &m)?;
+            }
+            Ok(())
+        });
+        if std::env::var("LYN_LSP_RUSTC").as_deref() != Ok("0") {
+            self.host = Some(HostChecks::start(out.clone()));
+        }
 
         while let Some(msg) = read_lsp_message(&mut reader)? {
             let responses = self.handle_message(&msg);
             for r in responses {
-                write_lsp_message(&mut writer, &r)?;
+                if out.send(r).is_err() {
+                    break;
+                }
             }
             if msg.get("method").and_then(Json::as_str) == Some("exit") {
                 break;
             }
         }
+        self.host = None;
+        drop(out);
+        // (what is still to be said; a check that runs isn't waited for)
+        if writer.is_finished() {
+            return writer.join().unwrap_or(Ok(()));
+        }
+        thread::sleep(Duration::from_millis(50));
         Ok(())
+    }
+
+    /// Lyn's errors in a file, published now; and, when there are none, a check with `rustc` later.
+    fn opened(&mut self, uri: String, text: String) -> Vec<Json> {
+        self.docs.insert(uri.clone(), text.clone());
+        let lyn = lyn_diagnostics(&uri, &text);
+        if let Some(h) = &self.host {
+            let turn = h.changed(&uri);
+            if lyn.is_empty() {
+                let _ = h.jobs.send(Job { uri: uri.clone(), turn, lyn: lyn.clone(), docs: self.docs.clone() });
+            }
+        }
+        vec![publish(&uri, lyn)]
     }
 
     /// The word that a request is about.
@@ -123,8 +302,7 @@ impl LspServer {
                 if let Some(td) = params.get("textDocument") {
                     let uri = td.get("uri").and_then(Json::as_str).unwrap_or("").to_string();
                     let text = td.get("text").and_then(Json::as_str).unwrap_or("").to_string();
-                    self.docs.insert(uri.clone(), text.clone());
-                    return vec![publish_diagnostics(&uri, &text)];
+                    return self.opened(uri, text);
                 }
                 vec![]
             }
@@ -137,8 +315,7 @@ impl LspServer {
                     .to_string();
                 if let Some(changes) = params.get("contentChanges").and_then(Json::as_array) {
                     if let Some(last) = changes.last().and_then(|c| c.get("text")).and_then(Json::as_str) {
-                        self.docs.insert(uri.clone(), last.to_string());
-                        return vec![publish_diagnostics(&uri, last)];
+                        return self.opened(uri, last.to_string());
                     }
                 }
                 vec![]
@@ -150,6 +327,9 @@ impl LspServer {
                     .and_then(Json::as_str)
                 {
                     self.docs.remove(uri);
+                    if let Some(h) = &self.host {
+                        h.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
+                    }
                 }
                 vec![]
             }
@@ -365,9 +545,9 @@ impl Word {
     }
 }
 
-fn publish_diagnostics(uri: &str, text: &str) -> Json {
+fn lyn_diagnostics(uri: &str, text: &str) -> Vec<Json> {
     let found = crate::native::run::check_file(&path_of(uri), text);
-    let diags: Vec<Json> = found
+    found
         .into_iter()
         .map(|d| {
             let mut start = Json::object();
@@ -391,7 +571,10 @@ fn publish_diagnostics(uri: &str, text: &str) -> Json {
             item.insert("message", Json::from(d.message));
             item
         })
-        .collect();
+        .collect()
+}
+
+fn publish(uri: &str, diags: Vec<Json>) -> Json {
     let mut params = Json::object();
     params.insert("uri", Json::from(uri));
     params.insert("diagnostics", Json::Array(diags));
@@ -458,6 +641,71 @@ mod tests {
         .unwrap();
         let diags = srv.handle_message(&open);
         assert!(diags[0].to_json_string().contains("LYNRS002"));
+    }
+
+    /// The diagnostics of a publish
+    fn said(publish: &Json) -> Vec<(i64, i64, i64, String, String)> {
+        let list = publish["params"]["diagnostics"].as_array().map(<[Json]>::to_vec).unwrap_or_default();
+        list.iter()
+            .map(|d| {
+                let at = |p: &str, k: &str| d["range"][p][k].as_i64().unwrap_or(-1);
+                (at("start", "line"), at("start", "character"), at("end", "character"), d["source"].as_str().unwrap_or("").to_string(), d["message"].as_str().unwrap_or("").to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rustc_says_what_lyn_does_not() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp rustc {}", crate::crypto::random_hex(6).unwrap()));
+        std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+        std::fs::write(dir.join("lyn.json"), "{}").unwrap();
+        let clean = "pub fn Index() -> Node {\n    let mut n = state(0);\n    let total = n * 2;\n    return (<div><p>{total}</p><button onClick={|| n += 1}>add</button></div>);\n}\n";
+        let file = dir.join("ui/pages/index.lynrs");
+        std::fs::write(&file, clean).unwrap();
+        let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+        let check = |text: &str| {
+            let open = BTreeMap::from([(file.clone(), text.to_string())]);
+            crate::native::run::rust_errors(&file, &open, LIMIT).unwrap_or_else(|e| panic!("{}", e.0))
+        };
+
+        // (c) a clean page: nothing
+        assert!(check(clean).is_empty());
+        // (a) a name that isn't declared: at its line, and on it
+        let undefined = clean.replace("n * 2", "nosuchvar * 2");
+        let found = check(&undefined);
+        assert_eq!(found.len(), 1, "{:?}", found);
+        assert_eq!((found[0].line, found[0].code.as_str(), found[0].message.as_str()), (3, "E0425", "cannot find value `nosuchvar` in this scope"));
+        assert_eq!(said(&publish(&uri, vec![rustc_diagnostic(&undefined, &found[0])])), vec![(2, 16, 25, "rustc".into(), "cannot find value `nosuchvar` in this scope".into())]);
+        // ... the type of what is given
+        let found = check(&clean.replace("let total = n * 2;", "let total: String = n * 2;"));
+        assert_eq!((found.len(), found[0].line, found[0].code.as_str()), (1, 3, "E0308"), "{:?}", found);
+        // ... a name the browser's code of a closure reads: rustc says it of the closure's line, the editor shows it where it is
+        let closure = "pub fn Index() -> Node {\n    let mut n = state(0);\n    let add = || {\n        n += nosuchvar;\n    };\n    return (<button onClick={add}>{n}</button>);\n}\n";
+        let found = check(closure);
+        assert_eq!(said(&publish(&uri, found.iter().map(|e| rustc_diagnostic(closure, e)).collect())), vec![(3, 13, 22, "rustc".into(), "cannot find value `nosuchvar` in this scope".into())]);
+
+        // The server: Lyn's errors at once, then rustc's when there are none
+        let (out, inbox) = mpsc::channel();
+        let mut srv = LspServer::with_host_checks(out);
+        let open = |srv: &mut LspServer, text: &str| {
+            let doc = Json::from_pairs([("uri", Json::from(uri.as_str())), ("text", Json::from(text))]);
+            srv.handle_message(&Json::from_pairs([("method", Json::from("textDocument/didOpen")), ("params", Json::from_pairs([("textDocument", doc)]))])).remove(0)
+        };
+        assert!(said(&open(&mut srv, &undefined)).is_empty());
+        let later = inbox.recv_timeout(LIMIT).expect("rustc's errors");
+        assert_eq!(said(&later), vec![(2, 16, 25, "rustc".into(), "cannot find value `nosuchvar` in this scope".into())]);
+        // (b) a trailing `+`: Lyn's parser says it, at its line, and rustc isn't asked
+        let plus = said(&open(&mut srv, &clean.replace("n * 2;", "n * 2 +;")));
+        assert_eq!((plus.len(), plus[0].0, plus[0].3.as_str()), (1, 2, "lynrs"), "{:?}", plus);
+        // (c) and a clean page: nothing, then or later
+        assert!(said(&open(&mut srv, clean)).is_empty());
+        assert!(inbox.recv_timeout(QUIET * 10).is_err());
+        // A check of a text that has changed since says nothing
+        open(&mut srv, &undefined);
+        open(&mut srv, clean);
+        assert!(inbox.recv_timeout(QUIET * 10).is_err());
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
