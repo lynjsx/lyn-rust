@@ -69,6 +69,32 @@ jobs:
             ./target/debug/lynrs check "$app" --full
           done
 
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Install SQLite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      # Fails below the minimum that the script has. (With the tests that cargo test leaves out: a release build)
+      - name: The tests run enough of src/, also inside the apps that they start
+        run: node tests/coverage.mjs -- --include-ignored
+
   runtime:
     name: browser runtime (dist up to date)
     runs-on: ubuntu-latest

@@ -49,7 +49,7 @@ const LIMIT: Duration = Duration::from_secs(300);
 /// The thread that has `rustc` check the open files, and how far each file has come.
 struct HostChecks {
     jobs: Sender<Job>,
-    /// For each open file, how often it has changed: a check of an older text says nothing
+    /// For each file, how often it has changed, been opened or closed: a check of an older text says nothing
     turns: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
@@ -63,12 +63,12 @@ struct Job {
 }
 
 impl HostChecks {
-    /// Starts the thread; what it publishes goes to `out`.
-    fn start(out: Sender<Json>) -> Self {
+    /// Starts the thread; what it publishes goes to `out`. A check may take `limit` at most.
+    fn start(out: Sender<Json>, limit: Duration) -> Self {
         let (jobs, todo) = mpsc::channel::<Job>();
         let turns = Arc::new(Mutex::new(BTreeMap::new()));
         let seen = Arc::clone(&turns);
-        thread::spawn(move || host_thread(&todo, &seen, &out));
+        thread::spawn(move || host_thread(&todo, &seen, &out, limit));
         Self { jobs, turns }
     }
 
@@ -81,7 +81,7 @@ impl HostChecks {
     }
 }
 
-fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: &Sender<Json>) {
+fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: &Sender<Json>, limit: Duration) {
     // (that it can't check is said once, on stderr, which editors keep as the server's log)
     static SAID: AtomicBool = AtomicBool::new(false);
     while let Ok(first) = todo.recv() {
@@ -96,7 +96,7 @@ fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: 
                 continue;
             }
             let open: BTreeMap<PathBuf, String> = job.docs.iter().map(|(u, t)| (path_of(u), t.clone())).collect();
-            let found = match crate::native::run::rust_errors(&path_of(&uri), &open, LIMIT) {
+            let found = match crate::native::run::rust_errors(&path_of(&uri), &open, limit) {
                 Ok(found) => found,
                 Err(crate::native::run::CannotCheck(why)) => {
                     if !SAID.swap(true, Ordering::Relaxed) {
@@ -187,7 +187,13 @@ impl LspServer {
 
     /// A server that has `rustc` check the files too: what it says later is sent to `out`.
     pub fn with_host_checks(out: Sender<Json>) -> Self {
-        Self { host: Some(HostChecks::start(out)), ..Self::new() }
+        Self { host: Some(HostChecks::start(out, LIMIT)), ..Self::new() }
+    }
+
+    /// The same, with checks that may take `limit` at most.
+    #[cfg(test)]
+    fn with_host_checks_limit(out: Sender<Json>, limit: Duration) -> Self {
+        Self { host: Some(HostChecks::start(out, limit)), ..Self::new() }
     }
 
     pub fn run_stdio(&mut self) -> io::Result<()> {
@@ -204,7 +210,7 @@ impl LspServer {
             Ok(())
         });
         if std::env::var("LYN_LSP_RUSTC").as_deref() != Ok("0") {
-            self.host = Some(HostChecks::start(out.clone()));
+            self.host = Some(HostChecks::start(out.clone(), LIMIT));
         }
 
         while let Some(msg) = read_lsp_message(&mut reader)? {
@@ -327,9 +333,12 @@ impl LspServer {
                     .and_then(Json::as_str)
                 {
                     self.docs.remove(uri);
+                    // (a check that is waiting says nothing, also when the file is opened again before it runs)
                     if let Some(h) = &self.host {
-                        h.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
+                        h.changed(uri);
                     }
+                    // (the editor keeps a closed file's errors, rustc's too, until they are cleared)
+                    return vec![publish(uri, Vec::new())];
                 }
                 vec![]
             }
@@ -615,7 +624,8 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Json>> {
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
-    Ok(Json::parse(&text).ok())
+    // (a message that isn't JSON is passed over, not the end of the session)
+    Ok(Some(Json::parse(&text).unwrap_or(Json::Null)))
 }
 
 fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) -> io::Result<()> {
@@ -737,6 +747,203 @@ mod tests {
         let there = ask("textDocument/definition", 2, "teas");
         assert_eq!((there[0]["uri"].as_str().unwrap(), there[0]["range"]["start"]["line"].as_i64()), (uri("ui/shop.lynrs").as_str(), Some(7)));
         assert_eq!(ask("textDocument/definition", 4, "n}")[0]["range"]["start"]["line"].as_i64(), Some(3));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A project in a new temporary folder, with `ui/pages/index.lynrs`: its folder, the page and its URI.
+    fn project(name: &str, page: &str) -> (PathBuf, PathBuf, String) {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp {} {}", name, crate::crypto::random_hex(6).unwrap()));
+        std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+        std::fs::write(dir.join("lyn.json"), "{}").unwrap();
+        let file = dir.join("ui/pages/index.lynrs");
+        std::fs::write(&file, page).unwrap();
+        let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+        (dir, file, uri)
+    }
+
+    fn message(method: &str, params: Json) -> Json {
+        Json::from_pairs([("jsonrpc", Json::from("2.0")), ("method", Json::from(method)), ("params", params)])
+    }
+
+    fn doc(uri: &str) -> Json {
+        Json::from_pairs([("textDocument", Json::from_pairs([("uri", Json::from(uri))]))])
+    }
+
+    const CLEAN: &str = "pub fn Index() -> Node {\n    let mut n = state(0);\n    let total = n * 2;\n    return (<div><p>{total}</p><button onClick={|| n += 1}>add</button></div>);\n}\n";
+
+    fn error(line: usize, snippet: &str, code: &str) -> crate::native::run::RustError {
+        crate::native::run::RustError { file: "ui/pages/index.lynrs".into(), line, code: code.into(), message: "m".into(), text: String::new(), snippet: snippet.into() }
+    }
+
+    /// Where an error of rustc is shown: odd lines and snippets, without running rustc.
+    #[test]
+    fn rustc_errors_are_shown_on_what_they_mark() {
+        let place = |text: &str, e: &crate::native::run::RustError| {
+            let d = rustc_diagnostic(text, e);
+            let at = |p: &str, k: &str| d["range"][p][k].as_i64().unwrap_or(-1);
+            (at("start", "line"), at("start", "character"), at("end", "character"), d["code"].as_str().map(str::to_string))
+        };
+        // Once in its line: on it, in UTF-16 units ("é" is 1, "😀" is 2)
+        assert_eq!(place("let a = \"é😀\" + nosuch;\n", &error(1, "nosuch", "E0425")), (0, 16, 22, Some("E0425".into())));
+        // A name inside another word isn't it
+        assert_eq!(place("    nosuchvar + nosuch\n", &error(1, "nosuch", "")), (0, 16, 22, None));
+        // Twice in its line, or nothing marked: the whole line, without its indent
+        assert_eq!(place("    nosuch + nosuch  \n", &error(1, "nosuch", "")).1, 4);
+        assert_eq!(place("    nosuch + nosuch  \n", &error(1, "nosuch", "")).2, 19);
+        assert_eq!(place("    let x = 1;\n", &error(1, "  ", "")), (0, 4, 14, None));
+        // Windows line endings: the \r isn't in the line
+        assert_eq!(place("a\r\n    nosuch;\r\n", &error(2, "nosuch", "")), (1, 4, 10, None));
+        assert_eq!(place("a\r\n    let x = 1;\r\n", &error(2, "zzz", "")), (1, 4, 14, None));
+        // Not in its line: once below it (a closure's body), there; more than once, or not a name, the line
+        let closure = "let add = || {\n    n += nosuch;\n};\n";
+        assert_eq!(place(closure, &error(1, "nosuch", "")), (1, 9, 15, None));
+        assert_eq!(place("let add = || {\n    nosuch;\n    nosuch;\n};\n", &error(1, "nosuch", "")), (0, 0, 14, None));
+        assert_eq!(place("let add = || {\n    a + b;\n};\n", &error(1, "a + b", "")), (0, 0, 14, None));
+        // A line past the end: the last one
+        assert_eq!(place("one\ntwo", &error(9, "two", "")), (1, 0, 3, None));
+        assert_eq!(place("", &error(3, "x", "")), (0, 0, 0, None));
+    }
+
+    /// What `rust_errors` checks: only this file's errors, with the editor's text of the open files.
+    #[test]
+    fn rustc_checks_the_project_with_the_open_files() {
+        // (a server function: the browser's code is Lyn's to check)
+        let page = format!("{}pub fn save() -> i64 {{\n    helper(1)\n}}\n", CLEAN);
+        let (dir, file, _) = project("files", &page);
+        let check = |open: &BTreeMap<PathBuf, String>| crate::native::run::rust_errors(&file, open, LIMIT).unwrap_or_else(|e| panic!("{}", e.0));
+        let data = dir.join("ui/data.lynrs");
+        std::fs::write(&data, "pub fn other() -> i64 {\n    1\n}\n").unwrap();
+        // The function is only in the editor's unsaved text of another file: found
+        let unsaved = BTreeMap::from([(file.clone(), page.clone()), (data.clone(), "pub fn helper(n: i64) -> i64 {\n    n * 2\n}\n".into())]);
+        assert_eq!(check(&unsaved).len(), 0);
+        // ... and not, as it is on disk
+        let alone = BTreeMap::from([(file.clone(), page.clone())]);
+        let found = check(&alone);
+        assert_eq!((found.len(), found.first().map(|e| (e.line, e.code.as_str()))), (1, Some((7, "E0425"))), "{:?}", found);
+        // An error in another file is that file's, not this one's
+        let broken = BTreeMap::from([(file.clone(), page.clone()), (data.clone(), "pub fn helper(n: i64) -> i64 {\n    n * nosuch\n}\n".into())]);
+        assert_eq!(check(&broken).len(), 0);
+        // Lyn's own error in another file: rustc isn't asked
+        std::fs::write(dir.join("ui/bad.lynrs"), "pub fn Bad() -> Node {\n    return (<div html={x}><span>bad</span></div>);\n}\n").unwrap();
+        assert_eq!(check(&alone).len(), 0);
+        std::fs::remove_file(dir.join("ui/bad.lynrs")).unwrap();
+        // A check that takes too long is stopped, and says it can't check
+        let slow = crate::native::run::rust_errors(&file, &alone, Duration::from_millis(1)).map(|_| ()).unwrap_err();
+        assert!(slow.0.contains("took more than 0 s"), "{}", slow.0);
+        // A file that isn't one of the project's sources: only when it is open
+        let notes = dir.join("notes.lynrs");
+        assert_eq!(crate::native::run::rust_errors(&notes, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
+        let open = BTreeMap::from([(notes.clone(), "pub fn x() -> i64 {\n    nosuch\n}\n".to_string())]);
+        assert_eq!(crate::native::run::rust_errors(&notes, &open, LIMIT).map(|f| f.len()).ok(), Some(1));
+        // Outside any project, or with a lyn.json that can't be read: nothing to check
+        let outside = std::env::temp_dir().join("lyn-no-project-here").join("page.lynrs");
+        assert_eq!(crate::native::run::rust_errors(&outside, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
+        std::fs::write(dir.join("lyn.json"), "{ not json").unwrap();
+        assert_eq!(crate::native::run::rust_errors(&file, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The server's flow around the checks: change, close, a check that can't run.
+    #[test]
+    fn checks_follow_changes_and_closes() {
+        let undefined = CLEAN.replace("n * 2", "nosuchvar * 2");
+        let (dir, _, uri) = project("flow", CLEAN);
+        let (out, inbox) = mpsc::channel();
+        let mut srv = LspServer::with_host_checks(out);
+        let open = |srv: &mut LspServer, text: &str| {
+            let d = Json::from_pairs([("uri", Json::from(uri.as_str())), ("text", Json::from(text))]);
+            srv.handle_message(&message("textDocument/didOpen", Json::from_pairs([("textDocument", d)])))
+        };
+        let change = |srv: &mut LspServer, texts: &[&str]| {
+            let changes = Json::Array(texts.iter().map(|t| Json::from_pairs([("text", Json::from(*t))])).collect());
+            srv.handle_message(&message("textDocument/didChange", Json::from_pairs([("textDocument", doc(&uri)["textDocument"].clone()), ("contentChanges", changes)])))
+        };
+        let close = |srv: &mut LspServer| srv.handle_message(&message("textDocument/didClose", doc(&uri)));
+        assert!(said(&open(&mut srv, &undefined)[0]).is_empty());
+        // Closed before the check: it says nothing; the close clears what the editor shows
+        let closed = close(&mut srv);
+        assert_eq!((closed[0]["method"].as_str(), said(&closed[0]).len()), (Some("textDocument/publishDiagnostics"), 0));
+        assert!(inbox.recv_timeout(QUIET * 10).is_err());
+        // Closed and opened again, clean, before the check of the old text runs: nothing
+        open(&mut srv, &undefined);
+        close(&mut srv);
+        open(&mut srv, CLEAN);
+        assert!(inbox.recv_timeout(QUIET * 10).is_err());
+        // Changes: the last text of a change counts, and only the last change is checked
+        assert!(said(&change(&mut srv, &["old", &undefined.replace("nosuchvar", "nosuchva1")])[0]).is_empty());
+        change(&mut srv, &["old", &undefined]);
+        let later = inbox.recv_timeout(LIMIT).expect("rustc's errors");
+        assert_eq!(said(&later), vec![(2, 16, 25, "rustc".into(), "cannot find value `nosuchvar` in this scope".into())]);
+        assert!(inbox.recv_timeout(QUIET * 5).is_err());
+        // Closed and opened again: a check of the text before it is stale, also one that is running then
+        let turn = |srv: &LspServer| srv.host.as_ref().and_then(|h| h.turns.lock().unwrap().get(&uri).copied());
+        let before = turn(&srv);
+        close(&mut srv);
+        open(&mut srv, CLEAN);
+        assert!(turn(&srv) > before, "{:?} {:?}", turn(&srv), before);
+        assert!(inbox.recv_timeout(QUIET * 5).is_err());
+        // A change without text is passed over
+        assert!(change(&mut srv, &[]).is_empty());
+        assert!(srv.handle_message(&message("textDocument/didChange", Json::object())).is_empty());
+        assert!(srv.handle_message(&message("textDocument/didClose", Json::object())).is_empty());
+        drop(srv);
+
+        // A check that can't run says nothing (and the log says why, once)
+        let (out, inbox) = mpsc::channel();
+        let mut srv = LspServer::with_host_checks_limit(out, Duration::from_millis(1));
+        open(&mut srv, &undefined);
+        assert!(inbox.recv_timeout(QUIET * 10).is_err());
+        open(&mut srv, &undefined.replace("nosuchvar", "nosuchva2"));
+        assert!(inbox.recv_timeout(QUIET * 10).is_err());
+        drop(srv);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The protocol's other requests, and the frames of stdio.
+    #[test]
+    fn the_protocols_other_requests() {
+        let (dir, _, uri) = project("requests", CLEAN);
+        let mut srv = LspServer::default();
+        let ask = |srv: &mut LspServer, method: &str, params: Json| {
+            srv.handle_message(&Json::from_pairs([("jsonrpc", Json::from("2.0")), ("id", Json::Int(7)), ("method", Json::from(method)), ("params", params)])).remove(0)
+        };
+        let init = ask(&mut srv, "initialize", Json::object());
+        assert_eq!(init["result"]["serverInfo"]["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        // Symbols of an open file; none of one that isn't
+        let d = Json::from_pairs([("uri", Json::from(uri.as_str())), ("text", Json::from(CLEAN))]);
+        srv.handle_message(&message("textDocument/didOpen", Json::from_pairs([("textDocument", d)])));
+        let symbols = ask(&mut srv, "textDocument/documentSymbol", doc(&uri));
+        assert_eq!((symbols["result"][0]["name"].as_str(), symbols["result"][0]["kind"].as_i64()), (Some("Index"), Some(5)));
+        let helper = Json::from_pairs([("uri", Json::from("file:///x.lynrs")), ("text", Json::from("pub fn helper() -> i64 {\n    1\n}\n"))]);
+        srv.handle_message(&message("textDocument/didOpen", Json::from_pairs([("textDocument", helper)])));
+        assert_eq!(ask(&mut srv, "textDocument/documentSymbol", doc("file:///x.lynrs"))["result"][0]["kind"].as_i64(), Some(12));
+        assert_eq!(ask(&mut srv, "textDocument/documentSymbol", doc("file:///none.lynrs"))["result"].as_array().map(<[Json]>::len), Some(0));
+        assert_eq!(ask(&mut srv, "textDocument/documentSymbol", Json::Null)["result"].as_array().map(<[Json]>::len), Some(0));
+        // Completion: Lyn's words
+        let words = ask(&mut srv, "textDocument/completion", Json::Null);
+        assert_eq!(words["result"].as_array().map(<[Json]>::len), Some(LYN_WORDS.len()));
+        // Hover and definition without a file or a word: nothing
+        assert_eq!(ask(&mut srv, "textDocument/hover", Json::Null)["result"], Json::Null);
+        assert_eq!(ask(&mut srv, "textDocument/definition", Json::Null)["result"].as_array().map(<[Json]>::len), Some(0));
+        // Others: null for a request, nothing for a notification
+        assert_eq!(ask(&mut srv, "workspace/symbol", Json::Null)["result"], Json::Null);
+        assert!(srv.handle_message(&message("$/cancelRequest", Json::Null)).is_empty());
+        assert!(srv.handle_message(&message("textDocument/didOpen", Json::Null)).is_empty());
+        assert_eq!(ask(&mut srv, "shutdown", Json::Null)["result"], Json::Null);
+        assert!(srv.shutdown);
+
+        // Frames: one after another, a body that isn't JSON passed over, the end of the input
+        let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let input = [frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#), frame("{not json"), frame(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#)].concat();
+        let mut reader = io::Cursor::new(input.into_bytes());
+        assert_eq!(read_lsp_message(&mut reader).unwrap().unwrap()["id"].as_i64(), Some(1));
+        assert_eq!(read_lsp_message(&mut reader).unwrap(), Some(Json::Null));
+        assert_eq!(read_lsp_message(&mut reader).unwrap().unwrap()["id"].as_i64(), Some(2));
+        assert_eq!(read_lsp_message(&mut reader).unwrap(), None);
+        assert_eq!(read_lsp_message(&mut io::Cursor::new(b"X-Other: 1\r\n\r\n".to_vec())).unwrap(), None);
+        let mut written = Vec::new();
+        write_lsp_message(&mut written, &Json::from_pairs([("id", Json::Int(3))])).unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), "Content-Length: 8\r\n\r\n{\"id\":3}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

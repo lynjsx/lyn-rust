@@ -58,7 +58,8 @@ does, with the text in the editor: a moment after you stop typing, and only when
 are shown at their line of the `.lynrs` file, on the name they are about. The package it checks is in `.lyn-cache/lsp`: the
 first check compiles lyn-rust too and takes a while (as long as a first `cargo check`), the ones after it a second or two.
 It needs Rust, and the sources of lyn-rust that `lynrs serve` needs; without them the server says so once in its log and
-shows Lyn's errors only. `LYN_LSP_RUSTC=0` turns it off.
+shows Lyn's errors only. `LYN_LSP_RUSTC=0` turns it off. An error in another file of the project is shown in that file, and
+closing a file clears its errors.
 
 `lynrs serve` in a terminal shows the same errors after you save. `lynrs check --full` shows them once.
 
@@ -77,5 +78,5 @@ Larger pieces of Rust are easier to write in `.rs` files for this reason.
 printf 'Content-Length: 58\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | lynrs lsp
 # Content-Length: 291
 #
-# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.3.0"}}}
+# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.4.0"}}}
 ```
