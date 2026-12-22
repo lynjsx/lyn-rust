@@ -62,7 +62,6 @@ pub(crate) fn script_json(v: &Json) -> String {
         match c {
             '\\' => match chars.next() {
                 Some('"') => out.push_str("\\u0022"),
-                Some('/') => out.push('/'),
                 Some(next) => {
                     out.push('\\');
                     out.push(next);
@@ -74,7 +73,6 @@ pub(crate) fn script_json(v: &Json) -> String {
                 out.push('"');
             }
             '<' | '>' | '&' | '\'' if inside => out.push_str(&format!("\\u{:04X}", c as u32)),
-            '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }

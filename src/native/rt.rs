@@ -1175,4 +1175,30 @@ mod tests {
         assert_eq!(pick(v.clone(), "").to_json_string(), "[{}]");
         assert_eq!(pick(v.clone(), "*"), v);
     }
+
+    /// A text is for the visitor. What is wrong inside is for the log and Studio's Profiler.
+    #[test]
+    fn errors_for_the_visitor_and_for_the_developer() {
+        let app = crate::http::App::new();
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let to = kept.clone();
+        app.set_profiler_hook(std::sync::Arc::new(move |p| *to.lock().unwrap() = p.error));
+        let inside = || std::io::Error::other("no disk");
+        app.rpc.register_fn("text", |_, _| reply_result::<i64, _>(Err("Take another name".to_string())));
+        app.rpc.register_fn("short", |_, _| reply_result::<i64, _>(Err("Too short")));
+        app.rpc.register_fn("told", |_, _| reply_result::<i64, _>(Err(RpcError::new(409, "It is gone"))));
+        app.rpc.register_fn("hidden", |_, _| reply_result::<i64, _>(Err(RpcError::internal("no disk"))));
+        app.rpc.register_fn("io", move |_, _| reply_result::<i64, _>(Err(inside())));
+        app.rpc.register_fn("boxed", move |_, _| reply_result::<i64, Box<dyn std::error::Error>>(Err(inside().into())));
+        app.rpc.register_fn("fine", |_, _| reply_result::<i64, String>(Ok(3)));
+        let mut t = crate::testing::AppTester::new(&app);
+        for (name, status, visitor, developer) in [
+            ("text", 422, "Take another name", None), ("short", 422, "Too short", None), ("told", 409, "It is gone", None), ("hidden", 500, "Internal Server Error", Some("no disk")), ("io", 500, "Internal Server Error", Some("no disk")),
+            ("boxed", 500, "Internal Server Error", Some("no disk")), ("fine", 200, "3", None),
+        ] {
+            let r = t.rpc(name, vec![]);
+            assert!(r.status() == status && r.text().contains(visitor) && !r.text().contains("no disk"), "{name}: {} {}", r.status(), r.text());
+            assert_eq!(kept.lock().unwrap().take().as_deref(), developer, "{name}");
+        }
+    }
 }

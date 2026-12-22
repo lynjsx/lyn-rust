@@ -954,6 +954,8 @@ mod tests {
         db.exec("CREATE TABLE t (z INTEGER, a TEXT NOT NULL DEFAULT 'x'); INSERT INTO t (z) VALUES (1), (2), (3)").unwrap();
         let (rows, count) = db.query_json("SELECT z, a FROM t ORDER BY z", &[], 2, true).unwrap();
         assert_eq!((Json::Array(rows).to_json_string().as_str(), count), (r#"[{"z":1,"a":"x"},{"z":2,"a":"x"}]"#, 3));
+        // (SQLite would stop reading at a NUL, and run half of it)
+        assert!(db.query_json("SELECT z FROM t\0 WHERE z = 1", &[], 2, true).unwrap_err().contains("NUL"));
         for sql in ["DELETE FROM t", "INSERT INTO t (z) VALUES (4) RETURNING z", "CREATE TABLE u (n)", "PRAGMA user_version = 7", "WITH x AS (SELECT 1) DELETE FROM t"] {
             assert!(db.query_json(sql, &[], 10, true).is_err(), "{sql}");
         }

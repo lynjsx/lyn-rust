@@ -600,6 +600,27 @@ mod tests {
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
+    /// The account that the developer chose in Studio comes before who is signed in, for as long as there is one.
+    #[test]
+    fn acts_as_another_account() {
+        let mut a = AuthManager::new(SECRET, false).unwrap();
+        a.password_rounds = 1000;
+        for (id, email) in [("7", "ann@lyn.test"), ("8", "bob@lyn.test")] {
+            a.create_user_with_password(id, email, "", "correct horse", vec![]).unwrap();
+        }
+        let mut res = Response::text(200, "");
+        a.login("7", false, &mut res).unwrap();
+        let mut req = Request::new("GET", "/");
+        req.set_header("Cookie", res.header("Set-Cookie").unwrap().split(';').next().unwrap());
+        let who = |id: Option<&str>| {
+            let mut r = req.clone();
+            r.acting_as = id.map(str::to_string);
+            a.user(&r).map(|u| u.id)
+        };
+        assert_eq!((who(None).as_deref(), who(Some("8")).as_deref(), who(Some("99")).as_deref()), (Some("7"), Some("8"), Some("7")), "nobody becomes an account that is gone");
+        assert!(a.user(&Request::new("GET", "/")).is_none());
+    }
+
     /// A request with the cookies that the answer to the last one set.
     fn next(req: &mut Request) -> Request {
         let mut res = Response::text(200, "");
