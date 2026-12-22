@@ -424,6 +424,34 @@ mod tests {
         assert!(e.to_json_string().contains("\"name\":\"Ann\"") && !e.to_json_string().contains("secret1"));
     }
 
+    /// Bodies of every kind, whole, cut off, and not what they say they are.
+    #[test]
+    fn a_body_of_any_kind() {
+        let kept = |kind: &str, body: &[u8], size: usize| {
+            let r = RequestProfile { headers: vec![("Content-Type".into(), kind.into())], body: body.to_vec(), body_size: size, form: Json::object(), ..Default::default() };
+            body_of(&r, &mut BTreeSet::new()).to_json_string()
+        };
+        let whole = |kind: &str, body: &str| kept(kind, body.as_bytes(), body.len());
+        assert_eq!((whole("text/plain", "  \n"), whole("text/plain", "é🫖\0")), ("null".into(), "\"é🫖\\u0000\"".into()));
+        assert_eq!(kept("text/plain", b"tea", 9_000_000), "\"tea… (truncated)\"");
+        assert_eq!(whole("text/plain", &"é".repeat(MAX_BODY)).chars().count(), MAX_BODY / 2 + "\"… (truncated)\"".chars().count());
+        // (what can't be read could have a password in it)
+        assert_eq!(whole("application/json", r#"{"password":"hun"#), r#""JSON that can't be read, 16 bytes""#);
+        assert_eq!(whole("application/json", "7"), r#""JSON that can't be read, 1 bytes""#);
+        assert_eq!(whole("", r#"{"password":"hunter2","n":9007199254740993}"#), format!(r#"{{"password":"{MASK}","n":9007199254740993}}"#));
+        assert_eq!(whole("multipart/form-data; boundary=x", "--x"), r#""multipart, 3 bytes""#);
+        let many = Json::Object((0..150).map(|i| (format!("k{i}"), Json::Int(i))).collect());
+        let cut = sanitize(&many, 0);
+        assert_eq!((cut.as_object().unwrap().len(), cut["…"].as_str()), (101, Some("(50 more)")));
+        let deep = (0..20).fold(Json::Null, |v, _| Json::Array(vec![v]));
+        assert_eq!(sanitize(&deep, 0).to_json_string(), r#"[[[[[[["…"]]]]]]]"#);
+
+        let shown = |kind: &str, body: &[u8], size: usize| preview(body, size, kind).to_json_string();
+        assert_eq!((shown("text/html", b"", 0), shown("application/json", b"{\"a\":", 5000), shown("image/png", &[0x89, 0xff, 0xfe, 1], 4)), ("null".into(), "\"JSON, 5000 bytes\"".into(), "\"4 bytes\"".into()));
+        assert_eq!(shown("text/html", &"é".as_bytes()[..1], 5000), "\"…\"", "cut in the middle of a letter");
+        assert_eq!(shown("text/html", "é".repeat(400).as_bytes(), 800), format!("\"{}…\"", "é".repeat(256)));
+    }
+
     #[test]
     fn keeps_the_last_ones_and_cuts_what_is_long() {
         let p = Profiler::new();
@@ -437,5 +465,6 @@ mod tests {
         assert_eq!(sanitize(&Json::from(vec![1; 200]), 0).as_array().unwrap().len(), 101);
         assert_eq!(columns_of("SELECT a FROM b WHERE c LIKE ? OR [d] <> ? OR e NOT IN (?, ?) LIMIT ?"), ["c", "d", "e", "e", ""]);
         assert_eq!(clock(0).len(), 8);
+        assert!(clock(1_797_000_059).ends_with(":59") && cfg!(not(any(target_os = "macos", target_os = "linux"))) | (peak_memory() > 1 << 20));
     }
 }

@@ -471,4 +471,19 @@ mod tests {
         assert_eq!(d.middlewares, vec!["AuditMw", "MetricsMw"]);
         assert_eq!(d.service.as_deref(), Some("billing"));
     }
+
+    #[test]
+    fn a_field_of_the_consoles_form() {
+        let d = parse_leading_block(&[
+            r##"#[admin(group = "Shop", kind = "nonsense", hidden = true, danger = "TRUE", auto_load = false, unknown = 1)]"##,
+            r##"#[field("status", label = "</script> é🫖", options = "new: Just made, , paid", required = 1, rows = "many", unknown = 2)]"##,
+            r##"#[field(name = "n", type = "Range", min = -1.5, max = 9007199254740993, step = 0.5, rows = 7, required = no)]"##,
+        ]);
+        let a = d.admin.unwrap();
+        assert_eq!((a.panel_type, a.hidden, a.danger, a.auto_load), (Some(AdminPanelType::Table), true, true, Some(false)), "a kind that isn't one is a table");
+        let [status, n] = &d.fields[..] else { panic!("{:?}", d.fields.len()) };
+        assert_eq!((status.name.as_str(), status.label.as_deref(), status.required, status.rows), ("status", Some("</script> é🫖"), Some(true), None));
+        assert_eq!(status.options, [("new".into(), "Just made".into()), ("paid".into(), "paid".into())]);
+        assert_eq!((n.name.as_str(), n.input.as_deref(), n.min.as_deref(), n.max.as_deref(), n.step.as_deref(), n.rows, n.required), ("n", Some("Range"), Some("-1.5"), Some("9007199254740993"), Some("0.5"), Some(7), Some(false)));
+    }
 }

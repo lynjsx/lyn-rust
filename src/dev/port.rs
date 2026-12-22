@@ -226,6 +226,11 @@ mod tests {
             assert!(names.iter().all(|n| !page.contains(n)), "nothing is left to fill in");
         }
         assert_eq!(script_json(&Json::from("a\"b\\c<>&'\n/")), r#""a\u0022b\\c\u003C\u003E\u0026\u0027\n/""#);
+        // (a line of a script could end at these)
+        let all = "</script>\u{2028}\u{2029}\0\t\u{7f}é🫖 9007199254740993";
+        let json = script_json(&Json::from_pairs([(all, Json::from(all))]));
+        assert!(json.is_ascii() || !json.contains(['\u{2028}', '\u{2029}', '<', '\0']), "{json}");
+        assert_eq!(Json::parse(&json).unwrap(), Json::from_pairs([(all, Json::from(all))]), "and it is the same JSON");
     }
 
     #[test]

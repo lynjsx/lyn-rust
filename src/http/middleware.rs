@@ -395,6 +395,31 @@ mod tests {
         assert!(!rl.check("hot", 2, 60).allowed);
     }
 
+    /// In memory, and in files that several processes share.
+    #[test]
+    fn what_was_counted_can_be_asked_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("lyn_limits_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let files = RateLimiter::new().with_directory(&dir).unwrap();
+        for (rl, other) in [(RateLimiter::new(), None), (files.clone(), Some(RateLimiter::new().with_directory(&dir).unwrap()))] {
+            let other = other.unwrap_or_else(|| rl.clone());
+            let key = "account ../é🫖\0";
+            assert!(!rl.is_counted(key));
+            assert!(rl.check(key, 1, 60).allowed && other.is_counted(key) && !other.is_counted("another"));
+            let r = other.check(key, 1, 60);
+            assert!(!r.allowed && (59..=60).contains(&r.retry_after), "{}", r.retry_after);
+            other.forget(key);
+            assert!(!rl.is_counted(key) && rl.check(key, 1, 60).allowed);
+            assert!(rl.check("over", 1, 0).allowed && !rl.is_counted("over") && rl.check("over", 1, 0).allowed, "its time is up at once");
+        }
+        // A file that says nothing counts nothing
+        for f in fs::read_dir(&dir).unwrap().flatten() {
+            fs::write(f.path(), "junk").unwrap();
+        }
+        assert!(!files.is_counted("account ../é🫖\0") && files.check("account ../é🫖\0", 1, 60).allowed);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn security_headers_defaults_and_https_hsts() {
         let sh = SecurityHeaders::default();

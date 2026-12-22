@@ -1,0 +1,595 @@
+//! What the Admin Console answers when something is missing, odd, or asked by somebody who may not. `tests/parity.rs` has
+//! the usual answers, from an app that runs.
+
+use super::*;
+use crate::auth::AuthUser;
+use crate::http::rpc::RpcError;
+
+fn request(method: &str, path: &str, body: &str) -> Request {
+    let mut r = Request::new(method, format!("/_lyn/admin{}", path));
+    r.set_header("X-Lyn-Admin", "1");
+    r.set_header("Host", "localhost:8080");
+    r.body = body.as_bytes().to_vec();
+    r
+}
+
+fn answer(p: &AdminPanel, r: &Request) -> (u16, Json) {
+    let a = p.handle_http(r);
+    (a.status, Json::parse(&a.body_string()).unwrap_or_else(|_| Json::from(a.body_string())))
+}
+
+fn get(p: &AdminPanel, what: &str) -> (u16, Json) {
+    answer(p, &request("GET", &format!("/api/{}", what), ""))
+}
+
+fn post(p: &AdminPanel, what: &str, body: &str) -> (u16, Json) {
+    answer(p, &request("POST", &format!("/api/{}", what), body))
+}
+
+fn as_user(method: &str, what: &str, body: &str, user: &str) -> Request {
+    let mut r = request(method, &format!("/api/{}", what), body);
+    r.user_id = Some(user.into());
+    r
+}
+
+fn said(answer: &(u16, Json)) -> &str {
+    answer.1["error"].as_str().unwrap_or_else(|| panic!("no error: {} {}", answer.0, answer.1.to_json_string()))
+}
+
+/// The Console of this computer in development.
+fn console() -> AdminPanel {
+    AdminPanel::new(AdminOptions::default())
+}
+
+fn accounts() -> AuthManager {
+    let mut auth = AuthManager::new("0123456789abcdef0123456789abcdef", false).unwrap();
+    auth.password_rounds = 10_000;
+    for (id, role) in [("ada", "admin"), ("bob", "clerk"), ("cleo", "clerk")] {
+        auth.create_user_with_password(id, &format!("{}@example.com", id), id, "coffee and tea", vec![role.into()]).unwrap();
+    }
+    auth
+}
+
+// --- The pages ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn what_isnt_there_and_other_methods() {
+    let p = console();
+    let ask = |method: &str, path: &str| {
+        let r = p.handle_http(&request(method, path, ""));
+        (r.status, r.header("Allow").unwrap_or("").to_string())
+    };
+    for path in ["", "/", "/login"] {
+        assert_eq!(ask("GET", path).0, 200, "{path}");
+        assert_eq!(ask("HEAD", path).0, 200, "{path}");
+        assert_eq!(ask("POST", path), (405, "GET, HEAD".into()), "{path}");
+    }
+    assert_eq!((ask("GET", "/nothing").0, ask("GET", "/api/nothing").0, ask("GET", "/api/").0, ask("GET", "/api/../schema").0), (404, 404, 404, 404));
+    for (method, what, allowed) in [
+        ("POST", "schema", "GET"), ("GET", "invoke", "POST"), ("POST", "docs", "GET"), ("GET", "login", "POST"), ("GET", "logout", "POST"), ("GET", "dev-login", "POST"),
+        ("POST", "rbac", "GET"), ("DELETE", "rbac/inspect", "GET"), ("GET", "rbac/roles", "POST, DELETE"), ("PUT", "rbac/groups", "POST, DELETE"), ("PATCH", "rbac/permissions", "POST, DELETE"),
+    ] {
+        assert_eq!(ask(method, &format!("/api/{what}")), (405, allowed.into()), "{method} {what}");
+    }
+    // The page's own header, and no other site
+    for (header, value) in [("X-Lyn-Admin", "0"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-site"), ("Origin", "https://evil.example"), ("Origin", "null")] {
+        for what in ["schema", "login", "dev-login", "logout"] {
+            let mut r = request(if what == "schema" { "GET" } else { "POST" }, &format!("/api/{what}"), "{}");
+            r.set_header(header, value);
+            assert_eq!(p.handle_http(&r).status, 403, "{header}: {value} of {what}");
+        }
+    }
+}
+
+#[test]
+fn whom_it_answers_in_development() {
+    let p = console();
+    let mut r = request("GET", "/api/schema", "");
+    r.set_header("Host", "admin.example.com");
+    let a = answer(&p, &r);
+    assert!(a.0 == 403 && said(&a).contains("LYN_ADMIN_HOSTS=admin.example.com"), "{}", said(&a));
+    let mut far = request("GET", "/api/schema", "");
+    far.remote_addr = "192.0.2.7".into();
+    let a = answer(&p, &far);
+    assert!(a.0 == 403 && said(&a).contains("restricted to localhost"), "{}", said(&a));
+    assert_eq!((p.identity(&far), p.identity(&request("GET", "", ""))), (None, Some("dev-local-admin".into())));
+    p.set_hosts(vec!["Admin.example.com".into()]);
+    assert_eq!(answer(&p, &r).0, 200, "a name that the app has given");
+}
+
+#[test]
+fn everything_is_off_in_production_until_somebody_is_named() {
+    let p = AdminPanel::new(AdminOptions { production: true, ..Default::default() });
+    for (method, path) in [("GET", ""), ("GET", "/login"), ("GET", "/api/schema"), ("POST", "/api/invoke"), ("POST", "/api/login"), ("POST", "/api/dev-login"), ("GET", "/api/rbac"), ("GET", "/api/docs"), ("GET", "/x")] {
+        assert_eq!(p.handle_http(&request(method, path, "{}")).status, 403, "{method} {path}");
+    }
+    assert_eq!(p.identity(&request("GET", "", "")), None);
+    // An empty password is none
+    let p = AdminPanel::new(AdminOptions { production: true, admin_password: Some(String::new()), admin_password_hash: Some(String::new()), ..Default::default() });
+    assert_eq!(post(&p, "login", r#"{"username":"admin","password":""}"#).0, 403);
+}
+
+// --- Signing in --------------------------------------------------------------------------------------------------------
+
+fn cookie_of(r: &Response) -> String {
+    r.header("Set-Cookie").and_then(|c| c.split(';').next()).unwrap_or("").to_string()
+}
+
+fn sign_in(p: &AdminPanel, name: &str, password: &str) -> (u16, String) {
+    let body = Json::from_pairs([("email", Json::from(name)), ("password", Json::from(password))]).to_json_string();
+    let r = p.handle_http(&request("POST", "/api/login", &body));
+    (r.status, cookie_of(&r))
+}
+
+fn with_cookie(p: &AdminPanel, cookie: &str) -> u16 {
+    let mut r = request("GET", "/api/schema", "");
+    r.set_header("Cookie", cookie);
+    p.handle_http(&r).status
+}
+
+#[test]
+fn what_is_typed_can_be_anything() {
+    let p = AdminPanel::new(AdminOptions { admin_password: Some("çafé \"🫖\"".into()), ..Default::default() });
+    for (n, body) in ["", "{", "null", "[]", "7", r#"{"email":null,"password":null}"#, r#"{"email":["admin"],"password":{"a":1}}"#, r#"{"email":"admin"}"#, r#"{"email":"  ","password":"x"}"#].into_iter().enumerate() {
+        let p = if n == 0 { p.clone() } else { AdminPanel::new(p.opts.clone()) };
+        let a = post(&p, "login", body);
+        assert_eq!((a.0, said(&a)), (422, "Email/username and password are required."), "{body}");
+    }
+    let p = AdminPanel::new(p.opts.clone());
+    assert_eq!(sign_in(&p, "admin\0", "çafé \"🫖\"").0, 401);
+    assert_eq!(sign_in(&p, &"a".repeat(100_000), "</script>").0, 401);
+    assert_eq!(post(&p, "login", r#"{"email":1,"password":2}"#).0, 401, "a number is what was typed");
+    let (status, cookie) = sign_in(&p, " Admin ", "çafé \"🫖\"");
+    assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
+    // Signing in again ends the session of before
+    let mut r = request("POST", "/api/login", "{\"username\":\"admin\",\"password\":\"çafé \\\"🫖\\\"\"}");
+    r.set_header("Cookie", cookie.as_str());
+    let r = p.handle_http(&r);
+    assert_eq!((r.status, with_cookie(&p, &cookie_of(&r)), with_cookie(&p, &cookie)), (200, 200, 401));
+}
+
+#[test]
+fn a_session_must_be_the_one_that_was_given() {
+    let p = AdminPanel::new(AdminOptions { admin_password: Some("open sesame".into()), ..Default::default() });
+    let (_, cookie) = sign_in(&p, "admin", "open sesame");
+    let token = cookie.split_once('=').unwrap().1.to_string();
+    let other = |t: &str| with_cookie(&p, &format!("{}={}", ADMIN_SESSION_COOKIE, t));
+    let changed = format!("{}{}", if token.starts_with('0') { '1' } else { '0' }, &token[1..]);
+    assert_eq!((other(&token), other(&changed), other(&token[1..]), other(""), other("%00"), other(&crate::crypto::sha256_hex(token.as_bytes()))), (200, 401, 401, 401, 401, 401));
+    // The page is the one to sign in with, and an API call is told
+    let mut page = request("GET", "", "");
+    page.set_header("Cookie", format!("{}={}", ADMIN_SESSION_COOKIE, changed));
+    let r = p.handle_http(&page);
+    assert!(r.status == 200 && r.body_string().contains("devAccounts"), "{}", r.status);
+    page.set_header("Accept", "application/json");
+    assert_eq!(p.handle_http(&page).status, 401);
+}
+
+#[test]
+fn the_hash_of_a_password_does_too() {
+    let hash = crate::crypto::hash_password("open sesame", 10_000).unwrap();
+    let p = AdminPanel::new(AdminOptions { production: true, admin_password_hash: Some(hash), ..Default::default() });
+    let (status, cookie) = sign_in(&p, "admin", "open sesame");
+    assert_eq!((status, with_cookie(&p, &cookie), sign_in(&p, "admin", "sesame").0), (200, 200, 401));
+    let r = p.handle_http(&request("POST", "/api/login", r#"{"username":"admin","password":"open sesame"}"#));
+    let set = r.header("Set-Cookie").unwrap().to_string();
+    assert!(["HttpOnly", "Secure", "SameSite=Lax"].iter().all(|a| set.contains(a)), "{set}");
+}
+
+#[test]
+fn the_apps_own_sign_in() {
+    let p = console();
+    assert_eq!(post(&p, "login", r#"{"email":"a","password":"b"}"#).0, 400, "there is nothing to sign in with");
+    p.set_login(|name, password| (password == "pass").then(|| name.to_uppercase()));
+    p.set_users(|| vec![ConsoleUser { id: "ADA".into(), name: "Ada Lovelace".into(), email: "ada@example.com".into() }]);
+    assert_eq!(get(&p, "schema").0, 401, "from then on nobody gets in without");
+    assert_eq!(sign_in(&p, "ada", "guess").0, 401);
+    let user = |name: &str| post(&p, "login", &format!(r#"{{"email":"{name}","password":"pass"}}"#)).1["user"].to_json_string();
+    assert_eq!(user("ada"), r#"{"id":"ADA","name":"Ada Lovelace","email":"ada@example.com","role":"admin"}"#);
+    assert_eq!(user("bob"), r#"{"id":"BOB","name":"bob","email":"bob","role":"admin"}"#, "whom the app lets in, and doesn't list");
+    let (_, cookie) = sign_in(&p, "ada", "pass");
+    let mut r = request("GET", "", "");
+    r.set_header("Cookie", cookie.as_str());
+    assert_eq!((p.session_user(&r), p.identity(&r)), (Some("ADA".into()), Some("ada@example.com".into())));
+    assert_eq!((p.session_user(&request("GET", "", "")), p.identity(&request("GET", "", ""))), (None, None));
+}
+
+#[test]
+fn accounts_that_are_gone_or_have_another_role() {
+    let auth = accounts();
+    let p = console();
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    let (_, cookie) = sign_in(&p, "ada@example.com", "coffee and tea");
+    assert_eq!(with_cookie(&p, &cookie), 200);
+    // An ability: who has it gets in, and who loses it is out at once
+    p.set_ability("console.open");
+    p.set_asks({ let auth = auth.clone(); move |r, a| r.user_id.as_ref().is_some_and(|u| auth.permissions.check(Some(u), a)) });
+    assert_eq!(with_cookie(&p, &cookie), 401, "an administrator, without the ability that the app names");
+    let a = post(&p, "login", r#"{"email":"bob@example.com","password":"coffee and tea"}"#);
+    assert_eq!((a.0, said(&a)), (403, "Account does not have the required 'console.open' permission."));
+    let role = auth.permissions.create_role("Console", "", "").unwrap();
+    auth.permissions.set_role_permissions(role.id, vec!["console.*".into()]).unwrap();
+    auth.permissions.assign_role_to_user("bob", role.id).unwrap();
+    let (status, cookie) = sign_in(&p, "bob@example.com", "coffee and tea");
+    assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
+    auth.permissions.set_role_permissions(role.id, vec![]).unwrap();
+    assert_eq!(with_cookie(&p, &cookie), 401);
+    // Somebody of the app without it is told, not asked to sign in
+    let a = p.handle_http(&{ let mut r = request("GET", "", ""); r.user_id = Some("cleo".into()); r });
+    assert!(a.status == 403 && a.body_string().contains("console.open"), "{}", a.status);
+}
+
+/// An account that was removed: its session ends, also one that was picked with a click.
+#[test]
+fn an_account_that_was_removed() {
+    use std::sync::Mutex;
+    let there = Arc::new(Mutex::new(vec!["1".to_string(), "2".to_string()]));
+    let p = console();
+    let list = there.clone();
+    p.set_users(move || list.lock().unwrap().iter().map(|id| ConsoleUser { id: id.clone(), name: String::new(), email: String::new() }).collect());
+    let perms = Permissions::new();
+    let role = perms.create_role("Owner", "", "").unwrap();
+    perms.assign_role_to_user("1", role.id).unwrap();
+    p.attach_permissions(perms.clone());
+    let pick = |body: &str| { let r = p.handle_http(&request("POST", "/api/dev-login", body)); (r.status, cookie_of(&r)) };
+    for (body, status) in [("", 422), ("[]", 422), (r#"{"id":null}"#, 422), (r#"{"id":"  "}"#, 422), (r#"{"id":{"a":1}}"#, 403), (r#"{"id":"2"}"#, 403), (r#"{"id":"1'--"}"#, 403)] {
+        assert_eq!(pick(body).0, status, "{body}");
+    }
+    p.set_ability("console.open");
+    p.set_asks(|r, _| r.user_id.is_some());
+    let (status, cookie) = pick(r#"{"id":1}"#);
+    assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
+    p.set_asks(|_, _| false);
+    assert_eq!(with_cookie(&p, &cookie), 401, "without the ability");
+    p.set_asks(|r, _| r.user_id.is_some());
+    let (_, cookie) = pick(r#"{"id":"1"}"#);
+    there.lock().unwrap().remove(0);
+    assert_eq!((with_cookie(&p, &cookie), pick(r#"{"id":"1"}"#).0), (401, 403));
+}
+
+#[test]
+fn a_guard_alone_decides() {
+    let p = console();
+    p.set_guard(|r| r.header("x-staff") == Some("yes"));
+    let mut staff = request("GET", "", "");
+    staff.set_header("X-Staff", "yes");
+    staff.user_email = Some("eve@example.com".into());
+    assert_eq!((p.handle_http(&staff).status, p.identity(&staff)), (200, Some("eve@example.com".into())));
+    let r = p.handle_http(&request("GET", "", ""));
+    assert!(r.status == 403 && r.body_string().contains("rejected by the configured admin guard"), "{}", r.status);
+    assert_eq!(said(&get(&p, "schema")), "Forbidden");
+    // (a session of before the guard was there is none now)
+    let auth = accounts();
+    let q = console();
+    q.attach_auth(auth.clone(), auth.permissions.clone());
+    let (_, cookie) = sign_in(&q, "ada@example.com", "coffee and tea");
+    assert_eq!(with_cookie(&q, &cookie), 200);
+    q.set_guard(|_| false);
+    assert_eq!(with_cookie(&q, &cookie), 403);
+}
+
+/// Sessions of the app's database: another process has them too, and one that has ended is gone from there.
+#[cfg(feature = "sqlite")]
+#[test]
+fn sessions_of_the_database() {
+    use crate::db::Connection;
+    let db = Connection::open_sqlite(":memory:", true).unwrap();
+    let opts = AdminOptions { admin_password: Some("open sesame".into()), ..Default::default() };
+    let (one, two) = (AdminPanel::new(opts.clone()), AdminPanel::new(opts));
+    one.use_database(&db);
+    two.use_database(&db);
+    assert_eq!(with_cookie(&two, "lyn_admin_session=x"), 401, "before there is a table");
+    let (_, cookie) = sign_in(&one, "admin", "open sesame");
+    assert_eq!((with_cookie(&one, &cookie), with_cookie(&two, &cookie)), (200, 200));
+    let token = cookie.split_once('=').unwrap().1;
+    let kept = db.query("SELECT id, data FROM _lyn_admin_sessions", &[]).unwrap();
+    assert!(kept.len() == 1 && !format!("{:?}", kept).contains(token) && !format!("{:?}", kept).contains("sesame"), "neither the token nor the password is there");
+    // Its time is up
+    db.exec("UPDATE _lyn_admin_sessions SET expires_at = 5").unwrap();
+    assert_eq!((with_cookie(&two, &cookie), db.query("SELECT id FROM _lyn_admin_sessions", &[]).unwrap().len()), (401, 0));
+    // What isn't a session of ours isn't one
+    let (_, cookie) = sign_in(&one, "admin", "open sesame");
+    db.exec(r#"UPDATE _lyn_admin_sessions SET data = '{"how":"magic"}'"#).unwrap();
+    assert_eq!(with_cookie(&two, &cookie), 401);
+    db.exec("UPDATE _lyn_admin_sessions SET data = 'junk'").unwrap();
+    assert_eq!(with_cookie(&two, &cookie), 401);
+    // Without the table it keeps them itself
+    db.exec("DROP TABLE _lyn_admin_sessions; CREATE TABLE _lyn_admin_sessions (id TEXT)").unwrap();
+    let (status, cookie) = sign_in(&one, "admin", "open sesame");
+    assert_eq!((status, with_cookie(&one, &cookie), with_cookie(&two, &cookie)), (200, 200, 401));
+}
+
+// --- What it shows and runs --------------------------------------------------------------------------------------------
+
+#[test]
+fn an_item_of_every_kind() {
+    let p = console();
+    let (_, empty) = get(&p, "schema");
+    assert_eq!((empty["items"].to_json_string(), empty["groups"].to_json_string(), empty["counts"]["total"].as_i64()), ("[]".into(), "[]".into(), Some(0)));
+    for kind in ["table", "stats", "chart", "detail", "log", "form", "action", "import", "card"] {
+        p.register(AdminItem { group: "Big </script> 🫖".into(), ..AdminItem::new(format!("the_{kind}"), kind, |_, _| Ok(Json::Null)) });
+    }
+    p.register(AdminItem { group: "big </SCRIPT> 🫖".into(), title: "  ".into(), submit_label: "Go".into(), order: 1, ..AdminItem::new("first-one", "action", |_, _| Ok(Json::Null)) });
+    let (_, s) = get(&p, "schema");
+    assert_eq!((s["groups"].as_array().unwrap().len(), s["groups"][0]["slug"].as_str(), s["items"][0]["title"].as_str()), (1, Some("big-script"), Some("First One")));
+    let label = |kind: &str| s["items"].as_array().unwrap().iter().find(|i| i["id"].as_str() == Some(&format!("registered:the_{kind}"))).unwrap()["submitLabel"].as_str().unwrap().to_string();
+    let labels: Vec<String> = ["table", "log", "stats", "chart", "detail", "form", "action", "import"].map(label).into();
+    assert_eq!(labels, ["Load", "Load", "Fetch", "Fetch", "Fetch", "Submit", "Run Action", "Import CSV"]);
+    p.register_group(AdminGroupMeta { name: "Elsewhere".into(), icon: "x".into(), order: 1, description: String::new() });
+    assert_eq!((p.groups().into_iter().collect::<Vec<_>>(), get(&p, "schema").1["groups"].as_array().unwrap().len()), (vec!["Elsewhere".to_string()], 1), "a group with nothing in it isn't shown");
+}
+
+#[test]
+fn fields_of_every_kind() {
+    let p = console();
+    p.register(AdminItem::new("add", "table", |_, args| Ok(args.clone())));
+    p.set_params("add", vec![
+        AdminParam { name: "ids", value: "array", input: "json", default: Some("[1,2]"), ..AdminParam::NEW },
+        AdminParam { name: "n", value: "int", input: "number", default: Some("9007199254740993"), min: Some("-1.5"), max: Some("many"), ..AdminParam::NEW },
+        AdminParam { name: "rate", value: "float", input: "number", default: Some("half"), required: false, ..AdminParam::NEW },
+        AdminParam { name: "note", default: Some("7"), step: Some("2"), ..AdminParam::NEW },
+        AdminParam { name: "size", input: "select", options: &["small", "very_big"], labels: &["", "Huge"], ..AdminParam::NEW },
+        AdminParam { name: "sheet", input: "file", source: "file", csv: true, ..AdminParam::NEW },
+        AdminParam { name: "rows", value: "array", input: "file", source: "file", csv: true, ..AdminParam::NEW },
+    ]);
+    let (_, s) = get(&p, "schema");
+    let f = |i: usize, k: &str| s["items"][0]["params"][i][k].to_json_string();
+    assert_eq!((f(0, "default"), f(1, "default"), f(2, "default"), f(3, "default"), f(4, "default")), ("[1,2]".into(), "9007199254740993".into(), "\"half\"".into(), "\"7\"".into(), "null".into()));
+    assert_eq!((f(1, "min"), f(1, "max"), f(1, "step"), f(2, "step"), f(3, "step"), f(0, "step")), ("-1.5".into(), "\"many\"".into(), "\"1\"".into(), "\"any\"".into(), "\"2\"".into(), "null".into()));
+    assert_eq!(f(4, "options"), r#"[{"value":"small","label":"Small"},{"value":"very_big","label":"Huge"}]"#);
+    assert_eq!((f(5, "name"), f(6, "name")), ("\"csv\"".into(), "\"rows\"".into()));
+    assert_eq!(s["items"][0]["autoLoad"].as_bool(), Some(false), "it can't be asked before its form is filled");
+    // The function gets the file by the name it knows it by
+    let (_, a) = post(&p, "invoke", r#"{"id":"add","args":{"csv":"a,b"}}"#);
+    assert_eq!(a["result"].to_json_string(), r#"{"csv":"a,b","sheet":"a,b"}"#);
+    let (_, a) = post(&p, "invoke", r#"{"id":"add","args":{"csv":"a,b","sheet":"mine"}}"#);
+    assert_eq!(a["result"]["sheet"].as_str(), Some("mine"));
+}
+
+#[test]
+fn invoke_with_a_body_of_any_kind() {
+    let p = console();
+    p.register(AdminItem::new("echo", "action", |_, args| Ok(args.clone())));
+    for (body, status) in [("", 400), ("{", 400), ("null", 400), ("[]", 400), ("\"echo\"", 400), ("{}", 400), (r#"{"id":7}"#, 400), (r#"{"id":["echo"]}"#, 400), (r#"{"id":"  "}"#, 400), (r#"{"id":"echo\u0000"}"#, 404), (r#"{"id":"</script>🫖"}"#, 404)] {
+        let a = post(&p, "invoke", body);
+        assert_eq!(a.0, status, "{body}: {}", a.1.to_json_string());
+        assert!(!said(&a).is_empty());
+    }
+    // Arguments that are no object are none; big numbers, NUL and every letter come back as they were
+    for args in ["null", "[1]", "7", "\"x\""] {
+        assert_eq!(post(&p, "invoke", &format!(r#"{{"id":"echo","args":{args}}}"#)).1["result"].to_json_string(), "{}", "{args}");
+    }
+    let odd = r#"{"big":9007199254740993,"id":"9007199254740993","text":"é🫖\"'\n\u0000","tag":"</script>"}"#;
+    let (status, a) = post(&p, "invoke", &format!(r#"{{"id":"registered:echo","args":{odd}}}"#));
+    assert_eq!((status, &a["result"]), (200, &Json::parse(odd).unwrap()));
+}
+
+#[test]
+fn answers_and_errors_of_a_function() {
+    let mut p = console();
+    let found = |name: &str, run: fn() -> Result<AdminAnswer, RpcError>| (AdminItem::new(name, "action", |_, _| Ok(Json::Null)), ItemMore { found: "attribute", call: Some(Arc::new(move |_: &Request, _: &Json| run())), ..Default::default() });
+    let runs: [(&str, fn() -> Result<AdminAnswer, RpcError>); 6] = [
+        ("page", || Ok(AdminAnswer::Response(Response::text(200, "plain words")))),
+        ("refuses", || Ok(AdminAnswer::Response(Response::json_raw(409, r#"{"error":"Taken","left":2}"#)))),
+        ("words", || Ok(AdminAnswer::Response(Response::text(503, "closed")))),
+        ("fields", || Err(RpcError { data: Some(Json::from_pairs([("title", Json::from("Too long"))])), ..RpcError::new(422, "Look again") })),
+        ("data", || Err(RpcError { data: Some(Json::from(vec!["a".to_string()])), ..RpcError::new(409, "No") })),
+        ("breaks", || Err(RpcError { user_facing: false, ..RpcError::new(500, "the secret of the server") })),
+    ];
+    for (name, run) in runs {
+        let (item, more) = found(name, run);
+        p.register_found(item, more);
+    }
+    p.register(AdminItem::new("own", "action", |_, _| Err("It is full".into())));
+    let said_by = |p: &AdminPanel, id: &str| {
+        let (status, j) = post(p, "invoke", &format!(r#"{{"id":"{id}"}}"#));
+        assert!(j["durationMs"].as_f64().is_some() && j["status"].as_i64() == Some(status as i64), "{}", j.to_json_string());
+        let rest: Vec<(String, Json)> = j.as_object().unwrap().iter().filter(|(k, _)| k != "durationMs" && k != "status").cloned().collect();
+        (status, Json::Object(rest).to_json_string())
+    };
+    assert_eq!(said_by(&p, "admin_rpc:page"), (200, r#"{"ok":true,"result":"plain words"}"#.into()));
+    assert_eq!(said_by(&p, "admin_rpc:refuses"), (409, r#"{"ok":false,"result":{"error":"Taken","left":2},"error":"Taken"}"#.into()));
+    assert_eq!(said_by(&p, "words"), (503, r#"{"ok":false,"result":"closed"}"#.into()));
+    assert_eq!(said_by(&p, "fields"), (422, r#"{"ok":false,"error":"Look again","errors":{"title":"Too long"}}"#.into()));
+    assert_eq!(said_by(&p, "data"), (409, r#"{"ok":false,"error":"No","data":["a"]}"#.into()));
+    assert_eq!(said_by(&p, "own"), (422, r#"{"ok":false,"error":"It is full"}"#.into()));
+    assert!(said_by(&p, "breaks").1.contains("the secret of the server"), "a developer sees it");
+    p.opts.production = true;
+    p.set_guard(|_| true);
+    assert_eq!(said_by(&p, "breaks"), (500, r#"{"ok":false,"error":"Internal Server Error"}"#.into()));
+}
+
+#[test]
+fn an_item_with_an_ability() {
+    let p = console();
+    p.register(AdminItem { ability: Some("orders.edit".into()), ..AdminItem::new("edit", "action", |_, _| Ok(Json::Null)) });
+    // Shown to a developer, but nobody has an ability that nothing knows of
+    assert_eq!(get(&p, "schema").1["items"][0]["ability"].as_str(), Some("orders.edit"));
+    assert_eq!(post(&p, "invoke", r#"{"id":"edit"}"#).0, 403);
+    // The app's accounts have it by a role, whoever asks
+    let auth = accounts();
+    let role = auth.permissions.create_role("Clerk", "", "").unwrap();
+    auth.permissions.set_role_permissions(role.id, vec!["orders.*".into(), "console".into()]).unwrap();
+    auth.permissions.assign_role_to_user("bob", role.id).unwrap();
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    p.set_ability("console");
+    let run = |user: &str| answer(&p, &as_user("POST", "invoke", r#"{"id":"edit"}"#, user)).0;
+    assert_eq!((run("bob"), run("cleo"), run("nobody")), (200, 403, 403));
+}
+
+// --- Access Control ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn access_control_with_a_body_of_any_kind() {
+    let p = console();
+    for what in ["rbac/roles", "rbac/groups", "rbac/permissions"] {
+        for body in ["{", "null", "[]", "7", "\"x\""] {
+            let a = post(&p, what, body);
+            assert_eq!((a.0, said(&a)), (400, "JSON payload required"), "{what} {body}");
+        }
+    }
+    for (what, body, error) in [
+        ("rbac/roles", "", "A role needs a name"),
+        ("rbac/roles", r#"{"name":"  "}"#, "A role needs a name"),
+        ("rbac/roles", r#"{"name":null,"permissions":"all"}"#, "A role needs a name"),
+        ("rbac/groups", "{}", "A group needs a name"),
+        ("rbac/permissions", "{}", "Invalid permission key ''"),
+        ("rbac/permissions", r#"{"key":"tea break"}"#, "Invalid permission key 'tea break'"),
+        ("rbac/permissions", r#"{"key":".tea"}"#, "Invalid permission key"),
+        ("rbac/permissions", r#"{"key":"té"}"#, "Invalid permission key"),
+        ("rbac/permissions", r#"{"key":"tea\u0000"}"#, "Invalid permission key"),
+        ("rbac/permissions", r#"{"key":["a"]}"#, "Invalid permission key"),
+    ] {
+        let a = post(&p, what, body);
+        assert!(a.0 == 422 && said(&a).starts_with(error), "{what} {body}: {} {}", a.0, said(&a));
+    }
+    let long = "k".repeat(190);
+    assert_eq!((post(&p, "rbac/permissions", &format!(r#"{{"key":"{long}"}}"#)).0, post(&p, "rbac/permissions", &format!(r#"{{"key":"{}"}}"#, &long[1..])).0), (422, 200));
+    // Which one to change
+    let delete = |path: &str, body: &str| answer(&p, &request("DELETE", &format!("/api/{path}"), body));
+    for (path, body) in [("rbac/roles", ""), ("rbac/groups", ""), ("rbac/roles?id=x", ""), ("rbac/groups?id=-1", ""), ("rbac/roles", r#"{"id":"x"}"#), ("rbac/roles", r#"{"id":null}"#)] {
+        assert_eq!(delete(path, body).0, 400, "{path} {body}");
+    }
+    for path in ["rbac/roles?id=99", "rbac/groups?id=99", "rbac/permissions?key=nothing.there"] {
+        let a = delete(path, "");
+        assert_eq!((a.0, a.1["deleted"].as_bool()), (200, Some(false)), "{path}");
+    }
+    assert_eq!((post(&p, "rbac/roles", r#"{"id":99,"name":"Nobody"}"#).0, post(&p, "rbac/groups", r#"{"id":99,"name":"Nobody"}"#).0), (422, 422), "one that isn't there can't be changed");
+}
+
+#[test]
+fn roles_and_groups_of_any_name() {
+    let p = console();
+    let name = r#"\"É🫖</script>\n'; DROP TABLE lyn_roles; --"#;
+    let (status, a) = post(&p, "rbac/roles", &format!(r#"{{"name":"{name}","description":"\u0000","permissions":[" tea.pour ","",null,7]}}"#));
+    assert_eq!(status, 200, "{}", a.to_json_string());
+    let id = a["role"]["id"].as_i64().unwrap();
+    assert!(a["role"]["name"].as_str().unwrap().contains("É🫖</script>") && !a["role"]["slug"].as_str().unwrap().is_empty(), "{}", a.to_json_string());
+    // Twice the same name: two roles, or the reason why not, and never half of one
+    let twice = post(&p, "rbac/roles", &format!(r#"{{"name":"{name}"}}"#));
+    let roles = get(&p, "rbac").1["roles"].as_array().unwrap().len();
+    assert_eq!(roles, if twice.0 == 200 { 2 } else { 1 }, "{} {}", twice.0, twice.1.to_json_string());
+    // Ids as text, roles that aren't there, members that nobody knows
+    let (status, g) = post(&p, "rbac/groups", &format!(r#"{{"name":"Tea","roleIds":["{id}",0,"x",null],"memberIds":["9007199254740993","🫖",""]}}"#));
+    assert_eq!((status, g["group"]["roleIds"].to_json_string(), g["group"]["memberIds"].to_json_string()), (200, format!("[{id}]"), r#"["9007199254740993","🫖"]"#.into()));
+    let (_, all) = get(&p, "rbac");
+    assert_eq!((all["users"].as_array().unwrap().len(), all["dbAvailable"].as_bool()), (2, Some(false)));
+    let (_, who) = get(&p, "rbac/inspect?userId=9007199254740993&check=tea.pour");
+    assert_eq!((who["check"].to_json_string().as_str(), who["roles"][0]["sources"].to_json_string().as_str()), (r#"{"key":"tea.pour","allowed":true}"#, r#"["group: Tea"]"#), "{}", who.to_json_string());
+    assert_eq!((get(&p, "rbac/inspect").0, get(&p, "rbac/inspect?userId=%20").0), (400, 400));
+    let (_, nobody) = get(&p, "rbac/inspect?userId=nobody&check=tea.pour");
+    assert_eq!((nobody["check"]["allowed"].as_bool(), nobody["roles"].to_json_string().as_str(), &nobody["user"]["name"]), (Some(false), "[]", &Json::Null));
+}
+
+#[test]
+fn where_a_permission_comes_from() {
+    let p = console();
+    let perms = Permissions::new();
+    perms.define("orders.refund", "Refund", "Orders", "", "app/boot.rs");
+    perms.define("orders.see", "", "", "", "app/boot.rs");
+    p.attach_permissions(perms.clone());
+    p.set_permission_sources(vec![PermissionSource { key: "orders.see", kind: "function_attr", tag: "#[can]", component: "list", file: "ui/a.lynrs", line: 3 }, PermissionSource { key: "tea:pour", kind: "jsx_tag", tag: "Can", component: "Tea", file: "ui/b.lynrs", line: 9 }]);
+    post(&p, "rbac/permissions", r#"{"key":"Mine.Own"}"#);
+    let (_, all) = get(&p, "rbac");
+    let of = |key: &str| all["permissions"].as_array().unwrap().iter().find(|o| o["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("no {key}")).clone();
+    let summary = |key: &str| { let o = of(key); (o["label"].as_str().unwrap().to_string(), o["category"].as_str().unwrap().to_string(), o["custom"].as_bool().unwrap(), o["sources"][0]["kind"].as_str().unwrap().to_string()) };
+    assert_eq!(summary("orders.refund"), ("Refund".into(), "Orders".into(), false, "defined".into()));
+    assert_eq!(summary("orders.see"), ("Orders — See".into(), "Orders".into(), false, "function_attr".into()));
+    assert_eq!(summary("tea:pour"), ("Tea — Pour".into(), "Tea".into(), false, "jsx_tag".into()));
+    assert_eq!(summary("mine.own"), ("Mine — Own".into(), "Mine".into(), true, "custom".into()));
+    // The code's can't be made or taken away here
+    let a = post(&p, "rbac/permissions", r#"{"key":"orders.refund","label":"Mine"}"#);
+    assert_eq!((a.0, said(&a)), (422, "'orders.refund' is a permission of the app's code already"));
+    let gone = |key: &str| answer(&p, &request("DELETE", &format!("/api/rbac/permissions?key={key}"), "")).1["deleted"].as_bool();
+    assert_eq!((gone("orders.refund"), gone("mine.own"), gone("mine.own")), (Some(false), Some(true), Some(false)));
+    // A role that somebody has without a group
+    let role = perms.create_role("Clerk", "", "").unwrap();
+    perms.assign_role_to_user("bob", role.id).unwrap();
+    assert_eq!(get(&p, "rbac/inspect?userId=bob").1["roles"][0]["sources"].to_json_string(), r#"["direct assignment"]"#);
+}
+
+/// Whoever isn't an administrator hands out only what they hold themselves.
+#[test]
+fn who_may_hand_out_what() {
+    let auth = accounts();
+    let perms = auth.permissions.clone();
+    let p = console();
+    p.attach_auth(auth.clone(), perms.clone());
+    p.set_ability("console");
+    let office = perms.create_role("Office", "", "").unwrap();
+    perms.set_role_permissions(office.id, vec!["console".into(), "orders.*".into()]).unwrap();
+    perms.assign_role_to_user("bob", office.id).unwrap();
+    perms.assign_role_to_user("ada", office.id).unwrap();
+    let ask = |method: &str, what: &str, body: &str, user: &str| answer(&p, &as_user(method, what, body, user));
+    let a = ask("GET", "rbac", "", "bob");
+    assert!(a.0 == 403 && said(&a).contains("'admin.rbac'"), "let in, and not to this");
+    assert_eq!(ask("GET", "rbac", "", "ada").0, 200, "an administrator");
+    perms.set_role_permissions(office.id, vec!["console".into(), "orders.*".into(), "admin.rbac".into()]).unwrap();
+    let role = |permissions: &str| ask("POST", "rbac/roles", &format!(r#"{{"name":"New","permissions":{permissions}}}"#), "bob");
+    assert_eq!((role(r#"["orders.see"]"#).0, role(r#"["*"]"#).0, role(r#"["orders.see","tea.pour"]"#).0), (200, 403, 403));
+    let all = perms.create_role("All", "", "").unwrap();
+    perms.set_role_permissions(all.id, vec!["*".into()]).unwrap();
+    let group = perms.create_user_group("Bosses", "", "").unwrap();
+    perms.set_group_roles(group.id, &[all.id]).unwrap();
+    for (method, what, body) in [
+        ("POST", "rbac/groups", format!(r#"{{"name":"Mine","roleIds":[{}],"memberIds":["bob"]}}"#, all.id)),
+        ("POST", "rbac/groups", format!(r#"{{"id":{},"name":"Bosses","roleIds":[],"memberIds":["bob"]}}"#, group.id)),
+        ("DELETE", "rbac/groups", format!(r#"{{"id":{}}}"#, group.id)),
+        ("DELETE", "rbac/roles", format!(r#"{{"id":{}}}"#, all.id)),
+        ("POST", "rbac/roles", format!(r#"{{"id":{},"name":"All","permissions":[]}}"#, all.id)),
+        ("POST", "rbac/permissions", r#"{"key":"tea.pour"}"#.into()),
+        ("DELETE", "rbac/permissions", r#"{"key":"tea.pour"}"#.into()),
+    ] {
+        let a = ask(method, what, &body, "bob");
+        assert!(a.0 == 403 && said(&a).starts_with("This needs the"), "{method} {what} {body}: {}", a.1.to_json_string());
+    }
+    assert_eq!((perms.user_groups().len(), perms.roles().iter().any(|r| r.id == all.id)), (1, true));
+    // A person that the app's own rule calls `admin`, whatever its accounts say
+    p.set_asks(|r, a| r.user_id.as_deref() == Some("cleo") && matches!(a, "console" | "admin"));
+    assert_eq!(ask("POST", "rbac/permissions", r#"{"key":"tea.pour"}"#, "cleo").0, 200);
+}
+
+#[test]
+fn access_control_of_a_password_and_of_a_guard() {
+    // LYN_ADMIN_PASSWORD beside an ability: whoever has it may do everything
+    let p = AdminPanel::new(AdminOptions { admin_password: Some("open sesame".into()), ability: Some("console".into()), ..Default::default() });
+    let (_, cookie) = sign_in(&p, "admin", "open sesame");
+    let mut r = request("GET", "/api/rbac", "");
+    r.set_header("Cookie", cookie);
+    assert_eq!(p.handle_http(&r).status, 200);
+    // Nobody the Console can name, let in by an ability alone, may not
+    let p = AdminPanel::new(AdminOptions { ability: Some("console".into()), ..Default::default() });
+    p.set_asks(|_, a| a == "console");
+    assert_eq!((get(&p, "schema").0, get(&p, "rbac").0), (200, 403));
+    // A guard that doesn't say who it is decides itself; when it does, that user needs the permission
+    let p = console();
+    p.set_guard(|_| true);
+    assert_eq!(get(&p, "rbac").0, 200);
+    p.set_who(|r| r.header("x-user").map(str::to_string));
+    let mut r = request("GET", "/api/rbac", "");
+    r.set_header("X-User", "eve");
+    assert_eq!((p.handle_http(&r).status, get(&p, "rbac").0), (403, 200));
+}
+
+/// A user of the app without a password can't be signed in as.
+#[test]
+fn an_account_without_a_password() {
+    let auth = accounts();
+    auth.add_user(AuthUser { password_hash: String::new(), ..auth.find_user("ada").unwrap() });
+    let p = console();
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    assert_eq!((sign_in(&p, "ada@example.com", "").0, sign_in(&p, "ada@example.com", "anything").0), (422, 401));
+}
+
+// --- CSV ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn csv_of_any_program() {
+    let rows = |t: &str| parse_csv_rfc4180(t);
+    let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    assert_eq!(rows(""), Vec::<Vec<String>>::new());
+    for end in ["\n", "\r\n", "\r"] {
+        assert_eq!(rows(&["a,b", "", "1,", "\"x\"\"y\",\"two\nlines\"", ""].join(end)), vec![row(&["a", "b"]), row(&["1", ""]), row(&["x\"y", "two\nlines"])], "{end:?}");
+    }
+    assert_eq!(rows("é,🫖,</script>\n5\" nail,\"open"), vec![row(&["é", "🫖", "</script>"]), row(&["5\" nail", "open"])]);
+}

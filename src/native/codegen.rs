@@ -1520,3 +1520,80 @@ impl Spec {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::AdminPanelType as T;
+
+    fn func(params: &str, name: &str) -> Func {
+        scan("ui/admin/shop.lynrs", &format!("pub fn {name}({params}) -> i64 {{ 1 }}")).funcs.remove(0)
+    }
+
+    /// What the Console makes of a function by its name, its address and its folder, when nothing else says it.
+    #[test]
+    fn a_function_without_the_attribute() {
+        let kind = |params: &str, name: &str, place: Option<(&str, &str)>| {
+            let a = found_for_admin(&func(params, name), "ui/shop/admin/tools.lynrs", place).unwrap();
+            (a.panel_type.unwrap(), a.danger, a.auto_load != Some(false))
+        };
+        for (params, name, want) in [
+            ("", "admin_sales_summary", T::Stats), ("", "audit_events", T::Log), ("", "sales_by_day_chart", T::Chart), ("", "server_status", T::Detail), ("id: i64", "show_order", T::Detail),
+            ("", "list_orders", T::Table), ("q: String", "search_people", T::Table),
+        ] {
+            assert_eq!(kind(params, name, None), (want, false, true), "{name}");
+        }
+        for (params, name, want) in [
+            ("", "reindex", T::Action), ("id: i64", "reindex_one", T::Form), ("", "run_billing", T::Action), ("id: i64", "run_billing", T::Action), ("title: String", "create_order", T::Form),
+            ("", "send_all", T::Action), ("csv: String", "import_orders", T::ImportCsv), ("text: String", "csv_import", T::ImportCsv), ("req: &Request", "refresh", T::Action),
+        ] {
+            assert_eq!(kind(params, name, None), (want, false, false), "{name}");
+        }
+        for (params, name, want) in [("", "purge_logs", T::Action), ("id: i64", "delete_order", T::Form)] {
+            assert_eq!(kind(params, name, None), (want, true, false), "{name}");
+        }
+        // "login" is no log, and what is called stats but changes something is no report
+        assert_eq!((kind("", "login_all", None).0, kind("", "update_stats", None).0), (T::Action, T::Action));
+        assert_eq!(kind("", "orders", Some(("GET", "/api/admin/orders"))), (T::Table, false, true), "what only reads is shown at once");
+        assert_eq!(kind("", "orders", Some(("POST", "/api/admin/orders"))), (T::Action, false, false));
+        assert_eq!(kind("", "orders", Some(("DELETE", "/api/admin/orders"))), (T::Action, true, false));
+        assert_eq!(kind("file: lyn::http::UploadedFile", "take", Some(("POST", "/api/admin/orders/import"))).0, T::ImportCsv);
+
+        let group = |name: &str, file: &str, place: Option<(&str, &str)>, attr: &str| {
+            let f = scan(file, &format!("{attr}\npub fn {name}() -> i64 {{ 1 }}")).funcs.remove(0);
+            found_for_admin(&f, file, place).map(|a| (a.group, a.title.unwrap()))
+        };
+        assert_eq!(group("list_all", "ui/admin/big_shop/a.lynrs", None, ""), Some(("Big Shop".into(), "List All".into())));
+        assert_eq!(group("list_all", "ui/admin/a.lynrs", None, ""), Some(("General".into(), "List All".into())));
+        assert_eq!(group("one", "ui/pages/a.lynrs", Some(("GET", "/api/admin/{shop}/gift-cards")), ""), Some(("Gift Cards".into(), "One".into())));
+        assert_eq!(group("admin_ping", "ui/pages/a.lynrs", None, ""), Some(("General".into(), "Admin Ping".into())));
+        assert_eq!(group("ping", "ui/pages/a.lynrs", None, "#[auth(\"Admin.tools\")]"), Some(("General".into(), "Ping".into())));
+        for (name, file, place) in [("list_all", "ui/pages/a.lynrs", None), ("list_all", "ui/administration/a.lynrs", None), ("badmin_x", "ui/pages/a.lynrs", None), ("x", "ui/pages/a.lynrs", Some(("GET", "/api/administrators")))] {
+            assert_eq!(group(name, file, place, ""), None, "{name} {file}");
+        }
+    }
+
+    /// The input that each kind of parameter gets.
+    #[test]
+    fn a_form_of_the_parameters() {
+        let types = Types::default();
+        let field = |params: &str, place: Option<(&str, &[String])>, kind: &str| {
+            let (fields, file) = admin_params(&func(params, "f"), &types, false, place, kind);
+            let of = |k: &str| fields[0].split(&format!("{k}: ")).nth(1).unwrap().split(',').next().unwrap().trim_matches('"').to_string();
+            (format!("{} {} {} {}", of("value"), of("input"), of("source"), of("required")), file)
+        };
+        for (params, want) in [
+            ("n: i64", "int number body true"), ("n: Option<u8>", "int number body false"), ("n: f64", "float number body true"), ("on: bool", "bool checkbox body false"), ("on: Option<bool>", "string select body false"),
+            ("api_token: String", "string password body true"), ("email: String", "string email body true"), ("due_date: String", "string date body true"), ("site_url: String", "string url body true"), ("note: String", "string textarea body true"),
+            ("name: String", "string text body true"), ("ids: Vec<i64>", "array json body true"), ("rest: Json", "mixed json body true"),
+        ] {
+            assert_eq!(field(params, None, "admin_rpc"), (want.into(), false), "{params}");
+        }
+        assert_eq!(field("on: Option<bool>", None, "rpc").0, "bool checkbox body false");
+        let parts = ["shop".to_string()];
+        assert_eq!(field("shop: String", Some(("GET", &parts)), "endpoint").0, "string text path true");
+        assert_eq!(field("name: String", Some(("DELETE", &parts)), "endpoint").0, "string text query true");
+        assert_eq!(field("name: String", Some(("PUT", &parts)), "endpoint").0, "string text body true");
+        assert_eq!(field("doc: Option<lyn::http::UploadedFile>", Some(("POST", &parts)), "endpoint"), ("mixed file file false".into(), true));
+    }
+}

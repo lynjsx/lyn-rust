@@ -572,5 +572,87 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         #[cfg(feature = "sqlite")]
         works(Cache::database(&Connection::open_memory().unwrap()).unwrap());
+        works(Cache::redis_named(RedisClient::new(redis()), "shop:[*]:").unwrap());
+    }
+
+    /// As much of a Redis server as a cache asks for: its address.
+    fn redis() -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        type Kept = (&'static str, String, i64);
+        let all: Arc<Mutex<BTreeMap<String, Kept>>> = Arc::default();
+        std::thread::spawn(move || {
+            for line in server.incoming().flatten() {
+                let all = all.clone();
+                std::thread::spawn(move || {
+                    let (mut to, mut from) = (line.try_clone().unwrap(), BufReader::new(line));
+                    let number = |from: &mut BufReader<_>| {
+                        let mut l = String::new();
+                        from.read_line(&mut l).ok().filter(|n| *n > 1).map(|_| l[1..].trim().parse::<usize>().unwrap())
+                    };
+                    while let Some(n) = number(&mut from) {
+                        let args: Vec<String> = (0..n).map(|_| {
+                            let mut b = vec![0; number(&mut from).unwrap() + 2];
+                            from.read_exact(&mut b).unwrap();
+                            String::from_utf8(b[..b.len() - 2].to_vec()).unwrap()
+                        }).collect();
+                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let text = |t: &str| format!("${}\r\n{}\r\n", t.len(), t);
+                        let mut all = all.lock().unwrap();
+                        let reply = match args[..] {
+                            ["SET", k, v] => { all.insert(k.into(), ("string", v.into(), -1)); "+OK\r\n".into() }
+                            ["SET", k, v, "EX", ttl] => { all.insert(k.into(), ("string", v.into(), ttl.parse().unwrap())); "+OK\r\n".into() }
+                            ["RPUSH", k, v] => { all.insert(k.into(), ("list", v.into(), -1)); ":1\r\n".into() }
+                            ["GET", k] => all.get(k).map_or("$-1\r\n".into(), |v| text(&v.1)),
+                            ["DEL", k] => format!(":{}\r\n", all.remove(k).is_some() as u8),
+                            ["TYPE", k] => format!("+{}\r\n", all.get(k).map_or("none", |v| v.0)),
+                            ["TTL", k] => format!(":{}\r\n", all.get(k).map_or(-2, |v| v.2)),
+                            ["STRLEN", k] => format!(":{}\r\n", all.get(k).map_or(0, |v| v.1.len())),
+                            // (one key at a time, and the last one twice, as SCAN may do)
+                            ["SCAN", at, "MATCH", pattern, "COUNT", _] => {
+                                assert!(pattern.ends_with('*'));
+                                let at: usize = at.parse().unwrap();
+                                let key = all.keys().nth(at.min(all.len().max(1) - 1)).map_or("*0\r\n".into(), |k| format!("*1\r\n{}", text(k)));
+                                format!("*2\r\n{}{}", text(&if at >= all.len() { 0 } else { at + 1 }.to_string()), key)
+                            }
+                            ["BROKEN"] => "*1\r\n+x\r\n".into(),
+                            _ => format!("-ERR unknown command '{}'\r\n", args[0]),
+                        };
+                        if to.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    /// Studio lists and empties what is this cache's own, and nothing else that the app has in the same database.
+    #[test]
+    fn a_cache_with_others_in_one_redis() {
+        let client = RedisClient::new(redis());
+        client.set("session:7", "secret", None).unwrap();
+        client.set("shop:é🫖", "a", Some(60)).unwrap();
+        client.call(&["RPUSH", "shop:list", "x"]).unwrap();
+        let named = Cache::redis_named(client.clone(), "shop:").unwrap();
+        assert_eq!((named.store_name(), named.get("é🫖").unwrap().as_deref()), ("Redis", Some("a")));
+        named.put("tea", "green", None).unwrap();
+        assert_eq!(client.get("shop:tea").unwrap().as_deref(), Some("green"));
+        let keys = |c: &Cache| c.items(9).unwrap().unwrap().into_iter().map(|i| (i.key, i.bytes, i.expires_at.is_some())).collect::<Vec<_>>();
+        assert_eq!(keys(&named), [("tea".into(), 5, false), ("é🫖".into(), 1, true)], "a list isn't a cached text");
+        named.forget("tea").unwrap();
+        assert_eq!(client.get("shop:tea").unwrap(), None);
+        // Without a name of its own, a cache can be listed but not emptied
+        let all = Cache::redis(client.clone());
+        assert_eq!((all.store_name(), keys(&all)), ("Redis", vec![("session:7".into(), 6, false), ("shop:é🫖".into(), 1, true)]));
+        assert!(all.flush().unwrap_err().contains("redis_named"));
+        named.flush().unwrap();
+        assert_eq!((keys(&named).len(), client.get("session:7").unwrap().as_deref()), (0, Some("secret")));
+        assert!(Cache::redis_named(client, " ").is_err(), "a name that names nothing");
+        // A server that is away is said, not taken for an empty cache
+        let away = Cache::redis_named(RedisClient::new("127.0.0.1:1"), "x:").unwrap();
+        assert!(away.items(5).is_err() && away.flush().is_err() && away.get("x").is_err());
     }
 }

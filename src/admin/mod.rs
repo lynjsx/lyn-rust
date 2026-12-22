@@ -12,6 +12,8 @@
 mod access;
 mod schema;
 mod signin;
+#[cfg(test)]
+mod tests;
 
 pub use access::{ConsoleUser, PermissionSource};
 pub use schema::{AdminAnswer, AdminCallFn, AdminParam, ItemMore};
@@ -618,26 +620,4 @@ pub fn parse_csv_rfc4180(input: &str) -> Vec<Vec<String>> {
         rows.push(row);
     }
     rows
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admin_fails_closed_in_production_and_parses_rfc4180_csv() {
-        let prod_opts = AdminOptions {
-            production: true,
-            ..Default::default()
-        };
-        let panel = AdminPanel::new(prod_opts);
-        let req = Request::new("GET", "/_lyn/admin");
-        assert_eq!(panel.handle_http(&req).status, 403);
-
-        let csv = "title,priority\r\n\"Ship, \"\"v1\"\"\",high\nAudit security,medium\n";
-        let rows = parse_csv_rfc4180(csv);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1][0], "Ship, \"v1\"");
-        assert_eq!(rows[1][1], "high");
-    }
 }
