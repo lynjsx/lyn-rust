@@ -12,14 +12,16 @@ use super::{object, Comp, Given, Here, HERE};
 pub use crate::admin::AdminParam;
 use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
 use crate::auth::Permissions;
-use crate::compiler::AdminPanelType;
+use crate::cache::Cache;
+use crate::compiler::{AdminPanelType, LynConfig};
 use crate::config::Env;
 use crate::core::{escape_html, Node};
 use crate::db::{Connection, Migrator};
-use crate::dev::{render_error_page, Function, Profiler, Studio};
-use crate::http::security::{is_dev_request_allowed, is_local_redirect, trusted_proxies};
+use crate::dev::{render_error_page, Function, People, Person, Profiler, Studio};
+use crate::http::app::{note_error, note_impersonation};
+use crate::http::security::{host_names, is_dev_request_allowed, is_local_redirect, trusted_proxies};
 use crate::http::middleware::MiddlewareFn;
-use crate::http::{serve_blocking, App, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
+use crate::http::{serve_blocking, App, ArgSpec, ArgType, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
 use crate::native::settings::load_or_say;
@@ -133,6 +135,8 @@ pub struct Setup<'a> {
     /// The app's database and job queue, for Studio to show
     pub db: Option<Connection>,
     pub queue: Option<Queue>,
+    /// The cache for Studio to show. Without it, the one that was made last
+    pub cache: Option<Cache>,
     /// Tasks for `lynrs schedule:run` and `schedule:work`
     pub schedule: Scheduler,
     dir: &'a Path,
@@ -140,8 +144,10 @@ pub struct Setup<'a> {
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
     middlewares: BTreeMap<String, MiddlewareFn>,
-    everywhere: Vec<MiddlewareFn>,
+    everywhere: Vec<(String, MiddlewareFn)>,
     repeatable: Vec<String>,
+    auth: Option<AuthManager>,
+    users: Option<crate::dev::people::UserList>,
 }
 
 impl Setup<'_> {
@@ -152,8 +158,14 @@ impl Setup<'_> {
     }
     /// As `middleware()`, around every page, endpoint and server function. They run in the order in which they are added,
     /// before those that a function names.
-    pub fn middleware_everywhere(&mut self, f: impl Fn(&mut Request, &dyn Fn(&mut Request) -> Response) -> Response + Send + Sync + 'static) {
-        self.everywhere.push(Arc::new(f));
+    #[track_caller]
+    pub fn middleware_everywhere<F: Fn(&mut Request, &dyn Fn(&mut Request) -> Response) -> Response + Send + Sync + 'static>(&mut self, f: F) {
+        // For Studio: the function's name, or where the closure is
+        let name = std::any::type_name::<F>().split('<').next().and_then(|n| n.rsplit("::").next()).filter(|n| !n.starts_with('{'));
+        let at = std::panic::Location::caller();
+        let file = Path::new(at.file());
+        let file = file.strip_prefix(self.dir).unwrap_or(file).display();
+        self.everywhere.push((name.map_or_else(|| format!("closure ({}:{})", file, at.line()), str::to_string), Arc::new(f)));
     }
     /// The first value of a context for each request: `context("theme")` in a component starts with it, and it is in the
     /// page's source. `s.context("theme", |req| req.cookie("theme").unwrap_or("light").to_string())`
@@ -184,18 +196,22 @@ impl Setup<'_> {
     pub fn admin_login(&mut self, f: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
         self.admin.set_login(f);
     }
-    /// The app's accounts, for the Console to show in Access Control.
+    /// The app's accounts, for the Console to show in Access Control, and for Studio's Account Impersonation. Those of
+    /// `open_auth()` are there without it.
     pub fn users(&mut self, f: impl Fn() -> Vec<crate::admin::ConsoleUser> + Send + Sync + 'static) {
-        self.admin.set_users(f);
+        let f: crate::dev::people::UserList = Arc::new(f);
+        self.users = Some(f.clone());
+        self.admin.set_users(move || f());
     }
     /// Names `#[service]` functions that may run twice, such as those that only read: when a copy of the service fails
     /// during such a call, another one gets it.
     pub fn safe_to_repeat(&mut self, functions: &[&str]) {
         self.repeatable.extend(functions.iter().map(|f| f.to_string()));
     }
-    /// The app's SQLite database: the file `DB_PATH` names (`app.db` in the project's folder without it). Studio shows it.
+    /// The app's SQLite database: the file that `"database"` in lyn.json names (`database/app.sqlite` without it), or
+    /// `DB_PATH` in the environment. Studio shows it.
     pub fn open_db(&mut self) -> Result<Connection, String> {
-        let db = Connection::open_sqlite(&database_path(self.dir, self.env).to_string_lossy(), true)?;
+        let db = open_database(&database_path(self.dir, self.env))?;
         self.db = Some(db.clone());
         Ok(db)
     }
@@ -219,13 +235,14 @@ impl Setup<'_> {
             Some(db) => db.clone(),
             None => self.open_db()?,
         };
-        let secret = self.env.get("APP_SECRET").unwrap_or_default();
-        let mut auth = AuthManager::with_database(&secret, self.production, &db).map_err(|e| if secret.len() < 32 { format!("open_auth() signs with APP_SECRET: {}", e) } else { e })?;
+        let secret = self.env.app_key().unwrap_or_default();
+        let mut auth = AuthManager::with_database(&secret, self.production, &db).map_err(|e| if secret.len() < 32 { format!("open_auth() signs with APP_KEY: {}", e) } else { e })?;
         auth = auth.with_permissions(self.permissions.clone());
         if self.env.get("SESSION_SECURE_COOKIE").is_some() {
             auth.secure_cookie_override = Some(self.env.get_bool("SESSION_SECURE_COOKIE", true));
         }
         let a = auth.clone();
+        self.auth = Some(auth.clone());
         self.user(move |req| a.user(req).map(|u| u.id));
         Ok(auth)
     }
@@ -239,9 +256,17 @@ impl Setup<'_> {
     }
 }
 
-/// Where the app's database is: `DB_PATH`, from the project's folder.
+/// Where the app's database is, from the project's folder: `DB_PATH`, or else what lyn.json says.
 pub fn database_path(dir: &Path, env: &Env) -> PathBuf {
-    dir.join(env.get("DB_PATH").filter(|p| !p.is_empty()).unwrap_or_else(|| "app.db".into()))
+    dir.join(env.get("DB_PATH").filter(|p| !p.is_empty()).unwrap_or_else(|| LynConfig::load(dir).database_file(dir)))
+}
+
+/// Opens it, and makes its folder when that isn't there.
+pub(crate) fn open_database(path: &Path) -> Result<Connection, String> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {}", folder.display(), e))?;
+    }
+    Connection::open_sqlite(&path.to_string_lossy(), true)
 }
 
 /// What the app's own commands work with.
@@ -271,7 +296,7 @@ struct Shared {
     ability: Option<AbilityFn>,
     limits: RateLimiter,
     middlewares: BTreeMap<String, MiddlewareFn>,
-    everywhere: Vec<MiddlewareFn>,
+    everywhere: Vec<(String, MiddlewareFn)>,
     /// Whether this process answers the calls of another one, which has checked who asks
     inner: bool,
     /// Where `lynrs serve` says how the last build went
@@ -285,6 +310,10 @@ impl Shared {
         }
         if self.inner {
             return None; // (the connection comes from the app itself, which says nothing about the visitor)
+        }
+        if let Some(id) = req.acting_as() {
+            note_impersonation();
+            return Some(id.to_string());
         }
         match &self.user {
             Some(f) => f(req),
@@ -321,8 +350,8 @@ impl Shared {
             return None;
         }
         let mut all = crate::http::Pipeline::new();
-        for f in &self.everywhere {
-            all.push("", f.clone());
+        for (name, f) in &self.everywhere {
+            all.push(name.as_str(), f.clone());
         }
         for n in g.middleware {
             match self.middlewares.get(*n) {
@@ -418,6 +447,7 @@ fn refusal(res: &Response) -> RpcError {
 fn failed(production: bool, what: &str, e: Box<dyn std::any::Any + Send>) -> Response {
     let message = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
     eprintln!("[lyn] {} panicked: {}", what, message);
+    note_error(&format!("{} panicked: {}", what, message));
     render_error_page(production, &format!("{} panicked", what), &message, None, None)
 }
 
@@ -606,7 +636,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let env = Env::load_file(dir.join(".env"));
     let production = env.is_production();
     if production {
-        Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
+        Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
     }
     let config = load_or_say(dir)?;
     // An authority of the app's own network, for its connections to other servers
@@ -635,7 +665,15 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     if !production {
         let p = profiler.clone();
         app.set_profiler_hook(Arc::new(move |r| p.record(r)));
+        for r in spec.rpcs {
+            profiler.know_function(r.name, r.params);
+        }
+        app.studio_hosts = host_names(&env.get("LYN_STUDIO_HOSTS").unwrap_or_default());
+        // (a key of the app, so that a rebuilt one still knows whom the developer acts as)
+        let key = env.app_key().filter(|k| k.len() >= 32).map(String::into_bytes);
+        app.studio_key = key.or_else(|| crate::crypto::random_hex(32).ok().map(String::into_bytes)).map(Arc::new);
     }
+    let name = config.name.clone().or_else(|| env.get("APP_NAME")).filter(|n| !n.trim().is_empty());
 
     let admin = AdminPanel::new(AdminOptions {
         title: env.get("APP_NAME").unwrap_or_else(|| "Admin".into()),
@@ -650,7 +688,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
-    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new(), repeatable: Vec::new() };
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, cache: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new(), repeatable: Vec::new(), auth: None, users: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
     }
@@ -694,15 +732,16 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             }
         }
     }
-    let (user, ability, db, queue) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take());
+    let (user, ability, db, queue, cache) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take(), setup.cache.take());
+    let people = People { list: setup.users.take(), auth: setup.auth.take(), db: db.clone(), permissions: Some(perms.clone()) };
 
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
     let sh = Arc::new(Shared {
         spec,
-        name: env.get("APP_NAME").unwrap_or_else(|| "Lyn".into()),
+        name: name.unwrap_or_else(|| "Lyn".into()),
         production,
         hot: hot && !production,
-        spa: config.navigation.eq_ignore_ascii_case("spa"),
+        spa: config.is_spa(),
         css,
         favicon: public.join("favicon.svg").is_file(),
         perms: perms.clone(),
@@ -832,6 +871,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
                 catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| {
                     let m = x.downcast_ref::<String>().cloned().or_else(|| x.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                     eprintln!("[lyn] {}() panicked: {}", r.name, m);
+                    note_error(&format!("{}() panicked: {}", r.name, m));
                     Err(RpcError::internal(format!("{}() panicked: {}", r.name, m)))
                 })
             };
@@ -845,6 +885,8 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
                 None => call(req),
             })
         });
+        // (by their names too, as the Admin Console calls them)
+        entry = entry.with_args(r.params.iter().map(|p| ArgSpec::optional(*p, ArgType::Any)).collect());
         if !r.service.is_empty() {
             entry = entry.in_service(r.service);
         }
@@ -860,11 +902,19 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let a = admin.clone();
     app.mount_admin("/_lyn/admin", Arc::new(move |req| a.handle_http(req)));
     if !production {
+        let who = people.clone();
+        profiler.know_users(move |id| who.find(id).unwrap_or_else(|| Person { id: id.into(), ..Default::default() }).to_json());
+        let everywhere = sh.everywhere.iter().map(|m| m.0.clone()).collect();
         let mut studio = Studio::new(Arc::new(app.clone()), profiler, dir, env);
         studio.live = Some(live);
         studio.db = db;
         studio.queue = queue.clone();
         studio.functions = functions(spec);
+        studio.cache = cache;
+        studio.people = people;
+        studio.permissions = Some(perms);
+        studio.split = Some(split);
+        studio.everywhere = everywhere;
         app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
         if hot {
             let (s, id) = (sh, build_id.to_string());
@@ -879,24 +929,36 @@ fn functions(spec: &'static Spec) -> Vec<Function> {
     let of = |kind: &'static str, method: &str, path: &str, name: &str, file: &str, g: &Guard| {
         let mut guards = Vec::new();
         if g.auth || g.ability.is_some() {
-            guards.push(g.ability.map_or("auth".into(), |a| format!("auth({:?})", a)));
+            let more: Vec<String> = g.ability.iter().map(|a| format!("{:?}", a)).chain(g.redirect.map(|r| format!("redirect = {:?}", r))).collect();
+            guards.push(if more.is_empty() { "#[auth]".into() } else { format!("#[auth({})]", more.join(", ")) });
         }
-        guards.extend(g.permissions.iter().map(|p| format!("permission({:?})", p)));
+        guards.extend(g.permissions.iter().map(|p| format!("#[permission({:?})]", p)));
         let open = guards.is_empty() && !g.admin && kind != "admin";
-        if let Some((max, secs, _)) = g.rate {
-            guards.push(format!("rate_limit({} in {} s)", max, secs));
+        if let Some(a) = spec.admin.iter().find(|a| a.name == name && a.file == file) {
+            guards.push(format!("#[admin(group = {:?}, kind = {:?})]", a.group, a.kind));
         }
-        guards.extend(g.middleware.iter().map(|m| format!("middleware({:?})", m)));
+        if let Some((max, secs, _)) = g.rate {
+            guards.push(format!("#[rate_limit(max = {}, decay = {})]", max, secs));
+        }
+        guards.extend(g.middleware.iter().map(|m| format!("#[middleware({:?})]", m)));
         Function { kind, method: method.into(), path: path.into(), name: name.into(), file: file.into(), guards, open, ..Default::default() }
     };
     let names = |list: &[&str]| list.iter().map(|p| p.to_string()).collect();
-    let mut out: Vec<Function> = spec.pages.iter().map(|p| of("page", p.method, p.path, p.name, p.file, &p.guard)).collect();
+    let mut out: Vec<Function> = spec.pages.iter().map(|p| Function {
+        layouts: p.layouts.iter().filter_map(|i| spec.layouts.get(*i)).map(|l| l.name.to_string()).collect(),
+        ..of("page", p.method, p.path, p.name, p.file, &p.guard)
+    }).collect();
     out.extend(spec.endpoints.iter().map(|e| of("endpoint", e.method, e.path, e.name, e.file, &e.guard)));
-    out.extend(spec.rpcs.iter().map(|r| Function { params: names(r.params), service: r.service.into(), ..of("rpc", "", "", r.name, r.file, &r.guard) }));
+    out.extend(spec.rpcs.iter().map(|r| {
+        let mut f = Function { params: names(r.params), service: r.service.into(), ..of("rpc", "", "", r.name, r.file, &r.guard) };
+        if !r.service.is_empty() {
+            f.guards.push(format!("#[service({:?})]", r.service));
+        }
+        f
+    }));
     out.extend(spec.admin.iter().map(|a| {
         let mut f = of("admin", "", "", a.name, a.file, &a.guard);
         f.params = a.params.iter().map(|p| p.name.to_string()).collect();
-        f.guards.extend(a.ability.map(|x| format!("ability {:?}", x)));
         f
     }));
     out
@@ -996,10 +1058,33 @@ fn value(args: &[String], flag: &str) -> Option<String> {
     })
 }
 
+/// `app --render /`: writes one page, for a demo in Studio's Online Explorer.
+fn render(spec: &'static Spec, path: &str) -> ExitCode {
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let res = build(spec, &dir, false, None, "").map(|(app, _)| app.handle(&mut Request::new("GET", path)));
+    match res {
+        Ok(r) if r.status == 200 => {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), &r.body);
+            ExitCode::SUCCESS
+        }
+        Ok(r) => {
+            eprintln!("the page answers with the status {}", r.status);
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 pub fn main(spec: &'static Spec) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(c) = args.first().filter(|a| a.starts_with("queue:") || a.starts_with("schedule:")) {
         return command(spec, c, &args[1..]);
+    }
+    if let Some(path) = value(&args, "--render") {
+        return render(spec, &path);
     }
     if args.iter().any(|a| a == "--supervised") {
         // `lynrs serve` holds the other end of stdin: when it ends, so does this
@@ -1013,7 +1098,7 @@ pub fn main(spec: &'static Spec) -> ExitCode {
     let env = Env::load_file(dir.join(".env"));
     let host = value(&args, "--host").or_else(|| env.get("APP_HOST")).unwrap_or_else(|| "127.0.0.1".into());
     let port = match value(&args, "--port").or_else(|| env.get("APP_PORT")).map(|p| p.parse::<u16>()) {
-        None => 8080,
+        None => LynConfig::load(&dir).port.unwrap_or(8080),
         Some(Ok(p)) => p,
         Some(Err(_)) => {
             eprintln!("--port needs a number");
@@ -1021,6 +1106,9 @@ pub fn main(spec: &'static Spec) -> ExitCode {
         }
     };
     let hot = args.iter().any(|a| a == "--hot");
+    if !args.iter().any(|a| a == "--supervised") {
+        crate::native::settings::say_notices(&LynConfig::load(&dir), &env); // (`lynrs serve` has said it)
+    }
     let app = match build(spec, &dir, hot, value(&args, "--status").map(PathBuf::from), &value(&args, "--build").unwrap_or_default()) {
         Ok((a, _)) => a,
         Err(e) => {

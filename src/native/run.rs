@@ -1,10 +1,11 @@
 //! `lynrs serve` and `lynrs build` for an app: writes it as a Cargo package in `.lyn-cache/app`, builds it with the
 //! framework, and runs it. A compiler's message about the generated Rust is about the same line of the `.lynrs` file.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use crate::compiler::Diagnostic;
 use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
-use crate::db::{Connection, Migrator};
+use crate::db::Migrator;
 use crate::json::Json;
 use crate::service::{is_worker, SplitPlan};
 
@@ -117,23 +118,88 @@ pub struct Builder {
     pub dir: PathBuf,
     pub release: bool,
     root: PathBuf,
+    /// The name of its program
+    package: &'static str,
+    /// Where Cargo builds it, if not in the app's own folder
+    target: Option<PathBuf>,
+    /// For code that isn't the project's own: it gets nothing of this process's environment, and only so much time
+    alone: Option<Duration>,
+    /// How many `.lynrs` files were other than at the last build
+    changed: Cell<usize>,
 }
 
-/// Writes a file unless it already says that, so Cargo only builds what changed.
-fn write(path: &Path, text: &str) -> Result<(), String> {
+/// What Cargo and `rustc` need of the environment.
+const TOOLS: [&str; 14] = ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "CARGO", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "LYN_RUST_ROOT", "SDKROOT", "DEVELOPER_DIR"];
+
+/// Writes a file unless it already says that, so Cargo only builds what changed: whether it did.
+fn write(path: &Path, text: &str) -> Result<bool, String> {
     if fs::read_to_string(path).is_ok_and(|t| t == text) {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(|e| format!("{}: {}", d.display(), e))?;
     }
-    fs::write(path, text).map_err(|e| format!("{}: {}", path.display(), e))
+    fs::write(path, text).map(|_| true).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// What a program says, if it ends in time.
+fn output(cmd: &mut Command, limit: Option<Duration>) -> Result<Output, String> {
+    let Some(limit) = limit else { return cmd.output().map_err(|e| e.to_string()) };
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    fn all(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = from.read_to_end(&mut b);
+            b
+        })
+    }
+    let said = child.stdout.take().map(all).zip(child.stderr.take().map(all));
+    let until = Instant::now() + limit;
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        if Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("it took more than {} seconds", limit.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (stdout, stderr) = said.map(|(o, e)| (o.join().unwrap_or_default(), e.join().unwrap_or_default())).unwrap_or_default();
+    Ok(Output { status, stdout, stderr })
 }
 
 impl Builder {
     pub fn new(dir: &Path, release: bool) -> Result<Self, String> {
         let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
-        Ok(Self { dir, release, root: root()? })
+        Ok(Self { dir, release, root: root()?, package: "app", target: None, alone: None, changed: Cell::new(0) })
+    }
+
+    pub(crate) fn package(mut self, name: &'static str) -> Self {
+        self.package = name;
+        self
+    }
+
+    pub(crate) fn target(mut self, dir: PathBuf) -> Self {
+        self.target = Some(dir);
+        self
+    }
+
+    pub(crate) fn alone(mut self, limit: Duration) -> Self {
+        self.alone = Some(limit);
+        self
+    }
+
+    /// Runs the program in the project's folder: what it says.
+    pub(crate) fn run(&self, exe: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(&self.dir).args(args).env_clear();
+        let done = output(cmd.stdin(Stdio::null()), Some(limit))?;
+        if !done.status.success() {
+            return Err(String::from_utf8_lossy(&done.stderr).trim().chars().take(2000).collect());
+        }
+        String::from_utf8(done.stdout).map_err(|e| e.to_string())
     }
 
     pub fn app_dir(&self, config: &LynConfig) -> PathBuf {
@@ -162,15 +228,17 @@ impl Builder {
             }
         };
         write(&out.join("src/main.rs"), &app.main.replace("/*BOOTSTRAP*/", &module).replace("setup: SETUP", &format!("setup: {}", setup)))?;
+        let mut changed = 0;
         for (i, text) in app.rust.iter().enumerate() {
-            write(&out.join(format!("src/file{}.rs", i)), text)?;
+            changed += usize::from(write(&out.join(format!("src/file{}.rs", i)), text)?);
         }
+        self.changed.set(changed);
         let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
         write(
             &out.join("Cargo.toml"),
             &format!(
-                "# Written by lynrs\n[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
-                self.root.to_string_lossy(), features
+                "# Written by lynrs\n[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
+                self.package, self.root.to_string_lossy(), features
             ),
         )?;
         Ok((app, out))
@@ -200,11 +268,15 @@ impl Builder {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text }];
         let mut cmd = Command::new(&cargo);
-        cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
+        cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]);
+        if self.alone.is_some() {
+            cmd.env_clear().envs(TOOLS.iter().filter_map(|k| Some((*k, std::env::var_os(k)?))));
+        }
+        cmd.env("CARGO_TARGET_DIR", self.target.clone().unwrap_or_else(|| out.join("target")));
         if self.release {
             cmd.arg("--release");
         }
-        let done = cmd.stdin(Stdio::null()).output().map_err(|e| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e)))?;
+        let done = output(cmd.stdin(Stdio::null()), self.alone).map_err(|e| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e)))?;
         if done.status.success() {
             return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
         }
@@ -458,7 +530,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
     let env = Env::load_file(dir.join(".env"));
     let production = env.is_production();
     if production {
-        Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
+        Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
     }
     let builder = Builder::new(dir, production)?;
     let hot = opts.hot && !production;
@@ -472,6 +544,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
         let read = settings::load_or_say(&builder.dir);
         if let Ok(c) = &read {
             config = c.clone();
+            settings::say_notices(c, &env);
         }
         let now = if hot || first { fingerprint(&builder.dir, &config) } else { last.clone() };
         if now != last {
@@ -479,8 +552,14 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
             let _ = writeln!(out, "[lynrs] building {}{}", dir.display(), if first { " (the first build compiles lyn-rust too)" } else { "" });
             let _ = out.flush();
             first = false;
+            let start = Instant::now();
             match read.and_then(|c| builder.build(&c)) {
                 Ok(exe) => {
+                    if !production {
+                        // For Studio's Overview
+                        let took = crate::dev::studio::compile_json(start.elapsed().as_secs_f64() * 1000.0, builder.changed.get(), sources(&builder.dir, &config).len());
+                        write(&crate::dev::studio::compile_file(&builder.dir, &config), &took.to_json_string())?;
+                    }
                     app.stop();
                     parts = None;
                     write(&status, &format!("ok {}\n", now))?;
@@ -501,7 +580,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                         if services.is_empty() {
                             let _ = writeln!(out, "[lynrs] --split: no function has #[service(\"...\")], so this is one process");
                         } else {
-                            let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| "8080".into());
+                            let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| config.port.unwrap_or(8080).to_string());
                             let port = port.parse().map_err(|_| "--port needs a number")?;
                             let mut s = SplitRun::new(&services, port, replicas, &env, &builder.dir, &run, &now)?;
                             s.start(out)?;
@@ -543,6 +622,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
 pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let builder = Builder::new(dir, true)?;
     let config = settings::load_or_say(&builder.dir)?;
+    settings::say_notices(&config, &Env::load_file(builder.dir.join(".env")));
     let _ = writeln!(out, "[lynrs] building {} (optimized: this takes a while)", dir.display());
     let _ = out.flush();
     let exe = match builder.build(&config) {
@@ -566,6 +646,7 @@ pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, S
     let env = Env::load_file(dir.join(".env"));
     let builder = Builder::new(dir, env.is_production())?;
     let config = settings::load_or_say(&builder.dir)?;
+    settings::say_notices(&config, &env);
     let exe = match builder.build(&config) {
         Ok(e) => e,
         Err(e) => {
@@ -597,12 +678,13 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
         return Ok(0);
     }
     let env = Env::load_file(dir.join(".env"));
+    settings::say_notices(&config, &env);
     let path = super::rt::serve::database_path(&dir, &env);
     if what == "migrate:status" && !path.is_file() {
         let _ = writeln!(out, "{} doesn't exist yet: nothing has run", path.display());
         return Ok(0);
     }
-    let db = Connection::open_sqlite(&path.to_string_lossy(), true)?;
+    let db = super::rt::serve::open_database(&path)?;
     match what {
         "migrate:status" => {
             for (name, ran, batch) in m.status(&db)? {

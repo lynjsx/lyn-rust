@@ -3,12 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::compiler::LynConfig;
 use crate::json::Json;
 
 mod crud;
+pub mod remote;
+
+pub use crud::Crud;
+
+/// What a bundle says it is: the same in every port of Lyn.
+pub const BUNDLE_SCHEMA: &str = "lyn-ui/v1";
+/// What this port wrote until 0.3
+const OLD_BUNDLE_FORMAT: &str = "lyn-ui-v1";
 
 pub const Z_LAYERS: &[(&str, i32)] = &[
     ("base", 0),
@@ -76,14 +85,18 @@ impl ZIndex {
 #[derive(Debug, Clone)]
 pub struct BuiltinUiComponent {
     pub name: &'static str,
+    pub version: &'static str,
     pub category: &'static str,
     pub description: &'static str,
+    pub tags: &'static [&'static str],
     pub source: &'static str,
 }
 
 pub const BUILTIN_COMPONENTS: &[BuiltinUiComponent] = &[
     BuiltinUiComponent {
         name: "DataTable",
+        version: "1.0.0",
+        tags: &["table", "search", "data"],
         category: "Data",
         description: "Sortable, searchable data table component with zero JS overhead when static.",
         source: r#"use lyn::core::Node;
@@ -104,6 +117,8 @@ pub fn DataTable(title: &str) -> Node {
     },
     BuiltinUiComponent {
         name: "Pagination",
+        version: "1.0.0",
+        tags: &["pages", "navigation"],
         category: "Navigation",
         description: "Reactive page stepper with prev/next buttons and page counter.",
         source: r#"use lyn::core::Node;
@@ -122,6 +137,8 @@ pub fn Pagination(total_pages: i64) -> Node {
     },
     BuiltinUiComponent {
         name: "VirtualList",
+        version: "1.0.0",
+        tags: &["list", "performance"],
         category: "Performance",
         description: "Windowed list container for large datasets.",
         source: r#"use lyn::core::Node;
@@ -141,6 +158,8 @@ pub fn VirtualList(label: &str) -> Node {
     },
     BuiltinUiComponent {
         name: "CrudPanel",
+        version: "1.0.0",
+        tags: &["form", "admin", "permission"],
         category: "Admin",
         description: "Reusable Create/Edit/Delete panel with RBAC permission gates.",
         source: r#"use lyn::core::Node;
@@ -162,6 +181,8 @@ pub fn CrudPanel(resource: &str) -> Node {
     },
     BuiltinUiComponent {
         name: "Modal",
+        version: "1.0.0",
+        tags: &["dialog", "overlay"],
         category: "Overlay",
         description: "Accessible dialog overlay using Lyn's semantic Z-Index manager.",
         source: r#"use lyn::core::Node;
@@ -197,77 +218,177 @@ impl UiKit {
             .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 
+    /// The folder for components: `"components"` in lyn.json.
+    pub fn folder(project_dir: &Path) -> PathBuf {
+        project_dir.join(LynConfig::load(project_dir).components)
+    }
+
     /// Where a component of the kit goes in a project.
-    pub fn place(project_dir: &Path, name: &str) -> std::path::PathBuf {
-        project_dir.join("ui").join("components").join(format!("{}.lynrs", name))
+    pub fn place(project_dir: &Path, name: &str) -> PathBuf {
+        Self::folder(project_dir).join(format!("{}.lynrs", name))
     }
 
     pub fn add_to_project(project_dir: &Path, name: &str, force: bool) -> Result<String, String> {
         let comp = Self::find(name).ok_or_else(|| format!("Unknown UI Kit component '{}'", name))?;
-        let dir = project_dir.join("ui").join("components");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let dest = dir.join(format!("{}.lynrs", comp.name));
-        if dest.exists() && !force {
-            return Err(format!("{} is already there (--force writes over it)", dest.display()));
-        }
-        fs::write(&dest, comp.source).map_err(|e| e.to_string())?;
+        let dest = Self::place(project_dir, comp.name);
+        write_component(&dest, comp.source, force)?;
         Ok(dest.to_string_lossy().into_owned())
     }
 
-    pub fn export_bundle(project_dir: &Path, name: &str, out_path: &Path) -> Result<String, String> {
-        let src_path = project_dir
-            .join("ui")
-            .join("components")
-            .join(format!("{}.lynrs", name));
-        let source = fs::read_to_string(&src_path)
-            .or_else(|_| {
-                Self::find(name)
-                    .map(|c| c.source.to_string())
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "component not found"))
-            })
-            .map_err(|e| e.to_string())?;
+    /// A bundle to share: the source of a component's file, with what it is. `about` can have `name`, `version`, `author`
+    /// and `description`.
+    pub fn export(file: &Path, about: &Json) -> Result<Json, String> {
+        let source = fs::read_to_string(file).map_err(|e| format!("{}: {}", file.display(), e))?;
+        let found = components_of(&file.to_string_lossy(), &source);
+        if found.is_empty() {
+            return Err(format!("{} has no component", file.display()));
+        }
+        Self::bundle(&file.file_stem().unwrap_or_default().to_string_lossy(), source, found, about)
+    }
 
-        let mut bundle = Json::object();
-        bundle.insert("format", Json::from("lyn-ui-v1"));
-        bundle.insert("language", Json::from("rust"));
-        bundle.insert("extension", Json::from(".lynrs"));
-        bundle.insert("name", Json::from(name));
-        bundle.insert("source", Json::from(source));
-        fs::write(out_path, bundle.to_json_string()).map_err(|e| e.to_string())?;
+    fn bundle(name: &str, source: String, components: Vec<String>, about: &Json) -> Result<Json, String> {
+        let text = |k: &str| about.get(k).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let name = component_name(text("name").unwrap_or(name))?;
+        Ok(Json::from_pairs([
+            ("schema", Json::from(BUNDLE_SCHEMA)),
+            ("name", Json::from(name.as_str())),
+            ("version", Json::from(text("version").unwrap_or("1.0.0"))),
+            ("description", Json::from(text("description").map_or_else(|| format!("Shareable Lyn UI component ({})", name), str::to_string))),
+            ("author", Json::from(text("author").unwrap_or(""))),
+            ("license", Json::from("MIT")),
+            ("tags", Json::from(vec!["lyn-ui"])),
+            ("language", Json::from("rust")),
+            ("extension", Json::from(".lynrs")),
+            ("components", Json::from(components)),
+            ("source", Json::from(source)),
+        ]))
+    }
+
+    /// Writes the bundle of a component of the project, or of the kit, to a file.
+    pub fn export_bundle(project_dir: &Path, name: &str, out_path: &Path) -> Result<String, String> {
+        let file = Self::place(project_dir, name);
+        let bundle = match Self::find(name).filter(|_| !file.is_file()) {
+            Some(c) => Self::bundle(c.name, c.source.into(), vec![c.name.into()], &Json::from_pairs([("version", Json::from(c.version)), ("description", Json::from(c.description))])),
+            None => Self::export(&file, &Json::Null),
+        }?;
+        fs::write(out_path, bundle.to_json_string()).map_err(|e| format!("{}: {}", out_path.display(), e))?;
         Ok(out_path.to_string_lossy().into_owned())
     }
 
-    pub fn install_bundle(project_dir: &Path, bundle_path: &Path, force: bool) -> Result<String, String> {
-        let raw = fs::read_to_string(bundle_path).map_err(|e| e.to_string())?;
-        let json = Json::parse(&raw).map_err(|e| format!("Invalid .lyn-ui.json bundle: {}", e))?;
-        let name = json
-            .get("name")
-            .and_then(Json::as_str)
-            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .ok_or_else(|| "Invalid component name in bundle".to_string())?;
-        let source = json
-            .get("source")
-            .and_then(Json::as_str)
-            .ok_or_else(|| "Missing 'source' in bundle".to_string())?;
-        let dir = project_dir.join("ui").join("components");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let dest = dir.join(format!("{}.lynrs", name));
-        if dest.exists() && !force {
-            return Err(format!("{} is already there (--force writes over it)", dest.display()));
+    /// Installs the component of a bundle's text. It must be one that the compiler can read; nothing is written otherwise.
+    pub fn install_text(project_dir: &Path, bundle: &str, force: bool) -> Result<String, String> {
+        let json = Json::parse(bundle).map_err(|e| format!("Invalid .lyn-ui.json bundle: {}", e))?;
+        let text = |k: &str| json.get(k).and_then(Json::as_str).unwrap_or("");
+        if text("schema") != BUNDLE_SCHEMA && text("format") != OLD_BUNDLE_FORMAT {
+            return Err(format!("This isn't a UI bundle: its \"schema\" isn't {}", BUNDLE_SCHEMA));
         }
-        fs::write(&dest, source).map_err(|e| e.to_string())?;
-        Ok(dest.to_string_lossy().into_owned())
+        // (a component of another port of Lyn, whose language is another)
+        if !matches!(text("language"), "" | "rust") {
+            return Err(format!("This bundle is for {}, not for Rust", text("language")));
+        }
+        let name = component_name(text("name"))?;
+        if text("source").trim().is_empty() {
+            return Err("The bundle has no \"source\"".into());
+        }
+        install_source(project_dir, &name, text("source"), force)
+    }
+
+    pub fn install_bundle(project_dir: &Path, bundle_path: &Path, force: bool) -> Result<String, String> {
+        let raw = fs::read_to_string(bundle_path).map_err(|e| format!("{}: {}", bundle_path.display(), e))?;
+        Self::install_text(project_dir, &raw, force)
     }
 
     /// Writes a page that lists, adds, changes and deletes the rows of a table, with its migration: gives the page's path.
     pub fn generate_crud(project_dir: &Path, resource: &str, force: bool) -> Result<String, String> {
-        Ok(crud::generate(project_dir, resource, &[], force)?.pop().unwrap_or_default())
+        Ok(crud::generate(project_dir, resource, &[], &CrudOptions { force, ..Default::default() })?.page)
     }
 
     /// The same with fields, such as `price:float`, for a table that isn't there yet: gives the files it wrote.
     pub fn generate_crud_with(project_dir: &Path, resource: &str, fields: &[String], force: bool) -> Result<Vec<String>, String> {
-        crud::generate(project_dir, resource, fields, force)
+        Ok(crud::generate(project_dir, resource, fields, &CrudOptions { force, ..Default::default() })?.files)
     }
+
+    /// The same, and says what it made.
+    pub fn crud(project_dir: &Path, resource: &str, fields: &[String], options: &CrudOptions) -> Result<Crud, String> {
+        crud::generate(project_dir, resource, fields, options)
+    }
+}
+
+/// How `UiKit::crud` writes a page.
+#[derive(Debug, Clone, Default)]
+pub struct CrudOptions {
+    /// Writes over a page that is there already
+    pub force: bool,
+    /// Adds `#[auth]` to the page and its functions, which have a `#[permission]` each
+    pub auth: bool,
+    /// For many rows: up to 10,000 of them, of which the page has 50 at a time
+    pub virtual_list: bool,
+}
+
+/// `name` as the name of a component's file.
+fn component_name(name: &str) -> Result<String, String> {
+    let kept: String = name.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if !kept.starts_with(|c: char| c.is_ascii_alphabetic()) || kept.len() > 80 || kept != name.trim() {
+        return Err(format!("{:?} can't be a component's name: use letters, digits and _", name));
+    }
+    Ok(kept)
+}
+
+/// The components that a source has, by their names.
+pub(crate) fn components_of(path: &str, source: &str) -> Vec<String> {
+    crate::native::items::scan(path, source).funcs.iter().filter(|f| f.is_component()).map(|f| f.name.clone()).collect()
+}
+
+/// Writes a component from elsewhere, once the compiler can read it with the rest of the project.
+pub(crate) fn install_source(project_dir: &Path, name: &str, source: &str, force: bool) -> Result<String, String> {
+    let dest = UiKit::place(project_dir, name);
+    let config = LynConfig::load(project_dir);
+    let rel = dest.strip_prefix(project_dir).unwrap_or(&dest).to_string_lossy().replace('\\', "/");
+    if components_of(&rel, source).is_empty() {
+        return Err(format!("{} has no component: a `pub fn` with a capital letter that returns Node", name));
+    }
+    let mut all = crate::native::run::sources(project_dir, &config);
+    all.retain(|(path, _)| *path != rel);
+    all.push((rel.clone(), source.to_string()));
+    let app = crate::native::codegen::translate(all, &crate::native::run::pages_dir(&config));
+    if let Some(p) = app.problems.iter().find(|p| p.file == rel) {
+        return Err(format!("{} doesn't compile, so nothing was written: line {}: {}", name, p.line, p.message));
+    }
+    write_component(&dest, source, force)?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Writes a component's file, but never through a symbolic link: that would change a file somewhere else, even one that
+/// isn't there yet.
+fn write_component(path: &Path, source: &str, force: bool) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {}", path.display(), e);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{} is a symbolic link: nothing was written", path.display()));
+        }
+        if !force {
+            return Err(format!("{} is already there (--force writes over it)", path.display()));
+        }
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(failed)?;
+    }
+    if force {
+        // (a rename replaces what is there, also when it has become a link by now)
+        let part = path.with_extension(format!("lynrs.{}.part", std::process::id()));
+        let _ = fs::remove_file(&part);
+        create_new(&part, source).and_then(|_| fs::rename(&part, path)).map_err(|e| {
+            let _ = fs::remove_file(&part);
+            failed(e)
+        })
+    } else {
+        create_new(path, source).map_err(failed)
+    }
+}
+
+fn create_new(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -282,5 +403,51 @@ mod tests {
         assert_eq!(z.next("modal"), 502);
         assert_eq!(z.current("modal"), 502);
         assert_eq!(z.release("modal"), 501);
+    }
+
+    fn project(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lyn_ui_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/pages")).unwrap();
+        fs::write(dir.join("lyn.json"), "{}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn shares_components() {
+        let dir = project("share");
+        UiKit::add_to_project(&dir, "modal", false).unwrap();
+        assert!(UiKit::add_to_project(&dir, "Modal", false).unwrap_err().contains("already there"));
+        let bundle = UiKit::export(&UiKit::place(&dir, "Modal"), &Json::from_pairs([("version", Json::from("2.0.0")), ("author", Json::from("Ann"))])).unwrap();
+        for (key, value) in [("schema", "lyn-ui/v1"), ("name", "Modal"), ("version", "2.0.0"), ("author", "Ann"), ("license", "MIT")] {
+            assert_eq!(bundle.get(key).and_then(Json::as_str), Some(value), "{key}");
+        }
+        assert_eq!(bundle.get("components"), Some(&Json::from(vec!["Modal"])));
+        let text = bundle.to_json_string();
+        assert!(UiKit::install_text(&dir, &text, false).unwrap_err().contains("already there"));
+        UiKit::install_text(&dir, &text, true).unwrap();
+        // One that 0.3 wrote
+        let old = Json::from_pairs([("format", Json::from("lyn-ui-v1")), ("name", Json::from("Old")), ("source", Json::from("pub fn Old() -> Node { return (<p>Old</p>); }"))]);
+        assert!(UiKit::install_text(&dir, &old.to_json_string(), false).unwrap().ends_with("ui/components/Old.lynrs"));
+        let with = |key: &str, value: &str| {
+            let mut b = bundle.clone();
+            b.insert(key, Json::from(value));
+            UiKit::install_text(&dir, &b.to_json_string(), true).unwrap_err()
+        };
+        assert!(with("name", "../Evil").contains("can't be a component's name"));
+        assert!(with("schema", "x").contains("isn't a UI bundle") && with("language", "php").contains("not for Rust"));
+        assert!(with("source", "pub fn Modal() -> Node { return (<p>").contains("nothing was written"));
+        assert!(with("source", "fn helper() {}").contains("no component"));
+        #[cfg(unix)]
+        {
+            let link = UiKit::place(&dir, "Link");
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &link).unwrap();
+            let mut b = bundle.clone();
+            b.insert("name", Json::from("Link"));
+            b.insert("source", Json::from("pub fn Link() -> Node { return (<p>Link</p>); }"));
+            assert!(UiKit::install_text(&dir, &b.to_json_string(), true).unwrap_err().contains("symbolic link"));
+            assert!(!dir.join("elsewhere").exists());
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

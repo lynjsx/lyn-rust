@@ -1,11 +1,25 @@
 //! `lynrs make:crud product title price:float`: a page that lists, adds, changes and deletes the rows of a table, with
-//! the migration that makes the table.
+//! the migration that makes the table. Studio's CRUD generator writes the same.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::CrudOptions;
+use crate::compiler::LynConfig;
 use crate::config::Env;
 use crate::db::Connection;
+
+/// What was written.
+#[derive(Debug, Clone, Default)]
+pub struct Crud {
+    /// All files, the page last
+    pub files: Vec<String>,
+    pub page: String,
+    /// The page's component, and its address
+    pub component: String,
+    pub route: String,
+    pub table: String,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -106,7 +120,10 @@ fn of_table(dir: &Path, table: &str) -> Result<Option<Vec<Field>>, String> {
     Ok(Some(fields))
 }
 
-const SETUP: &str = r#"// What the app does before it serves: named by "bootstrap" in lyn.json
+/// Where a new app has what it does before it serves
+pub(crate) const BOOT: &str = "app/boot.rs";
+
+pub(crate) const SETUP: &str = r#"// What the app does before it serves: named by "bootstrap" in lyn.json
 use std::sync::OnceLock;
 
 use lyn::Setup;
@@ -126,15 +143,32 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
 }
 "#;
 
-/// Writes the page, the migration if there is no such table yet, and the setup of an app without one. Gives the files.
-pub fn generate(dir: &Path, resource: &str, fields: &[String], force: bool) -> Result<Vec<String>, String> {
-    let name = resource.trim().to_ascii_lowercase();
+/// `OrderItem`, `order_items` or `Order items`, as the name of a table or of one of its rows.
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    let mut last = '_';
+    for c in name.trim().chars() {
+        let c = if matches!(c, ' ' | '-') { '_' } else { c };
+        if c.is_ascii_uppercase() && last != '_' && !last.is_ascii_uppercase() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+        last = c;
+    }
+    out
+}
+
+/// Writes the page, the migration if there is no such table yet, and the setup of an app without one.
+pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOptions) -> Result<Crud, String> {
+    let force = options.force;
+    let lyn = LynConfig::load(dir);
+    let name = snake(resource);
     plain(&name)?;
     // (order_items and order_item are the same: the functions are for one, the table is for all)
     let one = name.strip_suffix('s').filter(|n| n.len() > 1 && !n.ends_with('s')).unwrap_or(&name).to_string();
     let table = if one == name { format!("{}s", name) } else { name.clone() };
     plain(&one)?;
-    let page = dir.join("ui/pages").join(format!("{}.lynrs", name));
+    let page = dir.join(crate::native::run::pages_dir(&lyn)).join(format!("{}.lynrs", name));
     if page.exists() && !force {
         return Err(format!("{} is already there (--force writes over it)", page.display()));
     }
@@ -163,25 +197,25 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], force: bool) -> R
             }
         }
         None => {
-            let setup = dir.join("setup.rs");
-            if setup.exists() {
-                return Err("setup.rs is there, and lyn.json doesn't name it: add \"bootstrap\": \"setup.rs\"".into());
+            let setup = dir.join(BOOT);
+            if let Some(there) = [BOOT, "setup.rs"].iter().find(|f| dir.join(f).exists()) {
+                return Err(format!("{0} is there, and lyn.json doesn't name it: add \"bootstrap\": \"{0}\"", there));
             }
             let open = text.find('{').ok_or("lyn.json has no {")? + 1;
             let rest = &text[open..];
             let comma = if rest.trim_start().starts_with('}') { "\n" } else { "," };
             write.push((setup, SETUP.into()));
-            write.push((config, format!("{}\n  \"bootstrap\": \"setup.rs\"{}{}", &text[..open], comma, rest)));
+            write.push((config, format!("{}\n  \"bootstrap\": \"{}\"{}{}", &text[..open], BOOT, comma, rest)));
         }
     }
     if new {
         let end = format!("_create_{}.sql", table);
-        let folder = dir.join(crate::compiler::project::LynConfig::load(dir).migrations);
+        let folder = dir.join(&lyn.migrations);
         let old = fs::read_dir(&folder).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().ends_with(&end));
         let path = old.map_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)), |e| e.path());
         write.push((path, migration(&table, &fields)));
     }
-    write.push((page, code(&name, &one, &table, &fields)));
+    write.push((page.clone(), code(&name, &one, &table, &fields, options)));
 
     let mut made = Vec::new();
     for (path, text) in write {
@@ -191,7 +225,11 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], force: bool) -> R
         fs::write(&path, text).map_err(|e| format!("{}: {}", path.display(), e))?;
         made.push(path.to_string_lossy().into_owned());
     }
-    Ok(made)
+    Ok(Crud { files: made, page: page.to_string_lossy().into_owned(), component: format!("{}Page", camel(&one)), route: format!("/{}", name), table })
+}
+
+fn camel(s: &str) -> String {
+    s.split('_').filter(|w| !w.is_empty()).map(|w| format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])).collect()
 }
 
 fn migration(table: &str, fields: &[Field]) -> String {
@@ -212,8 +250,7 @@ fn migration(table: &str, fields: &[Field]) -> String {
     format!("-- {0}\nCREATE TABLE {0} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT{1}\n);\n\n-- down\nDROP TABLE {0};\n", table, columns)
 }
 
-fn code(name: &str, one: &str, table: &str, fields: &[Field]) -> String {
-    let camel = |s: &str| s.split('_').filter(|w| !w.is_empty()).map(|w| format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])).collect::<String>();
+fn code(name: &str, one: &str, table: &str, fields: &[Field], options: &CrudOptions) -> String {
     let (ty, title) = (camel(one), Field { name: table.into(), kind: Kind::Text, optional: false }.label());
     let each = |f: &dyn Fn(&Field) -> String| fields.iter().map(f).collect::<String>();
     let list = |f: &dyn Fn(&Field) -> String| fields.iter().map(f).collect::<Vec<_>>().join(", ");
@@ -269,6 +306,19 @@ fn code(name: &str, one: &str, table: &str, fields: &[Field]) -> String {
     let heads = each(&|f| format!("<th>{}</th>", f.label()));
     let cells = each(&|f| format!("                            <td>{}</td>\n", if f.kind == Kind::Bool { format!("{{if row.{0} {{ \"yes\" }} else {{ \"no\" }}}}", f.name) } else { format!("{{row.{}}}", f.name) }));
 
+    let auth = if options.auth { "\n#[auth]" } else { "" };
+    // Many rows: the page has a part of them, and goes through them with two buttons
+    let (most, window, from, steps) = if options.virtual_list {
+        (10_000, ".skip(from).take(50)", "    let mut from: usize = state(0);\n", r#"
+            <p>
+                <button type="button" disabled={from == 0} onClick={|| from = if from > 50 { from - 50 } else { 0 }}>Previous</button>
+                {if rows.is_empty() { 0 } else { from + 1 }} to {min(from + 50, rows.len())} of {rows.len()}
+                <button type="button" disabled={from + 50 >= rows.len()} onClick={|| from += 50}>Next</button>
+            </p>"#)
+    } else {
+        (200, "", "", "")
+    };
+
     format!(
         r#"// Written by lynrs make:crud, to change as you like
 use crate::bootstrap::db;
@@ -280,11 +330,11 @@ pub struct {ty} {{
 
 // (No browser can call this one: only the page and the functions below do)
 pub fn list_{table}() -> Result<Vec<{ty}>, RpcError> {{
-    Ok(db().select("SELECT id, {columns} FROM {table} ORDER BY id DESC LIMIT 200", &[])?)
+    Ok(db().select("SELECT id, {columns} FROM {table} ORDER BY id DESC LIMIT {most}", &[])?)
 }}
 
 /// With the id 0, a new one
-#[permission("{table}.save", label = "Add and change {title}", group = "{title}")]
+#[permission("{table}.save", label = "Add and change {title}", group = "{title}")]{auth}
 pub fn save_{one}(id: i64, {params}) -> Result<Vec<{ty}>, RpcError> {{
 {checks}    if id == 0 {{
         db().execute("INSERT INTO {table} ({names}) VALUES ({marks})", &[{values}])?;
@@ -294,14 +344,14 @@ pub fn save_{one}(id: i64, {params}) -> Result<Vec<{ty}>, RpcError> {{
     list_{table}()
 }}
 
-#[permission("{table}.delete", label = "Delete {title}", group = "{title}")]
+#[permission("{table}.delete", label = "Delete {title}", group = "{title}")]{auth}
 pub fn delete_{one}(id: i64) -> Result<Vec<{ty}>, RpcError> {{
     db().execute("DELETE FROM {table} WHERE id = ?", &[id.into()])?;
     list_{table}()
 }}
 
 #[route("GET", "/{name}")]
-#[permission("{table}.view", label = "View {title}", group = "{title}")]
+#[permission("{table}.view", label = "View {title}", group = "{title}")]{auth}
 pub fn {ty}Page() -> Result<Node, RpcError> {{
     let rows = list_{table}()?;
     return Ok(<{ty}Editor first={{&rows}} />);
@@ -311,7 +361,7 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
     let mut rows: Vec<{ty}> = state(first.to_vec());
     let mut editing = state(0);
     let mut error = state(String::new());
-{drafts}
+{from}{drafts}
     let clear = || {{ editing = 0; error = String::new();{empty} }};
     let save = || match save_{one}(editing, {given}) {{
         Ok(all) => {{ rows = all; clear(); }}
@@ -329,11 +379,11 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
 {inputs}                <button>{{if editing == 0 {{ "Add" }} else {{ "Save" }}}}</button>
                 {{if editing != 0 {{ <button type="button" onClick={{clear}}>Cancel</button> }}}}
             </form>
-            <p class="error">{{error}}</p>
+            <p class="error">{{error}}</p>{steps}
             <table>
                 <thead><tr>{heads}<th></th></tr></thead>
                 <tbody>
-                    {{rows.iter().map(|row| (
+                    {{rows.iter(){window}.map(|row| (
                         <tr key={{row.id}}>
 {cells}                            <td>
                                 <button permission="{table}.save" onClick={{|| {{ editing = row.id; error = String::new();{edit} }}}}>Edit</button>

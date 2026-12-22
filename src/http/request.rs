@@ -173,9 +173,17 @@ pub struct Request {
     pub user_email: Option<String>,
     pub user_roles: Vec<String>,
     pub(crate) contexts: Option<std::sync::Arc<crate::http::app::Contexts>>,
+    /// The account chosen in Studio's Account Impersonation (only in development, for a request of this computer)
+    pub(crate) acting_as: Option<String>,
 }
 
 impl Request {
+    /// The id of the account that a developer acts as in Lyn Studio: an app that looks after its sessions by itself asks this
+    /// first, so that Account Impersonation works in it. `None` in production, and for a visitor from elsewhere.
+    pub fn acting_as(&self) -> Option<&str> {
+        self.acting_as.as_deref()
+    }
+
     pub fn new(method: impl Into<String>, target: impl Into<String>) -> Self {
         let raw_target = target.into();
         let (path_part, qs) = match raw_target.find('?') {
@@ -203,6 +211,7 @@ impl Request {
             user_email: None,
             user_roles: Vec::new(),
             contexts: None,
+            acting_as: None,
         }
     }
 
@@ -231,7 +240,9 @@ impl Request {
     /// log: a name that the setup doesn't have, or a value of another type.
     pub fn context<T: crate::native::rt::FromJson>(&self, name: &str) -> Result<T, crate::http::RpcError> {
         let of = self.contexts.as_ref().and_then(|c| c.get(name)).ok_or_else(|| crate::http::RpcError::internal(format!("The setup gives no context {:?}", name)))?;
-        T::from_json(&(of.1)(self)).map_err(|e| crate::http::RpcError::internal(format!("The context {:?} {}", name, e)))
+        let value = (of.1)(self);
+        crate::http::app::note_context(name, &value);
+        T::from_json(&value).map_err(|e| crate::http::RpcError::internal(format!("The context {:?} {}", name, e)))
     }
 
     pub fn cookie(&self, name: &str) -> Option<&str> {

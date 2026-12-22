@@ -273,6 +273,26 @@ impl Permissions {
         self.inner.read().unwrap().user_roles.get(user_id).map_or(Vec::new(), |r| r.iter().copied().collect())
     }
 
+    /// The roles a user has, directly or through a group.
+    pub fn roles_for(&self, user_id: &str) -> Vec<Role> {
+        let g = self.inner.read().unwrap();
+        let mut ids: BTreeSet<i64> = g.user_roles.get(user_id).cloned().unwrap_or_default();
+        ids.extend(g.groups.values().filter(|x| x.members.iter().any(|m| m == user_id)).flat_map(|x| x.role_ids.iter().copied()));
+        ids.iter().filter_map(|id| g.roles.get(id).cloned()).collect()
+    }
+
+    pub fn objects(&self) -> Vec<PermissionObject> {
+        self.inner.read().unwrap().objects.values().cloned().collect()
+    }
+
+    pub fn roles(&self) -> Vec<Role> {
+        self.inner.read().unwrap().roles.values().cloned().collect()
+    }
+
+    pub fn user_groups(&self) -> Vec<UserGroup> {
+        self.inner.read().unwrap().groups.values().cloned().collect()
+    }
+
     /// Every user who has a role or is in a group.
     pub fn known_users(&self) -> Vec<String> {
         let g = self.inner.read().unwrap();

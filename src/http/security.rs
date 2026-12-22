@@ -71,6 +71,12 @@ pub enum DevRefusal {
 /// - `Sec-Fetch-Site` must not be `cross-site`
 /// - `Origin` (when present) must be a loopback origin (never `null` or foreign site)
 pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
+    dev_request_refusal_as(req, &[])
+}
+
+/// As `dev_request_refusal`, for a computer that has other names than localhost too.
+pub fn dev_request_refusal_as(req: &Request, names: &[String]) -> Option<DevRefusal> {
+    let here = |host: &str| is_loopback_host(host) || names.iter().any(|n| n.eq_ignore_ascii_case(host_without_port(host)));
     if !is_loopback_ip(&req.remote_addr) {
         return Some(DevRefusal::NotLoopbackPeer);
     }
@@ -80,7 +86,7 @@ pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
         }
     }
     if let Some(host) = req.header("host") {
-        if !is_loopback_host(host) {
+        if !here(host) {
             return Some(DevRefusal::ForeignHost);
         }
     }
@@ -98,7 +104,7 @@ pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
             return Some(DevRefusal::CrossSite);
         };
         let host_part = o[pos + 3..].split('/').next().unwrap_or("");
-        if !is_loopback_host(host_part) {
+        if !here(host_part) {
             return Some(DevRefusal::CrossSite);
         }
     }
@@ -107,6 +113,15 @@ pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
 
 pub fn is_dev_request_allowed(req: &Request) -> bool {
     dev_request_refusal(req).is_none()
+}
+
+pub fn is_dev_request_allowed_as(req: &Request, names: &[String]) -> bool {
+    dev_request_refusal_as(req, names).is_none()
+}
+
+/// The names of a list such as `LYN_STUDIO_HOSTS=my-app.test,app.lan`, without their ports.
+pub fn host_names(list: &str) -> Vec<String> {
+    list.split(',').map(|h| host_without_port(h.trim()).to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
 }
 
 /// Header value validation rejecting CR, LF, and NUL (H-08).

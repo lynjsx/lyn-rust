@@ -1,11 +1,14 @@
 //! `lyn.json`, read strictly: an app must not start without its setup because of a comma too many.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::compiler::diagnostics::loc_at;
 use crate::compiler::{Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::LynConfig;
+use crate::config::Env;
 use crate::json::{Json, JsonError};
 
 const KEYS: &[&str] = &["name", "sources", "pages", "components", "public", "cache", "navigation", "bootstrap", "database", "migrations", "port", "rpc_path"];
@@ -26,6 +29,18 @@ pub fn load(dir: &Path) -> Result<LynConfig, Diagnostic> {
 /// The same, with the error as a line of text.
 pub fn load_or_say(dir: &Path) -> Result<LynConfig, String> {
     load(dir).map_err(|d| super::run::show(&d))
+}
+
+/// Says once what has another name by now: the old one works too.
+pub fn say_notices(config: &LynConfig, env: &Env) {
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let old_key = env.get("APP_SECRET").is_some_and(|v| !v.is_empty()) && env.get("APP_KEY").is_none_or(|v| v.is_empty());
+    let more = old_key.then(|| "APP_SECRET is now APP_KEY in .env (both work)".to_string());
+    for n in config.notices.iter().cloned().chain(more) {
+        if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(n.clone()) {
+            eprintln!("[lyn] {}", n);
+        }
+    }
 }
 
 fn problem(text: &str, at: usize, message: String) -> Diagnostic {

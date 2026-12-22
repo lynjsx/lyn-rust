@@ -761,6 +761,7 @@ pub fn given_context<T: FromJson>(name: &str) -> T {
     let known = g.known.borrow().get(name).cloned();
     let v = known.unwrap_or_else(|| {
         let v = (of.1)(&g.req);
+        crate::http::app::note_context(name, &v);
         g.known.borrow_mut().insert(name.to_string(), v.clone());
         v
     });
@@ -1088,6 +1089,7 @@ impl Failure for RpcError {
     fn into_rpc(self) -> RpcError {
         if !self.user_facing {
             eprintln!("[lyn] a server function failed: {}", self.message);
+            crate::http::app::note_error(&self.message);
         }
         self
     }
@@ -1107,6 +1109,7 @@ macro_rules! hidden {
         impl Failure for $t {
             fn into_rpc(self) -> RpcError {
                 eprintln!("[lyn] a server function failed: {}", self);
+                crate::http::app::note_error(&self.to_string());
                 RpcError::internal(self.to_string())
             }
         }

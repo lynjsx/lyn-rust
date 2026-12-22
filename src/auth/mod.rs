@@ -430,6 +430,10 @@ impl AuthManager {
 
     /// Resolves authenticated user from session cookie OR revocable Bearer token.
     pub fn user(&self, req: &Request) -> Option<AuthUser> {
+        // (Studio's Account Impersonation: only in development, for a request of this computer)
+        if let Some(u) = req.acting_as().and_then(|id| self.find_user(id)) {
+            return Some(u);
+        }
         if let Some(sess) = self.session(req) {
             if let Some(uid) = sess.user_id {
                 return self.find_user(&uid);

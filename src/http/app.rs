@@ -21,12 +21,14 @@ use crate::http::request::{Request, MAX_UPLOAD_BYTES_DEFAULT};
 use crate::http::response::Response;
 use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
-use crate::http::security::{is_dev_request_allowed, path_within_root, sanitize_static_rel_path};
+use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, path_within_root, sanitize_static_rel_path};
 use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
 
-#[derive(Debug, Clone)]
+/// What is known of a request that was answered. It has what the visitor sent as it is: Studio's Profiler takes the secrets
+/// out before it keeps any of it.
+#[derive(Debug, Clone, Default)]
 pub struct RequestProfile {
     pub id: u64,
     pub method: String,
@@ -40,8 +42,67 @@ pub struct RequestProfile {
     /// The function a call is for
     pub function: String,
     pub user: String,
+    /// Whether somebody else acts as this user
+    pub impersonating: bool,
     /// What it asked the database
     pub queries: Vec<QueryLogEntry>,
+    /// As `at`, with fractions
+    pub timestamp: f64,
+    /// The kind ("page", "endpoint" or "rpc"), the address as the app writes it, and the function
+    pub route: Option<(String, String, String)>,
+    pub params: BTreeMap<String, String>,
+    pub headers: Vec<(String, String)>,
+    /// The first 256 KB of the body, and how long all of it is
+    pub body: Vec<u8>,
+    pub body_size: usize,
+    /// The fields of a form with files
+    pub form: Json,
+    pub response_headers: Vec<(String, String)>,
+    /// The first 256 KB of the answer, and how long all of it is
+    pub response_body: Vec<u8>,
+    pub response_size: usize,
+    /// The contexts that were asked for
+    pub contexts: Vec<(String, Json)>,
+    /// What went wrong on the server
+    pub error: Option<String>,
+}
+
+/// What the code that answers a request says of it, for its profile.
+#[derive(Default)]
+struct Notes {
+    route: Option<(String, String, String)>,
+    params: BTreeMap<String, String>,
+    contexts: BTreeMap<String, Json>,
+    impersonating: bool,
+    form: Json,
+    error: Option<String>,
+}
+
+thread_local! {
+    /// Of the request that this thread answers, while somebody wants to know
+    static NOTES: std::cell::RefCell<Option<Notes>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note(f: impl FnOnce(&mut Notes)) {
+    NOTES.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut() {
+            f(n);
+        }
+    });
+}
+
+pub(crate) fn note_error(message: &str) {
+    note(|n| {
+        n.error.get_or_insert_with(|| message.chars().take(2000).collect());
+    });
+}
+
+pub(crate) fn note_context(name: &str, value: &Json) {
+    note(|n| drop(n.contexts.insert(name.into(), value.clone())));
+}
+
+pub(crate) fn note_impersonation() {
+    note(|n| n.impersonating = true);
 }
 
 /// Who is asking: the id that becomes `Request::user_id`.
@@ -83,7 +144,11 @@ pub struct App {
     pub max_upload_bytes: usize,
     pub trusted_proxies: Vec<String>,
     pub trusted_origins: Vec<String>,
+    /// Names other than localhost under which Studio answers this computer (`LYN_STUDIO_HOSTS`)
+    pub studio_hosts: Vec<String>,
     pub rpc_path: String,
+    /// Signs the cookie with which Studio has the developer act as one of the app's accounts. Without it, nobody can
+    pub(crate) studio_key: Option<Arc<Vec<u8>>>,
     contexts: Option<Arc<Contexts>>,
     studio_handler: Arc<RwLock<Option<RouteHandler>>>,
     admin_handler: Arc<RwLock<Option<(String, RouteHandler)>>>,
@@ -116,7 +181,9 @@ impl App {
             max_upload_bytes: MAX_UPLOAD_BYTES_DEFAULT,
             trusted_proxies: Vec::new(),
             trusted_origins: Vec::new(),
+            studio_hosts: Vec::new(),
             rpc_path: "/_lyn/rpc".to_string(),
+            studio_key: None,
             contexts: None,
             studio_handler: Arc::new(RwLock::new(None)),
             admin_handler: Arc::new(RwLock::new(None)),
@@ -199,10 +266,23 @@ impl App {
         self.gate = Some(f);
     }
 
+    /// The account that the developer of this computer chose in Studio's Account Impersonation.
+    pub(crate) fn acting_as(&self, req: &Request) -> Option<String> {
+        if self.production || !is_dev_request_allowed_as(req, &self.studio_hosts) {
+            return None;
+        }
+        crate::dev::people::acting_as(self.studio_key.as_ref()?, req)
+    }
+
+    /// Who is asking, as `set_identity` says.
+    pub(crate) fn user_of(&self, req: &Request) -> Option<String> {
+        let f = self.identity.read().unwrap().clone();
+        f.and_then(|f| f(req))
+    }
+
     fn identify(&self, req: &mut Request) {
         if req.user_id.is_none() {
-            let f = self.identity.read().unwrap().clone();
-            req.user_id = f.and_then(|f| f(req));
+            req.user_id = self.user_of(req);
         }
     }
 
@@ -226,9 +306,12 @@ impl App {
         let started = Instant::now();
         let path = req.path.clone();
         crate::db::watch_queries();
+        let watched = self.profiler_hook.read().unwrap().is_some();
+        NOTES.with(|n| *n.borrow_mut() = watched.then(Notes::default));
         req.is_https = req.is_https_effective(&self.trusted_proxies);
         req.contexts = self.contexts.clone();
         req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
+        req.acting_as = self.acting_as(req);
 
         if let Some(gate) = self.gate.as_ref().filter(|_| path != "/_lyn/health") {
             if let Err(res) = gate(req) {
@@ -241,7 +324,7 @@ impl App {
             if self.production {
                 return self.finalize(req, Response::json_raw(404, r#"{"error":"Not Found"}"#), started, false);
             }
-            if !is_dev_request_allowed(req) {
+            if !is_dev_request_allowed_as(req, &self.studio_hosts) {
                 return self.finalize(
                     req,
                     Response::json_raw(403, r#"{"error":"Lyn Studio is restricted to localhost in development mode"}"#),
@@ -383,8 +466,10 @@ impl App {
 
         // Parameterized router match
         if let Some((route, params)) = self.router.match_route(&req.method, &req.path) {
+            note(|n| (n.route, n.params) = (Some((route.kind.clone(), route.pattern.clone(), route.name.clone())), params.clone()));
             req.params = params;
             req.parse_body_fields();
+            note(|n| n.form = form_of(req));
             let handler = route.handler.clone();
             crate::http::rpc::drop_pending_cookies();
             let mut res = handler(req);
@@ -406,9 +491,13 @@ impl App {
             sh.apply(&mut res, req.is_https);
         }
         let queries = crate::db::take_queries();
-        if record_profile {
+        let notes = NOTES.with(|n| n.borrow_mut().take());
+        if let (true, Some(notes)) = (record_profile, notes) {
             if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
+                const MOST: usize = 256 * 1024;
                 let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let function = if req.path == self.rpc_path { called(req) } else { String::new() };
+                let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
                 hook(RequestProfile {
                     id,
                     method: req.method.clone(),
@@ -416,16 +505,38 @@ impl App {
                     status: res.status,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                     remote_ip: req.visitor().to_string(),
-                    at: crate::http::middleware::now_unix(),
+                    at: timestamp as u64,
                     query: req.query_string.clone(),
-                    function: if req.path == self.rpc_path { called(req) } else { String::new() },
+                    route: notes.route.or_else(|| (!function.is_empty()).then(|| ("rpc".into(), self.rpc_path.clone(), function.clone()))),
+                    function,
                     user: req.user_id.clone().unwrap_or_default(),
+                    impersonating: notes.impersonating,
                     queries,
+                    timestamp,
+                    params: notes.params,
+                    headers: req.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    body: req.body[..req.body.len().min(MOST)].to_vec(),
+                    body_size: req.body.len(),
+                    form: notes.form,
+                    response_headers: res.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    response_body: res.body[..res.body.len().min(MOST)].to_vec(),
+                    response_size: res.body.len(),
+                    contexts: notes.contexts.into_iter().collect(),
+                    error: notes.error,
                 });
             }
         }
         res
     }
+}
+
+/// The fields of a form, and its files by their names and sizes.
+fn form_of(req: &Request) -> Json {
+    let mut out = Json::from_pairs(req.form.iter().map(|(k, v)| (k.as_str(), Json::from(v.as_str()))));
+    for f in &req.files {
+        out.insert(f.field_name.as_str(), Json::from(format!("{} ({} bytes)", f.original_name, f.bytes.len())));
+    }
+    out
 }
 
 /// The function that a call to the RPC address is for, or how many.

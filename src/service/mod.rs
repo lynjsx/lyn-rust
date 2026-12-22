@@ -311,6 +311,11 @@ impl Mesh {
         }
     }
 
+    /// How long a call to one copy of a service may take, in seconds.
+    pub(crate) fn timeout_secs(&self) -> u64 {
+        OutboundRequest::new("POST", "").timeout_ms / 1000
+    }
+
     pub fn services(&self) -> &BTreeMap<String, Vec<String>> {
         &self.services
     }
@@ -463,6 +468,10 @@ impl Split {
 
     pub fn service(&self) -> Option<&str> {
         self.me.as_ref().map(|m| m.0.as_str())
+    }
+
+    pub(crate) fn mesh(&self) -> Option<&Mesh> {
+        self.mesh.as_ref()
     }
 
     /// The mesh, if functions of this service run in another process.
