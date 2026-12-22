@@ -3,7 +3,7 @@
 Three things work together: your setup file says **who is asking**, attributes on functions say **who may**, and roles say **who has which permission**.
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::auth::AuthManager;
 use lyn::Setup;
@@ -165,7 +165,7 @@ let mut auth = s.open_auth()?;
 auth.session_ttl_secs = 30 * 86400;        // 8 hours without it
 ```
 
-`open_auth` keeps users in the table `users` and sessions in `_lyn_sessions`, so a restart signs nobody out. It signs with `APP_SECRET`, and needs one of 32 bytes or more.
+`open_auth` keeps users in the table `users` and sessions in `_lyn_sessions`, so a restart signs nobody out. It signs with `APP_KEY`, and needs one of 32 bytes or more.
 
 | | |
 | --- | --- |
@@ -189,7 +189,7 @@ use lyn::auth::{AuthManager, DatabaseUsers};
 
 let db = lyn::db::Connection::open_memory()?; // the app's database
 db.exec("CREATE TABLE members (id INTEGER PRIMARY KEY, email TEXT NOT NULL, name TEXT, password_hash TEXT, shop TEXT)")?;
-let secret = s.env.get_or("APP_SECRET", "");
+let secret = s.env.app_key().unwrap_or_default();
 if s.production {
     let auth = AuthManager::with_database(&secret, s.production, &db)?.with_users(DatabaseUsers::table(&db, "members")?);
     let a = auth.clone();
@@ -228,7 +228,7 @@ pub fn token(email: String, password: String) -> Result<Json, RpcError> {
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/notes/1
 ```
 
-`auth().user(req)` accepts the token as it does a session. Tokens are signed with `APP_SECRET`; a new secret ends them all. `auth().revocations.revoke(&id)` ends one, by the
+`auth().user(req)` accepts the token as it does a session. Tokens are signed with `APP_KEY`; a new secret ends them all. `auth().revocations.revoke(&id)` ends one, by the
 id that `issue_token` gives. With `open_auth`, the list of ended tokens is in the database.
 
 Clocks of two computers differ a little, so a token counts for 30 seconds more than it says. `auth.token_leeway_secs` in the setup file changes that.
@@ -358,7 +358,7 @@ pub fn Orders() -> Node {
 The setup file from [the start](#auth-permissions-and-middleware), with a sign-in through GitHub:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::auth::{AuthManager, OAuthClient, OAuthProviderConfig};
 use lyn::db::Connection;
@@ -381,7 +381,7 @@ pub fn github() -> &'static (OAuthClient, OAuthProviderConfig) {
 pub fn setup(s: &mut Setup) -> Result<(), String> {
     let db = s.open_db()?;
     db.exec("CREATE TABLE IF NOT EXISTS logins (provider TEXT, their_id TEXT, user_id TEXT NOT NULL, PRIMARY KEY (provider, their_id))")?;
-    let client = OAuthClient::new(&s.env.get_or("APP_SECRET", ""), s.production)?;
+    let client = OAuthClient::new(&s.env.app_key().unwrap_or_default(), s.production)?;
     let provider = OAuthProviderConfig::github(&s.env.get_or("GITHUB_ID", ""), &s.env.get_or("GITHUB_SECRET", ""), "https://shop.example.com/login/github/back");
     let _ = GITHUB.set((client, provider));
     let _ = AUTH.set(s.open_auth()?);
@@ -422,7 +422,7 @@ There are `github`, `google`, `discord` and `microsoft`; for others, fill in an 
 | What you see | Cause |
 | --- | --- |
 | Everything is allowed while developing | There is no `s.open_auth()` or `s.user`, so you are the admin. Add one |
-| `Weak secret: expected at least 32 bytes, got 0` at the start | `APP_SECRET` is missing |
+| `Weak secret: expected at least 32 bytes, got 0` at the start | `APP_KEY` is missing |
 | Signing in works, and the next page says `Please sign in` | In production the cookie is `Secure`: use HTTPS. Or the app was restarted in between |
 | Signed out after each change while developing | `lynrs serve` restarts the app, and the sessions of `AuthManager::new` are in memory. Use `s.open_auth()` |
 | The header still shows `Sign in` after signing in | `navigate` keeps the layout. Use `load_page` |

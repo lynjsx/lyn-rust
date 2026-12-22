@@ -4,7 +4,7 @@ A job is work that the visitor doesn't wait for: an export, a batch of mail. A s
 here, or [another process](#who-does-the-jobs).
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use std::time::Duration;
 use lyn::queue::{JobContext, Queue};

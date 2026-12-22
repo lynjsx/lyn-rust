@@ -4,7 +4,7 @@ Lyn Rust has a driver for SQLite, a query builder, migrations and simple models.
 Open the database in the [setup file](getting-started.md#the-setup-file) and keep it in a static:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 use lyn::Setup;
@@ -97,7 +97,7 @@ With `Result<_, RpcError>`, an error of the database is for you: `?` logs it, an
 
 | | |
 | --- | --- |
-| `s.open_db()` | The app's database, in the setup: the file that `DB_PATH` names in the environment or `.env`, or `app.db` in the app's folder. `lynrs migrate` and [Studio](studio.md) use the same one |
+| `s.open_db()` | The app's database, in the setup: the file that `DB_PATH` names in the environment or `.env`, or `"database"` in [lyn.json](project-structure.md#lynjson), or `database/app.sqlite`. `lynrs migrate` and [Studio](studio.md) use the same one |
 | `Connection::open_sqlite("data.db", true)` | Another file. It is made if needed. `true` turns on write-ahead logging, which you want for an app |
 | `Connection::open_memory()` | A database in memory, for tests |
 

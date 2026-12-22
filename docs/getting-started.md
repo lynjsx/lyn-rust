@@ -30,7 +30,9 @@ folder, set `LYN_RUST_ROOT` to the new place, or you see
 
 ```bash
 lynrs new hello
-# Scaffolded Lyn-Rust (fullstack) project in hello
+# Created Hello (fullstack) in hello:
+#   + lyn.json
+#   + .env ...
 cd hello
 lynrs serve
 # [lynrs] building . (the first build compiles lyn-rust too)
@@ -109,15 +111,18 @@ Codes that start with `LYNRS` come from Lyn and are listed in [Components](compo
 hello/
   lyn.json            configuration
   .env                secrets and settings of this machine (don't commit it)
-  setup.rs            optional: runs once when the app starts
+  app/boot.rs         runs once when the app starts: the setup file
   public/             files served as they are: /style.css is public/style.css
+  database/
+    app.sqlite        the database, made at the first use (don't commit it)
+    migrations/       SQL files that change it
   ui/
     components/       components
     pages/            one file per page
     actions/          server functions and types (any folder name will do)
 ```
 
-Every `.lynrs` file under `ui/` belongs to the app, whatever its folder. `pub` functions, structs, enums and constants in one can be used in
+It is the layout of every Lyn port: [Project Structure](project-structure.md) has the details, and how to move an older project to it. Every `.lynrs` file under `ui/` belongs to the app, whatever its folder. `pub` functions, structs, enums and constants in one can be used in
 all the others without a `use`. Their names must therefore be unique: two components of one name are the error `LYNRS010`, `Index is also in
 ui/pages/index.lynrs: pages and browsers name functions without their file, so give one another name`. Functions without `pub` are the
 file's own.
@@ -126,13 +131,18 @@ file's own.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `sources` | `{"ui": "app"}` | Folders with `.lynrs` files. Only the names on the left count |
-| `pages` | `ui/pages` | Folder whose files are pages |
+| `name` | none | The app's name, for the [Admin Console](admin.md) and pages without a title |
+| `sources` | `{"ui": ""}` | Folders with `.lynrs` files. Only the names on the left count |
+| `pages`, `components` | `ui/pages`, `ui/components` | The folder whose files are pages; the one where new components go |
 | `public` | `public` | Folder with static files |
-| `navigation` | `spa` | `spa`: links swap the page in place. `ssr`: they load it normally. See [Navigation](pages.md#navigation) |
-| `bootstrap` | none | A Rust file with `pub fn setup(...)`, for example `setup.rs` |
+| `navigation` | `spa` | `spa`: links swap the page in place. `mpa`: they load it normally. See [Navigation](pages.md#navigation) |
+| `bootstrap` | none | A Rust file with `pub fn setup(...)`: `app/boot.rs` |
+| `database` | `database/app.sqlite` | The app's [database](database.md) |
 | `migrations` | `database/migrations` | Folder with [migrations](database.md#migrations) |
+| `port` | 8080 | Where the app listens |
 | `cache` | `.lyn-cache` | Folder for generated code and builds. Don't commit it |
+
+[Project Structure](project-structure.md#lynjson) says more about each.
 
 Another key, or a file that isn't valid JSON, is an error: `lyn.json:2:26: this isn't valid JSON: there must be no comma before }`. The built app doesn't start with one
 either. Without a `lyn.json`, the defaults count.
@@ -142,7 +152,7 @@ either. Without a `lyn.json`, the defaults count.
 Connections, users, jobs and middleware are set up in one Rust file, which runs before the first request:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 use lyn::Setup;
@@ -157,14 +167,14 @@ pub fn db() -> &'static Connection {
 }
 
 pub fn setup(s: &mut Setup) -> Result<(), String> {
-    let db = s.open_db()?; // app.db, or the file that DB_PATH names
+    let db = s.open_db()?; // database/app.sqlite, or the file that lyn.json or DB_PATH names
     db.exec("CREATE TABLE IF NOT EXISTS visits (id INTEGER PRIMARY KEY, page TEXT NOT NULL)")?;
     let _ = DB.set(db);
     Ok(())
 }
 ```
 
-Name it in `lyn.json`: `"bootstrap": "setup.rs"`. An `Err` stops the start: `[lyn] the app doesn't start: ...`.
+`lyn.json` names it: `"bootstrap": "app/boot.rs"`. An `Err` stops the start: `[lyn] the app doesn't start: ...`.
 
 `.lynrs` files reach what is in it through `crate::bootstrap`, whatever the file is called:
 
@@ -201,7 +211,7 @@ What `s` has:
 Keep code without markup in plain `.rs` files, next to the setup file, which declares them as modules (`pub mod prices;`, above):
 
 ```rust
-// prices.rs
+// app/prices.rs
 pub fn money(cents: i64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
@@ -224,14 +234,14 @@ Other crates can't be added (see [Limits](limits.md#crates)).
 `.env` in the app's folder is read at the start. A variable that the process already has wins over the file.
 
 ```text
-LYN_ENV=development
-APP_SECRET=6f1c…64 hex characters…
+APP_ENV=development
+APP_KEY=6f1c…64 hex characters…
 SHOP_CURRENCY="EUR"
 ```
 
 ```rust
 // in setup()
-let secret = s.env.get("APP_SECRET");                  // Option<String>
+let secret = s.env.app_key();                          // Option<String>: APP_KEY
 let currency = s.env.get_or("SHOP_CURRENCY", "USD");
 let beta = s.env.get_bool("SHOP_BETA", false);         // 1, true, yes and on are true
 println!("{} {currency} {beta}", secret.is_some());
@@ -242,16 +252,17 @@ Lines may start with `export`, values may be quoted, `#` starts a comment, and `
 
 | Variable | Used for |
 | --- | --- |
-| `LYN_ENV`, else `APP_ENV` | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes) |
-| `APP_SECRET` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it |
-| `APP_NAME` | The title of pages that don't call `Page::title()`, and of the admin console |
-| `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too |
-| `DB_PATH` | The file of the app's [database](database.md), for `s.open_db()` and `lynrs migrate`. Without it, `app.db` |
+| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes) |
+| `APP_KEY` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it. Its older name `APP_SECRET` works too |
+| `APP_NAME` | The same as `name` in `lyn.json`, which counts first |
+| `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too. It counts before `port` in `lyn.json` |
+| `DB_PATH` | The file of the app's [database](database.md), for `s.open_db()` and `lynrs migrate`. Without it, `database` in `lyn.json` |
 | `LYN_CA_FILE` | A file with certificates (PEM) of your own authority, trusted besides the system's for [connections to other servers](endpoints.md#calling-other-services) |
 | `SESSION_SECURE_COOKIE` | `false` lets [signing in](auth-and-middleware.md#sign-in) work over plain HTTP in production, for a trial |
 | `LYN_SERVICE`, `LYN_SPLIT_SERVICES`, `INTERNAL_SERVICE_KEY` | [Microservices](microservices.md#on-a-server) |
 | `LYN_TRUSTED_PROXIES` | Whose word is taken for the [visitor's address](building-and-deploying.md#https-and-the-proxy) |
-| `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH` | [Admin console](admin.md#signing-in) |
+| `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH`, `LYN_ADMIN_EMAIL`, `LYN_ADMIN_HOSTS` | [Admin console](admin.md#signing-in) |
+| `LYN_STUDIO_HOSTS` | [Studio](studio.md#who-can-open-it) |
 | `LYN_RUST_ROOT` | Where `lynrs` finds the framework's sources. From the process only |
 
 ## Names you have without `use`

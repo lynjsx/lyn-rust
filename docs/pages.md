@@ -172,7 +172,7 @@ Links are plain links: `<a href="/about">`. What a click does depends on `naviga
 | Value | A click on a link within the app |
 | --- | --- |
 | `"spa"` (the default) | Fetches the page and swaps what is inside the layout. The layout keeps its state |
-| `"ssr"` | Loads the page, as on any website |
+| `"mpa"` | Loads the page, as on any website |
 
 The server renders the page either way, with the same guards. With `"spa"`:
 

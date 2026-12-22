@@ -3,7 +3,7 @@
 Write a mail as a component, and send it with a `Mailer` that you make once, in the [setup file](getting-started.md#the-setup-file):
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::mail::Mailer;
 use lyn::Setup;

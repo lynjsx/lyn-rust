@@ -24,13 +24,13 @@
 ## new
 
 ```bash
-lynrs new shop            # a page with a server function
-lynrs new shop --minimal  # a page with a counter
-lynrs new shop --api      # an endpoint, /api/health, and a page without JavaScript
+lynrs new shop            # a page with a server function, and a database
+lynrs new shop --minimal  # a page with a counter, and no database
+lynrs new shop --api      # GET and POST /api/items with a table, and /api/health
 ```
 
-It writes `lyn.json`, `.env` with a new `APP_SECRET`, `.gitignore`, `public/style.css` and `ui/pages/index.lynrs`. In a folder that has files it
-refuses (`Directory 'shop' already exists and is not empty (pass --force).`); `--force` writes over those five, `.env` included.
+It writes the [standard layout](project-structure.md): `lyn.json` with every setting, `.env` with a new `APP_KEY`, `app/boot.rs`, pages, a component and the folders for migrations and static files, and lists them. The app's name is the
+folder's: `my-shop` is "My Shop". In a folder that has files it refuses (`Directory 'shop' already exists and is not empty (pass --force).`); `--force` writes over the files that it makes, `.env` included.
 
 ## serve
 
@@ -41,11 +41,11 @@ lynrs serve ../shop --port 3000 --host 0.0.0.0
 
 | Option | Default | |
 | --- | --- | --- |
-| `--port` | `APP_PORT`, or 8080 | |
+| `--port` | `APP_PORT`, or `"port"` in `lyn.json`, or 8080 | |
 | `--host` | `127.0.0.1` | `0.0.0.0` lets other computers connect. [Studio](studio.md) and the admin console still answer only this one |
 | `--no-hot` | | Builds the app once and runs it. Changes to files do nothing |
 
-When a build fails, `serve` shows the errors and waits for the next change. With `--no-hot` it ends instead. With `LYN_ENV=production` it makes an
+When a build fails, `serve` shows the errors and waits for the next change. With `--no-hot` it ends instead. With `APP_ENV=production` it makes an
 optimized build and works as with `--no-hot`; for a server, use [`lynrs build`](building-and-deploying.md).
 
 The first build of an app takes about ten seconds longer, as it compiles `lyn-rust` too.
@@ -124,8 +124,9 @@ The whole app is in `.lyn-cache/app`, as a normal Cargo package, after `serve`, 
 Run these in the app's folder. A file that is already there stays as it is, unless you add `--force`.
 
 ```bash
-lynrs make components/Price            # ui/components/Price.lynrs
-lynrs make components/Rating --island  # with a state and a button
+lynrs make Price                       # ui/components/Price.lynrs
+lynrs make billing/Invoice             # ui/billing/Invoice.lynrs
+lynrs make Rating --island             # with a state and a button
 lynrs make:crud product title price:float in_stock:bool 'note:text?'
                                        # ui/pages/product.lynrs: /product, and the table products
 lynrs make:migration orders            # database/migrations/1797537598_orders.sql
@@ -133,7 +134,8 @@ lynrs make:migration orders            # database/migrations/1797537598_orders.s
 
 - `make:crud` writes a page that lists, adds, changes and deletes the rows of a table, and the migration that makes the table. Types: `string` (also without a type), `text`, `int`, `float`, `bool` and `date`; with `?` (in quotes, for the shell), it may be empty.
 - Without fields, the page has the columns of a table that is there already, but not those named like passwords or tokens. The page needs the permissions `products.view`, `products.save` and `products.delete`: on your computer you have them, other visitors [get them from you](auth-and-middleware.md#permissions).
-- An app without a setup file gets one, with the function `db()` that the page uses. In a setup file of your own, have one [like it](database.md).
+- An app without a setup file gets one, `app/boot.rs`, with the function `db()` that the page uses, and so does an app of `lynrs new --minimal` whose setup file you haven't changed. In a setup file of your own, have one [like it](database.md).
+- They write in the folders that `"components"`, `"pages"` and `"migrations"` in [lyn.json](project-structure.md#lynjson) name, and refuse one outside the project.
 - `make:migration` writes a SQL file that makes an empty table: see [Migrations](database.md#migrations).
 
 ## migrate
@@ -144,7 +146,7 @@ lynrs migrate:status     # ran (batch 1)  1797537598_orders
 lynrs migrate:rollback   # Rolled back 1797537598_orders
 ```
 
-They work on the database that `DB_PATH` names, in the environment or in `.env`, or else `app.db` in the app's folder. The files are in
+They work on the database that `DB_PATH` names, in the environment or in `.env`, or else `"database"` in `lyn.json`, or else `database/app.sqlite`. The files are in
 `database/migrations`, or in the folder that `"migrations"` in `lyn.json` names. See [Migrations](database.md#migrations).
 
 ## Jobs and schedules

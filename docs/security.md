@@ -4,7 +4,7 @@ What Lyn Rust does by itself, and what you must do.
 
 ## Check these first
 
-1. Set `LYN_ENV=production` and an `APP_SECRET` of at least 32 bytes wherever others can reach the app, test sites included.
+1. Set `APP_ENV=production` and an `APP_KEY` of at least 32 bytes wherever others can reach the app, test sites included.
 2. Write `s.user(...)` in the [setup file](getting-started.md#the-setup-file). Without it, `#[auth]` and `#[permission]` know one user only: whoever the admin console lets in.
 3. Put `#[auth]` or `#[permission]` on every server function, endpoint and page that isn't for everyone. A function that a handler calls is open by default, also when its page is protected.
 4. In the function, check that the record belongs to the user: a guard doesn't know which record is asked for.
@@ -61,7 +61,7 @@ Pages need `'unsafe-inline'` for scripts: a component's code is in the page, and
 
 ## Secrets
 
-`APP_SECRET` signs sessions, tokens and links to files, in the code that you give it to. `lynrs new` makes one; `openssl rand -hex 32` another. In production the app doesn't start without one of 32 bytes or more.
+`APP_KEY` signs sessions, tokens and links to files, in the code that you give it to. `lynrs new` makes one; `openssl rand -hex 32` another. In production the app doesn't start without one of 32 bytes or more.
 A new secret signs everyone out. Keep `.env` out of version control, as `lynrs new` sets it up, and out of `public/`.
 
 Passwords are kept as PBKDF2-HMAC-SHA256 with 600,000 rounds. `lyn::crypto` has `random_hex(32)` for your own keys, `ct_eq(a, b)` to compare them in constant time, and `hmac_sha256_hex(key, message)`.

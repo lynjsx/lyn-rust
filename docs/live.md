@@ -3,7 +3,7 @@
 `live("channel", load())` is a state that every open page loads again when something happens on the channel. `publish("channel")` on the server says that it did:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 

@@ -10,7 +10,7 @@ Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas
 ## An example
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 
@@ -78,7 +78,7 @@ pub fn Index() -> Node {
 ```
 
 ```json
-{ "bootstrap": "setup.rs" }
+{ "name": "Notes", "bootstrap": "app/boot.rs" }
 ```
 
 - `list_notes` and `add_note` are plain Rust on the server. The handler calls `add_note` as if it were local.
@@ -119,7 +119,7 @@ lynrs build                        # one optimized program: dist/app
 
 ## Documentation
 
-- Start: [Getting Started](docs/getting-started.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
+- Start: [Getting Started](docs/getting-started.md), [Project Structure](docs/project-structure.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
 - Pages and components: [Components](docs/components.md), [Pages, Layouts and Navigation](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md),
   [UI Components](docs/ui-components.md)
 - Server: [JSON Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md),

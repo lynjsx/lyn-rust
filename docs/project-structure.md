@@ -1,0 +1,142 @@
+# Project Structure and lyn.json
+
+Every Lyn port (PHP, Go, Python, Ruby, and the rest) uses the same project layout and the same `lyn.json` keys, so a Lyn app looks the same whatever language runs it. This page is the same in every port; only the
+code entry differs. In Lyn Rust it is `app/boot.rs`, and the source folders have no namespace: Rust has none to give them.
+
+## The layout
+
+`lynrs new my-app` creates:
+
+```text
+my-app/
+├── lyn.json              the project's settings (below)
+├── .env                  APP_NAME, APP_ENV, APP_KEY (random); never committed
+├── .gitignore            .env, the cache, database/*.sqlite, dist/
+├── ui/
+│   ├── pages/            pages: ui/pages/index.lynrs is /, ui/pages/layout.lynrs wraps them
+│   └── components/       components the pages use
+├── public/               static files (images, CSS, favicon), served as they are
+├── database/
+│   ├── app.sqlite        the default SQLite database (created on first use, not committed)
+│   └── migrations/       migrations, run in file-name order
+├── app/                  server code in Rust, with the bootstrap: app/boot.rs
+└── tests/                optional: Rust tests stand beside the code, see testing.md
+```
+
+There is no `Cargo.toml`: `lynrs` writes one, with the Rust made of your files, to `.lyn-cache/app`, and builds the app there.
+
+Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/admin/` for functions of the [Admin Console](admin.md), `ui/billing/` for a team's feature. Every `.lynrs` file under a source folder belongs to the
+project. Rust code without markup stands in `.rs` files beside `app/boot.rs`: [More Rust files](getting-started.md#more-rust-files).
+
+## lyn.json
+
+```json
+{
+  "name": "My App",
+  "sources": { "ui": "" },
+  "pages": "ui/pages",
+  "components": "ui/components",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "bootstrap": "app/boot.rs",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
+}
+```
+
+Every key may be left out; the default is used then. `lynrs new` writes them all so they are easy to find and change. Paths are relative to the folder lyn.json is in.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`), and the title of pages that don't call `Page::title()` | `APP_NAME` in `.env`, or none (`Lyn Admin`) |
+| `sources` | The source folders. What each one maps to isn't used in Rust, so `{"ui": ""}` and the list `["ui"]` mean the same | `{"ui": ""}` |
+| `pages` | The pages folder: each file in it is a page, [at the address of its name](pages.md). `false` for none: only `#[route]` makes a page or an endpoint then | `ui/pages` |
+| `components` | The components folder: where `lynrs make`, `lynrs ui:add`, Studio's UI kit and the generators put components | `ui/components` |
+| `public` | Static files, served as they are (never dotfiles) | `public` |
+| `cache` | The Rust made of your files, and its builds. Don't commit it | `.lyn-cache` |
+| `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page. See [Navigation](pages.md#navigation) | `"spa"` |
+| `bootstrap` | The code that runs before the app serves: the database, users, jobs, middleware. A Rust file with `pub fn setup(...)`: [The setup file](getting-started.md#the-setup-file) | none |
+| `database` | The SQLite database that `s.open_db()` opens, and that `lynrs migrate` and Studio use. `DB_PATH` in the environment or `.env` can name another one | `database/app.sqlite` |
+| `migrations` | The migrations folder: `lynrs migrate`, `lynrs make:migration`, `s.migrate()`, Studio's Migrations tab | `database/migrations` |
+| `port` | The port of `lynrs serve` and of the built app, unless `--port` or `APP_PORT` is given | `8080` |
+
+Another key, or a file that isn't valid JSON, is an error: `lyn.json:2:26: this isn't valid JSON: there must be no comma before }`. An app doesn't start with one either.
+
+`make`, `ui:add`, `make:crud` and `make:migration` write in these folders, and refuse one outside the project.
+
+## The code entry: app/boot.rs
+
+```rust
+// app/boot.rs
+use std::sync::OnceLock;
+
+use lyn::Setup;
+use lyn::db::Connection;
+
+static DB: OnceLock<Connection> = OnceLock::new();
+
+pub fn db() -> &'static Connection {
+    DB.get().expect("setup() opens the database")
+}
+
+pub fn setup(s: &mut Setup) -> Result<(), String> {
+    let db = s.open_db()?;
+    s.migrate()?;
+    let _ = DB.set(db);
+    Ok(())
+}
+```
+
+`lynrs` writes the program that calls `setup` (its `main.rs` is in `.lyn-cache/app`), so there is no other entry. `.lynrs` files and tests reach what is in the file as `crate::bootstrap`, whatever its path:
+`use crate::bootstrap::db;`. A module that it declares (`pub mod prices;`) is the file beside it, `app/prices.rs`.
+
+## Folder names and case
+
+The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its language has a hard rule that requires it.
+
+**Lyn Rust has no such rule; Rust prefers lowercase.** Files and modules are snake_case by convention, and so are the files that `lynrs new` writes: `index.lynrs`, `not_found.lynrs`, `counter.lynrs`. A component is used by its
+function's name (`<Counter />`) from any file, whatever the file is called. A page's address comes from its file's name, in lowercase with `-` for `_`: `price_list.lynrs` is
+`/price-list`.
+
+## Compatibility
+
+Projects made before this layout keep working unchanged:
+
+- Every key that Lyn Rust read before means what it meant, and `setup.rs` in the project's folder works as long as `"bootstrap"` names it.
+- What has another name now works too, and prints one line when the app starts, and with `lynrs check` and `lynrs migrate`:
+
+| Before | Now | The line |
+| --- | --- | --- |
+| `"navigation": "ssr"` | `"mpa"` | `lyn.json: "navigation": "ssr" is now "mpa" (both work)` |
+| `app.db`, when lyn.json names no database and there is no `database/app.sqlite` | `database/app.sqlite` | `app.db is now database/app.sqlite: move it there, or say "database": "app.db" in lyn.json` |
+| `APP_SECRET` in `.env` | `APP_KEY` | `APP_SECRET is now APP_KEY in .env (both work)` |
+
+- Other ports read their old keys and folders too, and print such a line.
+
+`lynrs new` only writes the standard layout.
+
+## What `lynrs new` writes
+
+Every preset (`--minimal`, `--api`, and the default) writes the same base: `lyn.json` with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.rs`, `public/style.css`, `ui/pages/` (`layout`, `index`,
+`not_found`), `ui/components/counter.lynrs` and `database/migrations/` (an empty folder gets a `.gitkeep`). The presets differ in what is in them:
+
+| Preset | `ui/pages/index.lynrs` | `app/boot.rs` | Other |
+| --- | --- | --- | --- |
+| default | A field, a server function and the counter | Opens the database, runs the migrations | |
+| `--minimal` | The counter | No database. `lynrs make:crud` adds it | |
+| `--api` | Links to the endpoints | Opens the database, runs the migrations | `ui/api/items.lynrs` (`GET` and `POST /api/items`, `/api/health`), and a migration for the table `items` |
+
+The app's name comes from its folder: `lynrs new my-shop` names it "My Shop" in `lyn.json` and `.env`.
+
+## Upgrading an existing project
+
+Nothing has to change. To use the standard layout:
+
+1. Move `setup.rs` to `app/boot.rs`, and the `.rs` files that it declares with `mod` too, to `app/`. Set `"bootstrap": "app/boot.rs"`. Nothing in the `.lynrs` files changes: they say `crate::bootstrap`.
+2. Stop the app and move `app.db` to `database/app.sqlite`, with `app.db-wal` and `app.db-shm` if they are there (as `database/app.sqlite-wal` and `-shm`), or keep it and set `"database": "app.db"`. Add
+   `database/*.sqlite` and `database/*.sqlite-*` to `.gitignore`.
+3. Rename `APP_SECRET` to `APP_KEY` in `.env` and on the server, with the same value: a new one signs everybody out. In your own code, `s.env.app_key()` reads either of them.
+4. `"navigation": "ssr"` may become `"mpa"`; `"sources": { "ui": "app" }` may become `{ "ui": "" }`. Both work.
+5. Add the keys you want: `name`, `components`, `database`, `migrations`, `port`.

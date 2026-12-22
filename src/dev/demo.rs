@@ -12,6 +12,8 @@ use crate::native::run::Builder;
 
 const BUILD_LIMIT: Duration = Duration::from_secs(240);
 const RENDER_LIMIT: Duration = Duration::from_secs(15);
+/// How many demos stay in the cache folder
+const KEPT: usize = 20;
 /// The program's name, which must be another than the app's: both are built in one folder
 const PACKAGE: &str = "lyn-demo";
 
@@ -43,5 +45,38 @@ pub(crate) fn page(project_dir: &Path, component: &str, example: &str) -> Result
     let exe = builder.build(&LynConfig::load(&dir)).map_err(|e| format!("The demo doesn't build:\n{}", e))?;
     let html = builder.run(&exe, &["--render", "/"], RENDER_LIMIT)?;
     write("page.html", &html)?;
+    forget_old(&cache.join("studio-demos"));
     Ok(html)
+}
+
+/// Keeps the demos that were made last. Another one is built again when somebody looks at it.
+fn forget_old(demos: &Path) {
+    let made = |d: &fs::DirEntry| fs::metadata(d.path().join("page.html")).and_then(|m| m.modified()).ok();
+    let mut all: Vec<_> = fs::read_dir(demos).into_iter().flatten().flatten().filter_map(|d| Some((made(&d)?, d.path()))).collect();
+    all.sort();
+    for (_, old) in all.iter().rev().skip(KEPT) {
+        let _ = fs::remove_dir_all(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_latest_demos() {
+        let dir = std::env::temp_dir().join(format!("lyn_demos_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for i in 0..KEPT + 3 {
+            fs::create_dir_all(dir.join(i.to_string())).unwrap();
+            fs::write(dir.join(i.to_string()).join("page.html"), "").unwrap();
+            let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64);
+            fs::File::options().write(true).open(dir.join(i.to_string()).join("page.html")).unwrap().set_modified(then).unwrap();
+        }
+        fs::create_dir_all(dir.join("being-made")).unwrap();
+        forget_old(&dir);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), KEPT + 1);
+        assert!(!dir.join("2").exists() && dir.join("3").exists() && dir.join("being-made").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -1,24 +1,46 @@
 # Lyn Studio
 
-Studio is a page with development tools at `/_lyn/studio`. `lynrs serve` turns it on outside production. It only answers this computer.
+Studio is a page with development tools at `/_lyn/studio`. `lynrs serve` turns it on outside production. It only answers this computer. Its page is the same in every Lyn port.
 
-It shows the database and the job queue that the [setup file](getting-started.md#the-setup-file) opens with `s.open_db()` and `s.open_queue()`. For ones that you open yourself, set `s.db = Some(db.clone());` and
-`s.queue = Some(queue.clone());`.
+It shows the database and the job queue that the [setup file](getting-started.md#the-setup-file) opens with `s.open_db()` and `s.open_queue()`, and the cache that it made last. For ones that you open yourself, set
+`s.db = Some(db.clone());`, `s.queue = Some(queue.clone());` or `s.cache = Some(cache.clone());`.
 
 ## The page
 
-| Screen | What it is for |
+| Tab | What it is for |
 | --- | --- |
-| Overview | How many pages, endpoints, functions and tables there are, requests with an error, problems in the code, and the variables of `.env`. The value of a secret (a key with `SECRET`, `KEY`, `PASS`, `TOKEN`, `AUTH`, `PRIVATE`, `CREDENTIAL`, `DSN` or `COOKIE` in it) comes with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST env/reveal`, which only Studio's own page can call and which only gives values loaded from `.env`, not the process environment |
-| Routes & Functions | Every page, endpoint, function for the browser and function of the [Admin Console](admin.md): its path, its file, what guards it, and whether it is open to everyone. Also the middleware, and a form that calls a function |
+| Overview | How many components, pages, endpoints, functions and tables there are, how long the last build took, and requests with an error. **Cache**: the keys with their size and the time left (never the values), **Forget** for one and **Flush** for all. **Environment**: the variables of `.env`. The value of a secret (a key with `SECRET`, `KEY`, `PASS`, `TOKEN`, `AUTH`, `PRIVATE`, `CREDENTIAL`, `DSN` or `COOKIE` in it) comes with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST env/reveal`, which only Studio's own page can call and which only gives values loaded from `.env`, not the process environment |
+| Routes & RPC | Every page, endpoint and function for the browser: its path, its parameters, its file, and the attributes that guard it. A form that calls a function, with its answer and time. The [services](microservices.md) that this process knows |
 | Components | The [component graph](#the-component-graph): every component with its props, what it renders, the pages and their layouts, and who reads or changes each context |
-| Database | Tables with their columns and first rows, an SQL prompt whose result shows as a table, one column per field (`NULL` marked, JSON values shown inline; **JSON** shows the raw response), and [migrations](database.md#migrations): run them, or undo the last batch. "Allow statements that write" is needed for anything but `SELECT`, `PRAGMA` and `EXPLAIN` |
-| Jobs | The latest 200 [jobs](queue-and-schedule.md) with their progress and errors. Run the waiting ones, try failed ones again, or remove them |
-| UI Kit | The [UI components](ui-components.md), to copy into the project, and a form that writes a [page for a table](cli.md#make) |
-| Profiler | The last 200 requests: status, time, user, the function that was called, and the SQL that each one ran. It starts empty after each rebuild |
+| Auth & Middleware | [Acting as another account](#acting-as-another-account), the middleware around every request, and a table of what guards each page, endpoint and function |
+| Database | Tables with their columns and rows, page by page. An SQL prompt whose result shows as a table, one column per field (`NULL` marked, JSON values shown inline; **JSON** shows the raw response). It runs one statement that reads; "Allow write queries" is needed for any other. [Migrations](database.md#migrations): run them, or undo the last batch. [Jobs](queue-and-schedule.md) with their progress and errors: run the waiting ones, try failed ones again, or remove them |
+| UI & Generator | The [UI components](ui-components.md), to copy into the project; the [Online Explorer](#components-of-others); a form that writes a [page for a table](cli.md#make); and components as bundles, to take from one project to another |
+| Profiler | The last 200 requests: status, time, user, the function that was called, its parameters and the SQL that each one ran, without passwords and the like. It starts empty after each rebuild |
 | Diagnostics | What `lynrs check` says |
 
-"Open to everyone" means that no attribute guards the function. A function can still look at the user itself.
+A function without an attribute can still look at the user itself: "Public" means that no attribute guards it.
+
+## Acting as another account
+
+Auth & Middleware lists up to 50 accounts: those of `s.open_auth()`, the ones that `s.users(...)` gives, or those of a table `users`. Click one, and the app treats this browser as that account, until **Stop Impersonating**:
+`auth.user(req)`, `req.user_id`, `#[auth]` and `#[permission]` answer for it. It works on this computer in development only, with a signed cookie, and signs nobody in or out.
+
+Guards, `req.user_id` and what `s.user` answers follow by themselves. Code of yours that reads a cookie or a session itself asks for it first:
+
+```rust
+// ui/actions/who.lynrs
+pub fn customer(req: &Request) -> Option<String> {
+    req.acting_as().or_else(|| req.cookie("customer")).map(str::to_string)
+}
+```
+
+## Components of others
+
+The Online Explorer shows the components that a repository on GitHub shares: by default `lynjsx/rust-components`, which is empty so far, or one that you name. Its page has the list, the code, the documentation and a demo of
+each, which is built and rendered on your computer, without the app's `.env`. Read the code before you install a component: it becomes part of your app.
+
+A branch can move between the moment you look and the moment you install, so each call first asks which commit the branch is at, and reads the files of that commit. `lyn-ui.lock.json` beside `lyn.json` records what was
+installed: repository, branch, commit, and the SHA-256 of what was read and written. Commit it with your code. The same commit must give the same bytes later, or nothing is written.
 
 ## The component graph
 
@@ -43,15 +65,15 @@ by `file::Name`.
 
 ## The API
 
-The page gets its data from an API that you can use too:
+The page gets its data from an API that you can use too. It is the same in every Lyn port.
 
 ```bash
 S=http://127.0.0.1:8080/_lyn/studio/api
 curl $S/db/tables
-# {"connected":true,"tables":[{"name":"notes","rows":1,"columns":["id","text"]}]}
+# {"connected":true,"driver":"sqlite","tables":[{"name":"notes","rows":1,"columns":[{"name":"id",...},{"name":"text",...}]}]}
 ```
 
-`GET`: `overview` (its `env` is a list of `{"key", "value", "masked"}`), `routes`, `graph`, `db/tables`, `db/rows?table=notes&limit=50`, `migrations`, `queue`, `live` (numbers about [live updates](live.md)), `profiler`, `ui/catalog` and `diagnostics`.
+`GET`: `overview`, `routes`, `graph`, `services`, `middlewares`, `impersonation`, `db/tables`, `db/rows?table=notes&page=1&perPage=25`, `migrations`, `queue`, `cache`, `profiler`, `ui/catalog` and `diagnostics`.
 
 `graph` answers the component graph, in the same shape as every Lyn port:
 
@@ -72,21 +94,27 @@ Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`:
 
 ```bash
 curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) AS n FROM notes"}' $S/db/query
-# {"ok":true,"rows":[{"n":1}]}
+# {"type":"select","rows":[{"n":1}],"count":1,"durationMs":0.08}
 ```
 
 | `POST` | Body |
 | --- | --- |
-| `db/query` | `{"sql": "..."}`. For a statement that writes, add `"allowWrite": true` |
+| `impersonation/start`, `impersonation/stop` | `{"id": "7"}` or `{"email": "ann@example.com"}` to start |
 | `env/reveal` | `{"key": "APP_KEY"}`. Gives `{"key", "value"}` for a variable loaded from `.env`, or 404 |
+| `db/query` | `{"sql": "..."}`. For anything but one statement that reads, add `"allowWrite": true` |
 | `migrations/run`, `migrations/rollback` | |
-| `queue/work` | Runs the jobs that are due, at most 50 of each queue |
+| `queue/work` | `{"queue": "mail", "maxJobs": 25}`: runs jobs that are due. Without a queue, of all of them |
 | `queue/retry`, `queue/forget` | `{"id": 7}`, or `{"all": true}` for all failed ones |
+| `cache/forget`, `cache/flush` | `{"key": "teas"}` to forget one |
 | `profiler/clear` | |
-| `ui/add` | `{"name": "Pagination"}` |
-| `ui/crud` | `{"name": "product", "fields": "title price:float"}` |
+| `ui/add` | `{"name": "Pagination"}`; `"force": true` writes over a file |
+| `ui/crud` | `{"model": "product", "fields": "title price:float", "auth": true}` |
+| `ui/export`, `ui/install` | `{"file": "ui/components/Price.lynrs"}`; `{"bundle": "..."}` |
+| `ui/remote/install` | `{"file": "...", "commit": "..."}` |
+
+`GET ui/remote`, `ui/remote/preview?file=...` and `ui/remote/demo?...` read from GitHub, so they need the header too (the demo, which is shown in a frame, `Sec-Fetch-Site: same-origin`). An error is `{"error": "..."}`.
 
 ## Who can open it
 
-Only a browser on this computer, at `localhost` or `127.0.0.1`. Other addresses, requests through a proxy, other host names and requests from other sites get
-`Lyn Studio is restricted to localhost in development mode`. Your middleware and CORS rules don't apply to it. In production it is a 404.
+Only a browser on this computer, at `localhost` or `127.0.0.1`. Other addresses, requests through a proxy, other host names and requests from other sites get a 403. For another name that leads to this computer, such as
+`my-app.test` in `/etc/hosts`, put `LYN_STUDIO_HOSTS=my-app.test` in `.env`. Your middleware and CORS rules don't apply to it. In production it is a 404.

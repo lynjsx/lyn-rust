@@ -44,7 +44,7 @@ A component's props can't follow its parent's state, so this is also the way for
 ## The first value from the setup file
 
 ```rust
-// setup.rs
+// app/boot.rs
 use lyn::Setup;
 
 pub fn setup(s: &mut Setup) -> Result<(), String> {

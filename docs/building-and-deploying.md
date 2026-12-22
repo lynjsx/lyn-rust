@@ -22,15 +22,16 @@ The program looks for a few files in the folder it is started in:
 | `public/` | Static files |
 | `.env` | Settings, if you don't set them another way |
 | `database/migrations/` | The SQL files, if your setup runs [migrations](database.md#migrations) |
-| Your database, storage folders, ... | Where your setup file says. Relative paths start at the same folder |
+| `database/app.sqlite`, storage folders, ... | The data of the server itself, where `lyn.json`, `DB_PATH` and your setup file say. Relative paths start at the same folder |
 
 The `.lynrs` files and the setup file are in the program. So:
 
 ```bash
 lynrs build
-rm -rf release && mkdir release
+rm -rf release && mkdir -p release/database
 cp dist/app lyn.json release/
-cp -r public database release/        # database/ has the migrations
+cp -r public release/
+cp -r database/migrations release/database/   # not database/app.sqlite: it would replace the server's data
 rsync -a release/ shop@shop.example.com:/srv/shop/
 ```
 
@@ -52,7 +53,7 @@ glibc no newer than the server's. There is no option for another target, but `ly
 
 ```bash
 cd /srv/shop
-LYN_ENV=production APP_SECRET=… ./app --port 8080
+APP_ENV=production APP_KEY=… ./app --port 8080
 # Lyn-Rust (production) on http://127.0.0.1:8080
 #   Admin:  http://127.0.0.1:8080/_lyn/admin
 ```
@@ -62,14 +63,14 @@ LYN_ENV=production APP_SECRET=… ./app --port 8080
 | `--host`, or `APP_HOST` | `127.0.0.1` |
 | `--port`, or `APP_PORT` | `8080` |
 
-`LYN_ENV` can also be in `.env`. Without `LYN_ENV=production` (or `APP_ENV=production`) the program runs in development mode, with Studio and an open
+`APP_ENV` can also be in `.env`. Without `APP_ENV=production` (or `LYN_ENV=production`) the program runs in development mode, with Studio and an open
 admin console for requests from the same computer, so never leave it out on a server. As a systemd service:
 
 ```ini
 [Service]
 WorkingDirectory=/srv/shop
 ExecStart=/srv/shop/app
-Environment=LYN_ENV=production APP_PORT=8080
+Environment=APP_ENV=production APP_PORT=8080
 EnvironmentFile=/etc/shop.env
 Restart=always
 User=shop
@@ -78,7 +79,7 @@ User=shop
 WantedBy=multi-user.target
 ```
 
-`/etc/shop.env` holds `APP_SECRET=…` (make one with `openssl rand -hex 32`) and other secrets, readable by root only. The user `shop` must be able to
+`/etc/shop.env` holds `APP_KEY=…` (make one with `openssl rand -hex 32`) and other secrets, readable by root only. The user `shop` must be able to
 write to the database's folder.
 
 `GET /_lyn/health` answers `{"ok":true,"status":"healthy"}`, for monitoring.
@@ -123,7 +124,7 @@ Several are separated by commas, and a range is written as `10.0.0.0/8`. In the 
 | Studio, `/_lyn/hmr` | On, for this computer | 404 |
 | Errors in a page | The message | `500 Internal Server Error` |
 | Errors in a server function that aren't for the visitor | The message | `Internal Server Error` |
-| `APP_SECRET` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
+| `APP_KEY` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
 | Admin console | Open on this computer | 403 until there is a [password](admin.md#signing-in) |
 | Session cookie of `AuthManager` | `Secure` when the request is HTTPS | Always `Secure`, so signing in over plain HTTP doesn't work. `SESSION_SECURE_COOKIE=false` changes that, for a trial on your own network |
 
@@ -165,4 +166,4 @@ cargo install --path lyn-rust --no-default-features
 
 ## Serving without building
 
-`LYN_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server.
+`APP_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server.
