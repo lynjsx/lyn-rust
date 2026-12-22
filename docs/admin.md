@@ -190,12 +190,32 @@ s.admin_login(|name, password| {                        // the Console's sign-in
 
 With `admin_login` and with an account, the Console's functions run for that user, who is signed in to an app with `s.open_auth()` too.
 
-In development, the sign-in page lists the administrators' accounts on this computer, for signing in with one click and without a password. Production has no such list, and refuses the call behind it.
+In development, the sign-in page lists the administrators' accounts of `s.open_auth()`, for signing in with one click and without a password. Production has no such list, and refuses the call behind it. As it asks for no password, it is only for you, at this computer:
+
+- The address in the browser has to be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_ADMIN_HOSTS` doesn't count.
+- It is off once `LYN_ADMIN_PASSWORD` (or its hash), `s.admin_ability(...)`, `s.admin_login(...)` or `s.admins(...)` says who may come in: sign in with that instead. Whoever came in with a click before is asked too.
+- A visitor of a tunnel or a proxy doesn't get it, though those connect from `127.0.0.1` too: a request with one of their headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded` and others like them) isn't this computer's. Without a password or a rule of the app, the same goes for the whole Console.
+
+To show the Console to somebody through a tunnel, set `LYN_ADMIN_PASSWORD`, and put the tunnel's name in `LYN_ADMIN_HOSTS`.
+
+**What passes on no address opens the Console to everyone it lets in**, because nothing tells its visitors from you. Never put these in front of a development server that others can reach:
+
+- Raw TCP forwards: `ssh -R`, `ngrok tcp`, a port forwarded in a router.
+- A proxy that isn't set to pass the address on. nginx's plain `proxy_pass` is one.
+
+A proxy needs these lines in nginx. Apache passes the address on by itself; add `ProxyPreserveHost On`.
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Behind a proxy of your own computer, then, the Console needs a password (or a rule of the app), and [Studio](studio.md#who-can-open-it) doesn't answer: open those at `localhost`, on the port that `lynrs serve` shows.
 
 A session lasts eight hours. It is in the app's database when `s.open_db()` opened one, and otherwise ends when the app restarts. It also ends when the password or the account's role changes. After ten attempts in a minute
 from one address, or twenty in five minutes for one account from addresses that never signed in to it, the next get a 429.
 
-`LYN_ADMIN_HOSTS=admin.example.com` in `.env` names the hosts that the Console answers to, separated by commas. In development it answers to `localhost` and IP addresses, and to these.
+`LYN_ADMIN_HOSTS=admin.example.com` in `.env` names the hosts that the Console answers to, separated by commas. In development it answers to `localhost` and IP addresses, and to these, also with a password: another site could give its own name this computer's address.
 
 A hash keeps the password itself out of your files. Make one with Python, and put it in single quotes in `.env`:
 
@@ -274,7 +294,7 @@ The session cookie is `Secure` in production, so `curl` sends it over HTTPS only
 | --- | --- |
 | `Missing X-Lyn-Admin header` | A call to the API without it, or its address opened in a browser |
 | `Only for the Admin Console` | Not signed in to the Console, or the session has ended |
-| `Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured` | Development without one of the ways to sign in, from another computer or through a tunnel |
+| `Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured` | Development without one of the ways to sign in, from another computer, or through a proxy or a tunnel |
 | `Lyn Admin does not answer to Host 'shop.test'. Add LYN_ADMIN_HOSTS=shop.test to .env.` | Another host name than localhost in development, or than the ones that `LYN_ADMIN_HOSTS` lists |
 | `This account isn't an administrator's (...)` | An account of `s.open_auth()` without an administrator's role: give it one, or name an ability with `s.admin_ability(...)` |
 | `Forbidden` | Your rule in `s.admins(...)` said no, or the user hasn't got the `ability` of the item |

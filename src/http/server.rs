@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::http::app::App;
 use crate::http::request::Request;
 use crate::http::response::Response;
+use crate::http::security::is_token;
 
 pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -137,15 +138,11 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
     let Ok(read_clone) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read_clone);
 
-    let mut request_line = String::new();
-    match reader.read_line(&mut request_line) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
-    }
-    let parts: Vec<&str> = request_line.trim_end_matches(&['\r', '\n'][..]).split_whitespace().collect();
+    let mut left = MAX_HEADER_BYTES;
+    let Some(request_line) = head_line(&mut reader, &mut left) else { return };
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        let _ = stream.write_all(&Response::text(400, "Bad Request").to_http1_bytes());
-        return;
+        return refuse(stream, if left == 0 { 431 } else { 400 });
     }
 
     let method = parts[0];
@@ -153,25 +150,26 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
     let mut req = Request::new(method, target);
     req.remote_addr = peer_ip;
 
-    let mut header_bytes = request_line.len();
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                header_bytes += n;
-                if header_bytes > MAX_HEADER_BYTES {
-                    let _ = stream.write_all(&Response::text(431, "Request Header Fields Too Large").to_http1_bytes());
-                    return;
-                }
-                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    req.set_header(k.trim(), v.trim());
-                }
+        // (what stops before its head does is no request: a header that says for whom it is may be missing)
+        let Some(line) = head_line(&mut reader, &mut left) else { return };
+        if left == 0 {
+            return refuse(stream, 431);
+        }
+        if line.is_empty() {
+            break;
+        }
+        // A line that isn't a header, or goes on with the one before it, could hide the next one from somebody else
+        let Some((name, value)) = line.split_once(':').filter(|(name, _)| is_token(name)) else {
+            return refuse(stream, 400);
+        };
+        let value = value.trim();
+        match req.header(name).map(str::to_string) {
+            None => req.set_header(name, value),
+            Some(_) if ["host", "content-length", "transfer-encoding"].iter().any(|n| name.eq_ignore_ascii_case(n)) => {
+                return refuse(stream, 400);
             }
+            Some(before) => req.set_header(name, format!("{}{} {}", before, if name.eq_ignore_ascii_case("cookie") { ";" } else { "," }, value)),
         }
     }
 
@@ -224,6 +222,24 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
     let end = if req.method == "HEAD" { bytes.len() - res.body.len() } else { bytes.len() };
     let _ = stream.write_all(&bytes[..end]);
     let _ = stream.flush();
+}
+
+/// The answer to what can't be read as a request.
+fn refuse(mut stream: TcpStream, status: u16) {
+    let _ = stream.write_all(&Response::text(status, if status == 431 { "Request Header Fields Too Large" } else { "Bad Request" }).to_http1_bytes());
+}
+
+/// A line of a request's head without its end, or `None` when there is none anymore. `left` is how much of the head may
+/// come, and 0 after too much. Bytes that aren't UTF-8 are replaced: they must not end the head.
+fn head_line(reader: &mut impl BufRead, left: &mut usize) -> Option<String> {
+    let mut line = Vec::new();
+    reader.by_ref().take(*left as u64).read_until(b'\n', &mut line).ok()?;
+    *left -= line.len();
+    if *left > 0 && line.last() != Some(&b'\n') {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&line);
+    Some(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, u16> {

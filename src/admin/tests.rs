@@ -235,16 +235,11 @@ fn an_account_that_was_removed() {
     for (body, status) in [("", 422), ("[]", 422), (r#"{"id":null}"#, 422), (r#"{"id":"  "}"#, 422), (r#"{"id":{"a":1}}"#, 403), (r#"{"id":"2"}"#, 403), (r#"{"id":"1'--"}"#, 403)] {
         assert_eq!(pick(body).0, status, "{body}");
     }
-    p.set_ability("console.open");
-    p.set_asks(|r, _| r.user_id.is_some());
+    let user = |cookie: &str| p.session_user(&{ let mut r = request("GET", "", ""); r.set_header("Cookie", cookie); r });
     let (status, cookie) = pick(r#"{"id":1}"#);
-    assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
-    p.set_asks(|_, _| false);
-    assert_eq!(with_cookie(&p, &cookie), 401, "without the ability");
-    p.set_asks(|r, _| r.user_id.is_some());
-    let (_, cookie) = pick(r#"{"id":"1"}"#);
+    assert_eq!((status, user(&cookie)), (200, Some("1".into())));
     there.lock().unwrap().remove(0);
-    assert_eq!((with_cookie(&p, &cookie), pick(r#"{"id":"1"}"#).0), (401, 403));
+    assert_eq!((user(&cookie), pick(r#"{"id":"1"}"#).0), (None, 403));
 }
 
 #[test]
@@ -281,20 +276,120 @@ fn attempts_from_an_address_that_isnt_one() {
     assert_eq!((from("::ffff:10.0.0.7"), from("[2001:db8::1]")), (401, 401), "others aren't held up");
 }
 
-/// The app's sign-in lets somebody in, and doesn't say who: an ability can't be asked of nobody.
+/// Signing in with one click: at this computer only, by its own names, and only while nothing else says who may come in.
 #[test]
-fn a_picked_session_needs_its_ability() {
+fn one_click_is_for_the_developer_only() {
+    let auth = accounts();
+    let with = |opts: AdminOptions| {
+        let p = AdminPanel::new(opts);
+        p.attach_auth(auth.clone(), auth.permissions.clone());
+        p
+    };
+    let to = |p: &AdminPanel, method: &str, path: &str, headers: &[(&str, &str)], cookie: &str| {
+        let mut r = request(method, path, r#"{"id":"ada"}"#);
+        headers.iter().for_each(|(name, value)| r.set_header(name, *value));
+        if !cookie.is_empty() {
+            r.set_header("Cookie", cookie);
+        }
+        p.handle_http(&r)
+    };
+    let here: [&[(&str, &str)]; 5] = [&[], &[("Host", "127.0.0.1:8080")], &[("Host", "[::1]:8080")], &[("Host", "app.localhost")], &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")]];
+    let away: [&[(&str, &str)]; 8] = [
+        &[("Host", "abc.example-tunnel.dev"), ("X-Forwarded-For", "203.0.113.9"), ("Origin", "https://abc.example-tunnel.dev")],
+        &[("X-Forwarded-For", "203.0.113.9")],
+        &[("X-Forwarded-For", "127.0.0.1, 203.0.113.9")],
+        &[("Forwarded", "for=127.0.0.1, for=\"[2001:db8::7]:4711\";proto=https")],
+        &[("Fly-Client-IP", "203.0.113.9")],
+        &[("Host", "abc.example-tunnel.dev")], // (a tunnel that says nothing of its visitor)
+        &[("Host", "evil.test")],
+        &[("Host", "192.168.1.5")],
+    ];
+    for hosts in [vec![], vec!["abc.example-tunnel.dev".to_string(), "evil.test".to_string(), "192.168.1.5".to_string()]] {
+        let p = with(AdminOptions { allowed_hosts: hosts.clone(), ..Default::default() });
+        for h in here {
+            assert!(to(&p, "GET", "/login", h, "").body_string().contains("ada@example.com"), "{h:?}");
+            let r = to(&p, "POST", "/api/dev-login", h, "");
+            let cookie = cookie_of(&r);
+            assert_eq!((r.status, to(&p, "GET", "/api/schema", h, &cookie).status), (200, 200), "{h:?}");
+            // The cookie somewhere else: it says nothing there, and the session is over
+            assert!(matches!(to(&p, "GET", "/api/schema", away[0], &cookie).status, 401 | 403));
+        }
+        for h in away {
+            assert!(!to(&p, "GET", "/login", h, "").body_string().contains("ada@example.com"), "{hosts:?} {h:?}");
+            let r = to(&p, "POST", "/api/dev-login", h, "");
+            assert_eq!((r.status, cookie_of(&r)), (403, String::new()), "{hosts:?} {h:?}");
+        }
+        let mut far = request("POST", "/api/dev-login", r#"{"id":"ada"}"#);
+        far.remote_addr = "192.168.1.20".into();
+        assert_eq!(p.handle_http(&far).status, 403, "from the network");
+    }
+    // Where a password or a rule of the app decides, a click doesn't, and what was picked before is over
+    let hash = crate::crypto::hash_password("open sesame", 10_000).unwrap();
+    let password = |p: Option<&str>, h: Option<&str>| AdminOptions { admin_password: p.map(str::to_string), admin_password_hash: h.map(str::to_string), ..Default::default() };
+    let rules: [(&str, AdminPanel); 5] = [
+        ("a password", with(password(Some("open sesame"), None))),
+        ("a hash", with(password(None, Some(&hash)))),
+        ("an ability", { let p = with(AdminOptions::default()); p.set_ability("console.open"); p.set_asks(|_, _| false); p }),
+        ("a sign-in", { let p = with(AdminOptions::default()); p.set_login(|_, _| None); p }),
+        ("a guard", { let p = with(AdminOptions::default()); p.set_guard(|_| false); p }),
+    ];
+    let plain = with(AdminOptions::default());
+    for (what, p) in &rules {
+        let picked = cookie_of(&to(&plain, "POST", "/api/dev-login", &[], ""));
+        assert_eq!(to(&plain, "GET", "/api/schema", &[], &picked).status, 200);
+        let p = AdminPanel { sessions: plain.sessions.clone(), ..p.clone() };
+        assert!(matches!(to(&p, "GET", "/api/schema", &[], &picked).status, 401 | 403), "{what}: what was picked before");
+        assert!(!to(&p, "GET", "/login", &[], "").body_string().contains("ada@example.com"), "{what}");
+        assert_eq!(to(&p, "POST", "/api/dev-login", &[], "").status, 403, "{what}");
+    }
+    // Another password of the account ends it too, and one from before sessions said how they began
+    let picked = cookie_of(&to(&plain, "POST", "/api/dev-login", &[], ""));
+    auth.set_password("ada", "another one", None).unwrap();
+    assert_eq!(to(&plain, "GET", "/api/schema", &[], &picked).status, 401);
+    let picked = cookie_of(&to(&plain, "POST", "/api/dev-login", &[], ""));
+    plain.sessions.forget_marks();
+    assert_eq!(to(&plain, "GET", "/api/schema", &[], &picked).status, 401);
+}
+
+/// A password lets the Console be asked by other names on a server. While the app is developed, another site's page could
+/// use one to reach this computer.
+#[test]
+fn a_password_keeps_the_check_of_names_in_development() {
+    let p = |production: bool, hosts: &[&str]| AdminPanel::new(AdminOptions { production, admin_password: Some("open sesame".into()), allowed_hosts: hosts.iter().map(|h| h.to_string()).collect(), ..Default::default() });
+    let sign_in = |p: &AdminPanel, host: &str| {
+        let mut r = request("POST", "/api/login", r#"{"username":"admin","password":"open sesame"}"#);
+        r.set_header("Host", host);
+        r.set_header("Origin", format!("https://{host}"));
+        r.set_header("X-Forwarded-For", "203.0.113.9");
+        p.handle_http(&r).status
+    };
+    let tunnel = "abc.example-tunnel.dev";
+    assert_eq!((sign_in(&p(false, &[]), tunnel), sign_in(&p(false, &["other.test"]), tunnel), sign_in(&p(false, &[tunnel]), tunnel)), (403, 403, 200));
+    assert_eq!((sign_in(&p(false, &[]), "localhost:8080"), sign_in(&p(false, &[tunnel]), "localhost"), sign_in(&p(false, &[]), "192.168.1.5:8080")), (200, 200, 200), "the password counts from everywhere");
+    assert_eq!((sign_in(&p(true, &[]), "shop.test"), sign_in(&p(true, &["shop.test"]), "shop.test"), sign_in(&p(true, &["shop.test"]), "localhost")), (200, 200, 403), "in production");
+    // With a rule of the app, any name does in development too, unless some are given
+    let q = console();
+    q.set_guard(|_| true);
+    let named = |host: &str| { let mut r = request("GET", "/api/schema", ""); r.set_header("Host", host); q.handle_http(&r).status };
+    assert_eq!(named(tunnel), 200);
+    q.set_hosts(vec!["shop.test".into()]);
+    assert_eq!((named(tunnel), named("shop.test")), (403, 200));
+}
+
+/// The Console of an app that has nothing to sign in with is the developer's, like Studio.
+#[test]
+fn the_console_without_a_sign_in_stays_here() {
     let p = console();
-    p.set_users(|| vec![ConsoleUser { id: "1".into(), name: "Ada".into(), email: String::new() }]);
-    let perms = Permissions::new();
-    let role = perms.create_role("admin", "", "").unwrap();
-    perms.assign_role_to_user("1", role.id).unwrap();
-    p.attach_permissions(perms);
-    let r = p.handle_http(&request("POST", "/api/dev-login", r#"{"id":"1"}"#));
-    let cookie = cookie_of(&r);
-    assert_eq!((r.status, with_cookie(&p, &cookie)), (200, 200));
-    p.set_ability("console.open");
-    assert_eq!(with_cookie(&p, &cookie), 401);
+    p.set_hosts(vec!["myapp.test".into(), "abc.example-tunnel.dev".into()]);
+    let ask = |headers: &[(&str, &str)]| {
+        let mut r = request("GET", "/api/schema", "");
+        headers.iter().for_each(|(name, value)| r.set_header(name, *value));
+        (p.handle_http(&r).status, p.identity(&r).is_some())
+    };
+    assert_eq!((ask(&[]), ask(&[("Host", "myapp.test")])), ((200, true), (200, true)), "a name of /etc/hosts still works");
+    for h in [&[("X-Forwarded-For", "203.0.113.9")][..], &[("Host", "abc.example-tunnel.dev"), ("X-Forwarded-For", "203.0.113.9")], &[("X_Forwarded_For", "203.0.113.9")], &[("X-Client-IP", "203.0.113.9")], &[("Host", "evil.test")]] {
+        assert_eq!(ask(h), (403, false), "{h:?}");
+    }
 }
 
 /// Sessions of the app's database: another process has them too, and one that has ended is gone from there.

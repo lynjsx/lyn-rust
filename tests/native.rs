@@ -239,9 +239,8 @@ fn the_admin_callback_keeps_ordinary_users_out() {
         // (ann may read notes: she is signed in, just not an admin)
         assert_eq!(s.rpc("notes", "[]", &["Cookie: who=ann"]).0, 200);
         let h = ["X-Lyn-Admin: 1", "Content-Type: application/json", "Cookie: who=ann"];
-        // Picking an administrator without a password is for accounts that are one's
         let pick = |body: &str| s.ask("POST", "/_lyn/admin/api/dev-login", &h, body).0;
-        assert_eq!((pick("{}"), pick(r#"{"id":"ann"}"#), pick(r#"{"id":"boss"}"#)), if production { (403, 403, 403) } else { (422, 403, 403) });
+        assert_eq!((pick("{}"), pick(r#"{"id":"ann"}"#), pick(r#"{"id":"boss"}"#)), (403, 403, 403), "a rule of the app decides, not a click");
     }
 }
 

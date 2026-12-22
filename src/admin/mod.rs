@@ -29,7 +29,7 @@ use crate::dev::port;
 use crate::http::middleware::RateLimiter;
 use crate::http::request::Request;
 use crate::http::response::Response;
-use crate::http::security::{dev_request_refusal_as, host_without_port, is_dev_request_allowed_as, DevRefusal};
+use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, DevRefusal};
 use crate::json::Json;
 
 pub type AdminInvokeFn = Arc<dyn Fn(&Request, &Json) -> Result<Json, String> + Send + Sync>;
@@ -368,9 +368,14 @@ impl AdminPanel {
         self.opts.guard.is_some() || self.own.read().unwrap().guard.is_some()
     }
 
+    /// Whether the app says who may use the Console.
+    fn has_own_rule(&self) -> bool {
+        self.has_guard() || self.ability().is_some() || self.own.read().unwrap().login.is_some()
+    }
+
     /// Whether the app or its environment says who may use the Console.
     fn guarded(&self) -> bool {
-        self.has_guard() || self.ability().is_some() || self.own.read().unwrap().login.is_some() || self.has_password()
+        self.has_own_rule() || self.has_password()
     }
 
     /// Whether the app has accounts with passwords.
@@ -394,6 +399,12 @@ impl AdminPanel {
     /// A request of this computer in development.
     fn is_local(&self, req: &Request) -> bool {
         !self.opts.production && self.opts.allow_loopback_dev && is_dev_request_allowed_as(req, &self.hosts())
+    }
+
+    /// Whether one click signs in, without a password: only on this computer, and only while nothing else says who may
+    /// come in. A name that is merely allowed doesn't count: it may be a tunnel's.
+    fn is_one_click(&self, req: &Request) -> bool {
+        self.local_only() && is_dev_request_allowed(req)
     }
 
     pub fn handle_http(&self, req: &Request) -> Response {
@@ -476,7 +487,10 @@ impl AdminPanel {
                 _ => "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured".into(),
             });
         }
-        (!hosts.is_empty() && !hosts.contains(&host)).then_some(other)
+        // While the app is developed, a password doesn't change what this is for: another site's page that reaches here
+        let here = !self.opts.production && !self.has_own_rule();
+        let known = if here { host.is_empty() || is_loopback_host(&host) || is_address_host(&host) } else { hosts.is_empty() };
+        (!known && !hosts.contains(&host)).then_some(other)
     }
 
     /// Whether `req` is let in to the Console, and if not, why.

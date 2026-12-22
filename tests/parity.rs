@@ -403,6 +403,96 @@ mod app {
         assert_eq!(ask("GET", "/elsewhere", &[]), 404);
     }
 
+    /// A request with its head as it is written here: the status (0 without an answer) and the whole answer.
+    fn raw(to: (std::net::IpAddr, u16), line: &str, head: &[&[u8]], body: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(to).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        let mut all = format!("{line} HTTP/1.1\r\n").into_bytes();
+        for h in head {
+            all.extend([h, &b"\r\n"[..]].concat());
+        }
+        all.extend(format!("X-Lyn-Studio: 1\r\nX-Lyn-Admin: 1\r\n{JSON}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes());
+        c.write_all(&all).unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got); // (what is refused early can be cut off)
+        let got = String::from_utf8_lossy(&got).into_owned();
+        (got.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0), got)
+    }
+
+    /// A tunnel or a proxy on this computer connects from 127.0.0.1 for visitors anywhere. As they would find it: through
+    /// `lynrs serve`, on every address of this computer, with their bytes sent as they are.
+    #[test]
+    fn visitors_of_a_tunnel() {
+        let (dir, _) = program(APP);
+        let serve = |name: &str, env: &[(&str, &str)]| {
+            drop(start(name, &[])); // (its database and .env)
+            let port = super::common::free_port();
+            let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
+            for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "LYN_ADMIN_HOSTS", "LYN_STUDIO_HOSTS"] {
+                run.env_remove(k);
+            }
+            run.current_dir(dir).args(["serve", "--no-hot", "--host", "0.0.0.0", "--port", &port.to_string()]).stdout(std::process::Stdio::null());
+            run.env("DB_PATH", dir.join(format!("database/{name}.sqlite"))).envs(env.iter().copied());
+            Server::wait_for(&mut run, port).expect("lynrs serves it")
+        };
+        const STUDIO: &str = "GET /_lyn/studio/api/overview";
+        const PICK: &str = "POST /_lyn/admin/api/dev-login";
+        let local: std::net::IpAddr = [127, 0, 0, 1].into();
+        let s = serve("tunnel", &[("LYN_ADMIN_HOSTS", "abc.example-tunnel.dev"), ("LYN_STUDIO_HOSTS", "abc.example-tunnel.dev")]);
+        let ada = r#"{"id":"1"}"#;
+        let asked = |to: std::net::IpAddr, head: &[&[u8]]| {
+            let ask = |line: &str, body: &str| raw((to, s.port), line, head, body);
+            let page = ask("GET /_lyn/admin/login", "").1;
+            [ask(STUDIO, "").0, ask(PICK, ada).0, ask("POST /_lyn/studio/api/db/query", r#"{"sql":"SELECT 1"}"#).0, page.contains("ada@example.com") as u16]
+        };
+        for host in ["localhost:8080", "127.0.0.1", "[::1]:80", "app.localhost"] {
+            assert_eq!(asked(local, &[format!("Host: {host}").as_bytes()]), [200, 200, 200, 1], "the developer, at {host}");
+        }
+        let refused = |to: std::net::IpAddr, what: &[&[u8]]| {
+            for host in ["Host: localhost:8080", "Host: abc.example-tunnel.dev"] {
+                let mut head = vec![host.as_bytes()];
+                head.extend(what);
+                let got = asked(to, &head);
+                assert!(got[..3].iter().all(|s| matches!(s, 400 | 403)) && got[3] == 0, "{got:?} for {host} {:?}", what.iter().map(|h| String::from_utf8_lossy(h)).collect::<Vec<_>>());
+            }
+        };
+        for h in [
+            "X-Forwarded-For: 203.0.113.9", "X-Forwarded-For: 127.0.0.1, 203.0.113.9", "X-Forwarded-For: 2001:db8::7", "X-Forwarded-For: unknown", "X-Forwarded-For: 127.0.0.1:80 203.0.113.9", "X-Real-IP: 203.0.113.9",
+            "CF-Connecting-IP: 203.0.113.9", "True-Client-IP: 203.0.113.9", "X-Client-IP: 203.0.113.9", "X-Cluster-Client-IP: 203.0.113.9", "Fly-Client-IP: 203.0.113.9", "X-Forwarded-Host: abc.example-tunnel.dev",
+            "Forwarded: for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost:8080\"", "Forwarded: for=\"[::1], for=\"[2001:db8::7]:4711\"", "X_Forwarded_For: 203.0.113.9", "X.Forwarded.For: 203.0.113.9",
+        ] {
+            refused(local, &[h.as_bytes()]);
+        }
+        // A header of the visitor's beside the tunnel's, before and after it
+        for theirs in [&b"X_Forwarded_For: 127.0.0.1"[..], b"X-Forwarded-For: 127.0.0.1", b"X-A", b"X-A: b\r\n c", b"X-A: \xff\xfe", b"\xff: b", b" X-A: b", b"X-A : b"] {
+            refused(local, &[theirs, b"X-Forwarded-For: 203.0.113.9"]);
+            refused(local, &[b"X-Forwarded-For: 203.0.113.9", theirs]);
+        }
+        assert_eq!(asked(local, &[b"Host: localhost", b"X-A: \xff\xfe"])[0], 200, "bytes of a header end nothing");
+        assert_eq!(asked(local, &[b"Host: localhost", b"Host: abc.example-tunnel.dev"])[0], 400, "whose is it?");
+        assert_eq!(asked(local, &[b"Host: evil.test", b"Origin: https://evil.test"]), [403, 403, 403, 0], "a name that leads here");
+        // Somebody of the network, at this computer's own address there. (Nothing is sent to find it)
+        let net = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| u.connect("192.0.2.1:9").and_then(|_| u.local_addr())).map(|a| a.ip());
+        if let Ok(ip) = net.as_ref().copied().map_err(|_| ()).and_then(|ip| if ip.is_loopback() { Err(()) } else { Ok(ip) }) {
+            assert_eq!(raw((ip, s.port), "GET /", &[b"Host: localhost"], "").0, 200, "the app itself is there");
+            for theirs in [&b"X-A: b"[..], b"X-Forwarded-For: 127.0.0.1", b"X_Forwarded_For: 127.0.0.1", b"X-Real-IP: ::1"] {
+                refused(ip, &[theirs]);
+            }
+        }
+        drop(s);
+
+        // With a password there is no click, and the tunnel's name is still a stranger's until it is allowed
+        for (hosts, status) in [("", 403), ("abc.example-tunnel.dev", 200)] {
+            let s = serve("tunnel", &[("LYN_ADMIN_PASSWORD", "open sesame"), ("LYN_ADMIN_HOSTS", hosts)]);
+            let tunnel: [&[u8]; 3] = [b"Host: abc.example-tunnel.dev", b"X-Forwarded-For: 203.0.113.9", b"Origin: https://abc.example-tunnel.dev"];
+            let login = |head: &[&[u8]]| raw((local, s.port), "POST /_lyn/admin/api/login", head, r#"{"username":"admin","password":"open sesame"}"#).0;
+            assert_eq!((login(&tunnel), login(&[b"Host: localhost"])), (status, 200), "{hosts}");
+            assert_eq!((raw((local, s.port), PICK, &tunnel, ada).0, raw((local, s.port), PICK, &[b"Host: localhost"], ada).0), (403, 403), "{hosts}");
+            assert!(!raw((local, s.port), "GET /_lyn/admin/login", &[b"Host: localhost"], "").1.contains("ada@example.com"));
+        }
+    }
+
     #[test]
     fn studio_answers_as_the_contract_says() {
         let s = start("studio", &[]);

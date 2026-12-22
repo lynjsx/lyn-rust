@@ -302,6 +302,19 @@ fn serve_starts_the_services_too() {
     assert!(one.contains("for 1 at") && two.contains("for 1 at") && one != two && ask() == one, "{one} {two}");
     assert_eq!(call(&s, "report", "[2026]", "").0, 401);
 
+    // The app and its services are for this computer: not for whom a tunnel asks for, in none of the processes
+    for p in port..port + 3 {
+        for h in ["X-Forwarded-For: 203.0.113.9", "X_Forwarded_For: 203.0.113.9", "Host: evil.test"] {
+            for path in ["/_lyn/studio/api/overview", "/_lyn/admin/api/schema"] {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", p)).unwrap();
+                let host = if h.starts_with("Host") { "" } else { "Host: localhost\r\n" };
+                std::io::Write::write_all(&mut c, format!("GET {path} HTTP/1.1\r\n{host}{h}\r\nX-Lyn-Studio: 1\r\nX-Lyn-Admin: 1\r\n\r\n").as_bytes()).unwrap();
+                let answer = std::io::read_to_string(&mut c).unwrap();
+                assert!(["401", "403", "404"].contains(&answer.split(' ').nth(1).unwrap_or("")), "port {p}, {path}, {h}: {answer}");
+            }
+        }
+    }
+
     // One that ends is started again; the call that ended it isn't sent to the other one
     assert_eq!(call(&s, "tell", "[true]", "").0, 502);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);

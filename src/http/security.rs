@@ -34,13 +34,9 @@ pub fn host_without_port(host: &str) -> &str {
     h
 }
 
+/// Whether an address is this computer's: 127.0.0.0/8 or ::1, also written ::ffff:127.0.0.1.
 pub fn is_loopback_ip(ip: &str) -> bool {
-    let trimmed = ip.trim();
-    trimmed == "127.0.0.1"
-        || trimmed == "::1"
-        || trimmed == "[::1]"
-        || trimmed == "::ffff:127.0.0.1"
-        || trimmed.starts_with("127.")
+    address(ip).is_some_and(|a| a.is_loopback())
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -49,11 +45,23 @@ pub fn is_loopback_host(host: &str) -> bool {
         return false;
     }
     let lower = h.to_ascii_lowercase();
-    lower == "localhost"
-        || lower.ends_with(".localhost")
-        || h == "127.0.0.1"
-        || h == "[::1]"
-        || h == "::1"
+    lower == "localhost" || lower.ends_with(".localhost") || is_loopback_ip(h)
+}
+
+/// Whether a `Host` is an address and not a name: no site's name can be made to lead here with it.
+pub(crate) fn is_address_host(host: &str) -> bool {
+    address(host_without_port(host)).is_some()
+}
+
+/// The first header that says that a request was passed on by a proxy or a tunnel. Those run on this computer too, and
+/// connect from 127.0.0.1 for a visitor anywhere. A header only makes a visitor less local. `X_Forwarded_For` and
+/// `X.Forwarded.For` count as well: something between may have written them so.
+pub fn passed_on(req: &Request) -> Option<&str> {
+    const ADDRESSES: [&str; 6] = ["x-real-ip", "x-client-ip", "x-cluster-client-ip", "cf-connecting-ip", "true-client-ip", "fly-client-ip"];
+    req.headers.keys().map(String::as_str).find(|name| {
+        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        name == "via" || name == "forwarded" || name.contains("x-forwarded-") || ADDRESSES.iter().any(|a| name.ends_with(a))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +74,8 @@ pub enum DevRefusal {
 
 /// Gate protecting Studio, HMR, and dev quick-login (H-01):
 /// - Real socket peer must be loopback
-/// - No proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Host`)
+/// - No header of a proxy or a tunnel (`passed_on`). What passes on no address can't be told from a browser on this
+///   computer: raw TCP (`ssh -R`, `ngrok tcp`), and a proxy that isn't set to say for whom it asks
 /// - `Host` header (when present) must be loopback (DNS rebinding defense)
 /// - `Sec-Fetch-Site` must not be `cross-site`
 /// - `Origin` (when present) must be a loopback origin (never `null` or foreign site)
@@ -80,10 +89,8 @@ pub fn dev_request_refusal_as(req: &Request, names: &[String]) -> Option<DevRefu
     if !is_loopback_ip(&req.remote_addr) {
         return Some(DevRefusal::NotLoopbackPeer);
     }
-    for h in ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-server", "via", "cf-connecting-ip", "true-client-ip"] {
-        if req.header(h).is_some() {
-            return Some(DevRefusal::Proxied);
-        }
+    if passed_on(req).is_some() {
+        return Some(DevRefusal::Proxied);
     }
     if let Some(host) = req.header("host") {
         if !here(host) {
@@ -199,7 +206,8 @@ pub fn is_trusted_proxy(ip: &str, trusted: &[String]) -> bool {
 }
 
 fn address(s: &str) -> Option<IpAddr> {
-    let a: IpAddr = s.trim().trim_matches(['[', ']']).parse().ok()?;
+    let s = s.trim();
+    let a: IpAddr = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(s).parse().ok()?;
     Some(a.to_canonical()) // (::ffff:10.0.0.1 is 10.0.0.1)
 }
 
@@ -367,5 +375,53 @@ mod tests {
         assert!(sanitize_static_rel_path("/.env").is_none());
         assert!(sanitize_static_rel_path("/%2e%2e/.env").is_none());
         assert!(sanitize_static_rel_path("/../secret").is_none());
+    }
+
+    #[test]
+    fn addresses_and_names_of_this_computer() {
+        for ip in ["127.0.0.1", "127.8.9.10", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", " 127.0.0.1 ", "[::1]"] {
+            assert!(is_loopback_ip(ip), "{ip}");
+        }
+        for ip in ["", "128.0.0.1", "10.0.0.1", "0.0.0.0", "::", "::2", "::ffff:10.0.0.1", "2001:db8::1", "127.0.0.1.evil.test", "127.1", "2130706433", "127.0.0.1:80", "[::1", "::1]", "unknown"] {
+            assert!(!is_loopback_ip(ip), "{ip}");
+        }
+        for host in ["localhost", "LOCALHOST:8080", "a.localhost", "127.0.0.1:80", "127.8.9.10", "[::1]", "[::1]:80", "::1"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test", "192.168.1.5", "0.0.0.0", "[2001:db8::1]"] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+        for (host, yes) in [("192.168.1.5:80", true), ("[2001:db8::1]:80", true), ("10.0.0.1.evil.test", false), ("", false)] {
+            assert_eq!(is_address_host(host), yes, "{host}");
+        }
+    }
+
+    /// A tunnel connects from 127.0.0.1 for visitors anywhere, and can ask for localhost: its headers tell, however they are written.
+    #[test]
+    fn visitors_of_a_tunnel_are_not_at_this_computer() {
+        let asked = |peer: &str, headers: &[(&str, &str)]| {
+            let mut r = Request::new("GET", "/");
+            r.remote_addr = peer.into();
+            r.set_header("Host", "localhost:8080");
+            for (name, value) in headers {
+                r.set_header(name, *value);
+            }
+            dev_request_refusal_as(&r, &["abc.example-tunnel.dev".into()])
+        };
+        for name in [
+            "X-Forwarded-For", "X_Forwarded_For", "X.Forwarded.For", "x-forwarded_for", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server", "Forwarded", "Via", "X-Real-IP", "X_REAL_IP",
+            "CF-Connecting-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "Fly-Client-IP", "X-AX-Forwarded-For",
+        ] {
+            for value in ["203.0.113.9", "127.0.0.1", "127.0.0.1, 203.0.113.9", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\"", "unknown", ""] {
+                assert_eq!(asked("127.0.0.1", &[(name, value)]), Some(DevRefusal::Proxied), "{name}: {value}");
+            }
+            assert_eq!(asked("127.0.0.1", &[(name, "203.0.113.9"), ("Host", "abc.example-tunnel.dev")]), Some(DevRefusal::Proxied), "a name that is allowed isn't a visitor who is: {name}");
+        }
+        assert_eq!(asked("192.168.1.20", &[]), Some(DevRefusal::NotLoopbackPeer));
+        assert_eq!(asked("", &[]), Some(DevRefusal::NotLoopbackPeer));
+        for headers in [&[][..], &[("Host", "abc.example-tunnel.dev")], &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")], &[("X-Requested-With", "x"), ("Trivia", "y"), ("Accept", "*/*")]] {
+            assert_eq!(asked("::1", headers), None, "{headers:?}");
+        }
+        assert_eq!(asked("127.0.0.1", &[("Host", "evil.test")]), Some(DevRefusal::ForeignHost));
     }
 }

@@ -26,5 +26,10 @@ This policy covers the `lyn-rust` crate (`src/`, the `lynrs` CLI), the browser r
 and the DevTools extension in `devtools/`. Editor plugins are in [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors). The apps in `examples/`
 are demos: report problems in them too, but they are not supported releases.
 
+In development, Lyn Studio, the Admin Console of an app with nothing to sign in with, and the Console's sign-in with one click are open to
+a browser on the same computer. What connects from there for others and says so in a header (tunnels, proxies) is refused. A raw TCP
+forward (`ssh -R`, `ngrok tcp`), or a proxy that passes on no address, can't be told from the developer: that isn't a vulnerability.
+[docs/studio.md](docs/studio.md#who-can-open-it) says how to set up a proxy.
+
 Security-relevant defaults and verification against the common Lyn hardening baseline (H-01..H-35) are
 documented in `feedback/hardening-baseline.md`.

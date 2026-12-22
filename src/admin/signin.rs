@@ -131,6 +131,12 @@ impl Sessions {
         })
     }
 
+    /// As sessions were before they had marks.
+    #[cfg(test)]
+    pub fn forget_marks(&self) {
+        self.all.lock().unwrap().values_mut().for_each(|s| s.mark.clear());
+    }
+
     fn end(&self, token: &str) {
         let id = sha256_hex(token.as_bytes());
         self.all.lock().unwrap().remove(&id);
@@ -148,6 +154,9 @@ fn address_key(ip: &str) -> String {
         Err(_) => ip.to_string(),
     }
 }
+
+/// What the mark of a session that signed in with one click starts with.
+const ONE_CLICK: &str = "one click:";
 
 fn account_mark(u: &AuthUser) -> String {
     sha256_hex(format!("lyn-admin|{}", u.password_hash).as_bytes())[..32].to_string()
@@ -169,11 +178,6 @@ impl AdminPanel {
         if !self.sign_in_counts() {
             return false;
         }
-        let ability = |user: &Option<String>| match (self.ability(), user) {
-            (Some(a), Some(u)) => self.has_as(req, u, &a),
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
         match s.how {
             How::Password => self.has_password() && ct_eq(s.mark.as_bytes(), self.password_mark(s.mark.split(':').next().unwrap_or("")).as_bytes()),
             // (it has said itself that they may use the Console)
@@ -183,8 +187,14 @@ impl AdminPanel {
                 let user = auth.zip(s.user.as_ref()).and_then(|(a, id)| a.find_user(id));
                 user.is_some_and(|u| ct_eq(s.mark.as_bytes(), account_mark(&u).as_bytes()) && self.may_sign_in(&u, req))
             }
-            How::Picked => self.is_local(req) && ability(&s.user) && s.user.as_ref().is_some_and(|id| self.administrators().iter().any(|p| p.id == *id)),
+            // (until the app asks for more than a click)
+            How::Picked => self.is_one_click(req) && s.user.as_ref().is_some_and(|id| ct_eq(s.mark.as_bytes(), self.picked_mark(id).as_bytes()) && self.administrators().iter().any(|p| p.id == *id)),
         }
+    }
+
+    fn picked_mark(&self, id: &str) -> String {
+        let auth = self.people.read().unwrap().auth.clone();
+        format!("{}{}", ONE_CLICK, auth.and_then(|a| a.find_user(id)).map(|u| account_mark(&u)).unwrap_or_default())
     }
 
     /// Tells one `LYN_ADMIN_PASSWORD` from another. With a salt and slow, as sessions can be in the database, and whoever
@@ -315,8 +325,8 @@ impl AdminPanel {
         if req.method != "POST" {
             return only("POST");
         }
-        // H-01 / H-02: refused in production, and to everyone but this computer
-        if !self.is_local(req) {
+        // H-01 / H-02: refused in production, to everyone but this computer, and where a password or a rule decides
+        if !self.is_one_click(req) {
             return refused(403, "Quick admin picker is only available on localhost in development");
         }
         let id = req.json().ok().and_then(|b| b.get("id").map(Json::to_string_value)).unwrap_or_default();
@@ -324,7 +334,7 @@ impl AdminPanel {
             return refused(422, "Specify an admin account id");
         }
         match self.administrators().into_iter().find(|p| p.id == id) {
-            Some(p) => self.begin(req, AdminSession { user: Some(p.id.clone()), id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, mark: String::new(), expires_at: 0 }),
+            Some(p) => self.begin(req, AdminSession { user: Some(p.id.clone()), mark: self.picked_mark(&p.id), id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, expires_at: 0 }),
             None => refused(403, "Admin account not found or does not have an admin role"),
         }
     }
@@ -371,7 +381,7 @@ impl AdminPanel {
     }
 
     pub(super) fn login_page(&self, req: &Request) -> String {
-        let accounts = if self.is_local(req) { self.administrators().iter().map(Person::to_json).collect() } else { Vec::new() };
+        let accounts = if self.is_one_click(req) { self.administrators().iter().map(Person::to_json).collect() } else { Vec::new() };
         let login = Json::from_pairs([("studioUrl", Json::from(self.studio_url())), ("devAccounts", Json::Array(accounts))]);
         port::login_page(self.opts.prefix.trim_end_matches('/'), &self.opts.title, &login)
     }
