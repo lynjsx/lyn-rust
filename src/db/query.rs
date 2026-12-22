@@ -892,6 +892,16 @@ pub struct Migration {
     pub down_sql: String,
 }
 
+/// One migration as Studio shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationState {
+    pub name: String,
+    /// The run it was part of; None while it waits
+    pub batch: Option<i64>,
+    /// When, in Unix seconds
+    pub ran_at: Option<i64>,
+}
+
 pub struct Migrator {
     migrations: Vec<Migration>,
 }
@@ -955,22 +965,20 @@ impl Migrator {
     }
 
     pub fn status(&self, db: &Connection) -> Result<Vec<(String, bool, i64)>, String> {
+        Ok(self.states(db)?.into_iter().map(|m| (m.name, m.batch.is_some(), m.batch.unwrap_or(0))).collect())
+    }
+
+    /// The migrations of the folder, with when each ran.
+    pub fn states(&self, db: &Connection) -> Result<Vec<MigrationState>, String> {
         Self::ensure_table(db)?;
-        let rows = db.query("SELECT name, batch FROM _lyn_migrations", &[])?;
         let mut applied = BTreeMap::new();
-        for r in rows {
+        for r in db.query("SELECT name, batch, ran_at FROM _lyn_migrations", &[])? {
             if let (Some(SqlValue::Text(n)), Some(SqlValue::Int(b))) = (r.get("name"), r.get("batch")) {
-                applied.insert(n.clone(), *b);
+                applied.insert(n.clone(), (*b, r.get("ran_at").and_then(SqlValue::as_i64)));
             }
         }
-        Ok(self
-            .migrations
-            .iter()
-            .map(|m| match applied.get(&m.name) {
-                Some(&b) => (m.name.clone(), true, b),
-                None => (m.name.clone(), false, 0),
-            })
-            .collect())
+        let of = |name: &str, ran: Option<(i64, Option<i64>)>| MigrationState { name: name.to_string(), batch: ran.map(|r| r.0), ran_at: ran.and_then(|r| r.1) };
+        Ok(self.migrations.iter().map(|m| of(&m.name, applied.remove(&m.name))).collect())
     }
 
     pub fn migrate(&self, db: &Connection) -> Result<Vec<String>, String> {

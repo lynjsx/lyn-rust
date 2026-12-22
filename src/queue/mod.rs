@@ -35,6 +35,12 @@ pub struct JobRecord {
     pub progress_msg: String,
     pub result: Option<Json>,
     pub last_error: Option<String>,
+    /// When it was put in the queue, taken by a worker, and changed last, in Unix seconds (0: before the queue noted it)
+    pub created_at: u64,
+    pub reserved_at: u64,
+    pub updated_at: u64,
+    /// The worker that has it
+    pub reserved_by: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +143,20 @@ fn record(r: &Row) -> JobRecord {
         progress_msg: text("progress_msg").unwrap_or_default(),
         result: text("result").and_then(|s| Json::parse(&s).ok()),
         last_error: text("last_error"),
+        created_at: int("created_at").max(0) as u64,
+        reserved_at: int("reserved_at").max(0) as u64,
+        updated_at: int("updated_at").max(0) as u64,
+        reserved_by: text("reserved_by"),
     }
 }
+
+/// How this process names itself in a job it has.
+fn me() -> String {
+    format!("pid {}", std::process::id())
+}
+
+/// The columns that came later, for tables that are older.
+const LATER: [(&str, &str); 4] = [("created_at", "INTEGER NOT NULL DEFAULT 0"), ("reserved_at", "INTEGER NOT NULL DEFAULT 0"), ("updated_at", "INTEGER NOT NULL DEFAULT 0"), ("reserved_by", "TEXT")];
 
 fn optional(v: Option<&str>) -> SqlValue {
     v.map_or(SqlValue::Null, SqlValue::from)
@@ -187,6 +205,10 @@ impl Queue {
             CREATE INDEX IF NOT EXISTS _lyn_jobs_next ON _lyn_jobs (status, queue);
             "#,
         )?;
+        db.transaction(true, |db| {
+            let have = db.columns("_lyn_jobs")?;
+            LATER.iter().filter(|(c, _)| !have.iter().any(|h| h["name"].as_str() == Some(c))).try_for_each(|(c, ty)| db.exec(&format!("ALTER TABLE _lyn_jobs ADD COLUMN {} {}", c, ty)))
+        })?;
         Ok(Self::of(Some(db)))
     }
 
@@ -230,6 +252,10 @@ impl Queue {
             progress_msg: "Queued".to_string(),
             result: None,
             last_error: None,
+            created_at: now_unix(),
+            reserved_at: 0,
+            updated_at: now_unix(),
+            reserved_by: None,
         };
         let Some(db) = &self.inner.db else {
             let mut m = self.jobs();
@@ -248,7 +274,7 @@ impl Queue {
                 }
             }
             let (_, id) = db.execute(
-                "INSERT INTO _lyn_jobs (queue, name, payload, owner_id, unique_key, priority, max_attempts, available_at, progress_msg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Queued')",
+                "INSERT INTO _lyn_jobs (queue, name, payload, owner_id, unique_key, priority, max_attempts, available_at, progress_msg, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Queued', ?, ?)",
                 &[
                     job.queue.as_str().into(),
                     name.into(),
@@ -258,6 +284,8 @@ impl Queue {
                     SqlValue::Int(job.priority as i64),
                     SqlValue::Int(job.max_attempts as i64),
                     SqlValue::Int(job.available_at as i64),
+                    SqlValue::Int(job.created_at as i64),
+                    SqlValue::Int(job.created_at as i64),
                 ],
             )?;
             Ok(id)
@@ -310,6 +338,7 @@ impl Queue {
             job.status = "reserved".to_string();
             job.attempts += 1;
             job.reserved_until = now + LEASE_SECS;
+            (job.reserved_at, job.updated_at, job.reserved_by) = (now, now, Some(me()));
             return Some(job.clone());
         };
         const DUE: &str = "WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'reserved' AND reserved_until <= ?)) ORDER BY priority DESC, id LIMIT 1";
@@ -317,16 +346,16 @@ impl Queue {
         or_say(Self::select(db, DUE, &due)).first()?; // (looking is cheaper than a transaction)
         or_say(db.transaction(true, |db| {
             db.execute(
-                "UPDATE _lyn_jobs SET status = 'failed', last_error = ? WHERE status = 'reserved' AND reserved_until <= ? AND attempts >= max_attempts",
-                &[STOPPED.into(), SqlValue::Int(now as i64)],
+                "UPDATE _lyn_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE status = 'reserved' AND reserved_until <= ? AND attempts >= max_attempts",
+                &[STOPPED.into(), SqlValue::Int(now as i64), SqlValue::Int(now as i64)],
             )?;
             let Some(mut job) = Self::select(db, DUE, &due)?.pop() else { return Ok(None) };
             job.status = "reserved".to_string();
             job.attempts += 1;
             job.reserved_until = now + LEASE_SECS;
             db.execute(
-                "UPDATE _lyn_jobs SET status = 'reserved', attempts = ?, reserved_until = ? WHERE id = ?",
-                &[SqlValue::Int(job.attempts as i64), SqlValue::Int(job.reserved_until as i64), SqlValue::Int(job.id)],
+                "UPDATE _lyn_jobs SET status = 'reserved', attempts = ?, reserved_until = ?, reserved_at = ?, updated_at = ?, reserved_by = ? WHERE id = ?",
+                &[SqlValue::Int(job.attempts as i64), SqlValue::Int(job.reserved_until as i64), SqlValue::Int(now as i64), SqlValue::Int(now as i64), me().into(), SqlValue::Int(job.id)],
             )?;
             Ok(Some(job))
         }))
@@ -373,14 +402,14 @@ impl Queue {
             None => {
                 if let Some(m) = self.jobs().jobs.get_mut(&job.id).filter(|m| m.status == "reserved" && m.attempts == job.attempts) {
                     let failed = j.status != "completed";
-                    *m = JobRecord { progress_pct: if failed { m.progress_pct } else { 100 }, result: if failed { m.result.clone() } else { j.result }, payload: m.payload.clone(), ..j };
+                    *m = JobRecord { progress_pct: if failed { m.progress_pct } else { 100 }, result: if failed { m.result.clone() } else { j.result }, payload: m.payload.clone(), updated_at: now_unix(), ..j };
                 }
             }
             Some(db) => {
                 let done = j.status == "completed";
                 let result = j.result.as_ref().filter(|_| done).map(Json::to_json_string);
                 or_say(db.execute(
-                    "UPDATE _lyn_jobs SET status = ?, available_at = ?, progress_pct = CASE WHEN ? THEN 100 ELSE progress_pct END, progress_msg = ?, result = COALESCE(?, result), last_error = ? WHERE id = ? AND status = 'reserved' AND attempts = ?",
+                    "UPDATE _lyn_jobs SET status = ?, available_at = ?, progress_pct = CASE WHEN ? THEN 100 ELSE progress_pct END, progress_msg = ?, result = COALESCE(?, result), last_error = ?, updated_at = ? WHERE id = ? AND status = 'reserved' AND attempts = ?",
                     &[
                         j.status.as_str().into(),
                         SqlValue::Int(j.available_at as i64),
@@ -388,6 +417,7 @@ impl Queue {
                         j.progress_msg.as_str().into(),
                         optional(result.as_deref()),
                         optional(j.last_error.as_deref()),
+                        SqlValue::Int(now_unix() as i64),
                         SqlValue::Int(job.id),
                         SqlValue::Int(job.attempts as i64),
                     ],
@@ -411,14 +441,15 @@ impl Queue {
                 if let Some(job) = self.jobs().jobs.get_mut(&id) {
                     job.progress_pct = pct;
                     job.progress_msg = message.to_string();
+                    job.updated_at = now_unix();
                     job.result = result.or(job.result.take());
                 }
             }
             Some(db) => {
                 let result = result.map(|r| r.to_json_string());
                 or_say(db.execute(
-                    "UPDATE _lyn_jobs SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result) WHERE id = ?",
-                    &[SqlValue::Int(pct as i64), message.into(), optional(result.as_deref()), SqlValue::Int(id)],
+                    "UPDATE _lyn_jobs SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result), updated_at = ? WHERE id = ?",
+                    &[SqlValue::Int(pct as i64), message.into(), optional(result.as_deref()), SqlValue::Int(now_unix() as i64), SqlValue::Int(id)],
                 ));
             }
         }
@@ -503,13 +534,13 @@ impl Queue {
             None => {
                 let mut m = self.jobs();
                 let Some(job) = m.jobs.get_mut(&id).filter(|j| j.status == "failed") else { return false };
-                (job.status, job.attempts, job.available_at, job.last_error) = ("pending".into(), 0, now_unix(), None);
+                (job.status, job.attempts, job.available_at, job.last_error, job.updated_at) = ("pending".into(), 0, now_unix(), None, now_unix());
                 true
             }
             Some(db) => {
                 or_say(db.execute(
-                    "UPDATE _lyn_jobs SET status = 'pending', attempts = 0, available_at = ?, last_error = NULL WHERE id = ? AND status = 'failed'",
-                    &[SqlValue::Int(now_unix() as i64), SqlValue::Int(id)],
+                    "UPDATE _lyn_jobs SET status = 'pending', attempts = 0, available_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status = 'failed'",
+                    &[SqlValue::Int(now_unix() as i64), SqlValue::Int(now_unix() as i64), SqlValue::Int(id)],
                 )).0 > 0
             }
         }
@@ -536,7 +567,49 @@ impl Queue {
                 }
             }
         }
-        Json::from_pairs(["pending", "delayed", "reserved", "failed", "completed"].map(|k| (k, Json::Int(counts.get(k).copied().unwrap_or(0)))))
+        let mut out = Json::from_pairs(["pending", "delayed", "reserved", "failed", "completed"].map(|k| (k, Json::Int(counts.get(k).copied().unwrap_or(0)))));
+        out.insert("queues", Json::from_pairs(self.unfinished()));
+        out
+    }
+
+    /// How many jobs each queue has that wait or run.
+    fn unfinished(&self) -> Vec<(String, Json)> {
+        let mut n: BTreeMap<String, i64> = BTreeMap::new();
+        match &self.inner.db {
+            None => self.jobs().jobs.values().filter(|j| matches!(j.status.as_str(), "pending" | "reserved")).for_each(|j| *n.entry(j.queue.clone()).or_default() += 1),
+            Some(db) => {
+                for r in or_say(db.query("SELECT queue, COUNT(*) AS n FROM _lyn_jobs WHERE status IN ('pending', 'reserved') GROUP BY queue", &[])) {
+                    n.insert(r.get("queue").and_then(SqlValue::as_str).unwrap_or("").to_string(), r.get("n").and_then(SqlValue::as_i64).unwrap_or(0));
+                }
+            }
+        }
+        n.into_iter().map(|(k, v)| (k, Json::Int(v))).collect()
+    }
+
+    /// The jobs that wait or run, the next one first.
+    pub fn waiting(&self, limit: usize) -> Vec<JobRecord> {
+        match &self.inner.db {
+            None => {
+                let mut all: Vec<JobRecord> = self.jobs().jobs.values().filter(|j| matches!(j.status.as_str(), "pending" | "reserved")).cloned().collect();
+                all.sort_by_key(|j| (-(j.priority as i64), j.available_at, j.id));
+                all.truncate(limit);
+                all
+            }
+            Some(db) => or_say(Self::select(db, "WHERE status IN ('pending', 'reserved') ORDER BY priority DESC, available_at, id LIMIT ?", &[SqlValue::Int(limit as i64)])),
+        }
+    }
+
+    /// The jobs that changed last, for their progress.
+    pub fn latest_progress(&self, limit: usize) -> Vec<JobRecord> {
+        match &self.inner.db {
+            None => {
+                let mut all: Vec<JobRecord> = self.jobs().jobs.values().filter(|j| j.attempts > 0).cloned().collect();
+                all.sort_by_key(|j| std::cmp::Reverse((j.updated_at, j.id)));
+                all.truncate(limit);
+                all
+            }
+            Some(db) => or_say(Self::select(db, "WHERE attempts > 0 ORDER BY updated_at DESC, id DESC LIMIT ?", &[SqlValue::Int(limit as i64)])),
+        }
     }
 }
 
@@ -608,6 +681,29 @@ mod tests {
         assert_eq!((a + b, ids), (40, (1..=40).collect()));
         assert_eq!(app.stats_json()["completed"].as_i64(), Some(40));
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// A database of an earlier version gets the columns that came later, and Studio's lists work in both kinds.
+    #[test]
+    fn what_studio_lists() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE _lyn_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, payload TEXT NOT NULL, owner_id TEXT, unique_key TEXT, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, available_at INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0, progress_pct INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '', result TEXT, last_error TEXT)").unwrap();
+        for q in [Queue::memory(), Queue::with_sqlite(db).unwrap()] {
+            q.register("ok", |ctx, _| {
+                assert!(ctx.queue.find(ctx.job_id).is_some_and(|j| j.reserved_by.is_some() && j.reserved_at > 0));
+                Ok(Json::Null)
+            });
+            let on = |queue: &str, priority: i32| DispatchOptions { queue: queue.into(), priority, ..Default::default() };
+            q.dispatch("ok", Json::Null, on("mail", 0)).unwrap();
+            let first = q.dispatch("ok", Json::Null, on("mail", 5)).unwrap();
+            q.dispatch("ok", Json::Null, on("other", 1)).unwrap();
+            let waiting = q.waiting(2);
+            assert_eq!((waiting.len(), waiting[0].id, waiting[0].created_at > 0), (2, first, true));
+            assert_eq!(q.stats_json()["queues"].to_json_string(), r#"{"mail":2,"other":1}"#);
+            assert!(q.latest_progress(9).is_empty());
+            assert_eq!(q.work("mail", 1), 1);
+            assert_eq!(q.latest_progress(9).iter().map(|j| (j.id, j.status.clone())).collect::<Vec<_>>(), [(first, "completed".to_string())]);
+        }
     }
 
     #[test]

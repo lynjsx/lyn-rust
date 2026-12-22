@@ -119,6 +119,8 @@ pub fn row_to_json(row: &Row) -> Json {
 #[derive(Debug, Clone)]
 pub struct QueryLogEntry {
     pub sql: String,
+    /// What was put in for its `?`
+    pub bindings: Vec<Json>,
     pub duration_ms: f64,
     pub row_count: usize,
 }
@@ -213,6 +215,10 @@ mod ffi {
         pub fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
         pub fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
         pub fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
+    }
+
+    unsafe extern "C" {
+        pub fn sqlite3_stmt_readonly(stmt: *mut Sqlite3Stmt) -> c_int;
     }
 
     pub const SQLITE_TRANSIENT: isize = -1;
@@ -371,7 +377,7 @@ impl Connection {
         let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
         let rc = unsafe { ffi::sqlite3_exec(guard.raw, csql.as_ptr(), None, std::ptr::null_mut(), &mut errmsg) };
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, elapsed, 0);
+        record_log(&mut guard, sql, &[], elapsed, 0);
         if rc != ffi::SQLITE_OK {
             let msg = if !errmsg.is_null() {
                 let s = unsafe { std::ffi::CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
@@ -403,12 +409,56 @@ impl Connection {
         let mut guard = self.lock()?;
         let rows = query_locked(guard.raw, sql, params)?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, elapsed, rows.len());
+        record_log(&mut guard, sql, params, elapsed, rows.len());
         Ok(rows)
     }
 
     #[cfg(not(feature = "sqlite"))]
     pub fn query(&self, _sql: &str, _params: &[SqlValue]) -> Result<Vec<Row>, String> {
+        Err("SQLite feature disabled".to_string())
+    }
+
+    /// The rows as JSON objects with the columns in the order of the statement, the first `keep` of them, and how many rows
+    /// there are. With `read_only` the statement can't change the database, whatever it says.
+    #[cfg(feature = "sqlite")]
+    pub fn query_json(&self, sql: &str, params: &[SqlValue], keep: usize, read_only: bool) -> Result<(Vec<Json>, usize), String> {
+        /// (also after a panic, the app can write again)
+        struct QueryOnly(*mut ffi::Sqlite3);
+        impl QueryOnly {
+            fn set(raw: *mut ffi::Sqlite3, sql: &std::ffi::CStr) -> bool {
+                unsafe { ffi::sqlite3_exec(raw, sql.as_ptr(), None, std::ptr::null_mut(), std::ptr::null_mut()) == ffi::SQLITE_OK }
+            }
+        }
+        impl Drop for QueryOnly {
+            fn drop(&mut self) {
+                Self::set(self.0, c"PRAGMA query_only = OFF");
+            }
+        }
+        if sql.contains('\0') {
+            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
+        }
+        let start = Instant::now();
+        let mut guard = self.lock()?;
+        let (mut rows, mut count) = (Vec::new(), 0usize);
+        {
+            let _off = read_only.then(|| QueryOnly(guard.raw));
+            if read_only && !QueryOnly::set(guard.raw, c"PRAGMA query_only = ON") {
+                return Err("The database can't be made read-only".to_string());
+            }
+            run_locked(guard.raw, sql, params, read_only, &mut |names, values| {
+                count += 1;
+                if rows.len() < keep {
+                    rows.push(Json::from_pairs(names.iter().map(String::as_str).zip(values.iter().map(SqlValue::to_json))));
+                }
+            })?;
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        record_log(&mut guard, sql, params, elapsed, count);
+        Ok((rows, count))
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub fn query_json(&self, _sql: &str, _params: &[SqlValue], _keep: usize, _read_only: bool) -> Result<(Vec<Json>, usize), String> {
         Err("SQLite feature disabled".to_string())
     }
 
@@ -439,7 +489,7 @@ impl Connection {
         let changes = unsafe { ffi::sqlite3_changes(guard.raw) } as usize;
         let last_id = unsafe { ffi::sqlite3_last_insert_rowid(guard.raw) };
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, elapsed, changes);
+        record_log(&mut guard, sql, params, elapsed, changes);
         let told = written(&mut guard, sql);
         drop(guard);
         tell(told);
@@ -567,6 +617,26 @@ impl Connection {
         (hooks, tables, after)
     }
 
+    /// The columns of a table: `name`, `type`, `nullable`, `default`, `pk`. None when there is no such table.
+    pub fn columns(&self, table: &str) -> Result<Vec<Json>, String> {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let rows = self.query(&format!("PRAGMA table_info({})", quoted), &[])?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let int = |k: &str| r.get(k).and_then(SqlValue::as_i64).unwrap_or(0);
+                let json = |k: &str| r.get(k).map_or(Json::Null, SqlValue::to_json);
+                Json::from_pairs([
+                    ("name", json("name")),
+                    ("type", json("type")),
+                    ("nullable", Json::Bool(int("notnull") == 0)),
+                    ("default", json("dflt_value")),
+                    ("pk", Json::Bool(int("pk") > 0)),
+                ])
+            })
+            .collect())
+    }
+
     pub fn list_tables(&self) -> Result<Vec<String>, String> {
         let rows = self.query(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -589,11 +659,17 @@ fn run_after(f: AfterCommit) {
 }
 
 #[cfg(feature = "sqlite")]
-fn record_log(guard: &mut InnerDb, sql: &str, duration_ms: f64, row_count: usize) {
+fn record_log(guard: &mut InnerDb, sql: &str, params: &[SqlValue], duration_ms: f64, row_count: usize) {
     if guard.query_log.len() >= 200 {
         guard.query_log.remove(0);
     }
-    let entry = QueryLogEntry { sql: sql.to_string(), duration_ms, row_count };
+    // (a file in a column is no reason to keep it twice)
+    let shown = |v: &SqlValue| match v {
+        SqlValue::Text(t) if t.len() > 1024 => Json::from(format!("{}…", t.chars().take(1000).collect::<String>())),
+        SqlValue::Blob(b) => Json::from(format!("({} bytes)", b.len())),
+        v => v.to_json(),
+    };
+    let entry = QueryLogEntry { sql: sql.to_string(), bindings: params.iter().map(shown).collect(), duration_ms, row_count };
     WATCHED.with(|w| {
         if let Some(list) = w.borrow_mut().as_mut().filter(|l| l.len() < 200) {
             list.push(entry.clone());
@@ -661,6 +737,15 @@ fn extract_mutated_table(sql: &str) -> Option<String> {
 
 #[cfg(feature = "sqlite")]
 fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    run_locked(raw, sql, params, false, &mut |names, values| rows.push(names.iter().cloned().zip(values).collect::<Row>()))?;
+    Ok(rows)
+}
+
+/// Runs a statement, and gives each row with the names of its columns, in the order of the statement. `read_only`: refuses
+/// one that SQLite says can change the database. Gives the names of the columns.
+#[cfg(feature = "sqlite")]
+fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Vec<String>, String> {
     use std::ffi::{c_char, c_int, c_void, CStr};
 
     let mut stmt: *mut ffi::Sqlite3Stmt = std::ptr::null_mut();
@@ -689,6 +774,9 @@ fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Resul
         }
     }
     let _guard = StmtGuard(stmt);
+    if read_only && unsafe { ffi::sqlite3_stmt_readonly(stmt) } == 0 {
+        return Err("This statement can change the database".to_string());
+    }
 
     for (idx, val) in params.iter().enumerate() {
         let p = (idx + 1) as c_int;
@@ -722,7 +810,12 @@ fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Resul
     }
 
     let col_count = unsafe { ffi::sqlite3_column_count(stmt) };
-    let mut rows = Vec::new();
+    let names: Vec<String> = (0..col_count)
+        .map(|c| {
+            let name = unsafe { ffi::sqlite3_column_name(stmt, c) };
+            if name.is_null() { format!("col_{}", c) } else { unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned() }
+        })
+        .collect();
     loop {
         let step_rc = unsafe { ffi::sqlite3_step(stmt) };
         if step_rc == ffi::SQLITE_DONE {
@@ -734,14 +827,8 @@ fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Resul
                 .into_owned();
             return Err(msg);
         }
-        let mut row = Row::new();
+        let mut row = Vec::with_capacity(names.len());
         for c in 0..col_count {
-            let name_ptr = unsafe { ffi::sqlite3_column_name(stmt, c) };
-            let name = if name_ptr.is_null() {
-                format!("col_{}", c)
-            } else {
-                unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy().into_owned()
-            };
             let ctype = unsafe { ffi::sqlite3_column_type(stmt, c) };
             let val = match ctype {
                 ffi::SQLITE_NULL => SqlValue::Null,
@@ -769,12 +856,12 @@ fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Resul
                 }
                 _ => SqlValue::Null,
             };
-            row.insert(name, val);
+            row.push(val);
         }
-        rows.push(row);
+        each(&names, row);
     }
 
-    Ok(rows)
+    Ok(names)
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -856,6 +943,25 @@ mod tests {
         .unwrap();
         assert_eq!(db.scalar_int("SELECT COUNT(*) FROM items", &[]).unwrap(), 1);
         assert_eq!(*fired.lock().unwrap(), vec!["items".to_string()]);
+    }
+
+    /// Studio's SQL runner: rows with their columns as written, and nothing that changes the database.
+    #[test]
+    fn rows_as_json_and_read_only() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (z INTEGER, a TEXT NOT NULL DEFAULT 'x'); INSERT INTO t (z) VALUES (1), (2), (3)").unwrap();
+        let (rows, count) = db.query_json("SELECT z, a FROM t ORDER BY z", &[], 2, true).unwrap();
+        assert_eq!((Json::Array(rows).to_json_string().as_str(), count), (r#"[{"z":1,"a":"x"},{"z":2,"a":"x"}]"#, 3));
+        for sql in ["DELETE FROM t", "INSERT INTO t (z) VALUES (4) RETURNING z", "CREATE TABLE u (n)", "PRAGMA user_version = 7", "WITH x AS (SELECT 1) DELETE FROM t"] {
+            assert!(db.query_json(sql, &[], 10, true).is_err(), "{sql}");
+        }
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap(), 3);
+        db.execute("DELETE FROM t WHERE z = 1", &[]).expect("the app can write again");
+        assert_eq!(db.query_log().last().unwrap().bindings, []);
+        db.execute("DELETE FROM t WHERE z = ?", &[2.into()]).unwrap();
+        assert_eq!(db.query_log().last().unwrap().bindings, [Json::Int(2)]);
+        assert_eq!(Json::Array(db.columns("t").unwrap()).to_json_string(), r#"[{"name":"z","type":"INTEGER","nullable":true,"default":null,"pk":false},{"name":"a","type":"TEXT","nullable":false,"default":"'x'","pk":false}]"#);
+        assert!(db.columns("no\" such").unwrap().is_empty());
     }
 
     /// A hook that asks the database must not wait for the statement that it is told about.

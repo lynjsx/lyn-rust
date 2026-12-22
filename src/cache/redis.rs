@@ -167,6 +167,21 @@ impl RedisClient {
         self.call(&["DEL", key]).map(|_| ())
     }
 
+    /// The keys that start with `prefix`, some at a time, for as long as `each` answers true.
+    pub(super) fn scan(&self, prefix: &str, each: &mut dyn FnMut(Vec<String>) -> Result<bool, String>) -> Result<(), String> {
+        let pattern: String = prefix.chars().flat_map(|c| matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\').into_iter().chain([c])).chain(['*']).collect();
+        let mut at = "0".to_string();
+        loop {
+            let RedisReply::List(mut reply) = self.call(&["SCAN", &at, "MATCH", &pattern, "COUNT", "500"])? else { return Err("Redis: SCAN gave no list".into()) };
+            let (Some(RedisReply::List(keys)), Some(RedisReply::Text(next))) = (reply.pop(), reply.pop()) else { return Err("Redis: SCAN gave no list".into()) };
+            let keys = keys.into_iter().filter_map(|k| if let RedisReply::Text(k) = k { Some(k) } else { None }).filter(|k| k.starts_with(prefix)).collect();
+            if !each(keys)? || next == "0" {
+                return Ok(());
+            }
+            at = next;
+        }
+    }
+
     pub fn publish(&self, channel: &str, payload: &str) -> Result<(), String> {
         self.call(&["PUBLISH", channel, payload]).map(|_| ())
     }
