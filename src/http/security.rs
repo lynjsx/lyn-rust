@@ -88,7 +88,7 @@ fn is_own_address(said: &str) -> bool {
         None => (said, ""),
     };
     let port = port.is_empty() || port.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    said.is_empty() || port && !at.contains(['[', ']']) && (at.eq_ignore_ascii_case("localhost") || is_loopback_ip(at))
+    said.is_empty() || port && (at.eq_ignore_ascii_case("localhost") || is_loopback_ip(at))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +131,7 @@ pub fn dev_request_refusal_as(req: &Request, names: &[String]) -> Option<DevRefu
     }
     if let Some(origin) = req.header("origin") {
         let o = origin.trim();
-        if o.eq_ignore_ascii_case("null") {
-            return Some(DevRefusal::CrossSite);
-        }
+        // (`null`, which a sandboxed frame sends, isn't one)
         let Some(pos) = o.find("://") else {
             return Some(DevRefusal::CrossSite);
         };
@@ -477,6 +475,11 @@ mod tests {
         }
         assert_eq!(asked("192.168.1.20", &[]), Some(DevRefusal::NotLoopbackPeer));
         assert_eq!(asked("", &[]), Some(DevRefusal::NotLoopbackPeer));
+        // Not whom a trusted proxy says that it is (`LYN_TRUSTED_PROXIES` can be a whole network), but who connected
+        let mut r = Request::new("GET", "/");
+        (r.remote_addr, r.visitor_ip) = ("192.168.1.20".into(), "127.0.0.1".into());
+        r.set_header("X-Forwarded-For", "127.0.0.1");
+        assert_eq!(dev_request_refusal(&r), Some(DevRefusal::NotLoopbackPeer));
         for headers in [&[][..], &[("Host", "abc.example-tunnel.dev")], &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")], &[("X-Requested-With", "x"), ("Via", "1.1 caddy"), ("X-Forwarded-Proto", "http"), ("X-Forwarded-Port", "80"), ("X-Forwarded-Server", "mine"), ("Accept", "*/*")]] {
             assert_eq!(asked("::1", headers), None, "{headers:?}");
         }
