@@ -129,9 +129,9 @@ pub fn studio_text() -> Json {
         ("servicesEmpty", "No microservices. Put <code>#[service(\"billing\")]</code> on server functions, and start with <code>lynrs serve --split</code> or name them in <code>LYN_SPLIT_SERVICES</code>."),
         ("rpcPlaceholder", "Server function name (e.g. save_name)"),
         ("middlewareEmpty", "No global middlewares registered via <code>s.middleware_everywhere(|req, next| next(req))</code>."),
-        ("accountsEmpty", "No accounts discovered. Call <code>s.open_auth()?</code> in app/boot.rs, or list your own with <code>s.users(|| vec![ConsoleUser { .. }])</code>."),
+        ("accountsEmpty", "No accounts discovered. Call <code>s.open_auth()?</code> in app/boot.rs, or list your own with <code>s.users(|| vec![lyn::admin::ConsoleUser { .. }])</code>."),
         ("dbNotConnected", "No database connected. Call <code>s.open_db()?</code> in app/boot.rs, or set <code>\"database\": \"database/app.sqlite\"</code> in lyn.json."),
-        ("queueEmpty", "No active or delayed jobs in queue. Dispatch jobs with <code>queue.dispatch(\"send_email\", payload, DispatchOptions::default())</code>."),
+        ("queueEmpty", "No active or delayed jobs in queue. Dispatch jobs with <code>queue.dispatch(\"send_email\", payload, lyn::queue::DispatchOptions::default())</code>."),
         ("queueProgressEmpty", "No tracked progress yet. Call <code>job.progress(40, \"Half way\", None)</code> inside a job handler."),
         ("crudAuthLabel", "Protect with <code>#[auth]</code>"),
         ("bundlePlaceholder", r#"{"schema":"lyn-ui/v1","name":"MyCard","source":"pub fn MyCard(title: &str) -> Node { ..."}"#),
@@ -143,6 +143,8 @@ pub fn admin_text() -> Json {
         ("emptyTitle", "Quickstart — Mark Endpoints &amp; Functions with #[admin]"),
         ("emptyIntro", "No admin endpoints or functions were discovered yet. Add <code>#[admin(...)]</code> above any <code>#[route]</code> endpoint or plain function of a <code>.lynrs</code> file (or make endpoints under <code>/api/admin/*</code>):"),
         ("emptyCode", r#"// ui/admin/users.lynrs
+use std::collections::HashMap;
+
 #[admin(group = "Users", kind = "table", title = "All Users")]
 #[route("GET", "/api/admin/users")]
 pub fn list_users(search: Option<String>) -> Vec<User> { ... }
@@ -155,7 +157,7 @@ pub fn import_users(rows: Vec<HashMap<String, String>>, dry_run: bool) -> Result
         // {name} raw; {nameJson}, {iconJson}, {descriptionJson} as JSON strings; {order}, {nextOrder} numbers; {slug} the
         // group's slug and {slugIdent} the slug with _ for what isn't a letter or digit
         ("groupSnippet", r#"// app/boot.rs, in setup(): the tab "{name}"
-s.admin.register_group(AdminGroupMeta {
+s.admin.register_group(lyn::admin::AdminGroupMeta {
     name: {nameJson}.into(),
     icon: {iconJson}.into(),
     order: {order},
@@ -170,7 +172,7 @@ pub fn example_{slugIdent}() -> Vec<String> {
 }
 "#),
         ("permissionAttr", "#[permission]"),
-        ("rbacDbWarn", "<strong>Database not connected:</strong> Roles and User Groups are kept until the app restarts. Keep them with <code>s.permissions.attach_db(s.open_db()?)?</code> in app/boot.rs."),
+        ("rbacDbWarn", "<strong>Database not connected:</strong> Roles and User Groups are kept until the app restarts. Keep them with <code>let db = s.open_db()?; s.permissions.attach_db(db)?;</code> in app/boot.rs."),
         ("rbacNoPermissions", "No permission objects match. Add <code>#[permission(\"key\")]</code> to a function, <code>&lt;div permission=\"key\"&gt;</code> or <code>is_allowed(\"key\")</code> in a <code>.lynrs</code> component, or define a custom permission object in the Permission Objects tab."),
     ])
 }
@@ -184,8 +186,8 @@ pub fn admin_docs() -> Json {
 pub fn builtin_middlewares() -> Json {
     let of = |name: &str, usage: &str, description: &str| Json::from_pairs([("name", Json::from(name)), ("usage", Json::from(usage)), ("description", Json::from(description))]);
     Json::Array(vec![
-        of("SecurityHeaders", "s.app.with_security_headers(SecurityHeaders::default().with_override(\"Content-Security-Policy\", \"default-src 'self'\"));", "Every answer gets X-Content-Type-Options, X-Frame-Options, Referrer-Policy and Cross-Origin-Opener-Policy, and HSTS over HTTPS"),
-        of("Cors", "s.app.with_cors(Cors { allowed_origins: vec![\"https://example.com\".into()], ..Default::default() });", "CORS headers for the origins you name, and the answers to preflight requests"),
+        of("SecurityHeaders", "s.app.with_security_headers(lyn::http::SecurityHeaders::default().with_override(\"Content-Security-Policy\", \"default-src 'self'\"));", "Every answer gets X-Content-Type-Options, X-Frame-Options, Referrer-Policy and Cross-Origin-Opener-Policy, and HSTS over HTTPS"),
+        of("Cors", "s.app.with_cors(lyn::http::Cors { allowed_origins: vec![\"https://example.com\".into()], ..Default::default() });", "CORS headers for the origins you name, and the answers to preflight requests"),
         of("#[auth]", "#[auth]  or  #[auth(\"admin\", redirect = \"/login\")]", "Needs a signed-in user, and optionally an ability of s.ability(...): 401 and 403, or a redirect on pages"),
         of("#[permission]", "#[permission(\"orders.refund\", label = \"Refund orders\")]", "Needs a permission that a role of the user has"),
         of("#[rate_limit]", "#[rate_limit(max = 60, decay = 60)]", "At most so many requests in so many seconds from one address, then 429 with Retry-After"),

@@ -245,7 +245,7 @@ Roles, groups and Permission Objects decide what `#[permission("...")]`, `permis
 Who may open it: administrators (as [above](#signing-in), or with the ability `admin`), whoever signed in with `LYN_ADMIN_PASSWORD`, and users with the permission `admin.rbac`, who can hand out only what they hold
 themselves. Being let in to the Console by `s.admin_ability(...)` alone isn't enough: whoever could change roles could give themselves everything.
 
-Changes need the permissions [in the database](auth-and-middleware.md#permissions): `s.permissions.attach_db(s.open_db()?)?;` in the setup file. Without it, the roles that your code makes are shown, and the page offers no changes.
+Changes need the permissions [in the database](auth-and-middleware.md#permissions): `let db = s.open_db()?; s.permissions.attach_db(db)?;` in the setup file. Without it, the roles that your code makes are shown, and the page offers no changes.
 
 The accounts are those of `s.open_auth()`, or of a table `users`. List others in the setup file:
 

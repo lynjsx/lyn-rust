@@ -358,6 +358,16 @@ fn a_made_page_keeps_its_rows() {
     }
     let (fine, said) = says(&["make:crud", "product", "title", "note:text?", "pieces:int", "price:float", "in_stock:bool", "since:date?"]);
     assert!(fine && !said.contains("boot.rs") && said.contains("database/migrations/") && said.contains("_create_products.sql"), "{said}");
+    // Tables that are there already, whatever they are called: words of SQL, of Rust's and Lyn's own types, one name for one and all
+    std::fs::create_dir_all(dir.join("database")).unwrap();
+    let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
+    db.exec("CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, \"group\" TEXT, \"values\" INT, \"error\" REAL); CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE news (id INTEGER PRIMARY KEY, title TEXT NOT NULL, hot BOOLEAN)").unwrap();
+    db.exec("CREATE TABLE nodes (id INTEGER PRIMARY KEY, rows TEXT, editing INT, clear TEXT, save TEXT, remove TEXT, n REAL); CREATE TABLE results (id INTEGER PRIMARY KEY, string TEXT)").unwrap();
+    drop(db);
+    for table in ["order", "Staff", "news", "node", "results"] {
+        let (fine, said) = says(&["make:crud", table]);
+        assert!(fine && !said.contains(".sql"), "{table}: {said}");
+    }
     let (fine, said) = says(&["check", "--full"]);
     assert!(fine, "{said}");
 
@@ -372,6 +382,12 @@ fn a_made_page_keeps_its_rows() {
     assert_eq!(save(r#"[7,"a","","3","4",true,""]"#).0, 404);
     assert!(save(r#"[1,"Green <tea>","","3","5",false,""]"#).1.contains(r#""price":5,"in_stock":false"#));
     s.has("/product", &["Green &lt;tea&gt;", "<th>In stock</th>", "<td>no</td>"]);
+    assert_eq!(s.rpc("save_order", r#"[0,"tea & \"cups\"","3","0.5"]"#, &[]), (200, r#"{"ok":true,"result":[{"id":1,"group":"tea & \"cups\"","values":3,"error":0.5}]}"#.into()));
+    assert_eq!((s.rpc("save_order", r#"[1,"","4","1"]"#, &[]).0, s.rpc("delete_order", "[1]", &[]).1), (200, r#"{"ok":true,"result":[]}"#.into()));
+    assert!(s.rpc("save_node", r#"[0,"a","1","b","c","d","1.5"]"#, &[]).1.contains(r#""rows":"a","editing":1,"clear":"b""#));
+    for page in ["order", "staff", "news", "node", "results"] {
+        s.has(&format!("/{page}"), &["<h1>", "<th>"]);
+    }
     // Nobody from elsewhere may see or change them, until the app has users
     let far = ["X-Forwarded-For: 203.0.113.9"];
     assert_eq!((s.ask("GET", "/product", &far, "").0, s.rpc("save_product", r#"[0,"a","","3","4",true,""]"#, &far).0, s.rpc("delete_product", "[1]", &far).0), (401, 401, 401));
