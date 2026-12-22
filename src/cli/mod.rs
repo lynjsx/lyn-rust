@@ -190,6 +190,7 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
         (0, vec![d])
     } else {
         let proj = CompiledProject::scan_and_compile(path);
+        settings::say_notices(&proj.config, &crate::config::Env::load_file(path.join(".env")));
         if proj.files.is_empty() {
             let _ = writeln!(out, "[lynrs] there are no .lynrs files in {}", target);
             return 1;

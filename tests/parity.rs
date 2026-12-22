@@ -22,6 +22,117 @@ fn the_pages_are_lyn_phps() {
     }
 }
 
+/// `lynrs` in a folder: its exit code, what it says, and what it warns of.
+fn lynrs(dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
+    for k in ["LYN_ENV", "APP_ENV", "APP_KEY", "APP_SECRET", "APP_NAME", "APP_PORT", "DB_PATH"] {
+        cmd.env_remove(k);
+    }
+    let done = cmd.current_dir(dir).args(args).output().unwrap();
+    (done.status.code().unwrap(), String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
+}
+
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("parity").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// What `lynrs new` writes is the layout of every port (docs/project-structure.md), in every preset.
+#[test]
+fn a_new_app_has_the_standard_layout() {
+    let dir = folder("new");
+    let mut keys = std::collections::BTreeSet::new();
+    for (name, preset, more) in [
+        ("my-shop", None, &["database/migrations/.gitkeep"][..]),
+        ("my_small shop", Some("--minimal"), &["database/migrations/.gitkeep"]),
+        ("api", Some("--api"), &["ui/api/items.lynrs", "database/migrations/001_create_items.sql"]),
+    ] {
+        let args: Vec<&str> = ["new", name].into_iter().chain(preset).collect();
+        let (code, says, _) = lynrs(&dir, &args);
+        assert_eq!(code, 0, "{says}");
+        let app = dir.join(name);
+        let mut found = Vec::new();
+        fn walk(at: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(at).unwrap().flatten() {
+                if e.path().is_dir() { walk(&e.path(), root, out) } else { out.push(e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")) }
+            }
+        }
+        walk(&app, &app, &mut found);
+        let mut want: Vec<&str> = [
+            "lyn.json", ".env", ".gitignore", "app/boot.rs", "public/style.css", "ui/pages/index.lynrs", "ui/pages/layout.lynrs", "ui/pages/not_found.lynrs", "ui/components/counter.lynrs",
+        ].into_iter().chain(more.iter().copied()).collect();
+        (found.sort(), want.sort());
+        assert_eq!(found, want, "{name}");
+
+        let read = |f: &str| std::fs::read_to_string(app.join(f)).unwrap();
+        let j = lyn::Json::parse(&read("lyn.json")).unwrap();
+        let title = match name { "my-shop" => "My Shop", "api" => "Api", _ => "My Small Shop" };
+        let all: Vec<String> = j.as_object().unwrap().iter().map(|(k, v)| format!("{k} {}", v.to_json_string())).collect();
+        assert_eq!(all, [
+            &format!("name \"{title}\""), "sources {\"ui\":\"\"}", "pages \"ui/pages\"", "components \"ui/components\"", "public \"public\"", "cache \".lyn-cache\"", "navigation \"spa\"",
+            "bootstrap \"app/boot.rs\"", "database \"database/app.sqlite\"", "migrations \"database/migrations\"", "port 8080",
+        ]);
+        let env = read(".env");
+        let key = env.lines().find_map(|l| l.strip_prefix("APP_KEY=")).unwrap();
+        assert!(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && keys.insert(key.to_string()), "a random one for each app");
+        assert!(env.contains(&format!("APP_NAME=\"{title}\"\n")) && env.contains("APP_ENV=development\n") && !env.contains("APP_SECRET"), "{env}");
+        for line in [".env", ".lyn-cache/", "database/*.sqlite"] {
+            assert!(read(".gitignore").lines().any(|l| l == line), "{line}");
+        }
+        assert!(read("app/boot.rs").contains("pub fn setup(s: &mut Setup)"));
+        let (code, says, warns) = lynrs(&dir, &["check", name]);
+        assert!(code == 0 && !warns.contains("is now"), "{says} {warns}");
+    }
+    // Not over what is there, and not with an option that isn't one
+    assert_eq!(lynrs(&dir, &["new", "api"]).0, 1);
+    assert_eq!((lynrs(&dir, &["new", "other", "--nonsense"]).0, dir.join("other").exists()), (1, false));
+}
+
+/// The generators write where lyn.json says, and only in the project.
+#[test]
+fn generators_use_the_folders_of_lyn_json() {
+    let dir = folder("folders");
+    std::fs::write(dir.join("lyn.json"), r#"{"components": "ui/parts", "migrations": "db/changes"}"#).unwrap();
+    for (args, starts) in [(&["make", "Hero"][..], "ui/parts/Hero.lynrs"), (&["ui:add", "Modal"], "ui/parts/Modal.lynrs"), (&["make", "billing/Bill"], "ui/billing/Bill.lynrs"), (&["make:migration", "things"], "db/changes/")] {
+        let (code, says, _) = lynrs(&dir, args);
+        assert!(code == 0 && says.contains(starts), "{args:?}: {says}");
+    }
+    assert!(dir.join("ui/parts/Hero.lynrs").is_file() && dir.join("ui/parts/Modal.lynrs").is_file() && dir.join("ui/billing/Bill.lynrs").is_file());
+    assert_eq!(std::fs::read_dir(dir.join("db/changes")).unwrap().count(), 1);
+    for outside in ["../elsewhere", "/tmp/lyn-elsewhere"] {
+        std::fs::write(dir.join("lyn.json"), format!(r#"{{"components": "{outside}", "migrations": "{outside}"}}"#)).unwrap();
+        for args in [&["make", "Hero"][..], &["ui:add", "Modal"], &["make:migration", "things"]] {
+            let (code, says, _) = lynrs(&dir, args);
+            assert!(code == 1 && says.contains("is not a folder of the project"), "{outside} {args:?}: {says}");
+        }
+    }
+}
+
+/// A project from before keeps working, and is told once what each of its old names is called now.
+#[test]
+fn an_older_project_works_and_is_told_the_new_names() {
+    let dir = folder("older");
+    let write = |f: &str, text: &str| {
+        std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(f), text).unwrap();
+    };
+    write("lyn.json", r#"{"sources": {"ui": "app"}, "pages": "ui/pages", "navigation": "ssr", "bootstrap": "setup.rs"}"#);
+    write(".env", "LYN_ENV=development\nAPP_SECRET=abcdefabcdefabcdefabcdefabcdefab\n");
+    write("setup.rs", "pub fn setup(_: &mut lyn::Setup) -> Result<(), String> { Ok(()) }");
+    write("ui/pages/index.lynrs", "pub fn Index() -> Node { return (<p>old</p>); }");
+    write("app.db", "");
+    let (code, says, warns) = lynrs(&dir, &["check"]);
+    assert_eq!(code, 0, "{says} {warns}");
+    for (line, new) in [("\"navigation\": \"ssr\"", "\"mpa\""), ("app.db", "database/app.sqlite"), ("APP_SECRET", "APP_KEY")] {
+        let told: Vec<&str> = warns.lines().filter(|l| l.contains(line)).collect();
+        assert!(told.len() == 1 && told[0].contains(new), "{line}: {warns}");
+    }
+    let c = lyn::compiler::LynConfig::load(&dir);
+    assert_eq!((c.is_spa(), c.database_file(&dir).as_str(), c.bootstrap.as_deref()), (false, "app.db", Some("setup.rs")));
+}
+
 #[cfg(feature = "sqlite")]
 mod app {
     use super::common::{program, Server};

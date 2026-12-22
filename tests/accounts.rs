@@ -326,7 +326,7 @@ fn a_made_page_keeps_its_rows() {
     let _ = std::fs::remove_dir_all(&dir);
     let run = |args: &[&str]| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
-        for k in ["LYN_ENV", "APP_ENV", "DB_PATH", "APP_SECRET", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
+        for k in ["LYN_ENV", "APP_ENV", "DB_PATH", "APP_KEY", "APP_SECRET", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
             cmd.env_remove(k);
         }
         cmd.args(args);
@@ -341,10 +341,10 @@ fn a_made_page_keeps_its_rows() {
         let mut args = vec!["make:crud", "product"];
         args.extend(fields.split(' '));
         let (fine, said) = says(&args);
-        assert!(!fine && said.contains(no) && !dir.join("setup.rs").exists(), "{fields}: {said}");
+        assert!(!fine && said.contains(no) && !dir.join("ui/pages/product.lynrs").exists(), "{fields}: {said}");
     }
     let (fine, said) = says(&["make:crud", "product", "title", "note:text?", "pieces:int", "price:float", "in_stock:bool", "since:date?"]);
-    assert!(fine && said.contains("setup.rs") && said.contains("_create_products.sql"), "{said}");
+    assert!(fine && !said.contains("boot.rs") && said.contains("database/migrations/") && said.contains("_create_products.sql"), "{said}");
     let (fine, said) = says(&["check", "--full"]);
     assert!(fine, "{said}");
 
@@ -365,15 +365,17 @@ fn a_made_page_keeps_its_rows() {
 
     // Studio writes one too, and only here
     let studio = |head: &[&str], body: &str| s.ask("POST", "/_lyn/studio/api/ui/crud", &[&["Content-Type: application/json"], head].concat(), body);
-    assert_eq!(studio(&[], r#"{"name":"note"}"#).0, 403);
-    assert_eq!(studio(&["X-Lyn-Studio: 1", far[0]], r#"{"name":"note"}"#).0, 403);
-    assert_eq!(studio(&["X-Lyn-Studio: 1"], r#"{"name":"../note"}"#).0, 400);
-    assert_eq!(studio(&["X-Lyn-Studio: 1"], r#"{"name":"note","fields":"body:text, done:bool"}"#).0, 200);
+    assert_eq!(studio(&[], r#"{"model":"note"}"#).0, 403);
+    assert_eq!(studio(&["X-Lyn-Studio: 1", far[0]], r#"{"model":"note"}"#).0, 403);
+    let refused = studio(&["X-Lyn-Studio: 1"], r#"{"model":"../note"}"#);
+    assert!(refused.0 >= 400 && refused.2.contains("can't be a name") && !dir.join("ui/note.lynrs").exists(), "{}", refused.2);
+    let made = studio(&["X-Lyn-Studio: 1"], r#"{"model":"note","fields":"body:text, done:bool"}"#);
+    assert!(made.0 == 200 && made.2.contains(r#""route":"/note""#) && made.2.contains(r#""table":"notes""#), "{}", made.2);
     assert!(s.rpc("delete_product", "[1]", &[]).1.contains(r#""result":[]"#));
     drop(s);
 
     // A table that is there gives the fields, but not those that nobody should see
-    let db = lyn::db::Connection::open_sqlite(dir.join("app.db").to_str().unwrap(), true).unwrap();
+    let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     db.exec("CREATE TABLE members (id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, age INTEGER, api_token TEXT, created_at TEXT)").unwrap();
     db.exec("CREATE TABLE logins (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL)").unwrap();
     drop(db);
