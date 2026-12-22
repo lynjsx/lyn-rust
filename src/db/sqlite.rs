@@ -216,6 +216,8 @@ mod ffi {
         pub fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, idx: c_int) -> *const c_void;
         pub fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
         pub fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
+        pub fn sqlite3_total_changes(db: *mut Sqlite3) -> c_int;
+        pub fn sqlite3_get_autocommit(db: *mut Sqlite3) -> c_int;
         pub fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
     }
 
@@ -420,8 +422,9 @@ impl Connection {
         Err("SQLite feature disabled".to_string())
     }
 
-    /// The rows as JSON objects with the columns in the order of the statement, the first `keep` of them, and how many rows
-    /// there are. With `read_only` the statement can't change the database, whatever it says.
+    /// The rows for a person to look at, as JSON objects with the columns in the order of the statement: the first `keep` of
+    /// them, and how many rows there are. Bytes that are no text say so. With `read_only` the statement can't change the
+    /// database, whatever it says.
     #[cfg(feature = "sqlite")]
     pub fn query_json(&self, sql: &str, params: &[SqlValue], keep: usize, read_only: bool) -> Result<(Vec<Json>, usize), String> {
         /// (also after a panic, the app can write again)
@@ -450,13 +453,64 @@ impl Connection {
             run_locked(guard.raw, sql, params, read_only, &mut |names, values| {
                 count += 1;
                 if rows.len() < keep {
-                    rows.push(Json::from_pairs(names.iter().map(String::as_str).zip(values.iter().map(SqlValue::to_json))));
+                    rows.push(Json::from_pairs(names.iter().map(String::as_str).zip(values.iter().map(shown))));
                 }
-            })?;
+            })?
+            .ok_or(NO_STATEMENT)?;
         }
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         record_log(&mut guard, sql, params, elapsed, count);
         Ok((rows, count))
+    }
+
+    /// Runs the statements that a person wrote, one after another, and gives how many rows they changed. A transaction that
+    /// they leave open is rolled back, which is an error: everything the app writes later would be in it.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn run_script(&self, sql: &str) -> Result<usize, String> {
+        if sql.contains('\0') {
+            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
+        }
+        let start = Instant::now();
+        let mut guard = self.lock()?;
+        let raw = guard.raw;
+        let in_transaction = || unsafe { ffi::sqlite3_get_autocommit(raw) } == 0;
+        let was_open = in_transaction();
+        let (mut at, mut done, mut changed, mut told) = (0, 0, 0, Vec::new());
+        let mut result = loop {
+            let before = unsafe { ffi::sqlite3_total_changes(raw) };
+            match run_locked(raw, &sql[at..], &[], false, &mut |_, _| {}) {
+                Ok(Some(end)) => {
+                    // (`changes` is still that of an earlier statement after one that changes no rows)
+                    if unsafe { ffi::sqlite3_total_changes(raw) } != before {
+                        changed += unsafe { ffi::sqlite3_changes(raw) } as usize;
+                    }
+                    told.extend(written(&mut guard, sql[at..at + end].trim_start()));
+                    (at, done) = (at + end, done + 1);
+                }
+                Ok(None) if done == 0 => break Err(NO_STATEMENT.to_string()),
+                Ok(None) => break Ok(changed),
+                Err(e) if done == 0 => break Err(e),
+                Err(e) => break Err(format!("Statement {}: {}", done + 1, e)),
+            }
+        };
+        if in_transaction() && !was_open {
+            query_locked(raw, "ROLLBACK", &[])?;
+            told.clear();
+            result = Err(match result {
+                Ok(_) => "The transaction was still open at the end, so it was rolled back: write its COMMIT too".to_string(),
+                Err(e) => format!("{e} (its transaction was rolled back)"),
+            });
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        record_log(&mut guard, sql, &[], elapsed, changed);
+        drop(guard);
+        told.into_iter().for_each(|t| tell(Some(t)));
+        result
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub(crate) fn run_script(&self, _sql: &str) -> Result<usize, String> {
+        Err("SQLite feature disabled".to_string())
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -740,27 +794,48 @@ fn extract_mutated_table(sql: &str) -> Option<String> {
 #[cfg(feature = "sqlite")]
 fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
-    run_locked(raw, sql, params, false, &mut |names, values| rows.push(names.iter().cloned().zip(values).collect::<Row>()))?;
+    run_locked(raw, sql, params, false, &mut |names, values| rows.push(names.iter().cloned().zip(values).collect::<Row>()))?.ok_or(NO_STATEMENT)?;
     Ok(rows)
 }
 
-/// Runs a statement, and gives each row with the names of its columns, in the order of the statement. `read_only`: refuses
-/// one that SQLite says can change the database. Gives the names of the columns.
 #[cfg(feature = "sqlite")]
-fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Vec<String>, String> {
+const NO_STATEMENT: &str = "There is no SQL statement in it";
+
+/// A value for a person to look at.
+#[cfg(feature = "sqlite")]
+fn shown(v: &SqlValue) -> Json {
+    let SqlValue::Blob(b) = v else { return v.to_json() };
+    if let Ok(text) = std::str::from_utf8(b) {
+        return Json::from(text);
+    }
+    let hex: String = b.iter().take(32).map(|b| format!("{b:02x}")).collect();
+    let size = b.len().to_string();
+    let grouped: String = size.chars().enumerate().flat_map(|(i, c)| (i > 0 && (size.len() - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect();
+    Json::from(format!("binary, {} bytes: 0x{}{}", grouped, hex, if b.len() > 32 { "..." } else { "" }))
+}
+
+/// Runs the first statement of `sql`, and gives each row with the names of its columns, in the order of the statement.
+/// `read_only`: refuses one that SQLite says can change the database. Gives where the statement ends, or `None` when there
+/// is only space and comments.
+#[cfg(feature = "sqlite")]
+fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Option<usize>, String> {
     use std::ffi::{c_char, c_int, c_void, CStr};
 
     let mut stmt: *mut ffi::Sqlite3Stmt = std::ptr::null_mut();
+    let mut tail: *const c_char = std::ptr::null();
     let rc = unsafe {
         ffi::sqlite3_prepare_v2(
             raw,
             sql.as_ptr() as *const c_char,
             sql.len() as c_int,
             &mut stmt,
-            std::ptr::null_mut(),
+            &mut tail,
         )
     };
-    if rc != ffi::SQLITE_OK || stmt.is_null() {
+    if rc == ffi::SQLITE_OK && stmt.is_null() {
+        return Ok(None);
+    }
+    if rc != ffi::SQLITE_OK {
         let msg = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
             .to_string_lossy()
             .into_owned();
@@ -863,7 +938,7 @@ fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only:
         each(&names, row);
     }
 
-    Ok(names)
+    Ok(Some(tail as usize - sql.as_ptr() as usize))
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -966,6 +1041,47 @@ mod tests {
         assert_eq!(db.query_log().last().unwrap().bindings, [Json::Int(2)]);
         assert_eq!(Json::Array(db.columns("t").unwrap()).to_json_string(), r#"[{"name":"z","type":"INTEGER","nullable":true,"default":null,"pk":false},{"name":"a","type":"TEXT","nullable":false,"default":"'x'","pk":false}]"#);
         assert!(db.columns("no\" such").unwrap().is_empty());
+    }
+
+    /// What a person writes in Studio runs whole, or says where it stopped, and the app's connection stays as it was.
+    #[test]
+    fn a_script_of_a_person() {
+        let db = Connection::open_memory().unwrap();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        db.add_write_hook(Arc::new(move |table| t.lock().unwrap().push(table.to_string())));
+        let count = || db.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap();
+        // The number is that of the rows changed, also when the last statement changes none
+        assert_eq!(db.run_script("CREATE TABLE t (n INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);\n -- ü; more\n INSERT INTO t VALUES (3); /* é */ CREATE TABLE u (a); UPDATE t SET n = 9 WHERE n = 8;\n-- end"), Ok(3));
+        assert_eq!((count(), db.list_tables().unwrap()), (3, vec!["t".to_string(), "u".to_string()]));
+        assert_eq!((db.run_script("CREATE TABLE v (a)"), db.run_script("SELECT 1; SELECT 2")), (Ok(0), Ok(0)));
+        assert_eq!(*told.lock().unwrap(), ["t", "t"]);
+
+        // It stops at the first that fails, and says which one
+        let e = db.run_script("INSERT INTO t VALUES (4); INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)").unwrap_err();
+        assert!(e.starts_with("Statement 2: ") && count() == 4, "{e}");
+        assert!(db.run_script("INSERT INTO nowhere VALUES (4)").unwrap_err().starts_with("no such table"));
+        for empty in ["", " ;", "-- nothing", "/* x */"] {
+            assert_eq!(db.run_script(empty), Err(NO_STATEMENT.to_string()), "{empty:?}");
+        }
+        assert_eq!(db.query("-- nothing", &[]), Err(NO_STATEMENT.to_string()));
+        assert!(db.run_script("DELETE FROM t\0").unwrap_err().contains("NUL"));
+
+        // A transaction ends with the script
+        assert_eq!((db.run_script("BEGIN; DELETE FROM t WHERE n = 1; COMMIT"), count()), (Ok(1), 3));
+        told.lock().unwrap().clear();
+        for open in ["BEGIN", "BEGIN; DELETE FROM t", "SAVEPOINT a; DELETE FROM t", "BEGIN; DELETE FROM t; DELETE FROM nowhere"] {
+            let e = db.run_script(open).unwrap_err();
+            assert!(e.contains("rolled back"), "{open}: {e}");
+            assert_eq!(count(), 3, "{open}");
+            db.transaction(true, |c| c.execute("UPDATE u SET a = 1", &[])).unwrap_or_else(|e| panic!("after {open}: {e}"));
+        }
+        assert_eq!(*told.lock().unwrap(), ["u"; 4], "nobody is told of what was rolled back");
+        // (but one that the app itself had open is the app's)
+        db.exec("BEGIN").unwrap();
+        assert_eq!(db.run_script("DELETE FROM t"), Ok(3));
+        db.exec("ROLLBACK").unwrap();
+        assert_eq!(count(), 3);
     }
 
     /// A hook that asks the database must not wait for the statement that it is told about.

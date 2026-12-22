@@ -107,7 +107,7 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | --- | --- |
 | `impersonation/start`, `impersonation/stop` | `{"id": "7"}` or `{"email": "ann@example.com"}` to start |
 | `env/reveal` | `{"key": "APP_KEY"}`. Gives `{"key", "value"}` for a variable loaded from `.env`, or 404 |
-| `db/query` | `{"sql": "..."}`. For anything but one statement that reads, add `"allowWrite": true` |
+| `db/query` | `{"sql": "..."}`. For anything but one statement that reads, add `"allowWrite": true`: several run one after another, up to the first that fails, and a transaction without its `COMMIT` is rolled back |
 | `migrations/run`, `migrations/rollback` | |
 | `queue/work` | `{"queue": "mail", "maxJobs": 25}`: runs jobs that are due. Without a queue, of all of them |
 | `queue/retry`, `queue/forget` | `{"id": 7}`, or `{"all": true}` for all failed ones |

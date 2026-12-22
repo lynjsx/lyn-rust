@@ -580,7 +580,7 @@ impl Studio {
             let (rows, count) = db.query_json(sql, &[], 200, true)?;
             return ok([("type", Json::from("select")), ("rows", Json::Array(rows)), ("count", Json::from(count)), ("durationMs", millis(start))]);
         }
-        let (affected, _) = db.execute(sql, &[])?;
+        let affected = db.run_script(sql)?;
         ok([("type", Json::from("statement")), ("affected", Json::from(affected)), ("durationMs", millis(start))])
     }
 

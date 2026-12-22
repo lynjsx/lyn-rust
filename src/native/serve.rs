@@ -999,6 +999,7 @@ fn run_for_console(s: &Shared, a: &'static Admin, req: &Request, args: &Json) ->
         r.params = given.iter().filter(|(k, _)| a.in_path.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.to_string_value())).collect();
         let rest = given.iter().filter(|(k, v)| !a.in_path.contains(&k.as_str()) && !v.is_null());
         if matches!(e.method, "GET" | "HEAD" | "DELETE") {
+            r.headers.remove("content-type"); // (it was that of the Console's own request)
             r.query = rest.map(|(k, v)| (k.clone(), if v.as_str().is_some() { v.to_string_value() } else { v.to_json_string() })).collect();
         } else {
             r.set_header("Content-Type", "application/json");

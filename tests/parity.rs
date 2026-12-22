@@ -817,6 +817,13 @@ mod app {
         let a = Admin::new(&s, "ada@example.com", "analytical engine");
         let (status, j) = a.invoke("endpoint:GET:/api/admin/orders/{shop}", r#"{"shop":"west/1","search":"Green tea","limit":7}"#);
         assert_eq!((status, j["result"].to_json_string().as_str()), (200, r#"[{"id":"west/1/7","title":"Green tea"}]"#));
+        // What is left out is nothing, also for an endpoint that reads its values from the address
+        for args in [r#"{"shop":"w"}"#, r#"{"shop":"w","search":null}"#] {
+            let (status, j) = a.invoke("endpoint:GET:/api/admin/orders/{shop}", args);
+            assert_eq!((status, j["result"].to_json_string().as_str()), (200, r#"[{"id":"w/0","title":"Tea"}]"#), "{args}: {}", j.to_json_string());
+        }
+        assert_eq!(s.ask("GET", "/api/admin/orders/w", &[JSON, &a.1], "").0, 200, "a GET that says it is JSON, and has no body");
+        assert_eq!(s.ask("POST", "/api/notes", &[JSON, &a.1], "{").0, 400, "a body that isn't what it says");
         let (_, j) = a.invoke("admin_rpc:make_order", r#"{"title":"Tea","status":"new","pieces":2,"gift":true,"note":null,"more":[1,2]}"#);
         assert_eq!(j["result"].as_str(), Some("Tea new 2 true - 2"));
         let (status, j) = a.invoke("admin_rpc:make_order", r#"{"title":"","status":"new","pieces":2,"gift":true}"#);

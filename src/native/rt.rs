@@ -1056,7 +1056,8 @@ pub fn request_value<T: FromJson>(req: &Request, name: &str) -> Result<T, Respon
     let text = req.params.get(name).or_else(|| req.query.get(name)).or_else(|| req.form.get(name));
     let v = match text {
         Some(s) => Json::from(s.as_str()),
-        None if req.is_json() => match req.json() {
+        // (a GET with that header and nothing in it has no values, and that's all)
+        None if req.is_json() && !req.body.is_empty() => match req.json() {
             Ok(j) => return T::from_json(j.get(name).unwrap_or(&Json::Null)).map_err(|e| bad_request(name, &e)),
             Err(_) => return Err(Response::json_raw(400, r#"{"error":"The body isn't valid JSON"}"#)),
         },

@@ -393,7 +393,9 @@ impl Permissions {
         Ok(())
     }
 
-    pub fn set_role_permissions(&self, role_id: i64, perms: Vec<String>) -> Result<(), String> {
+    pub fn set_role_permissions(&self, role_id: i64, mut perms: Vec<String>) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        perms.retain(|p| seen.insert(p.clone())); // (one named twice is held once, as in the database)
         let mut g = self.inner.write().unwrap();
         if !g.roles.contains_key(&role_id) {
             return Err(format!("Role #{} not found", role_id));
@@ -736,6 +738,8 @@ mod tests {
         perms.define("tasks.delete", "Delete Tasks", "Tasks", "", "index.lynrs");
 
         let role = perms.create_role("Lead", "lead", "Team lead").unwrap();
+        perms.set_role_permissions(role.id, vec!["tasks.*".into(), "a.b".into(), "tasks.*".into()]).unwrap();
+        assert_eq!(perms.roles()[0].permissions, ["tasks.*", "a.b"], "one named twice is held once");
         perms.set_role_permissions(role.id, vec!["tasks.*".into()]).unwrap();
         let grp = perms.create_user_group("Engineering", "eng", "").unwrap();
         perms.assign_role_to_group(grp.id, role.id).unwrap();

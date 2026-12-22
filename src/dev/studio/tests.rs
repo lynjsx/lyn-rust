@@ -249,7 +249,7 @@ fn tables_and_values_of_any_kind() {
     let j = Json::parse(&answer).unwrap();
     let row = &j["items"][0];
     assert_eq!((row["größe's 🫖"].as_str(), row["big"].as_str(), &row["none"], row["half"].as_f64()), (Some(text), Some("9007199254740993"), &Json::Null, Some(0.5)), "a number that JavaScript would round is a text");
-    assert_eq!(row["file"].to_json_string(), SqlValue::Blob(vec![0, 159, 146, 150]).to_json().to_json_string());
+    assert_eq!(row["file"].as_str(), Some("binary, 4 bytes: 0x009f9296"), "a binary value says that it is one");
     assert_eq!(j["columns"][0]["name"].as_str(), Some("größe's 🫖"));
 
     let page = |q: &str| get(&s, &format!("db/rows?{q}")).1;
@@ -271,17 +271,25 @@ fn tables_and_values_of_any_kind() {
     assert_eq!((q["rows"].as_array().unwrap().len(), q["count"].as_i64()), (200, Some(450)));
     // The largest that is exact in a browser stays a number; bytes that are no UTF-8 are replaced
     let q = post(&s, "db/query", r#"{"sql":"SELECT 9007199254740992 AS a, -9007199254740993 AS b, CAST(x'ff41c3' AS TEXT) AS c, x'ff' AS d, 1e300 AS e"}"#).1;
-    assert_eq!(q["rows"][0].to_json_string(), format!(r#"{{"a":9007199254740992,"b":"-9007199254740993","c":"�A�","d":{},"e":{}}}"#, SqlValue::Blob(vec![255]).to_json().to_json_string(), Json::Float(1e300).to_json_string()));
+    assert_eq!(q["rows"][0].to_json_string(), format!(r#"{{"a":9007199254740992,"b":"-9007199254740993","c":"�A�","d":"binary, 1 bytes: 0xff","e":{}}}"#, Json::Float(1e300).to_json_string()));
     let a = post(&s, "db/query", r#"{"sql":"SELECT * FROM nowhere"}"#);
     assert!(a.0 == 500 && said(&a).contains("nowhere"), "{}", said(&a));
     assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT 1\u0000","allowWrite":true}"#).0, 500);
+    // A long one shows how it starts, and bytes that are a text are that text
+    let q = post(&s, "db/query", r#"{"sql":"SELECT CAST(x'ff' || zeroblob(1234567) AS BLOB) AS a, CAST('é' AS BLOB) AS b, x'' AS c"}"#).1;
+    assert_eq!(q["rows"][0].to_json_string(), format!(r#"{{"a":"binary, 1,234,568 bytes: 0xff{}...","b":"é","c":""}}"#, "00".repeat(31)));
     // A write that was let through is one, and what it breaks stays as it was
     assert_eq!(post(&s, "db/query", r#"{"sql":"INSERT INTO empty VALUES (1)","allowWrite":true}"#).1["affected"].as_i64(), Some(1));
     assert_eq!(post(&s, "db/query", r#"{"sql":"INSERT INTO empty VALUES (1)","allowWrite":true}"#).0, 500);
     assert_eq!(page("table=empty")["total"].as_i64(), Some(1));
+    // Several run one after another, and a transaction that is left open doesn't stay open for the app
+    let several = |sql: &str| post(&s, "db/query", &Json::from_pairs([("sql", Json::from(sql)), ("allowWrite", Json::Bool(true))]).to_json_string());
+    assert_eq!((several("INSERT INTO empty VALUES (2); INSERT INTO empty VALUES (3)").1["affected"].as_i64(), page("table=empty")["total"].as_i64()), (Some(2), Some(3)));
+    let a = several("BEGIN; DELETE FROM empty");
+    assert!(a.0 == 500 && said(&a).contains("COMMIT") && page("table=empty")["total"].as_i64() == Some(3), "{}", said(&a));
     // A query that failed, or that Studio didn't run, leaves the app's connection as it was: it can write
     let db = s.db.clone().unwrap();
-    for sql in ["SELECT * FROM nowhere", "SELECT abs(-9223372036854775808)", "DELETE FROM empty", "PRAGMA query_only = ON"] {
+    for sql in ["SELECT * FROM nowhere", "SELECT abs(-9223372036854775808)", "DELETE FROM empty", "PRAGMA query_only = ON", "BEGIN"] {
         assert_ne!(post(&s, "db/query", &Json::from_pairs([("sql", Json::from(sql))]).to_json_string()).0, 200, "{sql}");
         db.exec("DELETE FROM empty; INSERT INTO empty VALUES (7)").unwrap_or_else(|e| panic!("after {sql}: {e}"));
     }
