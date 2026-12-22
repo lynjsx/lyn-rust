@@ -659,7 +659,18 @@ fn problems_of_the_project() {
         for action in ["overview", "routes", "graph", "diagnostics", "ui/catalog", "middlewares"] {
             assert_eq!(get(&s, action).0, 200, "{action} {text}");
         }
+        assert_eq!(get(&s, "diagnostics").1["problems"][0]["file"].as_str(), Some("lyn.json"), "{text}");
+        for (action, body) in [("ui/add", r#"{"name":"Modal"}"#), ("ui/crud", r#"{"model":"tea","fields":"name"}"#)] {
+            let a = post(&s, action, body);
+            assert!(a.0 == 500 && said(&a).contains("lyn.json:1:"), "{action} {text}: {}", said(&a));
+        }
     }
+    assert!(!dir.join("ui/components").exists() && !dir.join("app").exists(), "nothing goes by half of the settings");
+    // One wrong key: the others count
+    fs::write(dir.join("lyn.json"), r#"{"components":"ui/parts","port":"x"}"#).unwrap();
+    assert_eq!(post(&s, "ui/add", r#"{"name":"Modal"}"#).1["path"].as_str(), Some("ui/parts/Modal.lynrs"));
+    let d = get(&s, "diagnostics").1;
+    assert!(d["problems"][0]["message"].as_str().unwrap().contains("\"port\" must be a number"), "{}", d.to_json_string());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -709,7 +720,7 @@ fn components_are_added_once_and_only_here() {
         assert_eq!(post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(bad))]).to_json_string()).0, 500, "{bad}");
     }
     // Folders of lyn.json that aren't the project's
-    for to in ["../elsewhere", "/tmp", ""] {
+    for to in ["../elsewhere", "/tmp", "ui/../.."] {
         fs::write(dir.join("lyn.json"), Json::from_pairs([("components", Json::from(to))]).to_json_string()).unwrap();
         assert!(said(&post(&s, "ui/add", r#"{"name":"Modal"}"#)).contains("is not a folder of the project"), "{to}");
         assert!(said(&install(&b, true)).contains("is not a folder of the project"), "{to}");
@@ -755,6 +766,15 @@ fn pages_for_tables() {
     assert_eq!(get(&s, "diagnostics").1["problems"].to_json_string(), "[]");
     assert!(fs::read_to_string(dir.join("lyn.json")).unwrap().contains("\"bootstrap\": \"app/boot.rs\"") && dir.join("app/boot.rs").is_file());
     assert_eq!(post(&s, "ui/crud", r#"{"model":"order_item","fields":"title"}"#).0, 500, "it is there already");
+    // Of a Windows editor, and one that says that there is no setup
+    fs::remove_dir_all(dir.join("app")).unwrap();
+    fs::write(dir.join("lyn.json"), "\u{feff}{\r\n  \"port\": 81,\r\n  \"bootstrap\": null\r\n}").unwrap();
+    assert!(said(&post(&s, "ui/crud", r#"{"model":"tea","fields":"name"}"#)).contains("write \"bootstrap\": \"app/boot.rs\" there"));
+    assert!(!dir.join("app").exists() && !dir.join("ui/pages/tea.lynrs").exists());
+    fs::write(dir.join("lyn.json"), "\u{feff}{\r\n  \"port\": 81\r\n}").unwrap();
+    assert_eq!(post(&s, "ui/crud", r#"{"model":"coffee","fields":"name"}"#).0, 200);
+    let c = LynConfig::load(&dir);
+    assert!(c.bootstrap.as_deref() == Some("app/boot.rs") && c.port == Some(81) && c.problems.is_empty(), "{c:?}");
     // A setup that lyn.json doesn't name isn't written over
     fs::write(dir.join("lyn.json"), "{}").unwrap();
     let a = post(&s, "ui/crud", r#"{"model":"tea","fields":"name"}"#);

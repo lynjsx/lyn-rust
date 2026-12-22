@@ -24,9 +24,25 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
     let cmd = args[1].as_str();
     let rest = &args[2..];
 
-    if matches!(cmd, "list" | "compile" | "cache" | "build" | "split:plan") {
-        if let Some(d) = broken_settings(first_positional(rest, ".")) {
-            let _ = writeln!(out, "{}", native_run::show(&d));
+    let project = match cmd {
+        "list" | "compile" | "cache" | "build" | "split:plan" => Some(first_positional(rest, ".")),
+        "make" | "make:migration" | "make:crud" | "ui:add" | "ui:install" => Some("."),
+        _ => None,
+    };
+    if let Some((dir, read)) = project.and_then(settings_of) {
+        let wrong = match read {
+            Err(d) => vec![d],
+            // (what goes to a server isn't made with half of the settings)
+            Ok(c) if matches!(cmd, "cache" | "build") && !c.problems.is_empty() => c.problems,
+            Ok(c) => {
+                settings::say_notices(&c, &crate::config::Env::load_file(dir.join(".env")));
+                Vec::new()
+            }
+        };
+        if !wrong.is_empty() {
+            wrong.iter().for_each(|d| {
+                let _ = writeln!(out, "{}", native_run::show(d));
+            });
             return 1;
         }
     }
@@ -109,11 +125,12 @@ Commands:
     )
 }
 
-/// What is wrong with the lyn.json of a project, or of the project a file is in.
-fn broken_settings(target: &str) -> Option<crate::compiler::Diagnostic> {
+/// The folder and the settings of a project, or of the project a file is in.
+fn settings_of(target: &str) -> Option<(PathBuf, Result<LynConfig, crate::compiler::Diagnostic>)> {
     let p = Path::new(target);
     let dir = if p.is_file() { native_run::project_of(&fs::canonicalize(p).ok()?)? } else { p.to_path_buf() };
-    settings::load(&dir).err()
+    let read = settings::load(&dir);
+    Some((dir, read))
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -186,10 +203,11 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
             }
         };
         (1usize, native_run::check_file(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), &src))
-    } else if let Some(d) = broken_settings(target) {
+    } else if let Err(d) = settings::load(path) {
         (0, vec![d])
     } else {
-        let proj = CompiledProject::scan_and_compile(path);
+        let mut proj = CompiledProject::scan_and_compile(path);
+        proj.config.problems.clear(); // (they are among the diagnostics)
         settings::say_notices(&proj.config, &crate::config::Env::load_file(path.join(".env")));
         if proj.files.is_empty() {
             let _ = writeln!(out, "[lynrs] there are no .lynrs files in {}", target);

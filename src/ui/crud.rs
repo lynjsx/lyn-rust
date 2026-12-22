@@ -243,7 +243,7 @@ fn snake(name: &str) -> String {
 /// Writes the page, the migration if there is no such table yet, and the setup of an app without one.
 pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOptions) -> Result<Crud, String> {
     let force = options.force;
-    let lyn = LynConfig::load(dir);
+    let lyn = crate::native::settings::load_or_say(dir)?;
     // A table that is there is the one to use, whatever it is called
     let (mut there, mut planned) = (None, false);
     for (later, db) in databases(dir, &lyn)? {
@@ -285,14 +285,13 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
 
     // The page asks the setup for the database
     let config = dir.join("lyn.json");
-    let text = fs::read_to_string(&config).unwrap_or_else(|_| "{}".into());
-    let bootstrap = crate::json::Json::parse(&text).map_err(|e| format!("lyn.json: {}", e))?.get("bootstrap").and_then(|b| b.as_str()).map(str::to_string);
+    let text = fs::read_to_string(&config).map_or_else(|_| "{}".into(), |t| t.trim_start_matches('\u{feff}').to_string());
     let mut write: Vec<(PathBuf, String)> = Vec::new();
-    match bootstrap {
+    match &lyn.bootstrap {
         Some(b) => {
-            let now = fs::read_to_string(dir.join(&b)).unwrap_or_default();
+            let now = fs::read_to_string(dir.join(b)).unwrap_or_default();
             if now == SETUP_WITHOUT_DATABASE {
-                write.push((dir.join(&b), SETUP.into())); // (nobody has written in it yet)
+                write.push((dir.join(b), SETUP.into())); // (nobody has written in it yet)
             } else if !now.contains("pub fn db(") {
                 return Err(format!("{} needs a `pub fn db() -> &'static Connection`, which the page asks for the database: see docs/database.md", b));
             }
@@ -305,8 +304,12 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
             let open = text.find('{').ok_or("lyn.json has no {")? + 1;
             let rest = &text[open..];
             let comma = if rest.trim_start().starts_with('}') { "\n" } else { "," };
+            let named = format!("{}\n  \"bootstrap\": \"{}\"{}{}", &text[..open], BOOT, comma, rest);
+            if crate::native::settings::of_text(&named)?.bootstrap.as_deref() != Some(BOOT) {
+                return Err(format!("lyn.json says that there is no setup: write \"bootstrap\": \"{}\" there", BOOT)); // (it is null)
+            }
             write.push((setup, SETUP.into()));
-            write.push((config, format!("{}\n  \"bootstrap\": \"{}\"{}{}", &text[..open], BOOT, comma, rest)));
+            write.push((config, named));
         }
     }
     if new {

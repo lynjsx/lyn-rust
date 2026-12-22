@@ -238,7 +238,7 @@ impl UiKit {
     }
 
     pub fn add_to_project(project_dir: &Path, name: &str, force: bool) -> Result<String, String> {
-        inside("components", &LynConfig::load(project_dir).components)?;
+        inside("components", &crate::native::settings::load_or_say(project_dir)?.components)?;
         let comp = Self::find(name).ok_or_else(|| format!("Unknown UI Kit component '{}'", name))?;
         let dest = Self::place(project_dir, comp.name);
         write_component(&dest, comp.source, force)?;
@@ -367,9 +367,9 @@ pub(crate) fn components_of(path: &str, source: &str) -> Vec<String> {
 
 /// Writes a component from elsewhere, once the compiler can read it with the rest of the project.
 pub(crate) fn install_source(project_dir: &Path, name: &str, source: &str, force: bool) -> Result<String, String> {
-    inside("components", &LynConfig::load(project_dir).components)?;
+    let config = crate::native::settings::load_or_say(project_dir)?;
+    inside("components", &config.components)?;
     let dest = UiKit::place(project_dir, name);
-    let config = LynConfig::load(project_dir);
     let rel = dest.strip_prefix(project_dir).unwrap_or(&dest).to_string_lossy().replace('\\', "/");
     if components_of(&rel, source).is_empty() {
         return Err(format!("{} has no component: a `pub fn` with a capital letter that returns Node", name));

@@ -701,14 +701,14 @@ pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, S
 pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String> {
     let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
     let config = settings::load_or_say(&dir)?;
+    let env = Env::load_file(dir.join(".env"));
+    settings::say_notices(&config, &env);
     let folder = dir.join(&config.migrations);
     let m = Migrator::from_dir(&folder)?;
     if m.is_empty() {
         let _ = writeln!(out, "There are no .sql files in {} (lynrs make:migration writes one)", folder.display());
         return Ok(0);
     }
-    let env = Env::load_file(dir.join(".env"));
-    settings::say_notices(&config, &env);
     let path = super::rt::serve::database_path(&dir, &env);
     if what == "migrate:status" && !path.is_file() {
         let _ = writeln!(out, "{} doesn't exist yet: nothing has run", path.display());

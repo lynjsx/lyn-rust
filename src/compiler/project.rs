@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::compiler::diagnostics::{Diagnostic, DiagnosticSeverity};
-use crate::json::Json;
 
 #[derive(Debug, Clone)]
 pub struct LynConfig {
@@ -27,8 +26,10 @@ pub struct LynConfig {
     /// The folder with the `.sql` files of `lynrs migrate`
     pub migrations: String,
     pub port: Option<u16>,
-    /// A line for each old name that this project still uses, which says the new one
+    /// A line for each old name that this project still uses, which says the new one, and for each key that isn't one
     pub notices: Vec<String>,
+    /// What is wrong in lyn.json, when the defaults can stand in for it: `lynrs check` fails until it is right
+    pub problems: Vec<Diagnostic>,
 }
 
 /// Where a new app has its database.
@@ -54,20 +55,22 @@ impl Default for LynConfig {
             migrations: "database/migrations".to_string(),
             port: None,
             notices: Vec::new(),
+            problems: Vec::new(),
         }
     }
 }
 
 impl LynConfig {
+    /// What lyn.json says, and the defaults for what it doesn't say or says wrong.
     pub fn load(project_dir: &Path) -> Self {
-        let mut cfg = Self::default();
-        if let Ok(json) = fs::read_to_string(project_dir.join("lyn.json")).map_err(drop).and_then(|raw| Json::parse(&raw).map_err(drop)) {
-            cfg.read(&json);
+        crate::native::settings::read(project_dir).0
+    }
+
+    /// Says when the database is still where it was.
+    pub(crate) fn look_for_old_database(&mut self, project_dir: &Path) {
+        if self.database.is_none() && self.database_file(project_dir) == OLD_DATABASE {
+            self.notices.push(format!("{0} is now {1}: move it there, or say \"database\": \"{0}\" in lyn.json", OLD_DATABASE, DEFAULT_DATABASE));
         }
-        if cfg.database_file(project_dir) == OLD_DATABASE && cfg.database.is_none() {
-            cfg.notices.push(format!("{0} is now {1}: move it there, or say \"database\": \"{0}\" in lyn.json", OLD_DATABASE, DEFAULT_DATABASE));
-        }
-        cfg
     }
 
     /// The app's SQLite file: what lyn.json says, else `database/app.sqlite`, else the `app.db` that an older project has.
@@ -82,56 +85,6 @@ impl LynConfig {
     /// Links load the next page in the background.
     pub fn is_spa(&self) -> bool {
         self.navigation == "spa"
-    }
-
-    fn read(&mut self, json: &Json) {
-        let cfg = self;
-        cfg.name = json.get("name").and_then(Json::as_str).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-        if let Some(c) = json.get("components").and_then(Json::as_str) {
-            cfg.components = c.to_string();
-        }
-        cfg.database = json.get("database").and_then(Json::as_str).filter(|d| !d.is_empty()).map(str::to_string);
-        cfg.port = json.get("port").and_then(Json::as_i64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
-        // (a list gives the folders alone)
-        if let Some(list) = json.get("sources").and_then(Json::as_array) {
-            cfg.sources = list.iter().filter_map(Json::as_str).map(|s| (s.to_string(), String::new())).collect();
-        }
-        if let Some(srcs) = json.get("sources").and_then(Json::as_object) {
-            cfg.sources.clear();
-            for (k, v) in srcs {
-                if let Some(ns) = v.as_str() {
-                    cfg.sources.insert(k.clone(), ns.to_string());
-                }
-            }
-        }
-        if let Some(c) = json.get("cache").and_then(Json::as_str) {
-            cfg.cache = c.to_string();
-        }
-        if let Some(p) = json.get("pages") {
-            match p {
-                Json::Bool(false) => cfg.pages = None,
-                Json::Str(s) => cfg.pages = Some(s.clone()),
-                _ => {}
-            }
-        }
-        if let Some(pub_dir) = json.get("public").and_then(Json::as_str) {
-            cfg.public = pub_dir.to_string();
-        }
-        if let Some(nav) = json.get("navigation").and_then(Json::as_str) {
-            cfg.navigation = if nav.eq_ignore_ascii_case("spa") { "spa" } else { "mpa" }.to_string();
-            if nav.eq_ignore_ascii_case("ssr") {
-                cfg.notices.push("lyn.json: \"navigation\": \"ssr\" is now \"mpa\" (both work)".into());
-            }
-        }
-        if let Some(rpc) = json.get("rpc_path").and_then(Json::as_str) {
-            cfg.rpc_path = rpc.to_string();
-        }
-        if let Some(boot) = json.get("bootstrap").and_then(Json::as_str) {
-            cfg.bootstrap = Some(boot.to_string());
-        }
-        if let Some(m) = json.get("migrations").and_then(Json::as_str) {
-            cfg.migrations = m.to_string();
-        }
     }
 }
 
@@ -185,7 +138,7 @@ pub struct CompiledProject {
 impl CompiledProject {
     pub fn scan_and_compile(dir: impl AsRef<Path>) -> Self {
         let dir = dir.as_ref();
-        let config = LynConfig::load(dir);
+        let (config, stops) = crate::native::settings::read(dir);
         let app = crate::native::codegen::translate(crate::native::run::sources(dir, &config), &crate::native::run::pages_dir(&config));
         let file = |i: usize| app.files[i].path.clone();
         let funcs = || app.files.iter().flat_map(|f| f.funcs.iter().map(move |x| (f, x)));
@@ -225,7 +178,7 @@ impl CompiledProject {
             files: app.files.iter().map(|f| f.path.clone()).collect(),
             permissions,
             services,
-            diagnostics: app.problems,
+            diagnostics: stops.into_iter().chain(config.problems.iter().cloned()).chain(app.problems).collect(),
             config,
         }
     }
@@ -304,9 +257,10 @@ mod tests {
         assert!(!c.is_spa() && c.sources.len() == 2 && c.notices.is_empty());
         let c = load(r#"{"pages": false, "rpc_path": "/calls"}"#);
         assert_eq!((c.pages.as_deref(), c.rpc_path.as_str()), (None, "/calls"));
-        // Values of a wrong kind are the defaults here; `lynrs` has said what is wrong with them before (native::settings)
+        // The defaults stand in for values of a wrong kind (native::settings says more)
         let c = load(r#"{"name": 3, "sources": 3, "pages": 3, "components": null, "navigation": [], "database": {}, "port": 70000, "more": 1}"#);
         assert_eq!((c.name.as_deref(), c.pages.as_deref(), c.components.as_str(), c.port, c.is_spa()), (None, Some("ui/pages"), "ui/components", None, true));
+        assert_eq!((c.problems.len(), c.sources.len(), c.notices.len()), (5, 1, 1), "{:?}", c.problems);
         let c = load("not json");
         assert_eq!((c.pages.as_deref(), c.port), (Some("ui/pages"), None));
         // Old: "ssr", and a database beside lyn.json. One line for each

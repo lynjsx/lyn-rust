@@ -140,21 +140,22 @@ fn where_a_new_app_goes() {
     }
 }
 
-/// Every command says where lyn.json is wrong, and does nothing with half of it.
+/// Every command says where lyn.json can't be read, or what the app can't do without, and does nothing then.
 #[test]
 fn a_broken_lyn_json_stops_every_command() {
     let dir = folder("broken settings");
     let app = |text: &str| std::fs::write(dir.join("lyn.json"), text).unwrap();
     std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
     std::fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node { return (<p>x</p>); }").unwrap();
-    for (text, says) in [("{\n  \"pages\": \"ui/pages\",\n}", "lyn.json:2:"), ("{\r\n \"port\": \"80\"\r\n}", "must be a number from 1 to 65535"), ("{\"page\": \"ui\"}", "no setting \"page\""), ("[]", "must be an object")] {
+    for (text, says) in [("{\n  \"pages\": \"ui/pages\",\n}", "lyn.json:2:"), ("{\r\n \"sources\": 80\r\n}", "\"sources\" must be folders"), ("{\"bootstap\": \"app/boot.rs\"}", "is it \"bootstrap\"?"), ("[]", "must be an object")] {
         app(text);
-        for args in [&["check"][..], &["serve", "--port", "1", "--no-hot"], &["build"]] {
+        for args in [&["check"][..], &["serve", "--port", "1", "--no-hot"], &["build"], &["cache"], &["list"], &["split:plan"], &["migrate"], &["make", "Hero"], &["make:migration", "things"], &["make:crud", "tea", "name"], &["ui:add", "Modal"], &["queue:status"]] {
             let (code, out, err) = lynrs(&dir, args);
             assert!(code == 1 && format!("{out}{err}").contains(says), "{args:?} {text}: {out}{err}");
         }
     }
-    assert!(!dir.join(".lyn-cache/app/src").exists() && !dir.join("dist").exists(), "nothing was built");
+    let there: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).filter(|n| n != ".lyn-cache").collect();
+    assert!(!dir.join(".lyn-cache/app/src").exists() && there.len() == 2, "nothing was built or written: {there:?}");
     // An old name and its new one together: the new one counts, and nobody has to be told
     app("{\"navigation\": \"mpa\", \"database\": \"data/new.sqlite\"}");
     std::fs::write(dir.join("app.db"), "").unwrap();
@@ -163,6 +164,29 @@ fn a_broken_lyn_json_stops_every_command() {
     assert_eq!((code, warns.as_str()), (0, ""));
     let env = lyn::config::Env::load_file(dir.join(".env"));
     assert_eq!((env.app_key().as_deref(), env.is_production()), (Some("abcdefabcdefabcdefabcdefabcdefab"), true), "production when one of them says so");
+}
+
+/// A wrong value is named once, and its default is used: the other keys count. What goes to a server is made when all is right.
+#[test]
+fn one_wrong_key_of_lyn_json() {
+    let dir = folder("one wrong key");
+    std::fs::create_dir_all(dir.join("web/pages")).unwrap();
+    std::fs::write(dir.join("web/pages/index.lynrs"), "pub fn Index() -> Node { return (<p>x</p>); }").unwrap();
+    std::fs::write(dir.join("lyn.json"), "{\n  \"port\": \"x\",\n  \"sources\": [\"web\"],\n  \"pages\": \"web/pages\",\n  \"components\": \"web/parts\",\n  \"colour\": \"red\"\n}").unwrap();
+    let port = "lyn.json:2:3: \"port\" must be a number from 1 to 65535 (the default is used)";
+    for (args, says) in [(&["list"][..], "Index"), (&["compile"], "Compiled 1"), (&["split:plan"], "Gateway"), (&["make", "Hero"], "web/parts/Hero.lynrs"), (&["ui:add", "Modal"], "web/parts/Modal.lynrs"), (&["migrate"], "no .sql files")] {
+        let (code, out, err) = lynrs(&dir, args);
+        assert!(code == 0 && out.contains(says), "{args:?}: {out}{err}");
+        assert_eq!(err.lines().collect::<Vec<_>>(), [format!("[lyn] {port}"), "[lyn] lyn.json: there is no setting \"colour\", so it is ignored".to_string()], "{args:?}");
+    }
+    for args in [&["check"][..], &["cache"], &["build"], &["check", "--format=github"], &["check", "--format=json"]] {
+        let (code, out, err) = lynrs(&dir, args);
+        assert!(code == 1 && out.contains("lyn.json") && out.contains("must be a number from 1 to 65535") && !err.contains("port"), "{args:?}: {out}{err}");
+    }
+    assert!(!dir.join("dist").exists());
+    std::fs::write(dir.join("lyn.json"), "\u{feff}{\"sources\": [\"web\"], \"pages\": \"web/pages\", \"port\": \"8081\"}").unwrap();
+    let (code, out, err) = lynrs(&dir, &["check"]);
+    assert!(code == 0 && err.is_empty(), "{out}{err}");
 }
 
 #[test]
@@ -902,7 +926,7 @@ mod app {
         let (dir, exe) = program(APP);
         let port = super::common::free_port();
         let at = super::folder("port of lyn json");
-        std::fs::write(at.join("lyn.json"), format!("{{\"port\": {port}, \"migrations\": {}}}", Json::from(dir.join("database/migrations").to_string_lossy().into_owned()).to_json_string())).unwrap();
+        std::fs::write(at.join("lyn.json"), format!("{{\"port\": {port}, \"name\": 3, \"migrations\": {}}}", Json::from(dir.join("database/migrations").to_string_lossy().into_owned()).to_json_string())).unwrap();
         std::fs::write(at.join(".env"), "APP_KEY=abcdefabcdefabcdefabcdefabcdefab\nLYN_ADMIN_PASSWORD=open sesame\nLYN_ADMIN_USER=\" Grace \"\n").unwrap();
         let mut run = std::process::Command::new(exe);
         for k in ["APP_PORT", "LYN_ENV", "APP_ENV", "DB_PATH"] {
@@ -918,6 +942,7 @@ mod app {
         let again = std::process::Command::new(exe).current_dir(&at).args(["--port", &port.to_string()]).output().unwrap();
         let why = String::from_utf8_lossy(&again.stderr);
         assert!(!again.status.success() && why.contains(&format!("can't listen on 127.0.0.1:{port}")), "{why}");
+        assert_eq!(why.matches("\"name\" must be the app's name in quotes (the default is used)").count(), 1, "in the log of a server: {why}");
         let bad = std::process::Command::new(exe).current_dir(&at).args(["--port", "99999"]).output().unwrap();
         assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("--port needs a number"));
     }
