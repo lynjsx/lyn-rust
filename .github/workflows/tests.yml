@@ -95,6 +95,12 @@ jobs:
       - name: The tests run enough of src/, also inside the apps that they start
         run: node tests/coverage.mjs -- --include-ignored
 
+      - name: The lines of the language server's files that no test runs
+        if: always()
+        run: |
+          node tests/coverage.mjs --lines src/lsp/mod.rs
+          node tests/coverage.mjs --lines src/native/run.rs
+
   runtime:
     name: browser runtime (dist up to date)
     runs-on: ubuntu-latest

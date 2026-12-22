@@ -13,15 +13,19 @@ fn frame(body: &str) -> Vec<u8> {
 }
 
 /// Starts `lynrs lsp`, writes `messages` (then waits `before_exit`, then exits it) and gives what it wrote, message by message.
-fn session(dir: &Path, rustc: bool, messages: &[String], before_exit: Duration) -> Vec<Json> {
+/// (and what it wrote in its log)
+fn session(dir: &Path, env: &[(&str, &str)], messages: &[String], before_exit: Duration) -> (Vec<Json>, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lynrs"));
-    cmd.arg("lsp").current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    if !rustc {
-        cmd.env("LYN_LSP_RUSTC", "0");
-    }
+    cmd.arg("lsp").current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).envs(env.iter().copied());
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let log = std::thread::spawn(move || {
+        let mut all = String::new();
+        let _ = stderr.read_to_string(&mut all);
+        all
+    });
     let (got, inbox) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut r = BufReader::new(stdout);
@@ -65,7 +69,7 @@ fn session(dir: &Path, rustc: bool, messages: &[String], before_exit: Duration) 
     assert!(child.wait().unwrap().success());
     reader.join().unwrap();
     all.extend(inbox.try_iter());
-    all
+    (all, log.join().unwrap())
 }
 
 #[test]
@@ -89,14 +93,19 @@ fn the_language_server_on_its_pipes() {
     };
 
     // Turned off: the answers and Lyn's diagnostics (none) only; a body that isn't JSON is passed over
-    let off = session(&dir, false, &[hello.clone(), "{not json".into(), open.clone(), r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#.into()], Duration::from_secs(3));
+    let (off, _) = session(&dir, &[("LYN_LSP_RUSTC", "0")], &[hello.clone(), "{not json".into(), open.clone(), r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#.into()], Duration::from_secs(3));
     assert_eq!(off[0]["result"]["serverInfo"]["name"].as_str(), Some("lynrs-lsp"));
     assert_eq!(off.len(), 3, "{:?}", off);
     assert_eq!(off[2]["id"].as_i64(), Some(2));
     assert!(sources(&off).is_empty());
 
+    // Without Cargo: Lyn's diagnostics only, and the log says why, once
+    let (none, log) = session(&dir, &[("CARGO", "/no/such/cargo")], &[hello.clone(), open.clone(), open.replace("nosuchvar", "nosuchva2")], Duration::from_secs(5));
+    assert!(sources(&none).is_empty(), "{none:?}");
+    assert_eq!(log.matches("[lynrs lsp] rustc does not check the files: could not run /no/such/cargo").count(), 1, "{log}");
+
     // On: rustc's error after Lyn's
-    let on = session(&dir, true, &[hello, open], Duration::from_secs(300));
+    let (on, _) = session(&dir, &[], &[hello, open], Duration::from_secs(300));
     assert_eq!(sources(&on), ["rustc"], "{:?}", on);
     std::fs::remove_dir_all(&dir).unwrap();
 }

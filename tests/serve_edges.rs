@@ -40,8 +40,9 @@ impl Said {
     }
 }
 
-/// The tests that write the .env of tests/accounts_app, one at a time.
+/// The tests that write the .env of tests/accounts_app, one at a time; and those that serve examples/site.
 static ACCOUNTS: Mutex<()> = Mutex::new(());
+static SITE: Mutex<()> = Mutex::new(());
 
 /// The processes of this test that serve on `port`.
 fn serving(port: u16) -> Vec<String> {
@@ -65,6 +66,7 @@ fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
 
 /// `lynrs serve --split`: a service whose process ends is started again; when the app ends, so does `lynrs serve`.
 #[test]
+#[cfg(feature = "sqlite")]
 fn the_split_supervisor_starts_a_service_again() {
     let _one = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, _) = common::program("tests/accounts_app");
@@ -122,6 +124,7 @@ fn the_split_supervisor_starts_a_service_again() {
 
 /// A service that ends while it starts: `lynrs serve --split` says so, and starts nothing.
 #[test]
+#[cfg(feature = "sqlite")]
 fn a_service_that_ends_while_it_starts() {
     let _one = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, _) = common::program("tests/accounts_app");
@@ -189,15 +192,62 @@ fn serve_build_and_migrate_say_what_is_wrong() {
     assert!(String::from_utf8_lossy(&out).contains("There are no .sql files"));
 
     // --split of an app without services: one process. (An app that can't take its port ends at once.)
+    let site = SITE.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, _) = common::program("examples/site");
     let (r, said) = quiet(dir, opts("not-a-port", Some(1)));
     assert!(said.contains("no function has #[service"), "{said}");
     assert!(said.contains("[lynrs] the app ended") && r.as_ref().is_ok_and(|c| *c != 0), "{r:?} {said}");
+    drop(site);
     // ... and of one with services, a port that isn't a number
-    let _one = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, _) = common::program("tests/accounts_app");
-    let (r, _) = quiet(dir, opts("not-a-port", Some(1)));
-    assert_eq!(r, Err("--port needs a number".into()));
+    #[cfg(feature = "sqlite")]
+    {
+        let _one = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _) = common::program("tests/accounts_app");
+        let (r, _) = quiet(dir, opts("not-a-port", Some(1)));
+        assert_eq!(r, Err("--port needs a number".into()));
+    }
+}
+
+/// `lynrs serve` with hot reload: a change that doesn't build is said, and the app that runs goes on; when the app ends
+/// with an error, so does `lynrs serve`.
+#[test]
+fn hot_serve_keeps_the_app_while_a_change_doesnt_build() {
+    let _one = SITE.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, _) = common::program("examples/site");
+    let port = common::free_port();
+    let said = Said::default();
+    let mut out = said.clone();
+    let d = dir.clone();
+    let serve = std::thread::spawn(move || run::serve(&d, &ServeOptions { host: "127.0.0.1".into(), port: Some(port.to_string()), hot: true, split: None }, &mut out));
+    let until = Instant::now() + Duration::from_secs(300);
+    while !answers(port) {
+        assert!(Instant::now() < until && !serve.is_finished(), "the app doesn't answer:\n{}", said.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let page = dir.join("ui/pages/about.lynrs");
+    let before = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, format!("{before}\npub fn Broken() -> Node {{\n    return (<div html={{x}}><span>bad</span></div>);\n}}\n")).unwrap();
+    said.wait_for("not rebuilt: the app's pages show this until it is fixed", 60);
+    assert!(answers(port));
+    // (killed while the change is still there, so that nothing is built again in between)
+    let app = serving(port);
+    assert_eq!(app.len(), 1, "{app:?}");
+    assert!(Command::new("kill").args(["-9", &app[0]]).status().unwrap().success());
+    let ended = serve.join().unwrap();
+    std::fs::write(&page, &before).unwrap();
+    assert_eq!(ended, Ok(1), "{}", said.text());
+}
+
+/// Cargo that fails without saying why in its messages: what it wrote on stderr is the error.
+#[test]
+fn a_cargo_that_fails_on_its_own_is_said() {
+    let dir = project("edges-cargo", &[("lyn.json", "{}"), ("ui/pages/index.lynrs", "pub fn Index() -> Node {\n    return (<p>hi</p>);\n}\n")]);
+    let cargo = dir.join("cargo.sh");
+    std::fs::write(&cargo, "#!/bin/sh\necho 'cargo broke' >&2\nexit 101\n").unwrap();
+    assert!(Command::new("chmod").arg("755").arg(&cargo).status().unwrap().success());
+    let out = Command::new(env!("CARGO_BIN_EXE_lynrs")).current_dir(&dir).args(["check", "--full"]).env("CARGO", &cargo).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && said.contains("cargo broke"), "{said}");
 }
 
 /// A lyn-rust checkout that LYN_RUST_ROOT names and isn't one: said before anything is built.
