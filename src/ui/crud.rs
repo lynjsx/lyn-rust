@@ -300,7 +300,7 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         Some((f, _)) => f,
         None => {
             let title = ["title".to_string()];
-            let fields = if fields.is_empty() { &title } else { fields };
+            let fields = if fields.is_empty() { &title[..] } else { fields };
             (Key { column: "id".into(), text: false, given: true }, fields.iter().map(|f| Field::read(f)).collect::<Result<Vec<_>, _>>()?)
         }
     };

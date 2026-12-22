@@ -11,9 +11,9 @@ import { join, relative, resolve } from 'node:path';
 
 // Percent of lines that must be run: a little under what was measured. `parts` are files or folders of src/.
 const MINIMUM = {
-  all: 86,
+  all: 86.5,
   // Studio, the Admin Console and the UI kit; the project's settings and layout
-  parts: { 'admin dev ui': 98, 'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 97.5 },
+  parts: { 'admin dev ui': 98.5, 'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 98.5 },
 };
 
 const root = resolve(import.meta.dirname, '..');
