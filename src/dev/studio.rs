@@ -210,7 +210,7 @@ impl Studio {
     }
 
     fn change(&self, action: &str, req: &Request, body: &Json) -> Answer {
-        let _one = action.starts_with("ui/").then(|| self.changing.lock().unwrap_or_else(|e| e.into_inner()));
+        let _one = (action.starts_with("ui/") || action.starts_with("migrations/")).then(|| self.changing.lock().unwrap_or_else(|e| e.into_inner()));
         match action {
             "impersonation/start" => self.impersonate(req, body),
             "impersonation/stop" => self.stop_impersonating(req),

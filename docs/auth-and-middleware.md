@@ -207,6 +207,8 @@ Passwords are hashed with PBKDF2-HMAC-SHA256 in 600,000 rounds. That takes about
 
 `auth().impersonate(req, "2")?` makes the session of this request act as user 2, and `auth().stop_impersonating(req)` goes back. Check first who may do that.
 
+While you develop, [Studio](studio.md#acting-as-another-account) does it with a click, for your browser alone.
+
 ## Tokens
 
 For programs that use your endpoints:
@@ -235,8 +237,8 @@ Clocks of two computers differ a little, so a token counts for 30 seconds more t
 
 ## Permissions
 
-`#[permission]` and `permission="..."` in [markup](components.md#permissions-in-markup) define the permissions by using them. Roles hold permissions, and users have roles,
-directly or through a group:
+`#[permission]` and `permission="..."` in [markup](components.md#permissions-in-markup) define the permissions by using them. Without a `label` and a `group`, the console calls `orders.refund` "Orders — Refund" and
+lists it under "Orders". Roles hold permissions, and users have roles, directly or through a group:
 
 | On `s.permissions` | |
 | --- | --- |

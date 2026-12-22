@@ -268,6 +268,35 @@ fn a_guard_alone_decides() {
     assert_eq!(with_cookie(&q, &cookie), 403);
 }
 
+/// Behind some proxies an address is a name or nothing: it is counted as it is.
+#[test]
+fn attempts_from_an_address_that_isnt_one() {
+    let p = AdminPanel::new(AdminOptions { production: true, admin_password: Some("open sesame".into()), ..Default::default() });
+    let from = |ip: &str| {
+        let mut r = request("POST", "/api/login", r#"{"email":"admin","password":"guess"}"#);
+        r.visitor_ip = ip.into();
+        p.handle_http(&r).status
+    };
+    assert_eq!((0..11).map(|_| from("unix:/run/app.sock")).filter(|s| *s == 429).count(), 1);
+    assert_eq!((from("::ffff:10.0.0.7"), from("[2001:db8::1]")), (401, 401), "others aren't held up");
+}
+
+/// The app's sign-in lets somebody in, and doesn't say who: an ability can't be asked of nobody.
+#[test]
+fn a_picked_session_needs_its_ability() {
+    let p = console();
+    p.set_users(|| vec![ConsoleUser { id: "1".into(), name: "Ada".into(), email: String::new() }]);
+    let perms = Permissions::new();
+    let role = perms.create_role("admin", "", "").unwrap();
+    perms.assign_role_to_user("1", role.id).unwrap();
+    p.attach_permissions(perms);
+    let r = p.handle_http(&request("POST", "/api/dev-login", r#"{"id":"1"}"#));
+    let cookie = cookie_of(&r);
+    assert_eq!((r.status, with_cookie(&p, &cookie)), (200, 200));
+    p.set_ability("console.open");
+    assert_eq!(with_cookie(&p, &cookie), 401);
+}
+
 /// Sessions of the app's database: another process has them too, and one that has ended is gone from there.
 #[cfg(feature = "sqlite")]
 #[test]
@@ -315,8 +344,12 @@ fn an_item_of_every_kind() {
     let label = |kind: &str| s["items"].as_array().unwrap().iter().find(|i| i["id"].as_str() == Some(&format!("registered:the_{kind}"))).unwrap()["submitLabel"].as_str().unwrap().to_string();
     let labels: Vec<String> = ["table", "log", "stats", "chart", "detail", "form", "action", "import"].map(label).into();
     assert_eq!(labels, ["Load", "Load", "Fetch", "Fetch", "Fetch", "Submit", "Run Action", "Import CSV"]);
+    p.register(AdminItem { panel_type: AdminPanelType::Custom, ..AdminItem::new("own_kind", "action", |_, _| Ok(Json::Null)) });
+    let (_, all) = get(&p, "schema");
+    let own = all["items"].as_array().unwrap().iter().find(|i| i["fn"].as_str() == Some("own_kind")).unwrap();
+    assert_eq!((own["type"].as_str(), own["submitLabel"].as_str(), own["groupSlug"].as_str()), (Some("custom"), Some("Execute"), Some("general")));
     p.register_group(AdminGroupMeta { name: "Elsewhere".into(), icon: "x".into(), order: 1, description: String::new() });
-    assert_eq!((p.groups().into_iter().collect::<Vec<_>>(), get(&p, "schema").1["groups"].as_array().unwrap().len()), (vec!["Elsewhere".to_string()], 1), "a group with nothing in it isn't shown");
+    assert_eq!((p.groups().into_iter().collect::<Vec<_>>(), get(&p, "schema").1["groups"].as_array().unwrap().len()), (vec!["Elsewhere".to_string()], 2), "a group with nothing in it isn't shown");
 }
 
 #[test]

@@ -302,6 +302,13 @@ mod tests {
         let c = load(r#"{"name": "My app", "sources": ["ui", "more"], "components": "ui/parts", "navigation": "mpa", "database": "data/x.sqlite", "port": 9000}"#);
         assert_eq!((c.name.as_deref(), c.components.as_str(), c.database_file(&dir).as_str(), c.port), (Some("My app"), "ui/parts", "data/x.sqlite", Some(9000)));
         assert!(!c.is_spa() && c.sources.len() == 2 && c.notices.is_empty());
+        let c = load(r#"{"pages": false, "rpc_path": "/calls"}"#);
+        assert_eq!((c.pages.as_deref(), c.rpc_path.as_str()), (None, "/calls"));
+        // Values of a wrong kind are the defaults here; `lynrs` has said what is wrong with them before (native::settings)
+        let c = load(r#"{"name": 3, "sources": 3, "pages": 3, "components": null, "navigation": [], "database": {}, "port": 70000, "more": 1}"#);
+        assert_eq!((c.name.as_deref(), c.pages.as_deref(), c.components.as_str(), c.port, c.is_spa()), (None, Some("ui/pages"), "ui/components", None, true));
+        let c = load("not json");
+        assert_eq!((c.pages.as_deref(), c.port), (Some("ui/pages"), None));
         // Old: "ssr", and a database beside lyn.json. One line for each
         fs::write(dir.join("app.db"), "").unwrap();
         let c = load(r#"{"sources": {"ui": "app"}, "navigation": "SSR"}"#);

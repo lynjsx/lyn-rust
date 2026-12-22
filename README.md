@@ -135,6 +135,7 @@ For AI assistants there is [llms.txt](llms.txt).
 ```bash
 cargo test                   # needs node for the checks of browser code
 cargo test --test docs       # compiles the code in the README, llms.txt and the guides
+node tests/coverage.mjs      # how many lines of src/ the tests run, also inside the apps that they start
 npm ci && npm run build      # after a change in runtime/: writes runtime/dist
 ```
 

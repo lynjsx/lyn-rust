@@ -2,11 +2,13 @@
 //! from an app that runs.
 
 use std::fs;
+#[cfg(feature = "sqlite")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::admin::ConsoleUser;
 use crate::auth::AuthManager;
+#[cfg(feature = "sqlite")]
 use crate::db::SqlValue;
 use crate::http::outbound::{OutboundClient, OutboundResponse};
 use crate::http::Cors;
@@ -424,13 +426,25 @@ fn caches_of_any_kind() {
     assert_eq!((j["entries"].as_array().unwrap().len(), &j["entries"][0]["expiresAt"]), (200, &Json::Null));
     assert_eq!((post(&s, "cache/flush", "").0, c.items(9).unwrap().unwrap().len()), (200, 0));
 
-    for (cache, name) in [(Cache::file(dir.join("kept")).unwrap(), "FileCache")] {
+    for (cache, name) in [
+        (Cache::file(dir.join("kept")).unwrap(), "FileCache"),
+        #[cfg(feature = "sqlite")]
+        (Cache::database(&database(&dir, "")).unwrap(), "DatabaseCache"),
+    ] {
         cache.put(odd, "1234", None).unwrap();
         s.cache = Some(cache);
         let j = get(&s, "cache").1;
         assert_eq!((j["store"].as_str(), j["error"].as_str()), (Some(name), None));
         assert_eq!(post(&s, "cache/flush", "").0, 200);
     }
+    // One that the setup didn't give: the last that the app made. (Other tests make some meanwhile)
+    s.cache = None;
+    let seen = (0..200).any(|n| {
+        let own = Cache::memory(9);
+        own.put(&format!("mine {n}"), "1", None).unwrap();
+        get(&s, "cache").1["entries"][0]["key"].as_str() == Some(&format!("mine {n}"))
+    });
+    assert!(seen);
     // One that is away, and one that can't say what it has
     s.cache = Some(Cache::new(Broken));
     let j = get(&s, "cache").1;
@@ -675,6 +689,10 @@ fn pages_for_tables() {
     assert_eq!(get(&s, "diagnostics").1["problems"].to_json_string(), "[]");
     assert!(fs::read_to_string(dir.join("lyn.json")).unwrap().contains("\"bootstrap\": \"app/boot.rs\"") && dir.join("app/boot.rs").is_file());
     assert_eq!(post(&s, "ui/crud", r#"{"model":"order_item","fields":"title"}"#).0, 500, "it is there already");
+    // A setup that lyn.json doesn't name isn't written over
+    fs::write(dir.join("lyn.json"), "{}").unwrap();
+    let a = post(&s, "ui/crud", r#"{"model":"tea","fields":"name"}"#);
+    assert!(a.0 == 500 && said(&a).contains("app/boot.rs is there, and lyn.json doesn't name it") && !dir.join("ui/pages/tea.lynrs").exists(), "{}", said(&a));
     for (model, fields) in [("../x", "a"), ("é", "a"), ("x y; DROP", "a"), ("tea", "a:image"), ("tea", "id"), ("tea", "a a"), ("tea", "é")] {
         let a = post(&s, "ui/crud", &Json::from_pairs([("model", Json::from(model)), ("fields", Json::from(fields))]).to_json_string());
         assert!(a.0 == 500 && !said(&a).is_empty(), "{model} {fields}: {}", a.1.to_json_string());

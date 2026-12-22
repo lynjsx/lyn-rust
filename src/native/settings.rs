@@ -107,11 +107,31 @@ mod tests {
             ("{ \"sources\": [\"ui\", 3] }", 1, 3, "must be folders"),
             ("{ \"port\": \"8080\" }", 1, 3, "must be a number from 1 to 65535"),
             ("", 1, 1, "ends too early"),
+            ("{ \"port\": 80.5.1 }", 1, 15, "can't stand here"),
+            ("{ \"port\": 1e }", 1, 11, "isn't valid JSON"),
+            ("{ \"port\": 0 }", 1, 3, "from 1 to 65535"),
+            ("{ \"name\": \"\\x\" }", 1, 14, "isn't valid JSON"),
+            ("{ \"pages\": 3 }", 1, 3, "a folder in quotes, or false"),
+            ("{\r\n  \"name\": null\r\n}", 2, 3, "\"name\" must be a text in quotes"),
+            ("{ \"é</script>\": 1 }", 1, 3, "no setting \"é"),
+            ("\u{feff}{}", 1, 1, "can't stand here"),
         ] {
             let d = check(text).expect_err(text);
             assert!((d.line, d.col) == (line, col) && d.message.contains(says), "{text}\n{d:?}");
         }
         check("{ \"$schema\": \"x\", \"sources\": {\"ui\": \"app\"}, \"pages\": false, \"navigation\": \"SSR\", \"bootstrap\": \"setup.rs\" }").unwrap();
+        assert!(check(&"[".repeat(2000)).unwrap_err().message.contains("isn't valid JSON"), "nested too deep");
+        // What can't be read as text isn't a project without settings
+        let dir = std::env::temp_dir().join(format!("lyn_settings_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(load(&dir).is_ok(), "there is none");
+        fs::write(dir.join("lyn.json"), [b'{', 0xff, b'}']).unwrap();
+        assert!(load_or_say(&dir).unwrap_err().contains("isn't UTF-8"));
+        fs::remove_file(dir.join("lyn.json")).unwrap();
+        fs::create_dir(dir.join("lyn.json")).unwrap();
+        assert!(load(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
         check("{ \"name\": \"My app\", \"sources\": [\"ui\"], \"components\": \"ui/components\", \"navigation\": \"mpa\", \"database\": \"database/app.sqlite\", \"port\": 8080 }").unwrap();
     }
 }
