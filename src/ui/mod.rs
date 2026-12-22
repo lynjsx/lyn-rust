@@ -386,7 +386,8 @@ fn write_component(path: &Path, source: &str, force: bool) -> Result<(), String>
     }
     if force {
         // (a rename replaces what is there, also when it has become a link by now)
-        let part = path.with_extension(format!("lynrs.{}.part", std::process::id()));
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let part = path.with_extension(format!("lynrs.{}-{}.part", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = fs::remove_file(&part);
         create_new(&part, source).and_then(|_| fs::rename(&part, path)).map_err(|e| {
             let _ = fs::remove_file(&part);

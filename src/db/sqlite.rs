@@ -639,7 +639,7 @@ impl Connection {
 
     pub fn list_tables(&self) -> Result<Vec<String>, String> {
         let rows = self.query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
             &[],
         )?;
         Ok(rows

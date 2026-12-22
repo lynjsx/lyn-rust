@@ -998,15 +998,21 @@ impl Migrator {
             if applied.contains(&m.name) {
                 continue;
             }
-            db.transaction(true, |c| {
+            let new = db.transaction(true, |c| {
+                // (another process, or a second click, may have run it since)
+                if c.scalar_int("SELECT COUNT(*) FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(m.name.as_str())])? > 0 {
+                    return Ok(false);
+                }
                 c.exec(&m.up_sql).map_err(|e| format!("{}: {}", m.name, e))?;
                 c.execute(
                     "INSERT INTO _lyn_migrations (name, batch) VALUES (?, ?)",
                     &[SqlValue::from(m.name.as_str()), SqlValue::Int(next_batch)],
                 )?;
-                Ok(())
+                Ok(true)
             })?;
-            ran.push(m.name.clone());
+            if new {
+                ran.push(m.name.clone());
+            }
         }
         Ok(ran)
     }
@@ -1031,12 +1037,16 @@ impl Migrator {
                     if m.down_sql.trim().is_empty() {
                         return Err(format!("{}: it says nothing after a line `-- down`, so it can't be rolled back", name));
                     }
-                    db.transaction(true, |c| {
+                    let undone = db.transaction(true, |c| {
+                        if c.execute("DELETE FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(name.as_str())])?.0 == 0 {
+                            return Ok(false);
+                        }
                         c.exec(&m.down_sql).map_err(|e| format!("{}: {}", m.name, e))?;
-                        c.execute("DELETE FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(name.as_str())])?;
-                        Ok(())
+                        Ok(true)
                     })?;
-                    rolled.push(name.clone());
+                    if undone {
+                        rolled.push(name.clone());
+                    }
                 }
             }
         }

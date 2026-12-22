@@ -59,6 +59,13 @@ pub struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // An app ends when its stdin does (as under `lynrs serve`), and then writes what tests/coverage.mjs reads
+        if self.child.stdin.take().is_some() {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until && self.runs() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -81,7 +88,7 @@ impl Server {
     fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Option<Self> {
         let port = free_port();
         let mut cmd = Command::new(exe);
-        cmd.current_dir(dir).args(["--port", &port.to_string()]).stdout(Stdio::null());
+        cmd.current_dir(dir).args(["--port", &port.to_string(), "--supervised"]).stdin(Stdio::piped()).stdout(Stdio::null());
         for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
             cmd.env_remove(k);
         }

@@ -703,4 +703,61 @@ mod app {
         assert_eq!(b.ask("GET", "schema", "").0, 403, "his ability went with the group");
         assert_eq!((a.ask("DELETE", "rbac/roles", &format!(r#"{{"id":{role}}}"#)).0, a.ask("DELETE", "rbac/roles", "{}").0, a.ask("GET", "rbac/roles", "").0), (200, 400, 405));
     }
+
+    /// A component of a repository and its demo are an app of their own: built, asked for its page, and kept.
+    #[test]
+    fn a_demo_is_built_and_shown() {
+        use lyn::dev::{Profiler, Studio as Dev};
+        use lyn::http::{OutboundClient, OutboundResponse};
+        const CARD: &str = "pub fn Card(title: &str) -> Node {\n    return (<p class=\"card\">{title}</p>);\n}\n";
+        const DEMO: &str = "pub fn Demo() -> Node {\n    return (<Card title=\"Tea é🫖\" />);\n}\n";
+        // (in the folder of the app that is built already: its framework doesn't have to be again)
+        let (dir, _) = program(APP);
+        let _ = std::fs::remove_dir_all(dir.join(".lyn-cache/studio-demos"));
+        let mut s = Dev::new(std::sync::Arc::new(lyn::App::new()), Profiler::new(), dir, Default::default());
+        let mut show = |demo: &'static str| {
+            s.remote = Default::default();
+            s.remote = s.remote.clone().with_client(OutboundClient::with_mock(move |r| {
+                let body = match r.url.rsplit('/').next().unwrap() {
+                    "main" => "{\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}",
+                    "Card.lynrs" => CARD,
+                    _ => demo,
+                };
+                Ok(OutboundResponse { status: 200, headers: vec![], body: body.into() })
+            }));
+            let mut r = lyn::Request::new("GET", "/_lyn/studio/api/ui/remote/demo?file=x/Card.lynrs&demo=x/Demo.lynrs");
+            r.set_header("Host", "localhost");
+            r.set_header("Sec-Fetch-Site", "same-origin");
+            s.handle_http(&r)
+        };
+        let r = show(DEMO);
+        let html = r.body_string();
+        assert!(r.status == 200 && html.contains("<p class=\"card\">Tea é🫖</p>") && html.contains("<body style="), "{html}");
+        for (name, value) in [("Cache-Control", "no-store"), ("X-Frame-Options", "SAMEORIGIN"), ("X-Content-Type-Options", "nosniff")] {
+            assert_eq!(r.header(name), Some(value));
+        }
+        let pages = || std::fs::read_dir(dir.join(".lyn-cache/studio-demos")).unwrap().count();
+        assert_eq!((show(DEMO).body_string(), pages()), (html, 1), "it was kept");
+        let r = show("pub fn Demo() -> Node {\n    let x: i64 = \"tea\";\n    return (<Card title={x} />);\n}\n");
+        assert!(r.status == 500 && r.body_string().contains("The demo doesn't build"), "{}", r.body_string());
+        let r = show("pub fn Demo() -> Node {\n    let none: Vec<i64> = vec![];\n    return (<p>{none[0]}</p>);\n}\n");
+        assert!(r.status == 500 && !r.body_string().contains("<p>"), "{}", r.body_string());
+    }
+
+    /// What a demo is asked for: the program writes a page and ends.
+    #[test]
+    fn a_program_writes_one_page() {
+        let (dir, exe) = program(APP);
+        std::fs::create_dir_all(dir.join("database")).unwrap();
+        let ask = |path: &str, more: &[(&str, &str)]| {
+            let done = std::process::Command::new(exe).current_dir(dir).env("DB_PATH", dir.join("database/render.sqlite")).envs(more.iter().copied()).args(["--render", path]).output().unwrap();
+            (done.status.success(), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
+        };
+        let (fine, html, _) = ask("/", &[]);
+        assert!(fine && html.contains("<h1>Orders</h1>"), "{html}");
+        let (fine, html, why) = ask("/nowhere", &[]);
+        assert!(!fine && html.is_empty() && why.contains("the page answers with the status 404"), "{why}");
+        let (fine, _, why) = ask("/", &[("LYN_ENV", "production"), ("APP_KEY", "short")]);
+        assert!(!fine && why.contains("32 bytes"), "{why}");
+    }
 }

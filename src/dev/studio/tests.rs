@@ -1,0 +1,763 @@
+//! What Studio answers when something is missing, odd, broken or asked for twice. `tests/parity.rs` has the usual answers,
+//! from an app that runs.
+
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::*;
+use crate::admin::ConsoleUser;
+use crate::auth::AuthManager;
+use crate::db::SqlValue;
+use crate::http::outbound::{OutboundClient, OutboundResponse};
+use crate::http::Cors;
+use crate::queue::DispatchOptions;
+
+/// A folder for an app, with letters in its name that a path can have.
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lyn studio é🫖 {} {}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("ui/pages")).unwrap();
+    dir
+}
+
+fn studio(dir: &Path, env: Env) -> Studio {
+    let mut app = App::new();
+    app.studio_key = Some(Arc::new(b"a key for the tests of studio, long".to_vec()));
+    Studio::new(Arc::new(app), Profiler::new(), dir, env)
+}
+
+fn env(text: &str) -> Env {
+    let mut e = Env::default();
+    e.parse_str(text);
+    e
+}
+
+fn request(method: &str, action: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
+    let mut r = Request::new(method, format!("/_lyn/studio/api/{}", action));
+    r.set_header("Host", "localhost:8080");
+    r.set_header("X-Lyn-Studio", "1");
+    for (k, v) in headers {
+        r.set_header(k, *v);
+    }
+    r.body = body.to_vec();
+    r
+}
+
+fn get(s: &Studio, action: &str) -> (u16, Json) {
+    let r = s.handle_http(&request("GET", action, &[], b""));
+    (r.status, Json::parse(&r.body_string()).unwrap())
+}
+
+fn post(s: &Studio, action: &str, body: &str) -> (u16, Json) {
+    let r = s.handle_http(&request("POST", action, &[], body.as_bytes()));
+    (r.status, Json::parse(&r.body_string()).unwrap())
+}
+
+fn said(answer: &(u16, Json)) -> &str {
+    answer.1["error"].as_str().unwrap_or_else(|| panic!("no error: {} {}", answer.0, answer.1.to_json_string()))
+}
+
+#[cfg(feature = "sqlite")]
+fn database(dir: &Path, sql: &str) -> Connection {
+    let db = Connection::open_sqlite(&dir.join("test.sqlite").to_string_lossy(), true).unwrap();
+    db.exec(sql).unwrap();
+    db
+}
+
+// --- Nothing there -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_app_with_nothing() {
+    let dir = folder("nothing");
+    let s = studio(&dir, Env::default());
+    let (_, o) = get(&s, "overview");
+    for k in ["filesCount", "componentsCount", "pagesCount", "tablesCount", "recentRequests", "recentErrors"] {
+        assert_eq!(o[k].as_i64(), Some(0), "{k}");
+    }
+    assert_eq!((o["dbConnected"].as_bool(), &o["dbDriver"], o["env"].to_json_string().as_str()), (Some(false), &Json::Null, "[]"));
+    assert_eq!(o["lastCompile"]["totalFiles"].as_i64(), Some(0));
+    for (action, answer) in [
+        ("routes", r#"{"pages":[],"endpoints":[],"serverFunctions":[]}"#),
+        ("services", r#"{"self":"app","services":[]}"#),
+        ("impersonation", r#"{"currentUser":null,"isImpersonating":false,"impersonatorId":null,"accounts":[]}"#),
+        ("db/tables", r#"{"connected":false,"tables":[]}"#),
+        ("migrations", r#"{"connected":false,"migrations":[]}"#),
+        ("queue", r#"{"connected":false,"initialized":false,"stats":null,"jobs":[],"failed":[],"progress":[]}"#),
+        ("profiler", r#"{"entries":[]}"#),
+        ("diagnostics", r#"{"files":0,"problems":[]}"#),
+    ] {
+        let (status, j) = get(&s, action);
+        assert_eq!((status, j.to_json_string().as_str()), (200, answer), "{action}");
+    }
+    let (_, g) = get(&s, "graph");
+    assert_eq!((g["components"].as_array().map(<[_]>::len), g["contexts"].as_array().map(<[_]>::len)), (Some(0), Some(0)));
+    let (_, c) = get(&s, "ui/catalog");
+    assert!(c["catalog"].as_array().unwrap().iter().all(|i| i["installed"].as_bool() == Some(false)), "{}", c.to_json_string());
+    assert_eq!((c["tables"].to_json_string().as_str(), c["files"].to_json_string().as_str(), c["componentsDir"].as_str()), ("[]", "[]", Some("ui/components")));
+
+    assert_eq!(get(&s, "live").0, 404);
+    assert_eq!(get(&s, "db/rows?table=users"), (400, Json::from_pairs([("error", Json::from("Database is not connected"))])));
+    for action in ["db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget"] {
+        let a = post(&s, action, r#"{"sql":"SELECT 1","id":1}"#);
+        assert_eq!((a.0, said(&a)), (400, "Database is not connected"), "{action}");
+    }
+    assert_eq!(post(&s, "env/reveal", r#"{"key":"HOME"}"#).0, 404, "the process's own aren't shown");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The database that lyn.json names is there without the setup opening it, and never made by looking.
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_database_of_lyn_json() {
+    let dir = folder("found");
+    let s = studio(&dir, Env::default());
+    assert_eq!(get(&s, "db/tables").1["connected"].as_bool(), Some(false));
+    assert!(!dir.join("database").exists(), "looking makes no file");
+    fs::create_dir_all(dir.join("database")).unwrap();
+    Connection::open_sqlite(&dir.join("database/app.sqlite").to_string_lossy(), true).unwrap().exec("CREATE TABLE teas (id INTEGER)").unwrap();
+    assert_eq!(get(&s, "db/tables").1["tables"][0]["name"].as_str(), Some("teas"));
+    // It has a database now, and still no queue
+    let q = get(&s, "queue").1;
+    assert_eq!((q["connected"].as_bool(), q["initialized"].as_bool(), q["stats"]["pending"].as_i64()), (Some(true), Some(false), Some(0)));
+    let a = post(&s, "queue/work", "{}");
+    assert!(a.0 == 400 && said(&a).contains("s.open_queue()"), "{}", said(&a));
+    // No folder for migrations is no migration
+    let m = get(&s, "migrations").1;
+    assert_eq!((m["connected"].as_bool(), m["migrations"].to_json_string().as_str()), (Some(true), "[]"));
+    assert_eq!(post(&s, "migrations/run", "").1["applied"].to_json_string(), "[]");
+    assert_eq!(post(&s, "migrations/rollback", "").1["rolledBack"].to_json_string(), "[]");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- What is sent ------------------------------------------------------------------------------------------------------
+
+#[test]
+fn bodies_of_any_kind() {
+    let dir = folder("bodies");
+    let mut s = studio(&dir, env("NAME=x\n"));
+    s.queue = Some(Queue::memory());
+    s.cache = Some(Cache::memory(9));
+    #[cfg(feature = "sqlite")]
+    {
+        s.db = Some(database(&dir, "CREATE TABLE t (id INTEGER)"));
+    }
+    for action in CHANGES {
+        for junk in ["{", "nope", "{\"a\":1,}", "\u{0}", "{\"a\":\"\\ud800\"", "[1,2"] {
+            let a = post(&s, action, junk);
+            assert_eq!((a.0, said(&a)), (400, "Invalid JSON"), "{action} {junk:?}");
+        }
+        assert_eq!(s.handle_http(&request("POST", action, &[], &[b'"', 0xff, b'"'])).status, 400, "{action}: not UTF-8");
+    }
+    // JSON that is no object, or whose fields are something else, lacks what the action needs
+    let needs = ["impersonation/start", "env/reveal", "db/query", "queue/retry", "queue/forget", "cache/forget", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install"];
+    for action in needs {
+        for body in ["", "{}", "[]", "null", "7", "\"text\"", r#"{"sql":7,"key":null,"file":[],"name":{},"model":false,"bundle":1,"all":"","id":null,"email":3}"#] {
+            let a = post(&s, action, body);
+            assert!((400..500).contains(&a.0) && !said(&a).is_empty(), "{action} {body}: {} {}", a.0, a.1.to_json_string());
+        }
+    }
+    assert_eq!(s.handle_http(&request("HEAD", "queue/work", &[], b"")).status, 405);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn flags_as_json_or_a_form_has_them() {
+    let j = Json::parse(r#"{"a":true,"b":1,"c":"1","d":"true","e":false,"f":0,"g":"0","h":"false","i":"","j":null,"k":[1]}"#).unwrap();
+    let on: String = "abcdefghijkl".chars().filter(|c| flag(&j, &c.to_string())).collect();
+    assert_eq!(on, "abcd");
+}
+
+#[test]
+fn only_for_this_computer() {
+    let dir = folder("closed");
+    let mut s = studio(&dir, Env::default());
+    let mut far = request("GET", "overview", &[], b"");
+    far.remote_addr = "203.0.113.9:4000".into();
+    assert_eq!(s.handle_http(&far).status, 403);
+    assert_eq!(s.handle_http(&request("GET", "overview", &[("Host", "evil.example.com")], b"")).status, 403);
+    assert_eq!(s.handle_http(&Request::new("GET", "/_lyn/studio/../secret")).status, 404);
+    let mut frame = request("GET", "ui/remote/demo?file=a&demo=b", &[("Sec-Fetch-Site", "cross-site")], b"");
+    assert_eq!(s.handle_http(&frame).status, 403);
+    frame.set_header("Sec-Fetch-Site", "none");
+    let r = s.handle_http(&frame);
+    assert!(r.status == 403 && r.body_string().contains("only shows this page inside Studio"), "{}", r.body_string());
+    s.production = true;
+    assert_eq!((get(&s, "overview").0, s.handle_http(&Request::new("GET", "/_lyn/studio")).status), (403, 403));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What `.env` has comes back as it was, and secrets only when they are asked for.
+#[test]
+fn odd_variables() {
+    let dir = folder("env");
+    let odd = "Tä \"q\" 'x' </script> 🫖 \\ $";
+    let mut vars = Env::default();
+    vars.set("SHOP_NAME", odd);
+    vars.set("API_TOKEN", "sk_live_é🫖_0123456789");
+    vars.set("SHORT_SECRET", "abc");
+    let s = studio(&dir, vars);
+    let (_, o) = get(&s, "overview");
+    let row = |k: &str| o["env"].as_array().unwrap().iter().find(|e| e["key"].as_str() == Some(k)).unwrap().clone();
+    assert_eq!((row("SHOP_NAME")["value"].as_str(), row("SHOP_NAME")["masked"].as_bool()), (Some(odd), Some(false)));
+    assert!(!o.to_json_string().contains("0123456789") && !o.to_json_string().contains("abc"), "{}", o["env"].to_json_string());
+    assert_eq!(post(&s, "env/reveal", r#"{"key":"API_TOKEN"}"#).1["value"].as_str(), Some("sk_live_é🫖_0123456789"));
+    assert_eq!(post(&s, "env/reveal", r#"{"key":"API_TOKEN\u0000"}"#).0, 404);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Database ----------------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn tables_and_values_of_any_kind() {
+    let dir = folder("odd tables");
+    let mut s = studio(&dir, Env::default());
+    let odd = "Tä \"x\" </script> 🫖\nnew";
+    let db = database(&dir, "CREATE TABLE empty (id INTEGER PRIMARY KEY); CREATE TABLE loose (a, b); CREATE TABLE sqlitex (id INTEGER); CREATE TABLE many (n INTEGER)");
+    let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    db.exec(&format!("CREATE TABLE {} ({} TEXT, big INTEGER, file BLOB, none TEXT, half REAL)", q(odd), q("größe's 🫖"))).unwrap();
+    let text = "a\0b \"q\" 'x' </script>\r\n\u{2028}🫖";
+    db.execute(&format!("INSERT INTO {} VALUES (?, ?, ?, NULL, 0.5)", q(odd)), &[SqlValue::from(text), SqlValue::Int(9_007_199_254_740_993), SqlValue::Blob(vec![0, 159, 146, 150])]).unwrap();
+    db.exec("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 450) INSERT INTO many SELECT n FROM c").unwrap();
+    db.exec("INSERT INTO loose VALUES (1, 'x'), (1, 'x')").unwrap();
+    s.db = Some(db);
+
+    let (status, t) = get(&s, "db/tables");
+    let rows: Vec<(String, i64)> = t["tables"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap().into(), t["rows"].as_i64().unwrap())).collect();
+    assert_eq!((status, rows), (200, vec![(odd.to_string(), 1), ("empty".into(), 0), ("loose".into(), 2), ("many".into(), 450), ("sqlitex".into(), 0)]));
+
+    let mut r = request("GET", "db/rows", &[], b"");
+    r.query.insert("table".into(), odd.into());
+    let answer = s.handle_http(&r).body_string();
+    let j = Json::parse(&answer).unwrap();
+    let row = &j["items"][0];
+    assert_eq!((row["größe's 🫖"].as_str(), row["big"].as_i64(), &row["none"], row["half"].as_f64()), (Some(text), Some(9_007_199_254_740_993), &Json::Null, Some(0.5)));
+    assert!(answer.contains(":9007199254740993"), "not rounded: {answer}");
+    assert_eq!(row["file"].to_json_string(), SqlValue::Blob(vec![0, 159, 146, 150]).to_json().to_json_string());
+    assert_eq!(j["columns"][0]["name"].as_str(), Some("größe's 🫖"));
+
+    let page = |q: &str| get(&s, &format!("db/rows?{q}")).1;
+    let e = page("table=empty");
+    assert_eq!((e["items"].to_json_string().as_str(), e["total"].as_i64(), e["lastPage"].as_i64(), e["columns"][0]["pk"].as_bool()), ("[]", Some(0), Some(1), Some(true)));
+    assert_eq!(page("table=loose")["items"].as_array().unwrap().len(), 2, "rows without a key, twice the same");
+    let m = page("table=many&page=5&perPage=100");
+    assert_eq!((m["items"].as_array().unwrap().len(), m["items"][0]["n"].as_i64(), m["lastPage"].as_i64()), (50, Some(401), Some(5)));
+    assert_eq!(page("table=many&page=99999999999999999999&perPage=x")["items"].as_array().unwrap().len(), 1, "what is no number is 1");
+    assert_eq!(page("table=many&page=1000000000")["items"].to_json_string(), "[]");
+    assert_eq!(page("table=many&page=-4&perPage=0")["page"].as_i64(), Some(1));
+    for unknown in ["", "nothing", "many;--", "MANY%00", "sqlite_master"] {
+        assert_eq!(get(&s, &format!("db/rows?table={unknown}")).0, 404, "{unknown}");
+    }
+
+    // The first 200 are shown, and all of them counted
+    let q = post(&s, "db/query", r#"{"sql":"SELECT n FROM many ORDER BY n"}"#).1;
+    assert_eq!((q["rows"].as_array().unwrap().len(), q["count"].as_i64()), (200, Some(450)));
+    let a = post(&s, "db/query", r#"{"sql":"SELECT * FROM nowhere"}"#);
+    assert!(a.0 == 500 && said(&a).contains("nowhere"), "{}", said(&a));
+    assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT 1\u0000","allowWrite":true}"#).0, 500);
+    // A write that was let through is one, and what it breaks stays as it was
+    assert_eq!(post(&s, "db/query", r#"{"sql":"INSERT INTO empty VALUES (1)","allowWrite":true}"#).1["affected"].as_i64(), Some(1));
+    assert_eq!(post(&s, "db/query", r#"{"sql":"INSERT INTO empty VALUES (1)","allowWrite":true}"#).0, 500);
+    assert_eq!(page("table=empty")["total"].as_i64(), Some(1));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn migrations_that_fail_and_that_run_twice() {
+    let dir = folder("migrations");
+    let to = dir.join("database/migrations");
+    fs::create_dir_all(&to).unwrap();
+    let mut s = studio(&dir, Env::default());
+    s.db = Some(database(&dir, ""));
+    // (Windows line ends too)
+    fs::write(to.join("001_teas.sql"), "CREATE TABLE teas (id INTEGER);\r\nINSERT INTO teas VALUES (1);\r\n\r\n-- down\r\nDROP TABLE teas;\r\n").unwrap();
+    fs::write(to.join("002_broken.sql"), "CREATE TABLE half (id INTEGER);\nINSERT INTO nowhere VALUES (1);\n-- down\nDROP TABLE half;\n").unwrap();
+    let a = post(&s, "migrations/run", "{}");
+    assert!(a.0 == 500 && said(&a).starts_with("002_broken: "), "{}", said(&a));
+    let states = |s: &Studio| get(s, "migrations").1["migrations"].as_array().unwrap().iter().map(|m| m["status"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(states(&s), ["ran", "pending"]);
+    let tables = |s: &Studio| get(s, "db/tables").1["tables"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(tables(&s), ["_lyn_migrations", "teas"], "nothing of the broken one stays");
+
+    fs::write(to.join("002_broken.sql"), "CREATE TABLE half (id INTEGER);\n").unwrap();
+    fs::write(to.join("003_more.sql"), "INSERT INTO teas VALUES (3);\n-- down\nDELETE FROM teas WHERE id = 3;\n").unwrap();
+    // Two clicks at once: each file runs once
+    let ran: Vec<String> = std::thread::scope(|t| {
+        let both: Vec<_> = (0..2).map(|_| t.spawn(|| post(&s, "migrations/run", "{}"))).collect();
+        both.into_iter().map(|b| b.join().unwrap()).flat_map(|(status, j)| {
+            assert_eq!(status, 200, "{}", j.to_json_string());
+            j["applied"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }).collect()
+    });
+    let mut each = ran.clone();
+    each.sort();
+    assert_eq!(each, ["002_broken", "003_more"], "{ran:?}");
+    assert_eq!(get(&s, "db/rows?table=teas").1["total"].as_i64(), Some(2));
+    // The one without a way back says so
+    let a = post(&s, "migrations/rollback", "{}");
+    assert!(a.0 == 500 && said(&a).contains("002_broken") && said(&a).contains("-- down"), "{}", said(&a));
+    fs::remove_file(to.join("002_broken.sql")).unwrap();
+    let a = post(&s, "migrations/rollback", "{}");
+    assert!(a.0 == 500 && said(&a).contains("its file is gone"), "{}", said(&a));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Two processes run the same files: whoever comes second finds them done.
+#[cfg(feature = "sqlite")]
+#[test]
+fn migrations_of_two_processes() {
+    let dir = folder("two");
+    let to = dir.join("database/migrations");
+    fs::create_dir_all(&to).unwrap();
+    for i in 0..12 {
+        fs::write(to.join(format!("{i:03}_t.sql")), format!("CREATE TABLE t{i} (id INTEGER);\n-- down\nDROP TABLE t{i};\n")).unwrap();
+    }
+    let file = dir.join("shared.sqlite").to_string_lossy().into_owned();
+    let open = || Connection::open_sqlite(&file, true).unwrap();
+    let count = |f: &(dyn Fn(&Migrator, &Connection) -> Result<Vec<String>, String> + Sync)| {
+        let total = AtomicUsize::new(0);
+        std::thread::scope(|t| {
+            for db in [open(), open()] {
+                let (total, to) = (&total, &to);
+                t.spawn(move || total.fetch_add(f(&Migrator::from_dir(to).unwrap(), &db).unwrap().len(), Ordering::Relaxed));
+            }
+        });
+        total.into_inner()
+    };
+    assert_eq!(count(&Migrator::migrate), 12);
+    let left = || open().scalar_int("SELECT COUNT(*) FROM _lyn_migrations", &[]).unwrap();
+    assert_eq!(left(), 12);
+    while left() > 0 {
+        count(&Migrator::rollback);
+    }
+    assert_eq!(open().list_tables().unwrap(), ["_lyn_migrations"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Queue and cache ---------------------------------------------------------------------------------------------------
+
+#[test]
+fn jobs_by_any_id_and_twice() {
+    let dir = folder("queue");
+    let mut s = studio(&dir, Env::default());
+    let q = Queue::memory();
+    q.register("odd 🫖", |_, _| Err("No </script> \"tea\"\n🫖".into()));
+    q.register("falls", |_, _| panic!("over"));
+    let once = || DispatchOptions { max_attempts: 1, ..Default::default() };
+    let odd = q.dispatch("odd 🫖", Json::parse(r#"{"big":9007199254740993,"text":"</script>\u0000"}"#).unwrap(), once()).unwrap();
+    s.queue = Some(q.clone());
+    let j = get(&s, "queue").1;
+    assert_eq!((j["jobs"][0]["name"].as_str(), j["jobs"][0]["payload"]["big"].as_i64()), (Some("odd 🫖"), Some(9_007_199_254_740_993)));
+    assert_eq!(post(&s, "queue/work", r#"{"queue":"other, ,","maxJobs":"many"}"#).1["processed"].as_i64(), Some(0));
+    assert_eq!(post(&s, "queue/work", r#"{"maxJobs":-3}"#).1["processed"].as_i64(), Some(1), "at least one");
+    q.dispatch("falls", Json::Null, once()).unwrap();
+    assert_eq!(post(&s, "queue/work", r#"{"queue":"default","maxJobs":100000}"#).1["processed"].as_i64(), Some(1));
+    assert_eq!(post(&s, "queue/work", "{}").1["processed"].as_i64(), Some(0), "nothing waits");
+    let f = get(&s, "queue").1["failed"].clone();
+    assert_eq!((f[0]["exception_class"].as_str(), f[1]["exception_class"].as_str(), f[1]["error_message"].as_str()), (Some("panic"), Some("Error"), Some("No </script> \"tea\"\n🫖")));
+
+    for id in ["\"99\"", "99", "9007199254740993", "\"99999999999999999999\"", "1.5", "true", "\"x\"", "-1", "{}"] {
+        let a = post(&s, "queue/retry", &format!(r#"{{"id":{id}}}"#));
+        assert!(matches!(a.0, 400 | 404), "{id}: {}", a.1.to_json_string());
+        let a = post(&s, "queue/forget", &format!(r#"{{"id":{id}}}"#));
+        assert!(a.0 == 400 || a.1["ok"].as_bool() == Some(false) && a.1["removed"].as_i64() == Some(0), "{id}: {}", a.1.to_json_string());
+    }
+    // Two clicks at once: it waits once
+    let good = std::thread::scope(|t| {
+        let both: Vec<_> = (0..2).map(|_| t.spawn(|| post(&s, "queue/retry", &format!(r#"{{"id":"{odd}"}}"#)).0)).collect();
+        both.into_iter().map(|b| b.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert!(good.contains(&200) && good.iter().all(|g| matches!(g, 200 | 404)), "{good:?}");
+    assert_eq!(get(&s, "queue").1["stats"]["pending"].as_i64(), Some(1));
+    assert_eq!(post(&s, "queue/retry", r#"{"all":true}"#).1["retried"].as_i64(), Some(1), "the one that is still failed");
+    assert_eq!(post(&s, "queue/forget", r#"{"all":true}"#).1["removed"].as_i64(), Some(0));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+struct Broken;
+impl crate::cache::CacheStore for Broken {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn put(&self, _: &str, _: &str, _: Option<u64>) -> Result<(), String> {
+        Ok(())
+    }
+    fn forget(&self, _: &str) -> Result<(), String> {
+        Err("The cache is away".into())
+    }
+    fn items(&self, _: usize) -> Result<Option<Vec<crate::cache::CacheItem>>, String> {
+        Err("The cache is away".into())
+    }
+}
+
+struct Silent;
+impl crate::cache::CacheStore for Silent {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn put(&self, _: &str, _: &str, _: Option<u64>) -> Result<(), String> {
+        Ok(())
+    }
+    fn forget(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn caches_of_any_kind() {
+    let dir = folder("cache");
+    let mut s = studio(&dir, Env::default());
+    let c = Cache::memory(500);
+    let odd = "k \"é\" </script>\n\0🫖";
+    c.put(odd, "a secret value", Some(60)).unwrap();
+    s.cache = Some(c.clone());
+    let j = get(&s, "cache").1;
+    assert_eq!((j["entries"][0]["key"].as_str(), j["entries"][0]["bytes"].as_i64(), j["listed"].as_bool(), &j["error"]), (Some(odd), Some(14), Some(true), &Json::Null));
+    assert!(j["entries"][0]["expiresAt"].as_i64().unwrap() > j["now"].as_i64().unwrap() && !j.to_json_string().contains("secret value"));
+    assert_eq!(post(&s, "cache/forget", &Json::from_pairs([("key", Json::from(odd))]).to_json_string()).0, 200);
+    assert_eq!(c.get(odd).unwrap(), None);
+    for i in 0..300 {
+        c.put(&format!("k{i}"), "v", None).unwrap();
+    }
+    let j = get(&s, "cache").1;
+    assert_eq!((j["entries"].as_array().unwrap().len(), &j["entries"][0]["expiresAt"]), (200, &Json::Null));
+    assert_eq!((post(&s, "cache/flush", "").0, c.items(9).unwrap().unwrap().len()), (200, 0));
+
+    for (cache, name) in [(Cache::file(dir.join("kept")).unwrap(), "FileCache")] {
+        cache.put(odd, "1234", None).unwrap();
+        s.cache = Some(cache);
+        let j = get(&s, "cache").1;
+        assert_eq!((j["store"].as_str(), j["error"].as_str()), (Some(name), None));
+        assert_eq!(post(&s, "cache/flush", "").0, 200);
+    }
+    // One that is away, and one that can't say what it has
+    s.cache = Some(Cache::new(Broken));
+    let j = get(&s, "cache").1;
+    assert_eq!((j["listed"].as_bool(), j["entries"].to_json_string().as_str(), j["error"].as_str()), (Some(true), "[]", Some("The cache is away")));
+    assert_eq!((post(&s, "cache/forget", r#"{"key":"a"}"#).0, post(&s, "cache/flush", "").0), (500, 500));
+    s.cache = Some(Cache::new(Silent));
+    let j = get(&s, "cache").1;
+    assert_eq!((j["listed"].as_bool(), j["store"].as_str()), (Some(false), Some("CacheStore")));
+    assert_eq!(said(&post(&s, "cache/flush", "")), "This store can't be emptied");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Acting as an account ----------------------------------------------------------------------------------------------
+
+fn cookie_of(r: &Response) -> String {
+    r.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string()
+}
+
+#[test]
+fn acting_as_accounts_of_any_kind() {
+    let dir = folder("people");
+    let mut s = studio(&dir, Env::default());
+    // An app that doesn't say which accounts it has: the id is taken as it is
+    let r = s.handle_http(&request("POST", "impersonation/start", &[], r#"{"id":"é🫖 7"}"#.as_bytes()));
+    assert_eq!((r.status, Json::parse(&r.body_string()).unwrap()["currentUser"]["id"].as_str()), (200, Some("é🫖 7")));
+    let cookie = cookie_of(&r);
+    let who = |s: &Studio, cookie: &str| Json::parse(&s.handle_http(&request("GET", "impersonation", &[("Cookie", cookie)], b"")).body_string()).unwrap();
+    assert_eq!(who(&s, &cookie)["currentUser"]["id"].as_str(), Some("é🫖 7"));
+    assert_eq!(who(&s, &format!("{cookie}x"))["isImpersonating"].as_bool(), Some(false), "somebody changed it");
+    for id in [format!("\"{}\"", "x".repeat(201)), "\"a\\u0000b\"".into(), "\"a\\nb\"".into()] {
+        assert_eq!(post(&s, "impersonation/start", &format!(r#"{{"id":{id}}}"#)).0, 404, "{id}");
+    }
+    assert_eq!(post(&s, "impersonation/start", r#"{"email":"ann@example.com"}"#).0, 404);
+
+    // One that lists them, with ids that are numbers beyond what a browser can count
+    s.people.list = Some(Arc::new(|| (0..60).map(|i| ConsoleUser { id: (9_007_199_254_740_993i64 + i).to_string(), name: format!("Ann {i} </script>"), email: format!("a{i}@example.com") }).collect()));
+    let j = who(&s, "");
+    assert_eq!((j["accounts"].as_array().unwrap().len(), j["accounts"][0]["id"].as_str(), &j["accounts"][0]["role"]), (50, Some("9007199254740993"), &Json::Null));
+    assert_eq!(post(&s, "impersonation/start", r#"{"id":9007199254740994}"#).1["currentUser"]["name"].as_str(), Some("Ann 1 </script>"));
+    assert_eq!(post(&s, "impersonation/start", r#"{"email":"A59@Example.com"}"#).1["currentUser"]["id"].as_str(), Some("9007199254741052"));
+    assert_eq!(said(&post(&s, "impersonation/start", r#"{"id":"x"}"#)), "There is no account \"x\"");
+    assert_eq!(said(&post(&s, "impersonation/start", r#"{"email":"x@y.z"}"#)), "There is no account \"x@y.z\"");
+
+    let mut app = App::new();
+    app.studio_key = None;
+    s.app = Arc::new(app);
+    assert_eq!(post(&s, "impersonation/start", r#"{"id":"9007199254740993"}"#).0, 400, "without a key there is no cookie to trust");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn accounts_of_a_table() {
+    let dir = folder("users table");
+    let mut s = studio(&dir, Env::default());
+    let db = database(&dir, "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, role TEXT, password_hash TEXT); INSERT INTO users VALUES (1, 'ann@example.com', 'admin', 'hush'), (2, NULL, NULL, 'hush')");
+    s.people.db = Some(db.clone());
+    let j = get(&s, "impersonation").1;
+    assert_eq!(j["accounts"].to_json_string(), r#"[{"id":"1","name":null,"email":"ann@example.com","role":"admin"},{"id":"2","name":null,"email":null,"role":null}]"#);
+    assert_eq!(post(&s, "impersonation/start", r#"{"id":1}"#).1["currentUser"]["email"].as_str(), Some("ann@example.com"));
+    // Its account is deleted while somebody acts as it
+    let r = s.handle_http(&request("POST", "impersonation/start", &[], br#"{"id":"2"}"#));
+    db.exec("DELETE FROM users WHERE id = 2").unwrap();
+    let j = Json::parse(&s.handle_http(&request("GET", "impersonation", &[("Cookie", &cookie_of(&r))], b"")).body_string()).unwrap();
+    assert_eq!(j["currentUser"].to_json_string(), r#"{"id":"2","name":null,"email":null,"role":null}"#);
+    db.exec("DROP TABLE users; CREATE TABLE users (name TEXT)").unwrap();
+    assert_eq!(get(&s, "impersonation").1["accounts"].to_json_string(), "[]", "a table without ids has no accounts to be");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// "Stop" also ends what the app itself began in its session, or else the session.
+#[test]
+fn stopping_ends_the_apps_own_session() {
+    let dir = folder("sessions");
+    let mut s = studio(&dir, Env::default());
+    let mut auth = AuthManager::new("0123456789abcdef0123456789abcdef", false).unwrap();
+    auth.password_rounds = 10_000;
+    for (id, name) in [("1", "ann"), ("2", "bob")] {
+        auth.create_user_with_password(id, &format!("{name}@example.com"), name, "coffee and tea", vec![]).unwrap();
+    }
+    s.people.auth = Some(auth.clone());
+    let a = auth.clone();
+    s.app.set_identity(Arc::new(move |r| a.user(r).map(|u| u.id)));
+    let mut signed_in = Response::text(200, "");
+    auth.login("1", false, &mut signed_in).unwrap();
+    let cookie = cookie_of(&signed_in);
+    let ask = |method: &str, action: &str| s.handle_http(&request(method, action, &[("Cookie", &cookie)], b""));
+    let json = |r: &Response| Json::parse(&r.body_string()).unwrap();
+    assert_eq!(json(&ask("GET", "impersonation"))["currentUser"]["name"].as_str(), Some("ann"));
+    auth.impersonate(&request("GET", "", &[("Cookie", &cookie)], b""), "2").unwrap();
+    let j = json(&ask("GET", "impersonation"));
+    assert_eq!((j["currentUser"]["name"].as_str(), j["isImpersonating"].as_bool(), j["impersonatorId"].as_str()), (Some("bob"), Some(true), Some("1")));
+    let j = json(&ask("POST", "impersonation/stop"));
+    assert_eq!((j["currentUser"]["name"].as_str(), j["isImpersonating"].as_bool()), (Some("ann"), Some(false)));
+    // Nobody is acted as any more: the button signs out
+    let r = ask("POST", "impersonation/stop");
+    assert_eq!((json(&r)["currentUser"].clone(), json(&r)["ok"].as_bool()), (Json::Null, Some(true)));
+    assert_eq!(json(&ask("GET", "impersonation"))["currentUser"], Json::Null);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Routes, services, problems ----------------------------------------------------------------------------------------
+
+#[test]
+fn services_and_middlewares() {
+    let dir = folder("services");
+    let mut s = studio(&dir, Env::default());
+    let split = env("INTERNAL_SERVICE_KEY=0123456789abcdef0123456789abcdef\nLYN_SPLIT_SERVICES=reports=http://127.0.0.1:8081,http://127.0.0.1:8082\n");
+    s.split = Some(Arc::new(Split::from_env(&split, &dir).unwrap()));
+    s.functions = vec![
+        Function { kind: "rpc", name: "total".into(), service: "reports".into(), guards: vec!["#[service(\"reports\")]".into(), "#[permission(\"see\")]".into()], params: vec!["of".into()], ..Default::default() },
+        Function { kind: "admin", name: "hidden".into(), ..Default::default() },
+    ];
+    let j = get(&s, "services").1;
+    assert_eq!(j["services"].to_json_string(), concat!(
+        r#"[{"name":"reports","url":"http://127.0.0.1:8081/_lyn/rpc","replicas":2,"retries":1,"urls":["http://127.0.0.1:8081/_lyn/rpc","http://127.0.0.1:8082/_lyn/rpc"],"#,
+        r#""prefixes":["total"],"timeoutSeconds":10,"signed":true}]"#
+    ));
+    let mut app = App::new();
+    app.with_cors(Cors::default());
+    s.app = Arc::new(app);
+    let m = get(&s, "middlewares").1;
+    assert_eq!(m["global"].to_json_string(), r#"["SecurityHeaders","Cors"]"#);
+    assert_eq!(m["routes"].to_json_string(), r##"[{"kind":"rpc","method":"RPC","target":"total()","symbol":"total","middlewares":["#[service(\"reports\")]","#[permission(\"see\")]"],"protected":true}]"##);
+    // A function whose file is gone since the build is still named
+    let f = get(&s, "routes").1["serverFunctions"][0].clone();
+    assert_eq!((f["signature"].as_str(), f["line"].as_i64(), f["params"].to_json_string().as_str()), (Some("total(of)"), Some(0), r#"[{"name":"of","type":"","optional":false}]"#));
+    let split = env("INTERNAL_SERVICE_KEY=0123456789abcdef0123456789abcdef\nLYN_SERVICE=reports\n");
+    s.split = Some(Arc::new(Split::from_env(&split, &dir).unwrap()));
+    assert_eq!(get(&s, "services").1["self"].as_str(), Some("reports"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn problems_of_the_project() {
+    let dir = folder("problems");
+    let s = studio(&dir, Env::default());
+    fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node {\r\n    return (<p>é🫖</b>);\r\n}\r\n").unwrap();
+    let d = get(&s, "diagnostics").1;
+    assert_eq!((d["files"].as_i64(), d["problems"][0]["file"].as_str(), d["problems"][0]["line"].as_i64()), (Some(1), Some("ui/pages/index.lynrs"), Some(2)), "{}", d.to_json_string());
+    assert!(d["problems"][0]["message"].as_str().unwrap().starts_with("[LYNRS"));
+    assert!(get(&s, "graph").0 == 200 && get(&s, "overview").1["filesCount"].as_i64() == Some(1), "the rest is still there");
+    // lyn.json is broken since the app started
+    for text in ["{", "[]", r#"{"sources":7,"pages":[],"port":"x","components":3}"#] {
+        fs::write(dir.join("lyn.json"), text).unwrap();
+        for action in ["overview", "routes", "graph", "diagnostics", "ui/catalog", "middlewares"] {
+            assert_eq!(get(&s, action).0, 200, "{action} {text}");
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- UI kit ------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn components_are_added_once_and_only_here() {
+    let dir = folder("ui kit");
+    let s = studio(&dir, Env::default());
+    // Two clicks at once
+    let mut both = std::thread::scope(|t| {
+        let both: Vec<_> = (0..2).map(|_| t.spawn(|| post(&s, "ui/add", r#"{"name":"Pagination"}"#).0)).collect();
+        both.into_iter().map(|b| b.join().unwrap()).collect::<Vec<_>>()
+    });
+    both.sort_unstable();
+    assert_eq!(both, [200, 500]);
+    assert!(said(&post(&s, "ui/add", r#"{"name":"pagination"}"#)).contains("already there"));
+    assert_eq!(post(&s, "ui/add", r#"{"name":"Pagination","force":"1"}"#).1["path"].as_str(), Some("ui/components/Pagination.lynrs"));
+    assert!(get(&s, "ui/catalog").1["catalog"].as_array().unwrap().iter().any(|c| c["name"].as_str() == Some("Pagination") && c["installed"].as_bool() == Some(true)));
+    for name in ["../Pagination", "/etc/passwd", "Pagination\\u0000", "é🫖"] {
+        let a = post(&s, "ui/add", &format!(r#"{{"name":"{name}"}}"#));
+        assert!(a.0 == 500 && said(&a).contains("Unknown UI Kit component"), "{name}: {}", said(&a));
+    }
+    // What isn't a file of the project's sources isn't given away
+    fs::write(dir.join("secret.lynrs"), "pub fn Secret() -> Node { return (<p>x</p>); }").unwrap();
+    for file in ["secret.lynrs", "/etc/passwd", "ui/../secret.lynrs", "..\\\\secret.lynrs", "ui/components/Nothing.lynrs", "lyn.json"] {
+        let a = post(&s, "ui/export", &format!(r#"{{"file":"{file}"}}"#));
+        assert!(matches!(a.0, 400 | 404), "{file}: {}", a.1.to_json_string());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("ui/components/Hosts.lynrs")).unwrap();
+        assert_eq!(post(&s, "ui/export", r#"{"file":"ui/components/Hosts.lynrs"}"#).0, 404, "a link to elsewhere");
+    }
+    // A file with Windows line ends and a name of its own
+    fs::write(dir.join("ui/components/tea.lynrs"), "pub fn Tea() -> Node {\r\n    return (<p>\"é\" 🫖</p>);\r\n}\r\n").unwrap();
+    let b = post(&s, "ui/export", r#"{"file":"/ui/components/tea.lynrs","name":"Tea","author":"Ann \"é\" </script>"}"#).1["bundle"].clone();
+    assert_eq!((b["name"].as_str(), b["author"].as_str(), b["components"].to_json_string().as_str()), (Some("Tea"), Some("Ann \"é\" </script>"), r#"["Tea"]"#));
+    fs::write(dir.join("ui/pages/index.lynrs"), "pub fn helper() {}").unwrap();
+    assert!(said(&post(&s, "ui/export", r#"{"file":"ui/pages/index.lynrs"}"#)).contains("has no component"));
+    fs::remove_file(dir.join("ui/components/tea.lynrs")).unwrap();
+    let install = |b: &Json, force: bool| post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(b.to_json_string())), ("force", Json::Bool(force))]).to_json_string());
+    assert_eq!(install(&b, false).1["path"].as_str(), Some("ui/components/Tea.lynrs"));
+    assert!(fs::read_to_string(dir.join("ui/components/Tea.lynrs")).unwrap().contains("🫖</p>);\r\n"), "as it was");
+    assert_eq!((install(&b, false).0, install(&b, true).0), (500, 200));
+    for bad in ["nope", "{}", "[]", r#"{"schema":"lyn-ui/v1"}"#, r#"{"schema":"lyn-ui/v1","name":"A"}"#] {
+        assert_eq!(post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(bad))]).to_json_string()).0, 500, "{bad}");
+    }
+    // Folders of lyn.json that aren't the project's
+    for to in ["../elsewhere", "/tmp", ""] {
+        fs::write(dir.join("lyn.json"), Json::from_pairs([("components", Json::from(to))]).to_json_string()).unwrap();
+        assert!(said(&post(&s, "ui/add", r#"{"name":"Modal"}"#)).contains("is not a folder of the project"), "{to}");
+        assert!(said(&install(&b, true)).contains("is not a folder of the project"), "{to}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_that_cant_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("read only");
+    fs::create_dir_all(dir.join("ui/components")).unwrap();
+    fs::write(dir.join("lyn.json"), "{\"bootstrap\":\"app/boot.rs\"}").unwrap();
+    let mode = |m: u32| ["ui/components", "ui/pages", "ui", ""].iter().for_each(|d| fs::set_permissions(dir.join(d), fs::Permissions::from_mode(m)).unwrap());
+    mode(0o555);
+    if fs::write(dir.join("ui/components/x"), "").is_err() {
+        // (root may write everywhere)
+        let s = studio(&dir, Env::default());
+        for (action, body) in [("ui/add", r#"{"name":"Modal"}"#), ("ui/add", r#"{"name":"Modal","force":true}"#), ("ui/crud", r#"{"model":"tea","fields":"name"}"#)] {
+            let a = post(&s, action, body);
+            assert!(a.0 == 500 && !said(&a).is_empty(), "{action}: {}", a.1.to_json_string());
+        }
+        assert_eq!(get(&s, "overview").0, 200);
+    }
+    mode(0o755);
+    assert_eq!(fs::read_dir(dir.join("ui/components")).unwrap().count(), 0, "nothing was half written");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn pages_for_tables() {
+    let dir = folder("crud");
+    fs::write(dir.join("lyn.json"), "{\n}\n").unwrap();
+    let s = studio(&dir, Env::default());
+    let a = post(&s, "ui/crud", r#"{"model":"OrderItem","fields":"title:string:nullable, price:float\nin_stock:bool","virtual":1,"auth":true}"#);
+    assert_eq!(a.0, 200, "{}", a.1.to_json_string());
+    let j = a.1;
+    assert_eq!((j["path"].as_str(), j["table"].as_str(), j["route"].as_str(), j["mode"].as_str(), j["component"].as_str()), (Some("ui/pages/order_item.lynrs"), Some("order_items"), Some("/order_item"), Some("VirtualList"), Some("OrderItemPage")));
+    let page = fs::read_to_string(dir.join("ui/pages/order_item.lynrs")).unwrap();
+    assert!(page.contains("#[auth]") && page.contains(".take(50)") && page.contains("LIMIT 10000"), "{page}");
+    assert_eq!(get(&s, "diagnostics").1["problems"].to_json_string(), "[]");
+    assert!(fs::read_to_string(dir.join("lyn.json")).unwrap().contains("\"bootstrap\": \"app/boot.rs\"") && dir.join("app/boot.rs").is_file());
+    assert_eq!(post(&s, "ui/crud", r#"{"model":"order_item","fields":"title"}"#).0, 500, "it is there already");
+    for (model, fields) in [("../x", "a"), ("é", "a"), ("x y; DROP", "a"), ("tea", "a:image"), ("tea", "id"), ("tea", "a a"), ("tea", "é")] {
+        let a = post(&s, "ui/crud", &Json::from_pairs([("model", Json::from(model)), ("fields", Json::from(fields))]).to_json_string());
+        assert!(a.0 == 500 && !said(&a).is_empty(), "{model} {fields}: {}", a.1.to_json_string());
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Components of others ----------------------------------------------------------------------------------------------
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const CARD: &str = "pub fn Card(title: &str) -> Node {\n    return (<p class=\"card\">{title}</p>);\n}\n";
+
+fn github(s: &mut Studio, answer: impl Fn(&str) -> Result<(u16, String), String> + Send + Sync + 'static) {
+    s.remote = RemoteRegistry::default().with_client(OutboundClient::with_mock(move |r| answer(&r.url).map(|(status, body)| OutboundResponse { status, headers: vec![], body: body.into_bytes() })));
+}
+
+fn shop(url: &str) -> Result<(u16, String), String> {
+    let found = |t: &str| Ok((200, t.to_string()));
+    match url {
+        u if u.contains("/commits/") => found(&format!(r#"{{"sha":"{SHA}"}}"#)),
+        u if u.ends_with("/registry.json") => found(r#"{"components":[{"name":"Card","file":"x/Card.lynrs","demo":"x/Demo.lynrs","docs":"x/README.md","category":"Data"},{"name":"é🫖 </script>","file":"x/odd.lynrs"}]}"#),
+        u if u.ends_with("/x/Card.lynrs") => found(CARD),
+        u if u.ends_with("/x/None.lynrs") => found("pub fn Other() -> Node { return (<p>x</p>); }"),
+        u if u.ends_with("/x/README.md") => found("# Card é"),
+        _ => Ok((404, String::new())),
+    }
+}
+
+#[test]
+fn components_of_a_repository() {
+    let dir = folder("remote");
+    let mut s = studio(&dir, Env::default());
+    github(&mut s, shop);
+    let l = get(&s, "ui/remote").1;
+    for k in ["repo", "branch", "commit", "source", "empty", "cached", "categories", "tags", "items", "componentsDir", "componentsNamespace"] {
+        assert!(l.get(k).is_some(), "{k}");
+    }
+    assert_eq!((l["repo"].as_str(), l["branch"].as_str(), l["commit"].as_str(), l["items"][0]["installed"].as_bool()), (Some("lynjsx/rust-components"), Some("main"), Some(SHA), Some(false)));
+    let p = get(&s, "ui/remote/preview?file=x/Card.lynrs&repo=ann/teas&branch=next").1;
+    assert_eq!((p["kind"].as_str(), p["source"].as_str(), p["repo"].as_str(), p["branch"].as_str(), &p["bundle"]), (Some("lyn"), Some(CARD), Some("ann/teas"), Some("next"), &Json::Null));
+    assert_eq!(get(&s, "ui/remote/preview?file=x/README.md").1["kind"].as_str(), Some("markdown"));
+    assert_eq!((get(&s, "ui/remote/preview").0, get(&s, "ui/remote/preview?file=../../x.lynrs").0, get(&s, "ui/remote?repo=a").0), (400, 500, 500));
+
+    let a = post(&s, "ui/remote/install", &format!(r#"{{"file":"x/Card.lynrs","commit":"{SHA}"}}"#));
+    assert_eq!((a.0, a.1["path"].as_str(), a.1["commit"].as_str(), a.1["sha256"].as_str().map(str::len)), (200, Some("ui/components/Card.lynrs"), Some(SHA), Some(64)));
+    assert_eq!(get(&s, "ui/remote?refresh=1").1["items"][0]["installed"].as_bool(), Some(true));
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 500, "it is there");
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs","force":true}"#).0, 200);
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/README.md"}"#).0, 500);
+    let demo = |q: &str| s.handle_http(&request("GET", &format!("ui/remote/demo?{q}"), &[("Sec-Fetch-Site", "same-origin")], b""));
+    assert_eq!((demo("file=x/Card.lynrs").status, demo("demo=x/Demo.lynrs").status, demo("file=x/gone.lynrs&demo=x/Card.lynrs").status), (400, 400, 500));
+    let r = demo("file=x/Card.lynrs&demo=x/None.lynrs");
+    assert!(r.status == 500 && r.body_string().contains("no component `Demo`") && r.header("Content-Type").unwrap().starts_with("text/plain"), "{}", r.body_string());
+    fs::write(dir.join("lyn-ui.lock.json"), "broken").unwrap();
+    assert!(said(&post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs","force":true}"#)).contains("not a Lyn UI lock file"));
+    assert_eq!(fs::read_to_string(dir.join("lyn-ui.lock.json")).unwrap(), "broken", "it is never written over");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn github_is_away_or_says_something_else() {
+    let dir = folder("away");
+    let mut s = studio(&dir, Env::default());
+    let mut ask = |answer: Result<(u16, &'static str), &'static str>| {
+        github(&mut s, move |_| answer.map(|(n, b)| (n, b.to_string())).map_err(str::to_string));
+        let all = [get(&s, "ui/remote?refresh=1"), get(&s, "ui/remote/preview?file=x/Card.lynrs"), post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#)];
+        for a in &all {
+            assert_eq!(a.0, 500, "{answer:?}: {}", a.1.to_json_string());
+        }
+        assert!(!dir.join("ui/components").exists() && !dir.join("lyn-ui.lock.json").exists(), "nothing was written");
+        said(&all[0]).to_string()
+    };
+    assert!(ask(Err("connection refused")).contains("connection refused"));
+    assert!(ask(Ok((403, r#"{"message":"API rate limit exceeded"}"#))).contains("HTTP 403"));
+    assert!(ask(Ok((502, "<html>"))).contains("HTTP 502"));
+    assert!(ask(Ok((200, "not JSON"))).contains("Could not resolve"));
+    assert!(ask(Ok((200, r#"{"sha":"../../etc"}"#))).contains("Could not resolve"));
+    // The commit is known, and the rest is junk
+    github(&mut s, |u| Ok((200, if u.contains("/commits/") { format!(r#"{{"sha":"{SHA}"}}"#) } else { "[[[".into() })));
+    let a = get(&s, "ui/remote?refresh=1");
+    assert!(a.0 == 500 && said(&a).contains("can't be read"), "{}", said(&a));
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 500);
+    github(&mut s, |u| Ok(if u.contains("/commits/") { (200, format!(r#"{{"sha":"{SHA}"}}"#)) } else { (429, "".into()) }));
+    assert!(said(&get(&s, "ui/remote?refresh=1")).contains("HTTP 429") && said(&get(&s, "ui/remote/preview?file=x/a.lynrs")).contains("HTTP 429"));
+    fs::remove_dir_all(&dir).unwrap();
+}

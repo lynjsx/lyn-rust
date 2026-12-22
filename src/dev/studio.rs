@@ -17,7 +17,7 @@ use crate::auth::permissions::Permissions;
 use crate::cache::Cache;
 use crate::compiler::{CompiledProject, LynConfig};
 use crate::config::Env;
-use crate::db::{validate_ident, Connection, Migrator};
+use crate::db::{Connection, Migrator};
 use crate::http::app::App;
 use crate::http::middleware::now_unix;
 use crate::http::request::Request;
@@ -73,6 +73,8 @@ pub struct Studio {
     found: Arc<Mutex<Option<Connection>>>,
     /// One demo at a time: each is a build
     building: Arc<Mutex<()>>,
+    /// One change of the project's files or tables at a time, so that a second click finds what the first one did
+    changing: Arc<Mutex<()>>,
 }
 
 /// What an action answers when it can't: the status, and the text.
@@ -130,7 +132,7 @@ impl Studio {
         let remote = RemoteRegistry::new(dir.join(LynConfig::load(&dir).cache));
         Self {
             app, profiler, project_dir: dir, env, db: None, queue: None, live: None, functions: Vec::new(), production, cache: None, people: People::default(), permissions: None, remote, split: None,
-            everywhere: Vec::new(), found: Arc::default(), building: Arc::default(),
+            everywhere: Vec::new(), found: Arc::default(), building: Arc::default(), changing: Arc::default(),
         }
     }
 
@@ -208,6 +210,7 @@ impl Studio {
     }
 
     fn change(&self, action: &str, req: &Request, body: &Json) -> Answer {
+        let _one = action.starts_with("ui/").then(|| self.changing.lock().unwrap_or_else(|e| e.into_inner()));
         match action {
             "impersonation/start" => self.impersonate(req, body),
             "impersonation/stop" => self.stop_impersonating(req),
@@ -519,7 +522,7 @@ impl Studio {
         };
         let mut tables = Vec::new();
         for t in db.list_tables()? {
-            let rows = if validate_ident(&t).is_ok() { db.scalar_int(&format!("SELECT COUNT(*) FROM \"{}\"", t), &[])? } else { 0 };
+            let rows = db.scalar_int(&format!("SELECT COUNT(*) FROM {}", quoted(&t)), &[])?;
             tables.push(Json::from_pairs([("rows", Json::Int(rows)), ("columns", Json::Array(db.columns(&t)?)), ("name", Json::from(t))]));
         }
         ok([("connected", Json::Bool(true)), ("driver", Json::from("sqlite")), ("tables", Json::Array(tables))])
@@ -528,13 +531,13 @@ impl Studio {
     fn db_rows(&self, req: &Request) -> Answer {
         let db = self.need_db()?;
         let table = req.query_param("table").unwrap_or("");
-        if validate_ident(table).is_err() || !db.list_tables()?.iter().any(|t| t == table) {
+        if !db.list_tables()?.iter().any(|t| t == table) {
             return Err(no(404, "Unknown table"));
         }
         let number = |k: &str, or: i64| req.query_param(k).map_or(or, |v| v.parse().unwrap_or(0)).max(1);
         let (page, per) = (number("page", 1).min(1_000_000_000), number("perPage", 25).min(100));
-        let (rows, _) = db.query_json(&format!("SELECT * FROM \"{}\" LIMIT {} OFFSET {}", table, per, (page - 1) * per), &[], per as usize, true)?;
-        let total = db.scalar_int(&format!("SELECT COUNT(*) FROM \"{}\"", table), &[])?;
+        let (rows, _) = db.query_json(&format!("SELECT * FROM {} LIMIT {} OFFSET {}", quoted(table), per, (page - 1) * per), &[], per as usize, true)?;
+        let total = db.scalar_int(&format!("SELECT COUNT(*) FROM {}", quoted(table)), &[])?;
         ok([
             ("items", Json::Array(rows)),
             ("total", Json::Int(total)),
@@ -848,6 +851,11 @@ impl Studio {
     }
 }
 
+/// The name of a table that is there, whatever it is made of.
+fn quoted(table: &str) -> String {
+    format!("\"{}\"", table.replace('"', "\"\""))
+}
+
 fn remote_of(req: &Request) -> (String, String) {
     let or = |k: &str, default: &str| req.query_param(k).map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_string();
     (or("repo", DEFAULT_REPO), or("branch", DEFAULT_BRANCH))
@@ -885,3 +893,6 @@ fn utc(unix: i64) -> String {
     let s = unix.rem_euclid(86400);
     format!("{} {:02}:{:02}:{:02}", crate::dates::format_days_ymd(unix.div_euclid(86400)), s / 3600, s / 60 % 60, s % 60)
 }
+
+#[cfg(test)]
+mod tests;
