@@ -94,6 +94,11 @@ impl Env {
         Self::new().is_production()
     }
 
+    /// What the app signs with: `APP_KEY`, or `APP_SECRET` as older projects call it.
+    pub fn app_key(&self) -> Option<String> {
+        ["APP_KEY", "APP_SECRET"].iter().find_map(|k| self.get(k).filter(|v| !v.is_empty()))
+    }
+
     /// Verifies that a signing/encryption secret is non-empty and >= 32 bytes in production (H-03).
     pub fn check_secret(secret: &str, production: bool) -> Result<(), String> {
         if secret.is_empty() {

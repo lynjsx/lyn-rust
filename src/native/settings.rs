@@ -8,7 +8,7 @@ use crate::compiler::{Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::LynConfig;
 use crate::json::{Json, JsonError};
 
-const KEYS: &[&str] = &["sources", "cache", "pages", "public", "navigation", "bootstrap", "migrations", "rpc_path"];
+const KEYS: &[&str] = &["name", "sources", "pages", "components", "public", "cache", "navigation", "bootstrap", "database", "migrations", "port", "rpc_path"];
 
 /// The settings of the project in `dir` (the defaults when it has no lyn.json), or what is wrong with them.
 pub fn load(dir: &Path) -> Result<LynConfig, Diagnostic> {
@@ -54,11 +54,14 @@ fn check(text: &str) -> Result<(), Diagnostic> {
         let wants = match (key.as_str(), value) {
             (k, _) if k.starts_with('$') => continue,
             ("sources", Json::Object(o)) if !o.is_empty() && o.iter().all(|(_, v)| v.as_str().is_some()) => continue,
-            ("sources", _) => "folders with names, like {\"ui\": \"app\"}",
+            ("sources", Json::Array(l)) if !l.is_empty() && l.iter().all(|v| v.as_str().is_some()) => continue,
+            ("sources", _) => "folders, like {\"ui\": \"\"} or [\"ui\"]",
             ("pages", Json::Str(_) | Json::Bool(false)) => continue,
             ("pages", _) => "a folder in quotes, or false",
-            ("navigation", Json::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "spa" | "ssr") => continue,
-            ("navigation", _) => "\"spa\" or \"ssr\"",
+            ("navigation", Json::Str(s)) if matches!(s.to_ascii_lowercase().as_str(), "spa" | "mpa" | "ssr") => continue,
+            ("navigation", _) => "\"spa\" or \"mpa\"",
+            ("port", Json::Int(1..=65535)) => continue,
+            ("port", _) => "a number from 1 to 65535",
             (k, v) if KEYS.contains(&k) => match v {
                 Json::Str(_) => continue,
                 _ => "a text in quotes",
@@ -83,15 +86,17 @@ mod tests {
             ("{ \"public\": \"a\"", 1, 16, "ends too early"),
             ("{}\n{}", 2, 1, "more after its end"),
             ("[]", 1, 1, "must be an object"),
-            ("{\n \"bootstap\": \"setup.rs\" }", 2, 2, "no setting \"bootstap\": they are sources, cache"),
+            ("{\n \"bootstap\": \"setup.rs\" }", 2, 2, "no setting \"bootstap\": they are name, sources"),
             ("{ \"bootstrap\": true }", 1, 3, "\"bootstrap\" must be a text in quotes"),
-            ("{ \"navigation\": \"Turbo\" }", 1, 3, "must be \"spa\" or \"ssr\""),
-            ("{ \"sources\": [\"ui\"] }", 1, 3, "must be folders with names"),
+            ("{ \"navigation\": \"Turbo\" }", 1, 3, "must be \"spa\" or \"mpa\""),
+            ("{ \"sources\": [\"ui\", 3] }", 1, 3, "must be folders"),
+            ("{ \"port\": \"8080\" }", 1, 3, "must be a number from 1 to 65535"),
             ("", 1, 1, "ends too early"),
         ] {
             let d = check(text).expect_err(text);
             assert!((d.line, d.col) == (line, col) && d.message.contains(says), "{text}\n{d:?}");
         }
         check("{ \"$schema\": \"x\", \"sources\": {\"ui\": \"app\"}, \"pages\": false, \"navigation\": \"SSR\", \"bootstrap\": \"setup.rs\" }").unwrap();
+        check("{ \"name\": \"My app\", \"sources\": [\"ui\"], \"components\": \"ui/components\", \"navigation\": \"mpa\", \"database\": \"database/app.sqlite\", \"port\": 8080 }").unwrap();
     }
 }

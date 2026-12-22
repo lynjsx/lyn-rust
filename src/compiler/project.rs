@@ -9,44 +9,93 @@ use crate::json::Json;
 
 #[derive(Debug, Clone)]
 pub struct LynConfig {
+    /// The app's name: the Admin Console's title has it
+    pub name: Option<String>,
+    /// The source folders. Rust has no namespace to give them: what each one maps to isn't used
     pub sources: BTreeMap<String, String>,
     pub cache: String,
     pub pages: Option<String>,
+    /// Where `lynrs ui:add` and Studio's UI kit put components
+    pub components: String,
     pub public: String,
+    /// `spa` or `mpa`
     pub navigation: String,
     pub rpc_path: String,
     pub bootstrap: Option<String>,
+    /// The app's SQLite file, when lyn.json names one: `database_file()` says which it is otherwise
+    pub database: Option<String>,
     /// The folder with the `.sql` files of `lynrs migrate`
     pub migrations: String,
+    pub port: Option<u16>,
+    /// A line for each old name that this project still uses, which says the new one
+    pub notices: Vec<String>,
 }
+
+/// Where a new app has its database.
+pub const DEFAULT_DATABASE: &str = "database/app.sqlite";
+/// Where it was before every port of Lyn had the same folders.
+const OLD_DATABASE: &str = "app.db";
 
 impl Default for LynConfig {
     fn default() -> Self {
         let mut sources = BTreeMap::new();
-        sources.insert("ui".to_string(), "app".to_string());
+        sources.insert("ui".to_string(), String::new());
         Self {
+            name: None,
             sources,
             cache: ".lyn-cache".to_string(),
             pages: Some("ui/pages".to_string()),
+            components: "ui/components".to_string(),
             public: "public".to_string(),
             navigation: "spa".to_string(),
             rpc_path: "/_lyn/rpc".to_string(),
             bootstrap: None,
+            database: None,
             migrations: "database/migrations".to_string(),
+            port: None,
+            notices: Vec::new(),
         }
     }
 }
 
 impl LynConfig {
     pub fn load(project_dir: &Path) -> Self {
-        let cfg_path = project_dir.join("lyn.json");
-        let Ok(raw) = fs::read_to_string(&cfg_path) else {
-            return Self::default();
-        };
-        let Ok(json) = Json::parse(&raw) else {
-            return Self::default();
-        };
         let mut cfg = Self::default();
+        if let Ok(json) = fs::read_to_string(project_dir.join("lyn.json")).map_err(drop).and_then(|raw| Json::parse(&raw).map_err(drop)) {
+            cfg.read(&json);
+        }
+        if cfg.database_file(project_dir) == OLD_DATABASE && cfg.database.is_none() {
+            cfg.notices.push(format!("{0} is now {1}: move it there, or say \"database\": \"{0}\" in lyn.json", OLD_DATABASE, DEFAULT_DATABASE));
+        }
+        cfg
+    }
+
+    /// The app's SQLite file: what lyn.json says, else `database/app.sqlite`, else the `app.db` that an older project has.
+    pub fn database_file(&self, project_dir: &Path) -> String {
+        match &self.database {
+            Some(d) => d.clone(),
+            None if !project_dir.join(DEFAULT_DATABASE).exists() && project_dir.join(OLD_DATABASE).is_file() => OLD_DATABASE.into(),
+            None => DEFAULT_DATABASE.into(),
+        }
+    }
+
+    /// Links load the next page in the background.
+    pub fn is_spa(&self) -> bool {
+        self.navigation == "spa"
+    }
+
+    fn read(&mut self, json: &Json) {
+        let cfg = self;
+        cfg.name = json.get("name").and_then(Json::as_str).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        if let Some(c) = json.get("components").and_then(Json::as_str) {
+            cfg.components = c.to_string();
+        }
+        cfg.database = json.get("database").and_then(Json::as_str).filter(|d| !d.is_empty()).map(str::to_string);
+        cfg.port = json.get("port").and_then(Json::as_i64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
+        // (a list gives the folders alone)
+        if let Some(list) = json.get("sources").and_then(Json::as_array) {
+            cfg.sources = list.iter().filter_map(Json::as_str).map(|s| (s.to_string(), String::new())).collect();
+        }
         if let Some(srcs) = json.get("sources").and_then(Json::as_object) {
             cfg.sources.clear();
             for (k, v) in srcs {
@@ -69,7 +118,10 @@ impl LynConfig {
             cfg.public = pub_dir.to_string();
         }
         if let Some(nav) = json.get("navigation").and_then(Json::as_str) {
-            cfg.navigation = nav.to_string();
+            cfg.navigation = if nav.eq_ignore_ascii_case("spa") { "spa" } else { "mpa" }.to_string();
+            if nav.eq_ignore_ascii_case("ssr") {
+                cfg.notices.push("lyn.json: \"navigation\": \"ssr\" is now \"mpa\" (both work)".into());
+            }
         }
         if let Some(rpc) = json.get("rpc_path").and_then(Json::as_str) {
             cfg.rpc_path = rpc.to_string();
@@ -80,7 +132,6 @@ impl LynConfig {
         if let Some(m) = json.get("migrations").and_then(Json::as_str) {
             cfg.migrations = m.to_string();
         }
-        cfg
     }
 }
 
@@ -235,6 +286,34 @@ pub fn infer_route_from_file(rel: &str, pages_prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_standard_keys_and_the_old_ones() {
+        let dir = std::env::temp_dir().join(format!("lyn_config_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("database")).unwrap();
+        let load = |text: &str| {
+            fs::write(dir.join("lyn.json"), text).unwrap();
+            LynConfig::load(&dir)
+        };
+        let c = load("{}");
+        assert_eq!((c.pages.as_deref(), c.components.as_str(), c.database_file(&dir).as_str(), c.port), (Some("ui/pages"), "ui/components", "database/app.sqlite", None));
+        assert!(c.is_spa() && c.name.is_none() && c.notices.is_empty());
+        let c = load(r#"{"name": "My app", "sources": ["ui", "more"], "components": "ui/parts", "navigation": "mpa", "database": "data/x.sqlite", "port": 9000}"#);
+        assert_eq!((c.name.as_deref(), c.components.as_str(), c.database_file(&dir).as_str(), c.port), (Some("My app"), "ui/parts", "data/x.sqlite", Some(9000)));
+        assert!(!c.is_spa() && c.sources.len() == 2 && c.notices.is_empty());
+        // Old: "ssr", and a database beside lyn.json. One line for each
+        fs::write(dir.join("app.db"), "").unwrap();
+        let c = load(r#"{"sources": {"ui": "app"}, "navigation": "SSR"}"#);
+        assert_eq!(c.database_file(&dir), "app.db");
+        assert!(!c.is_spa() && c.notices.len() == 2, "{:?}", c.notices);
+        assert!(c.notices[0].contains("\"mpa\"") && c.notices[1].contains("database/app.sqlite"), "{:?}", c.notices);
+        // (the new one is there: the old one isn't looked at)
+        fs::write(dir.join("database/app.sqlite"), "").unwrap();
+        let c = load("{}");
+        assert_eq!((c.database_file(&dir).as_str(), c.notices.len()), ("database/app.sqlite", 0));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn infers_file_based_routes() {
