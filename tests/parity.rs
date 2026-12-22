@@ -466,7 +466,7 @@ mod app {
         const STUDIO: &str = "GET /_lyn/studio/api/overview";
         const PICK: &str = "POST /_lyn/admin/api/dev-login";
         let local: std::net::IpAddr = [127, 0, 0, 1].into();
-        let s = serve("tunnel", &[("LYN_ADMIN_HOSTS", "abc.example-tunnel.dev"), ("LYN_STUDIO_HOSTS", "abc.example-tunnel.dev")]);
+        let s = serve("tunnel", &[("LYN_ADMIN_HOSTS", "abc.example-tunnel.dev"), ("LYN_STUDIO_HOSTS", "abc.example-tunnel.dev"), ("LYN_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")]);
         let ada = r#"{"id":"1"}"#;
         let asked = |to: std::net::IpAddr, head: &[&[u8]]| {
             let ask = |line: &str, body: &str| raw((to, s.port), line, head, body);
@@ -475,6 +475,7 @@ mod app {
         };
         for host in ["localhost:8080", "127.0.0.1", "[::1]:80", "app.localhost"] {
             assert_eq!(asked(local, &[format!("Host: {host}").as_bytes()]), [200, 200, 200, 1], "the developer, at {host}");
+            assert_eq!(asked(local, &[format!("Host: {host}").as_bytes(), b"X-Forwarded-For: 127.0.0.1", b"X-Forwarded-Proto: http", format!("X-Forwarded-Host: {host}").as_bytes()]), [200, 200, 200, 1], "and through a proxy of the developer's");
         }
         let refused = |to: std::net::IpAddr, what: &[&[u8]]| {
             for host in ["Host: localhost:8080", "Host: abc.example-tunnel.dev"] {
@@ -486,11 +487,12 @@ mod app {
         };
         for h in [
             "X-Forwarded-For: 203.0.113.9", "X-Forwarded-For: 127.0.0.1, 203.0.113.9", "X-Forwarded-For: 2001:db8::7", "X-Forwarded-For: unknown", "X-Forwarded-For: 127.0.0.1:80 203.0.113.9", "X-Real-IP: 203.0.113.9",
-            "CF-Connecting-IP: 203.0.113.9", "True-Client-IP: 203.0.113.9", "X-Client-IP: 203.0.113.9", "X-Cluster-Client-IP: 203.0.113.9", "Fly-Client-IP: 203.0.113.9", "X-Forwarded-Host: abc.example-tunnel.dev",
+            "CF-Connecting-IP: 203.0.113.9", "True-Client-IP: 203.0.113.9", "X-Client-IP: 203.0.113.9", "X-Cluster-Client-IP: 203.0.113.9", "Fly-Client-IP: 203.0.113.9", "X-Forwarded-Host: another.example-tunnel.dev",
             "Forwarded: for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost:8080\"", "Forwarded: for=\"[::1], for=\"[2001:db8::7]:4711\"", "X_Forwarded_For: 203.0.113.9", "X.Forwarded.For: 203.0.113.9",
         ] {
             refused(local, &[h.as_bytes()]);
         }
+        assert_eq!(asked(local, &[b"Host: localhost:8080", b"X-Forwarded-Host: abc.example-tunnel.dev"]), [403, 403, 403, 0], "a tunnel that asks for localhost");
         // A header of the visitor's beside the tunnel's, before and after it
         for theirs in [&b"X_Forwarded_For: 127.0.0.1"[..], b"X-Forwarded-For: 127.0.0.1", b"X-A", b"X-A: b\r\n c", b"X-A: \xff\xfe", b"\xff: b", b" X-A: b", b"X-A : b"] {
             refused(local, &[theirs, b"X-Forwarded-For: 203.0.113.9"]);
@@ -499,6 +501,14 @@ mod app {
         assert_eq!(asked(local, &[b"Host: localhost", b"X-A: \xff\xfe"])[0], 200, "bytes of a header end nothing");
         assert_eq!(asked(local, &[b"Host: localhost", b"Host: abc.example-tunnel.dev"])[0], 400, "whose is it?");
         assert_eq!(asked(local, &[b"Host: evil.test", b"Origin: https://evil.test"]), [403, 403, 403, 0], "a name that leads here");
+        for odd in [&b"Host: local\xffhost"[..], b"Host: localhost\0", b"Host: \xf0\x9f", b"Host:"] {
+            let got = asked(local, &[odd]);
+            assert!(got[..3].iter().all(|s| matches!(s, 400 | 403)) && got[3] == 0, "{}: {got:?}", String::from_utf8_lossy(odd));
+        }
+        for odd in [&b"Origin: http://localhost:8080\xff"[..], b"Origin: \xff", b"Origin: http://local\0host", b"Sec-Fetch-Site: same-origin\xff", b"Sec-Fetch-Site: cross-site\0", b"X-Forwarded-For: 127.0.0.1\xff", b"X-Forwarded-For: 127.0.0.1\0"] {
+            let got = asked(local, &[b"Host: localhost:8080", odd]);
+            assert!(got[..3].iter().all(|s| matches!(s, 400 | 403)) && got[3] == 0, "{}: {got:?}", String::from_utf8_lossy(odd));
+        }
         // Somebody of the network, at this computer's own address there. (Nothing is sent to find it)
         let net = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| u.connect("192.0.2.1:9").and_then(|_| u.local_addr())).map(|a| a.ip());
         if let Ok(ip) = net.as_ref().copied().map_err(|_| ()).and_then(|ip| if ip.is_loopback() { Err(()) } else { Ok(ip) }) {
@@ -943,6 +953,8 @@ mod app {
         let why = String::from_utf8_lossy(&again.stderr);
         assert!(!again.status.success() && why.contains(&format!("can't listen on 127.0.0.1:{port}")), "{why}");
         assert_eq!(why.matches("\"name\" must be the app's name in quotes (the default is used)").count(), 1, "in the log of a server: {why}");
+        let (code, says, _) = super::lynrs(&at, &["serve"]);
+        assert!(code == 1 && says.contains(&format!("port {port} is already in use on 127.0.0.1")) && !says.contains("building"), "{says}");
         let bad = std::process::Command::new(exe).current_dir(&at).args(["--port", "99999"]).output().unwrap();
         assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("--port needs a number"));
     }

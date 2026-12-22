@@ -766,6 +766,15 @@ fn pages_for_tables() {
     assert_eq!(get(&s, "diagnostics").1["problems"].to_json_string(), "[]");
     assert!(fs::read_to_string(dir.join("lyn.json")).unwrap().contains("\"bootstrap\": \"app/boot.rs\"") && dir.join("app/boot.rs").is_file());
     assert_eq!(post(&s, "ui/crud", r#"{"model":"order_item","fields":"title"}"#).0, 500, "it is there already");
+    let mut both = std::thread::scope(|t| {
+        let both: Vec<_> = (0..2).map(|_| t.spawn(|| post(&s, "ui/crud", r#"{"model":"spoon","fields":"name"}"#).0)).collect();
+        both.into_iter().map(|b| b.join().unwrap()).collect::<Vec<_>>()
+    });
+    both.sort_unstable();
+    assert_eq!((both, fs::read_dir(dir.join("database/migrations")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("spoons")).count()), (vec![200, 500], 1), "two clicks at once");
+    let many = |n: usize| Json::from_pairs([("model", Json::from("fork")), ("fields", Json::from((0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join("\n")))]).to_json_string();
+    assert!(said(&post(&s, "ui/crud", &many(201))).contains("a page for 201 fields: 200 is the most"));
+    assert_eq!(post(&s, "ui/crud", &many(200)).0, 200);
     // Of a Windows editor, and one that says that there is no setup
     fs::remove_dir_all(dir.join("app")).unwrap();
     fs::write(dir.join("lyn.json"), "\u{feff}{\r\n  \"port\": 81,\r\n  \"bootstrap\": null\r\n}").unwrap();

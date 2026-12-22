@@ -564,6 +564,13 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
     }
     let builder = Builder::new(dir, production)?;
     let hot = opts.hot && !production;
+    let port_of = |config: &LynConfig| opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| config.port.unwrap_or(8080).to_string());
+    // (said before the build, which takes a while)
+    if let Some(port) = settings::load(&builder.dir).ok().and_then(|c| port_of(&c).parse::<u16>().ok()) {
+        if std::net::TcpListener::bind((opts.host.as_str(), port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
+            return Err(format!("port {} is already in use on {}, perhaps by another `lynrs serve`: stop that program, or choose another port with --port", port, opts.host));
+        }
+    }
     let mut app = Running(None);
     let mut parts: Option<SplitRun> = None;
     let mut last = String::new();
@@ -610,8 +617,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                         if services.is_empty() {
                             let _ = writeln!(out, "[lynrs] --split: no function has #[service(\"...\")], so this is one process");
                         } else {
-                            let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| config.port.unwrap_or(8080).to_string());
-                            let port = port.parse().map_err(|_| "--port needs a number")?;
+                            let port = port_of(&config).parse().map_err(|_| "--port needs a number")?;
                             let mut s = SplitRun::new(&services, port, replicas, &env, &builder.dir, &run, &now)?;
                             s.start(out)?;
                             cmd.env("LYN_SERVICE", "").env("LYN_SPLIT_SERVICES", &s.plan.split_env).env("INTERNAL_SERVICE_KEY", &s.key);

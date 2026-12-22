@@ -94,7 +94,9 @@ curl $S/db/tables
 `kind` is `page`, `layout` or `component`; a context's `kind` is `client` (`context()`) or `server` (`req.context()`); `default`
 is the first value as written, and an `Option` prop's is `None`. A tag that is no component of the app has `"component": null`.
 
-Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`:
+A number that JavaScript can't hold (more than 2^53) comes as text. `db/tables` has an `error` for a table that can't be read, and the others are all there.
+
+Calls that change something are `POST`, with the header `X-Lyn-Studio: 1`. The body is a JSON object; another one, or a field of a wrong type, is a 400:
 
 ```bash
 curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT COUNT(*) AS n FROM notes"}' $S/db/query
@@ -112,7 +114,7 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `cache/forget`, `cache/flush` | `{"key": "teas"}` to forget one |
 | `profiler/clear` | |
 | `ui/add` | `{"name": "Pagination"}`; `"force": true` writes over a file |
-| `ui/crud` | `{"model": "product", "fields": "title price:float", "auth": true}` |
+| `ui/crud` | `{"model": "product", "fields": "title price:float", "auth": true}`, without `fields` for a table that is there |
 | `ui/export`, `ui/install` | `{"file": "ui/components/Price.lynrs"}`; `{"bundle": "..."}` |
 | `ui/remote/install` | `{"file": "...", "commit": "..."}` |
 
@@ -120,11 +122,11 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 
 ## Who can open it
 
-Only a browser on this computer, at `localhost` or `127.0.0.1`. Other addresses, requests through a proxy, other host names and requests from other sites get a 403. For another name that leads to this computer, such as
+Only a browser on this computer, at `localhost` or `127.0.0.1`. Other addresses, other host names and requests from other sites get a 403. For another name that leads to this computer, such as
 `my-app.test` in `/etc/hosts`, put `LYN_STUDIO_HOSTS=my-app.test` in `.env`. Your middleware and CORS rules don't apply to it. In production it is a 404.
 
-A tunnel (ngrok, cloudflared) or a proxy on this computer connects from `127.0.0.1` for visitors anywhere. Studio is closed to whatever has one of their headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded` and others like them),
-at a name in `LYN_STUDIO_HOSTS` too.
+A tunnel (ngrok, cloudflared) or a proxy on this computer connects from `127.0.0.1` for visitors anywhere. Studio is closed to a request whose headers name another address (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`,
+`Forwarded` and others like them) or another host (`X-Forwarded-Host`), at a name in `LYN_STUDIO_HOSTS` too. `LYN_TRUSTED_PROXIES` changes nothing about it: what counts is the address that connected.
 
 **What passes on no address opens Studio to everyone it lets in**, because nothing tells its visitors from you: a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded in a router), or a proxy that isn't set to pass the address on, such as nginx with
 only `proxy_pass`. Never put one in front of a development server that others can reach. A proxy needs these lines (Apache passes the address on by itself; add `ProxyPreserveHost On`):

@@ -194,7 +194,7 @@ In development, the sign-in page lists the administrators' accounts of `s.open_a
 
 - The address in the browser has to be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_ADMIN_HOSTS` doesn't count.
 - It is off once `LYN_ADMIN_PASSWORD` (or its hash), `s.admin_ability(...)`, `s.admin_login(...)` or `s.admins(...)` says who may come in: sign in with that instead. Whoever came in with a click before is asked too.
-- A visitor of a tunnel or a proxy doesn't get it, though those connect from `127.0.0.1` too: a request with one of their headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded` and others like them) isn't this computer's. Without a password or a rule of the app, the same goes for the whole Console.
+- A visitor of a tunnel or a proxy doesn't get it, though those connect from `127.0.0.1` too: a request whose headers name another address (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded` and others like them) or another host (`X-Forwarded-Host`) isn't this computer's. Without a password or a rule of the app, the same goes for the whole Console.
 
 To show the Console to somebody through a tunnel, set `LYN_ADMIN_PASSWORD`, and put the tunnel's name in `LYN_ADMIN_HOSTS`.
 
@@ -210,7 +210,7 @@ proxy_set_header Host $host;
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 ```
 
-Behind a proxy of your own computer, then, the Console needs a password (or a rule of the app), and [Studio](studio.md#who-can-open-it) doesn't answer: open those at `localhost`, on the port that `lynrs serve` shows.
+With them, you can open the Console and [Studio](studio.md#who-can-open-it) through a proxy on your own computer, and others can't.
 
 A session lasts eight hours. It is in the app's database when `s.open_db()` opened one, and otherwise ends when the app restarts. It also ends when the password or the account's role changes. After ten attempts in a minute
 from one address, or twenty in five minutes for one account from addresses that never signed in to it, the next get a 429.

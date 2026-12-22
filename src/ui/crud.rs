@@ -43,6 +43,8 @@ const TAKEN: &[&str] = &[
     "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof", "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
 
+const MAX_FIELDS: usize = 200;
+
 fn plain(name: &str) -> Result<(), String> {
     let ok = name.len() <= 40 && name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     if ok && !TAKEN.contains(&name) { Ok(()) } else { Err(format!("{:?} can't be a name here: use letters, digits and _, and no word of Rust", name)) }
@@ -242,6 +244,9 @@ fn snake(name: &str) -> String {
 
 /// Writes the page, the migration if there is no such table yet, and the setup of an app without one.
 pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOptions) -> Result<Crud, String> {
+    // (two clicks at once: the second one finds what the first one made)
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let force = options.force;
     let lyn = crate::native::settings::load_or_say(dir)?;
     // A table that is there is the one to use, whatever it is called
@@ -281,6 +286,10 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
     };
     if let Some(f) = fields.iter().enumerate().find_map(|(i, f)| fields[..i].iter().any(|x| x.name == f.name).then_some(f)) {
         return Err(format!("there are two fields {}", f.name));
+    }
+
+    if fields.len() > MAX_FIELDS {
+        return Err(format!("a page for {} fields: {} is the most", fields.len(), MAX_FIELDS));
     }
 
     // The page asks the setup for the database

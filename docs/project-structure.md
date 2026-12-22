@@ -62,7 +62,9 @@ Every key may be left out; the default is used then. `lynrs new` writes them all
 | `migrations` | The migrations folder: `lynrs migrate`, `lynrs make:migration`, `s.migrate()`, Studio's Migrations tab | `database/migrations` |
 | `port` | The port of `lynrs serve` and of the built app, unless `--port` or `APP_PORT` is given | `8080` |
 
-Another key, or a file that isn't valid JSON, is an error: `lyn.json:2:26: this isn't valid JSON: there must be no comma before }`. An app doesn't start with one either.
+A key with a wrong value is named once on the command line (or in the log of a built app), with its place, and its default is used: the other keys still count.
+`lynrs check`, `lynrs cache` and `lynrs build` fail until it is right: `lyn.json:3:3: "port" must be a number from 1 to 65535`. A file that isn't JSON (`lyn.json:2:26: this isn't valid JSON: there must be no comma before }`), and a wrong `sources` or
+`bootstrap`, stop the app and every command: without its setup it would run without its sign-in and access rules. A misspelt `bootstrap` or `sources` counts as one. Other keys that Lyn doesn't know are ignored, and said.
 
 `make`, `ui:add`, `make:crud` and `make:migration` write in these folders, and refuse one outside the project.
 

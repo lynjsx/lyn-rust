@@ -231,7 +231,7 @@ impl RemoteRegistry {
         let branch = valid_branch(branch)?;
         let found = self.preview(file, repo, commit.unwrap_or(&branch))?;
         let lock_file = project_dir.join(LOCK_FILE);
-        let mut lock = read_lock(&lock_file)?;
+        let lock = read_lock(&lock_file)?;
         for (_, e) in lock.get("components").and_then(Json::as_object).unwrap_or(&[]) {
             let is = |k: &str, v: &str| e.get(k).and_then(Json::as_str) == Some(v);
             if is("repo", &found.repo) && is("file", file) && is("commit", &found.commit) && !is("sourceSha256", &found.sha256) {
@@ -261,12 +261,7 @@ impl RemoteRegistry {
             ("sha256", text(&sha256)),
             ("installedAt", Json::from(iso(now_unix()))),
         ]);
-        if let Some(Json::Object(all)) = lock.get_mut("components") {
-            all.retain(|(k, _)| *k != rel);
-            all.push((rel, entry));
-            all.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        fs::write(&lock_file, format!("{}\n", pretty(&lock, 0))).map_err(|e| format!("Installed {}, but could not write {}: {}", path, lock_file.display(), e))?;
+        record(&lock_file, rel, entry).map_err(|e| format!("Installed {}, but could not write {}: {}", path, lock_file.display(), e))?;
         Ok(Installed { path, commit: found.commit, sha256 })
     }
 
@@ -303,6 +298,19 @@ fn read_lock(file: &Path) -> Result<Json, String> {
     Ok(lock)
 }
 
+/// Adds an entry to the lock file as it is now: another install may have added its own since this one began.
+fn record(file: &Path, key: String, entry: Json) -> Result<(), String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lock = read_lock(file)?;
+    if let Some(Json::Object(all)) = lock.get_mut("components") {
+        all.retain(|(k, _)| *k != key);
+        all.push((key, entry));
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    super::replace(file, &format!("{}\n", pretty(&lock, 0))).map_err(|e| e.to_string())
+}
+
 fn pretty(v: &Json, depth: usize) -> String {
     match v {
         Json::Object(o) if !o.is_empty() => {
@@ -322,14 +330,16 @@ fn iso(unix: u64) -> String {
 
 /// An item of a `registry.json`.
 fn registered(e: &Json, repo: &str, commit: &str) -> Option<Json> {
-    let text = |k: &str| e.get(k).and_then(|v| match v { Json::Str(s) => Some(s.clone()), Json::Int(_) | Json::Float(_) => Some(v.to_string_value()), _ => None });
+    // (anything that isn't text or a number is as if it weren't there)
+    let said = |v: &Json| match v { Json::Str(s) => Some(s.clone()), Json::Int(_) | Json::Float(_) => Some(v.to_string_value()), _ => None };
+    let text = |k: &str| e.get(k).and_then(said);
     let path = |k: &str, ok: &dyn Fn(&str) -> bool| text(k).map(|f| f.trim_start_matches('/').to_string()).filter(|f| ok(f));
     let file = path("file", &is_component)?;
-    let by = |k: &str| e.get("contributor").and_then(|c| c.get(k)?.as_str().map(str::to_string));
+    let by = |k: &str| e.get("contributor").and_then(|c| c.get(k)).and_then(said);
     let owner = repo.split('/').next().unwrap_or("");
     let asset = |k: &str| path(k, &|f| is_component(f) || is_path(f) && f.ends_with(".md"));
     let website = by("website").or(text("website")).filter(|w| is_web(w));
-    let tags = e.get("tags").and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+    let tags = e.get("tags").and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(said).filter(|t| !t.is_empty()).collect();
     Some(Item {
         name: text("name").unwrap_or_else(|| stem(&file)),
         version: text("version").unwrap_or_else(|| "1.0.0".into()),
@@ -410,6 +420,7 @@ fn in_folders(files: &[&str], repo: &str, commit: &str) -> Vec<Json> {
                         version: "1.0.0".into(),
                         description: format!("Component from {} ({})", repo, path),
                         author: owner.into(),
+                        website: Some(format!("https://github.com/{}", owner)),
                         tags: vec![category.to_lowercase(), if bundle { "bundle" } else { "lyn" }.into()],
                         category,
                         file: path.to_string(),
@@ -592,6 +603,31 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Several at once: each is in the lock file afterwards. And one that is too large for any port.
+    #[test]
+    fn installs_at_the_same_time() {
+        let dir = std::env::temp_dir().join(format!("lyn_remote_at_once_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lyn.json"), "{}").unwrap();
+        let r = RemoteRegistry::default().with_client(OutboundClient::with_mock(|r| {
+            let name = r.url.rsplit('/').next().unwrap_or("").trim_end_matches(".lynrs").to_string();
+            let more = if name == "Large" { "x".repeat(200_000) } else { String::new() };
+            Ok(OutboundResponse { status: 200, headers: vec![], body: format!("pub fn {name}() -> Node {{\n    return (<p>{more}</p>);\n}}\n").into() })
+        }));
+        std::thread::scope(|t| {
+            for i in 0..8 {
+                let (r, dir) = (&r, &dir);
+                t.spawn(move || r.install(dir, &format!("x/Card{i}.lynrs"), "a/b", SHA, None, false).unwrap());
+            }
+        });
+        let lock = Json::parse(&fs::read_to_string(dir.join(LOCK_FILE)).unwrap()).unwrap();
+        assert_eq!(lock["components"].as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), (0..8).map(|i| format!("ui/components/Card{i}.lynrs")).collect::<Vec<_>>());
+        assert!(r.install(&dir, "x/Large.lynrs", "a/b", SHA, None, false).unwrap_err().contains("larger than 200000 bytes"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "nothing half written stays");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A folder has more than what is installed, and names that aren't for us.
     #[test]
     fn a_repository_of_folders() {
@@ -606,6 +642,7 @@ mod tests {
         assert_eq!((text(card, "file"), text(card, "kind"), text(card, "demo"), text(card, "docs"), text(card, "faq"), text(card, "image")), ("Card/component/Card.lyn-ui.json", "bundle", "Card/demo/Demo.lynrs", "Card/docs/README.md", "Card/faq/FAQ.md", "Card/preview/Card.svg"));
         assert_eq!((card["tags"].to_json_string().as_str(), text(card, "website"), text(card, "version")), (r#"["components","bundle","demo","docs","faq"]"#, "https://github.com/ann", "1.0.0"));
         assert_eq!(items[1..].iter().map(|i| format!("{} {}", text(i, "category"), text(i, "name"))).collect::<Vec<_>>(), ["É🫖 Tea", "Component Tea", "General Alone"]);
+        assert_eq!((text(&items[3], "website"), text(&items[3], "contributedAt"), &items[3]["image"]), ("https://github.com/ann", "", &Json::Null));
         // GitHub says no, or something else
         let with = |status: u16, body: &'static str| {
             let files: &'static [(&str, u16, &str)] = Box::leak(Box::new([("/commits/main", 200, r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#), ("?recursive=1", status, body)]));

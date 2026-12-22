@@ -147,11 +147,11 @@ ui/catalog = {
   componentsDir: string, componentsNamespace: string, tables: [string], files: [string]
 }
 ui/remote = {
-  repo: string, branch: string, commit: string, source: string, empty: bool, cached: bool,
+  repo: string, branch: string, commit: string|null, source: string, empty: bool, cached: bool,
   categories: [string], tags: [string],
   items: [{
     name: string, version: string, description: string, category: string, author: string, website: string|null,
-    contributedAt: string|null, tags: [string], file: string, demo: string|null, docs: string|null, faq: string|null,
+    contributedAt: string, tags: [string], file: string, demo: string|null, docs: string|null, faq: string|null,
     image: string|null, imageUrl: string|null, kind: string, installed: bool
   }],
   componentsDir: string, componentsNamespace: string

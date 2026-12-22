@@ -365,8 +365,14 @@ pub(crate) fn components_of(path: &str, source: &str) -> Vec<String> {
     crate::native::items::scan(path, source).funcs.iter().filter(|f| f.is_component()).map(|f| f.name.clone()).collect()
 }
 
+/// The most bytes that a component from elsewhere may have, in every port of Lyn. The bundled ones have a few thousand.
+const MAX_SOURCE: usize = 200_000;
+
 /// Writes a component from elsewhere, once the compiler can read it with the rest of the project.
 pub(crate) fn install_source(project_dir: &Path, name: &str, source: &str, force: bool) -> Result<String, String> {
+    if source.len() > MAX_SOURCE {
+        return Err(format!("{} is larger than {} bytes, the most that a component to install may have", name, MAX_SOURCE));
+    }
     let config = crate::native::settings::load_or_say(project_dir)?;
     inside("components", &config.components)?;
     let dest = UiKit::place(project_dir, name);
@@ -400,18 +406,17 @@ fn write_component(path: &Path, source: &str, force: bool) -> Result<(), String>
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(failed)?;
     }
-    if force {
-        // (a rename replaces what is there, also when it has become a link by now)
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let part = path.with_extension(format!("lynrs.{}-{}.part", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if force { replace(path, source) } else { create_new(path, source) }.map_err(failed)
+}
+
+/// Writes a file that may be there: all of it or nothing. (A rename replaces what is there, also when it is a link by now.)
+pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let part = path.with_extension(format!("{}-{}.part", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let _ = fs::remove_file(&part);
+    create_new(&part, text).and_then(|_| fs::rename(&part, path)).inspect_err(|_| {
         let _ = fs::remove_file(&part);
-        create_new(&part, source).and_then(|_| fs::rename(&part, path)).map_err(|e| {
-            let _ = fs::remove_file(&part);
-            failed(e)
-        })
-    } else {
-        create_new(path, source).map_err(failed)
-    }
+    })
 }
 
 fn create_new(path: &Path, text: &str) -> std::io::Result<()> {

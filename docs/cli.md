@@ -45,7 +45,7 @@ lynrs serve ../shop --port 3000 --host 0.0.0.0
 | `--host` | `127.0.0.1` | `0.0.0.0` lets other computers connect. [Studio](studio.md) and the admin console still answer only this one |
 | `--no-hot` | | Builds the app once and runs it. Changes to files do nothing |
 
-When a build fails, `serve` shows the errors and waits for the next change. With `--no-hot` it ends instead. With `APP_ENV=production` it makes an
+A port that another program has is named before the build: `port 8080 is already in use on 127.0.0.1`. When a build fails, `serve` shows the errors and waits for the next change. With `--no-hot` it ends instead. With `APP_ENV=production` it makes an
 optimized build and works as with `--no-hot`; for a server, use [`lynrs build`](building-and-deploying.md).
 
 The first build of an app takes about ten seconds longer, as it compiles `lyn-rust` too.
@@ -133,7 +133,8 @@ lynrs make:migration orders            # database/migrations/1797537598_orders.s
 ```
 
 - `make:crud` writes a page that lists, adds, changes and deletes the rows of a table, and the migration that makes the table. Types: `string` (also without a type), `text`, `int`, `float`, `bool` and `date`; with `?` (in quotes, for the shell), it may be empty.
-- Without fields, the page has the columns of a table that is there already, but not those named like passwords or tokens. The page needs the permissions `products.view`, `products.save` and `products.delete`: on your computer you have them, other visitors [get them from you](auth-and-middleware.md#permissions).
+- A table that is there already is used as it is, whatever it is called (`make:crud person` finds `people` and `person`), also one that a migration will make. Leave the fields out then: the page has its columns, but not those named like passwords or tokens. It needs an `id` that is a whole number.
+- Nothing is written when the page wouldn't build with the rest of the project. The page needs the permissions `products.view`, `products.save` and `products.delete`: on your computer you have them, other visitors [get them from you](auth-and-middleware.md#permissions).
 - An app without a setup file gets one, `app/boot.rs`, with the function `db()` that the page uses, and so does an app of `lynrs new --minimal` whose setup file you haven't changed. In a setup file of your own, have one [like it](database.md).
 - They write in the folders that `"components"`, `"pages"` and `"migrations"` in [lyn.json](project-structure.md#lynjson) name, and refuse one outside the project.
 - `make:migration` writes a SQL file that makes an empty table: see [Migrations](database.md#migrations).

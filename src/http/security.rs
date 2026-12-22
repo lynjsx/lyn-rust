@@ -18,20 +18,14 @@ pub fn require_secret(secret: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The name or the address of a `Host`. What follows it and isn't a port stays: that makes another name of it.
 pub fn host_without_port(host: &str) -> &str {
     let h = host.trim();
-    if h.starts_with('[') {
-        if let Some(close) = h.find(']') {
-            return &h[..=close];
-        }
-        return h;
+    let end = if h.starts_with('[') { h.find(']').map(|i| i + 1) } else { h.find(':') };
+    match end.map(|i| h.split_at(i)) {
+        Some((name, port)) if port.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) => name,
+        _ => h,
     }
-    if let Some(colon) = h.rfind(':') {
-        if !h[..colon].contains(':') {
-            return &h[..colon];
-        }
-    }
-    h
 }
 
 /// Whether an address is this computer's: 127.0.0.0/8 or ::1, also written ::ffff:127.0.0.1.
@@ -53,15 +47,48 @@ pub(crate) fn is_address_host(host: &str) -> bool {
     address(host_without_port(host)).is_some()
 }
 
-/// The first header that says that a request was passed on by a proxy or a tunnel. Those run on this computer too, and
-/// connect from 127.0.0.1 for a visitor anywhere. A header only makes a visitor less local. `X_Forwarded_For` and
-/// `X.Forwarded.For` count as well: something between may have written them so.
+/// The first header that says that a request was made for somebody elsewhere. A tunnel or a proxy runs on this computer
+/// too, and connects from 127.0.0.1 for a visitor anywhere, so every address that it names has to be this computer's as
+/// well. A header only makes a visitor less local. `X_Forwarded_For` and `X.Forwarded.For` count as well: something
+/// between may have written them so, and a visitor's must not hide the one that a tunnel added.
 pub fn passed_on(req: &Request) -> Option<&str> {
-    const ADDRESSES: [&str; 6] = ["x-real-ip", "x-client-ip", "x-cluster-client-ip", "cf-connecting-ip", "true-client-ip", "fly-client-ip"];
-    req.headers.keys().map(String::as_str).find(|name| {
-        let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-        name == "via" || name == "forwarded" || name.starts_with("cf-") || ["x-forwarded-", "x-original-"].iter().any(|p| name.contains(p)) || ADDRESSES.iter().any(|a| name.ends_with(a))
+    const ADDRESSES: [&str; 8] = ["forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip", "x-client-ip", "x-cluster-client-ip", "fly-client-ip", "x-original-ip"];
+    let host = req.header("host").map(|h| host_without_port(h).to_ascii_lowercase()).unwrap_or_default();
+    let elsewhere = |names: &str| names.split(',').map(unquoted).any(|n| !n.is_empty() && !is_loopback_host(n) && !host_without_port(n).eq_ignore_ascii_case(&host));
+    req.headers.iter().find_map(|(name, value)| {
+        let known: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        let told = match known.as_str() {
+            "forwarded" => value.split([',', ';']).any(|part| match part.split_once('=').map(|(k, v)| (k.trim().to_ascii_lowercase(), v)) {
+                Some((k, v)) if k == "for" => !is_own_address(v),
+                Some((k, v)) if k == "host" => elsewhere(v),
+                Some(_) => false,
+                None => !part.trim().is_empty(),
+            }),
+            // (the name that the visitor used, when a tunnel asks for localhost)
+            "x-forwarded-host" | "x-original-host" => elsewhere(value),
+            _ if ADDRESSES.iter().any(|a| known.ends_with(a)) => !value.split(',').all(is_own_address),
+            // Cloudflare's tunnel can be set to leave the address out, and still says these
+            _ => known.starts_with("cf-"),
+        };
+        told.then_some(name.as_str())
     })
+}
+
+fn unquoted(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '"'])
+}
+
+/// Whether what a proxy says is an address of this computer: one address, maybe with a port. Anything more isn't: a quote
+/// that the visitor left open can swallow what the proxy added after it.
+fn is_own_address(said: &str) -> bool {
+    let said = unquoted(said);
+    let (at, port) = match said.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        Some(parts) => parts,
+        None if said.matches(':').count() == 1 => said.split_at(said.find(':').unwrap_or(said.len())),
+        None => (said, ""),
+    };
+    let port = port.is_empty() || port.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    said.is_empty() || port && !at.contains(['[', ']']) && (at.eq_ignore_ascii_case("localhost") || is_loopback_ip(at))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,10 +101,10 @@ pub enum DevRefusal {
 
 /// Gate protecting Studio, HMR, and dev quick-login (H-01):
 /// - Real socket peer must be loopback
-/// - No header of a proxy or a tunnel (`passed_on`). What passes on no address can't be told from a browser on this
+/// - No header of a proxy or a tunnel names somebody elsewhere (`passed_on`). What passes on no address can't be told from a browser on this
 ///   computer: raw TCP (`ssh -R`, `ngrok tcp`), and a proxy that isn't set to say for whom it asks
 /// - `Host` header (when present) must be loopback (DNS rebinding defense)
-/// - `Sec-Fetch-Site` must not be `cross-site`
+/// - `Sec-Fetch-Site` must not be `cross-site`, nor anything that no browser says
 /// - `Origin` (when present) must be a loopback origin (never `null` or foreign site)
 pub fn dev_request_refusal(req: &Request) -> Option<DevRefusal> {
     dev_request_refusal_as(req, &[])
@@ -97,8 +124,8 @@ pub fn dev_request_refusal_as(req: &Request, names: &[String]) -> Option<DevRefu
             return Some(DevRefusal::ForeignHost);
         }
     }
-    if let Some(sfs) = req.header("sec-fetch-site") {
-        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+    if let Some(site) = req.header("sec-fetch-site") {
+        if !["same-origin", "same-site", "none", ""].contains(&site.trim().to_ascii_lowercase().as_str()) {
             return Some(DevRefusal::CrossSite);
         }
     }
@@ -388,7 +415,7 @@ mod tests {
         for host in ["localhost", "LOCALHOST:8080", "a.localhost", "127.0.0.1:80", "127.8.9.10", "[::1]", "[::1]:80", "::1"] {
             assert!(is_loopback_host(host), "{host}");
         }
-        for host in ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test", "192.168.1.5", "0.0.0.0", "[2001:db8::1]"] {
+        for host in ["", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test", "localhost:80x", "localhost:80\u{fffd}", "localhost:80:90", "[::1].evil.test", "[::1]:x", "192.168.1.5", "0.0.0.0", "[2001:db8::1]"] {
             assert!(!is_loopback_host(host), "{host}");
         }
         for (host, yes) in [("192.168.1.5:80", true), ("[2001:db8::1]:80", true), ("10.0.0.1.evil.test", false), ("", false)] {
@@ -408,21 +435,64 @@ mod tests {
             }
             dev_request_refusal_as(&r, &["abc.example-tunnel.dev".into()])
         };
+        const TUNNEL: &str = "abc.example-tunnel.dev";
         for name in [
-            "X-Forwarded-For", "X_Forwarded_For", "X.Forwarded.For", "x-forwarded_for", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server", "Forwarded", "Via", "X-Real-IP", "X_REAL_IP",
-            "CF-Connecting-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "Fly-Client-IP", "X-AX-Forwarded-For",
-            "X-Original-Forwarded-For", "X-Original-Host", "X-Original-URL", "CF-Ray", "CF_Visitor",
+            "X-Forwarded-For", "X_Forwarded_For", "X.Forwarded.For", "x-forwarded_for", "X-Real-IP", "X_REAL_IP", "CF-Connecting-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "Fly-Client-IP",
+            "X-AX-Forwarded-For", "X-Original-Forwarded-For", "X-Envoy-X-Real-IP",
         ] {
-            for value in ["203.0.113.9", "127.0.0.1", "127.0.0.1, 203.0.113.9", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\"", "unknown", ""] {
+            for value in [
+                "203.0.113.9", "203.0.113.9:4711", "127.0.0.1, 203.0.113.9", "203.0.113.9, 127.0.0.1", "2001:db8::7", "[2001:db8::7]:4711", "[2001:db8::7]", "::ffff:10.0.0.1", "0.0.0.0", "unknown", "_hidden", "localhost.evil.test",
+                "127.0.0.1:", "127.0.0.1:80x", "127.0.0.1:80:90", "127.0.0.1 203.0.113.9", "[::1", "::1]", "[[::1]]", "[::1]x", "[::1]:", "127.0.0.1\0", "127.0.0.1;", "\u{fffd}", "127.1",
+            ] {
                 assert_eq!(asked("127.0.0.1", &[(name, value)]), Some(DevRefusal::Proxied), "{name}: {value}");
             }
-            assert_eq!(asked("127.0.0.1", &[(name, "203.0.113.9"), ("Host", "abc.example-tunnel.dev")]), Some(DevRefusal::Proxied), "a name that is allowed isn't a visitor who is: {name}");
+            // A proxy of the developer's own, for the developer
+            for value in ["127.0.0.1", "127.0.0.1:4711", "::1", "[::1]:4711", "[::1]", "::ffff:127.0.0.1", "127.8.9.10, ::1", "localhost", " \"127.0.0.1\" ", "", " ", ",", "127.0.0.1,"] {
+                assert_eq!(asked("127.0.0.1", &[(name, value)]), None, "{name}: {value}");
+                assert_eq!(asked("192.168.1.20", &[(name, value)]), Some(DevRefusal::NotLoopbackPeer), "a header lets nobody in: {name}: {value}");
+            }
+            assert_eq!(asked("127.0.0.1", &[(name, "203.0.113.9"), ("Host", TUNNEL)]), Some(DevRefusal::Proxied), "a name that is allowed isn't a visitor who is: {name}");
+        }
+        // One header beside another, whatever their order
+        for (a, b) in [("X-Forwarded-For", "X_Forwarded_For"), ("X-Forwarded-For", "X-Real-IP"), ("A", "X-Forwarded-For")] {
+            for headers in [[(a, "127.0.0.1"), (b, "203.0.113.9")], [(b, "203.0.113.9"), (a, "127.0.0.1")]] {
+                assert_eq!(asked("127.0.0.1", &headers), Some(DevRefusal::Proxied), "{headers:?}");
+            }
+        }
+        for (value, told) in [
+            ("for=203.0.113.9", true), ("For=\"203.0.113.9:4711\"", true), ("for = 203.0.113.9", true), ("for=\"[2001:db8::7]\"", true), ("for=127.0.0.1, for=203.0.113.9;proto=https", true), ("proto=https;for=unknown", true),
+            ("for=\"127.0.0.1:, for=\"203.0.113.9:4711\"", true), ("for=\"[::1], for=\"[2001:db8::7]:4711\"", true), ("for=\"127.0.0.1", false), ("203.0.113.9", true), ("host=abc.example-tunnel.dev", true),
+            ("for=127.0.0.1", false), ("for=\"[::1]:4711\";host=\"localhost:8080\";proto=http;by=203.0.113.43", false), ("for=127.0.0.1;", false), ("", false),
+        ] {
+            assert_eq!(asked("127.0.0.1", &[("Forwarded", value)]), told.then_some(DevRefusal::Proxied), "Forwarded: {value}");
+        }
+        for name in ["X-Forwarded-Host", "X_Forwarded_Host", "X-Original-Host"] {
+            for (value, told) in [(TUNNEL, true), ("localhost, abc.example-tunnel.dev", true), ("192.168.1.20:8080", true), ("localhost:8080", false), ("app.localhost", false), ("[::1]:80", false), ("\"127.0.0.1\", localhost", false), ("", false)] {
+                assert_eq!(asked("127.0.0.1", &[(name, value)]), told.then_some(DevRefusal::Proxied), "{name}: {value}");
+            }
+            assert_eq!(asked("127.0.0.1", &[(name, "ABC.example-tunnel.dev:443"), ("Host", TUNNEL)]), None, "the name that was asked for, which is allowed");
+        }
+        for name in ["CF-Ray", "CF_Visitor", "Cf-Ipcountry"] {
+            assert_eq!(asked("127.0.0.1", &[(name, "x")]), Some(DevRefusal::Proxied), "{name}");
         }
         assert_eq!(asked("192.168.1.20", &[]), Some(DevRefusal::NotLoopbackPeer));
         assert_eq!(asked("", &[]), Some(DevRefusal::NotLoopbackPeer));
-        for headers in [&[][..], &[("Host", "abc.example-tunnel.dev")], &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")], &[("X-Requested-With", "x"), ("Trivia", "y"), ("Accept", "*/*")]] {
+        for headers in [&[][..], &[("Host", "abc.example-tunnel.dev")], &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")], &[("X-Requested-With", "x"), ("Via", "1.1 caddy"), ("X-Forwarded-Proto", "http"), ("X-Forwarded-Port", "80"), ("X-Forwarded-Server", "mine"), ("Accept", "*/*")]] {
             assert_eq!(asked("::1", headers), None, "{headers:?}");
         }
-        assert_eq!(asked("127.0.0.1", &[("Host", "evil.test")]), Some(DevRefusal::ForeignHost));
+        for host in ["evil.test", "\u{fffd}", "localhost\u{fffd}", "local\0host", "localhost, evil.test", "[::1", ""] {
+            assert_eq!(asked("127.0.0.1", &[("Host", host)]), Some(DevRefusal::ForeignHost), "{host:?}");
+        }
+        for (name, values) in [
+            ("Origin", &["null", "", "\u{fffd}", "https://evil.test", "http://localhost\u{fffd}", "http://localhost:8080\u{fffd}", "http://localhost.evil.test:8080", "localhost:8080", "http://", "http://localhost@evil.test"][..]),
+            ("Sec-Fetch-Site", &["cross-site", "Cross-Site", "\u{fffd}", "cross-site\u{fffd}", "same-origin, cross-site", "same-origin\0"]),
+        ] {
+            for v in values {
+                assert_eq!(asked("127.0.0.1", &[(name, v)]), Some(DevRefusal::CrossSite), "{name}: {v:?}");
+            }
+        }
+        for v in ["same-origin", "same-site", "none"] {
+            assert_eq!(asked("127.0.0.1", &[("Sec-Fetch-Site", v)]), None, "{v}");
+        }
     }
 }

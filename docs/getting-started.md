@@ -144,8 +144,8 @@ file's own.
 
 [Project Structure](project-structure.md#lynjson) says more about each.
 
-Another key, or a file that isn't valid JSON, is an error: `lyn.json:2:26: this isn't valid JSON: there must be no comma before }`. The built app doesn't start with one
-either. Without a `lyn.json`, the defaults count.
+A key with a wrong value is named, and its default is used. A file that isn't valid JSON is an error, `lyn.json:2:26: this isn't valid JSON: there must be no comma before }`, and so is a wrong `sources` or `bootstrap`: the
+built app doesn't start with one either. Without a `lyn.json`, the defaults count.
 
 ## The setup file
 
