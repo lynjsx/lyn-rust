@@ -1,7 +1,12 @@
 {
-  "sources": { "ui": "site" },
-  "cache": ".lyn-cache",
+  "name": "Tea shop",
+  "sources": { "ui": "" },
   "pages": "ui/pages",
+  "components": "ui/components",
   "public": "public",
-  "navigation": "spa"
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
 }

@@ -1,4 +1,4 @@
-//! Who is signed in: a cookie with the user's id, signed with APP_SECRET.
+//! Who is signed in: a cookie with the user's id, signed with APP_KEY.
 
 use lyn::Request;
 use lyn::auth::AuthManager;
@@ -17,9 +17,9 @@ pub struct Session {
 
 impl Session {
     pub fn new(cookie: &'static str, env: &Env, production: bool) -> Result<Self, String> {
-        let secret = match env.get("APP_SECRET").filter(|s| !s.is_empty()) {
+        let secret = match env.app_key() {
             Some(s) => s,
-            None if production => return Err("APP_SECRET is missing: `lynrs service:keygen` makes one".into()),
+            None if production => return Err("APP_KEY is missing: `lynrs service:keygen` makes one".into()),
             None => "only for development, where nobody else signs in".into(),
         };
         Ok(Self { cookie, tokens: AuthManager::new(&secret, production)?, demo: !production })

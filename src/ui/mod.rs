@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use crate::compiler::LynConfig;
 use crate::json::Json;
 
-mod crud;
+pub(crate) mod crud;
 pub mod remote;
 
 pub use crud::Crud;
@@ -205,6 +205,15 @@ pub fn Modal(title: &str) -> Node {
     },
 ];
 
+/// A folder of lyn.json that something is written to: one of the project's own.
+pub fn inside<'a>(key: &str, folder: &'a str) -> Result<&'a Path, String> {
+    let path = Path::new(folder);
+    if folder.is_empty() || !path.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return Err(format!("lyn.json: \"{}\": {:?} is not a folder of the project, so nothing is written there", key, folder));
+    }
+    Ok(path)
+}
+
 pub struct UiKit;
 
 impl UiKit {
@@ -229,6 +238,7 @@ impl UiKit {
     }
 
     pub fn add_to_project(project_dir: &Path, name: &str, force: bool) -> Result<String, String> {
+        inside("components", &LynConfig::load(project_dir).components)?;
         let comp = Self::find(name).ok_or_else(|| format!("Unknown UI Kit component '{}'", name))?;
         let dest = Self::place(project_dir, comp.name);
         write_component(&dest, comp.source, force)?;
@@ -341,6 +351,7 @@ pub(crate) fn components_of(path: &str, source: &str) -> Vec<String> {
 
 /// Writes a component from elsewhere, once the compiler can read it with the rest of the project.
 pub(crate) fn install_source(project_dir: &Path, name: &str, source: &str, force: bool) -> Result<String, String> {
+    inside("components", &LynConfig::load(project_dir).components)?;
     let dest = UiKit::place(project_dir, name);
     let config = LynConfig::load(project_dir);
     let rel = dest.strip_prefix(project_dir).unwrap_or(&dest).to_string_lossy().replace('\\', "/");

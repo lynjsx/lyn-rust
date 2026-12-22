@@ -1479,7 +1479,17 @@ impl Store {
 
     /// The signed-in member, also one whose application waits.
     pub fn resolve_member(&self, req: &Request) -> Option<Json> {
-        self.state.lock().ok()?.member_by_id(self.session.user(req)?).cloned()
+        let st = self.state.lock().ok()?;
+        match req.acting_as() {
+            // (Studio's Account Impersonation, on a developer's computer, says an email)
+            Some(email) => st.members.iter().find(|m| j_str(m, "email") == email).cloned(),
+            None => st.member_by_id(self.session.user(req)?).cloned(),
+        }
+    }
+
+    /// Everybody who may sign in.
+    pub fn accounts(&self) -> Vec<Json> {
+        self.read(|c| c.members.iter().filter(|m| j_str(m, "status") == "active").cloned().collect())
     }
 
     fn require_active_member(&self, req: &Request) -> Option<Json> {

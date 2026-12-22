@@ -85,7 +85,7 @@ pub fn Insights(req: &Request) -> Node {
                         <h2>Scheduled Cron Tasks</h2>
                         {if is_allowed("insights.run_cron") { <button type="button" class="btn btn-sm btn-ghost" onClick={do_run_cron}>▶ Run Now</button> }}
                     </div>
-                    <p class="small muted">Registered in <code>setup.rs</code> (<code>lynrs schedule:list</code> / <code>lynrs schedule:run</code>)</p>
+                    <p class="small muted">Registered in <code>app/boot.rs</code> (<code>lynrs schedule:list</code> / <code>lynrs schedule:run</code>)</p>
                     <div class="cron-list">
                         {data.scheduled_tasks.iter().map(|c| (
                             <div key={c.name} class="cron-row">

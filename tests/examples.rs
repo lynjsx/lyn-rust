@@ -69,12 +69,12 @@ fn taskboard() {
     let admin = &["X-Lyn-Admin: 1", "Content-Type: application/json"];
     let (status, _, schema) = s.ask("GET", "/_lyn/admin/api/schema", admin, "");
     assert!(status == 200 && schema.contains("tasks_csv_import"), "{schema}");
-    let csv = r#"{"id":"tasks_csv_import","args":{"csv":"title,priority,col\nImported,high,todo\n,high,todo\nBad,asap,todo\n"}}"#;
+    let csv = r#"{"id":"admin_rpc:tasks_csv_import","args":{"csv":"title,priority,col\nImported,high,todo\n,high,todo\nBad,asap,todo\n"}}"#;
     let (status, _, body) = s.ask("POST", "/_lyn/admin/api/invoke", admin, csv);
-    assert_eq!((status, Json::parse(&body).unwrap()["data"]["imported"].as_i64()), (200, Some(1)), "{body}");
+    assert_eq!((status, Json::parse(&body).unwrap()["result"]["imported"].as_i64()), (200, Some(1)), "{body}");
     s.has("/", &["Imported"]);
 
-    assert!(s.get("/_lyn/studio/api/overview").1.contains("Lyn-Rust"));
+    assert!(s.get("/_lyn/studio/api/overview").1.contains("\"id\":\"lyn-rust\""));
 }
 
 #[cfg(feature = "sqlite")]
@@ -141,15 +141,23 @@ fn kanban() {
 
     let admin = &["X-Lyn-Admin: 1", "Content-Type: application/json"];
     assert!(s.ask("GET", "/_lyn/admin/api/schema", admin, "").2.contains("Workspace Health"));
-    let (_, _, body) = s.ask("POST", "/_lyn/admin/api/invoke", admin, r#"{"id":"sf_import_users","args":{"csv":"name,email,role,title\nNew,new@sprintflow.io,member,QA"}}"#);
-    assert_eq!(Json::parse(&body).unwrap()["data"]["imported"].as_i64(), Some(1), "{body}");
+    let (_, _, body) = s.ask("POST", "/_lyn/admin/api/invoke", admin, r#"{"id":"admin_rpc:sf_import_users","args":{"csv":"name,email,role,title\nNew,new@sprintflow.io,member,QA"}}"#);
+    assert_eq!(Json::parse(&body).unwrap()["result"]["imported"].as_i64(), Some(1), "{body}");
+
+    // Studio's Account Impersonation: the app takes the visitor for the one who was picked
+    let studio = &["X-Lyn-Studio: 1", "Content-Type: application/json"];
+    assert!(s.get("/_lyn/studio/api/impersonation").1.contains(r#""id":"nadia@sprintflow.io""#));
+    let (status, head, body) = s.ask("POST", "/_lyn/studio/api/impersonation/start", studio, r#"{"id":"lucas@sprintflow.io"}"#);
+    assert_eq!(status, 200, "{body}");
+    let lucas = format!("Cookie: {}", head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap());
+    assert_eq!(s.rpc("create_sprint", r#"[1,"Mine","","",""]"#, &[&lucas]).0, 403);
 
     // In production nobody is signed in before they sign in, or becomes another; admins of the app are the Console's
     let s = Server::start("examples/kanban", &[("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]);
     assert_eq!(s.get("/").0, 302);
     assert!(!s.has("/login", &["Sign In"]).contains("maya@sprintflow.io\\\""));
     assert_eq!(s.rpc("switch_user", "[1]", &[]).0, 403);
-    for (who, status) in [("maya", 200), ("lucas", 401)] {
+    for (who, status) in [("maya", 200), ("lucas", 403)] {
         let (_, head, _) = s.ask("POST", "/_lyn/rpc", &h, &format!(r#"{{"fn":"sign_in_user","args":["{who}@sprintflow.io","demo1234"]}}"#));
         let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
         assert_eq!(s.ask("GET", "/_lyn/admin/api/schema", &["X-Lyn-Admin: 1", &format!("Cookie: {cookie}")], "").0, status, "{who}");

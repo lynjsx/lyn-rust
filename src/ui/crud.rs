@@ -143,6 +143,17 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
 }
 "#;
 
+/// The one of an app that `lynrs new --minimal` made
+pub(crate) const SETUP_WITHOUT_DATABASE: &str = r#"// What the app does before it serves: named by "bootstrap" in lyn.json
+use lyn::Setup;
+
+pub fn setup(s: &mut Setup) -> Result<(), String> {
+    // Who is asking, middlewares, the database: see docs/getting-started.md
+    let _ = s;
+    Ok(())
+}
+"#;
+
 /// `OrderItem`, `order_items` or `Order items`, as the name of a table or of one of its rows.
 fn snake(name: &str) -> String {
     let mut out = String::new();
@@ -192,7 +203,10 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
     let mut write: Vec<(PathBuf, String)> = Vec::new();
     match bootstrap {
         Some(b) => {
-            if !fs::read_to_string(dir.join(&b)).is_ok_and(|t| t.contains("pub fn db(")) {
+            let now = fs::read_to_string(dir.join(&b)).unwrap_or_default();
+            if now == SETUP_WITHOUT_DATABASE {
+                write.push((dir.join(&b), SETUP.into())); // (nobody has written in it yet)
+            } else if !now.contains("pub fn db(") {
                 return Err(format!("{} needs a `pub fn db() -> &'static Connection`, which the page asks for the database: see docs/database.md", b));
             }
         }
@@ -210,7 +224,7 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
     }
     if new {
         let end = format!("_create_{}.sql", table);
-        let folder = dir.join(&lyn.migrations);
+        let folder = dir.join(super::inside("migrations", &lyn.migrations)?);
         let old = fs::read_dir(&folder).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().ends_with(&end));
         let path = old.map_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)), |e| e.path());
         write.push((path, migration(&table, &fields)));

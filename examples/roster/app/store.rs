@@ -258,8 +258,12 @@ impl Store {
 
     /// The signed-in user.
     pub fn resolve_user(&self, req: &Request) -> Option<Json> {
-        let id = self.session.user(req)?;
-        let row = self.db.query_one("SELECT id, name, email, role, title FROM employees WHERE id = ? AND active = 1", &[SqlValue::Int(id)]).ok()??;
+        // (Studio's Account Impersonation, on a developer's computer, says an email)
+        let (by, who) = match req.acting_as() {
+            Some(email) => ("email", SqlValue::from(email)),
+            None => ("id", SqlValue::Int(self.session.user(req)?)),
+        };
+        let row = self.db.query_one(&format!("SELECT id, name, email, role, title FROM employees WHERE {by} = ? AND active = 1"), &[who]).ok()??;
         Some(row_to_json_obj(&row))
     }
 

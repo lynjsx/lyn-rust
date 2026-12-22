@@ -2,6 +2,8 @@
 //! Commands: new, serve, check, list, compile, build, cache, clear, test, migrate*,
 //! queue:*, schedule:*, split:plan, service:keygen, lsp, make*, ui:*, version, help.
 
+mod scaffold;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use crate::crypto::random_hex;
 use crate::json::Json;
 use crate::lsp::LspServer;
 use crate::service::SplitPlan;
-use crate::ui::{UiKit, BUILTIN_COMPONENTS};
+use crate::ui::{inside, UiKit, BUILTIN_COMPONENTS};
 
 pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
     if args.len() < 2 {
@@ -76,10 +78,11 @@ Usage:
 
 Commands:
   new <dir> [--minimal|--api] [--force]          Scaffold a new Lyn-Rust application
-  serve [target] [--host 127.0.0.1] [--port 8080] [--no-hot] [--split [--replicas 1]]
+  serve [target] [--host 127.0.0.1] [--port N] [--no-hot] [--split [--replicas 1]]
                                                  Build the project's app, run it, and build it again when a file
                                                  changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin).
                                                  With --no-hot, and in production, it builds and runs it once
+                                                 (without --port: APP_PORT, "port" in lyn.json, or 8080)
   check [target] [--full] [--format=text|github|json]
                                                  Check all .lynrs files & routes; with --full, rustc's errors too
   list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
@@ -88,14 +91,15 @@ Commands:
   cache [target] / clear [target]                Write the app's Rust into .lyn-cache/app, or delete .lyn-cache/
   test [target]                                  The same as check --full
   migrate[:status|:rollback] [target]            Run the .sql files of database/migrations on the app's database
-                                                 (DB_PATH, or app.db), list them, or undo the last batch
+                                                 ("database" in lyn.json, or DB_PATH), list them, or undo the last batch
   queue:work|status|failed|retry [target]        Run or list the jobs of the app's queue
   schedule:list|run|work [target]                List the app's scheduled tasks, run those due now, or keep running them
   split:plan [target] [--port 8080] [--replicas 1] [--json]
                                                  Print microservice worker commands & LYN_SPLIT_SERVICES
-  service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_SECRET
+  service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_KEY
   lsp                                            Start built-in LSP 3.17 stdio Language Server
-  make <folder/Name> [--island] [--force]        Write a component: ui/<folder>/<Name>.lynrs
+  make <Name> [--island] [--force]               Write a component: ui/components/<Name>.lynrs ("components" in
+                                                 lyn.json); make <folder/Name> writes ui/<folder>/<Name>.lynrs
   make:migration <name> [--force]                Write a migration
   make:crud <name> [title price:float ...]       Write a page that lists, adds, changes and deletes, and its table
   ui:list|add|export|install [--force]           Manage built-in & shareable .lyn-ui.json UI Kit components
@@ -161,114 +165,7 @@ fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
 }
 
 fn cmd_new(args: &[String], out: &mut dyn Write) -> u8 {
-    new_app(args, random_hex(32), out)
-}
-
-fn new_app(args: &[String], secret: std::io::Result<String>, out: &mut dyn Write) -> u8 {
-    let dir = first_positional(args, "");
-    if dir.is_empty() {
-        let _ = writeln!(out, "Usage: lynrs new <dir> [--minimal|--api] [--force]");
-        return 1;
-    }
-    let force = has_flag(args, "--force");
-    let preset = if has_flag(args, "--minimal") {
-        "minimal"
-    } else if has_flag(args, "--api") {
-        "api"
-    } else {
-        "fullstack"
-    };
-
-    let root = Path::new(dir);
-    if root.exists() && !force {
-        if fs::read_dir(root).map(|mut d| d.next().is_some()).unwrap_or(false) {
-            let _ = writeln!(out, "Directory '{}' already exists and is not empty (pass --force).", dir);
-            return 1;
-        }
-    }
-
-    // (never a secret that others could know)
-    let app_secret = match secret {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = writeln!(out, "[lynrs] could not make a secret for {}/.env: {}", dir, e);
-            return 1;
-        }
-    };
-    let mut failed = Vec::new();
-    let mut write = |name: &str, text: &str| {
-        if let Err(e) = write_new(&root.join(name), text, true) {
-            failed.push(e);
-        }
-    };
-    write(
-        "lyn.json",
-        "{\n  \"sources\": { \"ui\": \"app\" },\n  \"cache\": \".lyn-cache\",\n  \"pages\": \"ui/pages\",\n  \"public\": \"public\",\n  \"navigation\": \"spa\"\n}\n",
-    );
-    write(".env", &format!("LYN_ENV=development\nAPP_SECRET={}\n", app_secret));
-    write(
-        ".gitignore",
-        ".env\n.env.*\n!.env.example\n*.db\n*.db-shm\n*.db-wal\n*.sqlite\n*.pem\n*.key\n.lyn-cache/\n/storage/\n/target/\n",
-    );
-    write(
-        "public/style.css",
-        "body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#0f172a}button{padding:.5rem 1rem;border-radius:6px;border:1px solid #cbd5e1;cursor:pointer}\n",
-    );
-
-    let index_src = match preset {
-        "api" => r#"#[route("GET", "/api/health")]
-pub fn health() -> &'static str {
-    "ok"
-}
-
-#[route("GET", "/")]
-pub fn Index() -> Node {
-    return (
-        <main>
-            <h1>Lyn-Rust API Starter</h1>
-            <p>Check <code>/api/health</code> or open <code>/_lyn/studio</code>.</p>
-        </main>
-    );
-}
-"#,
-        "minimal" => r#"#[route("GET", "/")]
-pub fn Index() -> Node {
-    let mut count = state(0);
-    return (
-        <main>
-            <h1>Hello Lyn-Rust (.lynrs)</h1>
-            <p>Count: {count}</p>
-            <button onClick={|| count += 1}>Increment</button>
-        </main>
-    );
-}
-"#,
-        _ => r#"pub fn save_name(name: &str) -> String {
-    format!("Saved {}!", name.to_uppercase())
-}
-
-#[route("GET", "/")]
-pub fn Index() -> Node {
-    let mut name = state("Rustacean");
-    let mut status = state("");
-    return (
-        <main>
-            <h1>Hello, {name}!</h1>
-            <input value={name} onInput={|e| name = e.target.value} />
-            <button onClick={|| status = save_name(name)}>Save via RPC</button>
-            <p>{status}</p>
-        </main>
-    );
-}
-"#,
-    };
-    write("ui/pages/index.lynrs", index_src);
-    if let Some(e) = failed.first() {
-        let _ = writeln!(out, "[lynrs] {}", e);
-        return 1;
-    }
-    let _ = writeln!(out, "Scaffolded Lyn-Rust ({}) project in {}", preset, dir);
-    0
+    scaffold::new_app(args, random_hex(32), out)
 }
 
 fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
@@ -691,6 +588,7 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
         return 1;
     }
     let force = has_flag(args, "--force");
+    let config = LynConfig::load(Path::new("."));
     match cmd {
         "make:crud" => match UiKit::generate_crud_with(Path::new("."), name, &args.iter().filter(|a| !a.starts_with("--")).skip(1).cloned().collect::<Vec<_>>(), force) {
             Ok(files) => {
@@ -707,7 +605,7 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
         "make:migration" => {
             let table = name.to_ascii_lowercase();
             let r = plain(&table).and_then(|_| {
-                let path = Path::new("database/migrations").join(format!("{}_{}.sql", crate::http::middleware::now_unix(), table));
+                let path = inside("migrations", &config.migrations)?.join(format!("{}_{}.sql", crate::http::middleware::now_unix(), table));
                 let text = format!("-- {0}\nCREATE TABLE {0} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT\n);\n\n-- down\nDROP TABLE {0};\n", table);
                 write_new(&path, &text, force).map(|_| path)
             });
@@ -715,7 +613,9 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
         }
         _ => {
             let r = name.split('/').try_for_each(plain).and_then(|_| {
-                let path = Path::new("ui").join(format!("{}.lynrs", name));
+                let ui = config.sources.keys().next().map_or("ui", String::as_str);
+                let folder = if name.contains('/') { inside("sources", ui)? } else { inside("components", &config.components)? };
+                let path = folder.join(format!("{}.lynrs", name));
                 let last = name.rsplit('/').next().unwrap_or("");
                 let comp = format!("{}{}", last[..1].to_ascii_uppercase(), &last[1..]);
                 let text = if has_flag(args, "--island") {
@@ -797,7 +697,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lyn_new_{}", std::process::id()));
         let args = [dir.to_string_lossy().into_owned()];
         let mut out = Vec::new();
-        assert_eq!(new_app(&args, Err(std::io::Error::other("no random numbers")), &mut out), 1);
+        assert_eq!(scaffold::new_app(&args, Err(std::io::Error::other("no random numbers")), &mut out), 1);
         assert!(String::from_utf8_lossy(&out).contains("no random numbers") && !dir.exists());
         // (and one that was made that way isn't taken in production)
         assert!(Env::check_secret(&"0".repeat(64), true).is_err());
