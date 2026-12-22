@@ -363,8 +363,11 @@ fn a_made_page_keeps_its_rows() {
     let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     db.exec("CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, \"group\" TEXT, \"values\" INT, \"error\" REAL); CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE news (id INTEGER PRIMARY KEY, title TEXT NOT NULL, hot BOOLEAN)").unwrap();
     db.exec("CREATE TABLE nodes (id INTEGER PRIMARY KEY, rows TEXT, editing INT, clear TEXT, save TEXT, remove TEXT, n REAL); CREATE TABLE results (id INTEGER PRIMARY KEY, string TEXT)").unwrap();
+    // (and whose key is a text, or a number that SQLite doesn't give)
+    db.exec("CREATE TABLE lands (\"group\" TEXT PRIMARY KEY, name TEXT NOT NULL, eu BOOLEAN) WITHOUT ROWID; CREATE TABLE \"order-items\" (id INT PRIMARY KEY, name TEXT); CREATE TABLE rooms (id INTEGER PRIMARY KEY, name TEXT) WITHOUT ROWID; CREATE TABLE tokens (id VARCHAR(36) PRIMARY KEY, name TEXT)").unwrap();
+    db.exec("INSERT INTO lands VALUES ('NO', 'Norway', 0); INSERT INTO \"order-items\" VALUES (7, 'cup'), (NULL, 'lost'); INSERT INTO tokens VALUES (NULL, 'lost')").unwrap();
     drop(db);
-    for table in ["order", "Staff", "news", "node", "results"] {
+    for table in ["order", "Staff", "news", "node", "results", "land", "OrderItem", "room", "tokens"] {
         let (fine, said) = says(&["make:crud", table]);
         assert!(fine && !said.contains(".sql"), "{table}: {said}");
     }
@@ -385,7 +388,19 @@ fn a_made_page_keeps_its_rows() {
     assert_eq!(s.rpc("save_order", r#"[0,"tea & \"cups\"","3","0.5"]"#, &[]), (200, r#"{"ok":true,"result":[{"id":1,"group":"tea & \"cups\"","values":3,"error":0.5}]}"#.into()));
     assert_eq!((s.rpc("save_order", r#"[1,"","4","1"]"#, &[]).0, s.rpc("delete_order", "[1]", &[]).1), (200, r#"{"ok":true,"result":[]}"#.into()));
     assert!(s.rpc("save_node", r#"[0,"a","1","b","c","d","1.5"]"#, &[]).1.contains(r#""rows":"a","editing":1,"clear":"b""#));
-    for page in ["order", "staff", "news", "node", "results"] {
+    let land = |f: &str, args: &str| s.rpc(f, args, &[]);
+    assert_eq!(land("save_land", r#"["","SE"," Sweden",true]"#), (200, r#"{"ok":true,"result":[{"id":"NO","name":"Norway","eu":false},{"id":"SE","name":"Sweden","eu":true}]}"#.into()));
+    assert!(land("save_land", r#"["","SE","Sweden",true]"#).1.contains("There is one with this Group already"));
+    assert!(land("save_land", &format!(r#"["","{}","Sweden",true]"#, "é".repeat(256))).1.contains("Group is too long"));
+    assert_eq!((land("save_land", r#"["FI","","Finland",true]"#).0, land("save_land", "[0,1,2,3]").0), (404, 422));
+    assert_eq!(land("save_land", r#"["NO","XX","Noreg <3",false]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false},{"id":"SE","name":"Sweden","eu":true}]}"#);
+    assert_eq!(land("delete_land", r#"["SE"]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false}]}"#);
+    s.has("/land", &["<th>Group</th>", "<td>NO</td>", "<td>Noreg &lt;3</td>"]);
+    assert_eq!(land("save_order_item", r#"[0,"tea"]"#).1, r#"{"ok":true,"result":[{"id":8,"name":"tea"},{"id":7,"name":"cup"}]}"#);
+    assert_eq!((land("save_room", r#"[0,"a"]"#).0, land("save_room", r#"[0,"b"]"#).1), (200, r#"{"ok":true,"result":[{"id":2,"name":"b"},{"id":1,"name":"a"}]}"#.into()));
+    let made = lyn::Json::parse(&land("save_token", r#"["","","mine"]"#).1).unwrap();
+    assert!(made["result"].as_array().unwrap().len() == 1 && made["result"][0]["id"].as_str().is_some_and(|id| id.len() == 32), "{made:?}");
+    for page in ["order", "staff", "news", "node", "results", "land", "order_item", "room", "tokens"] {
         s.has(&format!("/{page}"), &["<h1>", "<th>"]);
     }
     // Nobody from elsewhere may see or change them, until the app has users

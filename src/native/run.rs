@@ -774,6 +774,11 @@ mod tests {
         assert_eq!(ran("(sleep 0.8; echo x > late) & while true; do echo 0123456789; done", 20_000, 5_000).unwrap_err(), "it said more than 5000 bytes");
         left("after it said too much");
         assert!(start.elapsed() < Duration::from_secs(15));
+        // One that got away, into a group of its own, isn't waited for
+        let start = Instant::now();
+        assert_eq!(ran("set -m; sleep 4 & echo done", 20_000, 100).unwrap().stdout, b"done\n");
+        assert_eq!(ran("set -m; sleep 4 & set +m; sleep 30", 200, 100).unwrap_err(), "it took more than 0.2 seconds");
+        assert!(start.elapsed() < Duration::from_secs(3));
         assert!(ran("echo 0123456789 >&2", 20_000, 5).unwrap_err().contains("more than 5 bytes"), "too much, and over already");
         let o = ran("i=0; while [ $i -lt 9000 ]; do echo 0123456789; i=$((i+1)); done; echo no >&2; exit 3", 20_000, 100_000).unwrap();
         assert_eq!((o.status.code(), o.stdout.len(), o.stderr.as_slice()), (Some(3), 99_000, &b"no\n"[..]));

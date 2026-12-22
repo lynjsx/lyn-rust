@@ -37,6 +37,14 @@ struct Field {
     optional: bool,
 }
 
+/// The column that is a table's primary key: `id` in the page.
+struct Key {
+    column: String,
+    text: bool,
+    /// SQLite numbers new rows by itself: it is the number that every row has anyway
+    given: bool,
+}
+
 /// What can't be the name of a field: words of Rust, and what the written code uses itself.
 const TAKEN: &[&str] = &[
     "id", "db", "sql", "req", "as", "async", "await", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop",
@@ -96,30 +104,39 @@ fn databases(dir: &Path, lyn: &LynConfig) -> Result<Vec<(bool, Connection)>, Str
 fn table_of(db: &Connection, resource: &str) -> Result<Option<String>, String> {
     let (tables, name) = (db.list_tables()?, snake(resource));
     let names = [resource.trim().to_string(), name.clone(), plural(&name), singular(&name), format!("{}s", name)];
-    Ok(names.iter().find_map(|n| tables.iter().find(|t| *t == n).or_else(|| tables.iter().find(|t| t.eq_ignore_ascii_case(n)))).cloned())
+    Ok(names.iter().find_map(|n| tables.iter().find(|t| *t == n).or_else(|| tables.iter().find(|t| t.eq_ignore_ascii_case(n) || snake(t) == *n))).cloned())
 }
 
-/// The columns of a table, but for those that nobody should see on a page.
-fn columns_of(db: &Connection, table: &str) -> Result<Vec<Field>, String> {
-    if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || !table.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        return Err(format!("there is no page for the table {:?}: its name may have only letters, digits and _, and starts with a letter", table));
+/// The primary key of a table and its other columns, but for those that nobody should see on a page.
+fn columns_of(db: &Connection, table: &str) -> Result<(Key, Vec<Field>), String> {
+    if !table.chars().all(|c| c.is_ascii_alphanumeric() || "_- ".contains(c)) || !table.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(format!("there is no page for the table {:?}: its name may have only letters, digits, _, - and spaces, and starts with a letter", table));
     }
     let rows = db.query(&format!("PRAGMA table_info(\"{}\")", table), &[])?;
+    let of = |r: &crate::db::Row, k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let number = |r: &crate::db::Row, k: &str| r.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    let keys: Vec<_> = rows.iter().filter(|r| number(r, "pk") > 0).map(|r| (of(r, "name"), of(r, "type").to_ascii_uppercase())).collect();
+    let words = |ty: &str| ["CHAR", "CLOB", "TEXT"].iter().any(|t| ty.contains(t));
+    let key = match keys.as_slice() {
+        [(name, ty)] if (ty.contains("INT") || words(ty)) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+            // (one with an index of its own isn't the number that SQLite gives each row)
+            let own = db.query(&format!("PRAGMA index_list(\"{}\")", table), &[])?.iter().any(|r| of(r, "origin") == "pk");
+            Key { column: name.clone(), text: !ty.contains("INT"), given: !own }
+        }
+        _ => return Err(format!("the table {} needs a primary key that is one column with a whole number or a text", table)),
+    };
     let mut fields = Vec::new();
-    let mut id = false;
     for r in &rows {
-        let text = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let number = |k: &str| r.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        let (name, ty) = (text("name"), text("type").to_ascii_uppercase());
-        if name == "id" {
-            id = number("pk") == 1 && ty.contains("INT");
+        let (name, ty) = (of(r, "name"), of(r, "type").to_ascii_uppercase());
+        if name == key.column {
             continue;
         }
+        let bad = plain(&name).is_err() || key.text && name == "new_id";
         let secret = ["password", "token", "secret", "hash"].iter().any(|w| name.to_ascii_lowercase().contains(w));
-        let left_out = secret || name.ends_with("_at") || ty.contains("BLOB") || plain(&name).is_err();
-        let needed = number("notnull") == 1 && !r.get("dflt_value").is_some_and(|v| *v != crate::db::SqlValue::Null);
+        let left_out = secret || name.ends_with("_at") || ty.contains("BLOB") || bad;
+        let needed = number(r, "notnull") == 1 && !r.get("dflt_value").is_some_and(|v| *v != crate::db::SqlValue::Null);
         if left_out && needed {
-            let why = if plain(&name).is_err() { "can't be a name in Rust" } else { "is not for a page" };
+            let why = if bad { "can't be a name in Rust" } else { "is not for a page" };
             return Err(format!("{}.{} needs a value, and {}: write this page yourself", table, name, why));
         }
         if left_out {
@@ -133,10 +150,10 @@ fn columns_of(db: &Connection, table: &str) -> Result<Vec<Field>, String> {
             else { Kind::Text };
         fields.push(Field { name, kind, optional: !needed });
     }
-    if !id || fields.is_empty() {
-        return Err(format!("the table {} needs a column id that is its primary key and a whole number, and another one", table));
+    if fields.is_empty() {
+        return Err(format!("the table {} has no column for a page but its primary key", table));
     }
-    Ok(fields)
+    Ok((key, fields))
 }
 
 /// One and several, where the endings don't say it.
@@ -190,7 +207,7 @@ fn plural(name: &str) -> String {
 const SQL_WORDS: &str = " abort action add after all alter always analyze and as asc attach autoincrement before begin between by cascade case cast check collate column commit conflict constraint create cross current current_date current_time current_timestamp database default deferrable deferred delete desc detach distinct do drop each else end escape except exclude exclusive exists explain fail filter first following for foreign from full generated glob group groups having if ignore immediate in index indexed initially inner insert instead intersect into is isnull join key last left like limit match materialized natural no not nothing notnull null nulls of offset on or order others outer over partition plan pragma preceding primary query raise range recursive references regexp reindex release rename replace restrict returning right rollback row rows savepoint select set table temp temporary then ties to transaction trigger unbounded union unique update using vacuum values view virtual when where window with without ";
 
 fn sql_name(name: &str) -> String {
-    if SQL_WORDS.contains(&format!(" {} ", name.to_ascii_lowercase())) { format!("\"{}\"", name) } else { name.into() }
+    if SQL_WORDS.contains(&format!(" {} ", name.to_ascii_lowercase())) || name.contains(['-', ' ']) { format!("\"{}\"", name) } else { name.into() }
 }
 
 /// Where a new app has what it does before it serves
@@ -278,11 +295,14 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
     if let Some(old) = old.as_ref().filter(|_| new && !force) {
         return Err(format!("{} is there already, for the table {}: run it with lynrs migrate, or write over it with --force", old.display(), table));
     }
-    let fields = match there {
+    let (key, fields) = match there {
         Some(_) if !fields.is_empty() => return Err(format!("the table {} is there already: leave the fields out, and the page has its columns", table)),
         Some((f, _)) => f,
-        None if fields.is_empty() => vec![Field::read("title")?],
-        None => fields.iter().map(|f| Field::read(f)).collect::<Result<_, _>>()?,
+        None => {
+            let title = ["title".to_string()];
+            let fields = if fields.is_empty() { &title } else { fields };
+            (Key { column: "id".into(), text: false, given: true }, fields.iter().map(|f| Field::read(f)).collect::<Result<Vec<_>, _>>()?)
+        }
     };
     if let Some(f) = fields.iter().enumerate().find_map(|(i, f)| fields[..i].iter().any(|x| x.name == f.name).then_some(f)) {
         return Err(format!("there are two fields {}", f.name));
@@ -325,7 +345,7 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         let path = old.unwrap_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)));
         write.push((path, migration(&table, &fields)));
     }
-    let source = code(&name, &one, &table, &fields, options);
+    let source = code(&name, &one, &table, &key, &fields, options);
     fits(dir, &lyn, &page, &source)?;
     write.push((page.clone(), source));
 
@@ -384,11 +404,12 @@ fn migration(table: &str, fields: &[Field]) -> String {
     format!("-- {0}\nCREATE TABLE {1} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT{2}\n);\n\n-- down\nDROP TABLE {1};\n", table, sql_name(table), columns)
 }
 
-fn code(name: &str, one: &str, table: &str, fields: &[Field], options: &CrudOptions) -> String {
+fn code(name: &str, one: &str, table: &str, key: &Key, fields: &[Field], options: &CrudOptions) -> String {
     // In a text of the page's code: the table and its columns as SQL has them, and the table as a name in Rust
     let quoted = |n: &str| sql_name(n).replace('"', "\\\"");
     let (from_table, table) = (quoted(table), snake(table));
-    let (ty, title) = (type_name(one), Field { name: table.clone(), kind: Kind::Text, optional: false }.label());
+    let label = |name: &str| Field { name: name.to_ascii_lowercase(), kind: Kind::Text, optional: false }.label();
+    let (ty, title) = (type_name(one), label(&table));
     let each = |f: &dyn Fn(&Field) -> String| fields.iter().map(f).collect::<String>();
     let list = |f: &dyn Fn(&Field) -> String| fields.iter().map(f).collect::<Vec<_>>().join(", ");
 
@@ -443,6 +464,57 @@ fn code(name: &str, one: &str, table: &str, fields: &[Field], options: &CrudOpti
     let heads = each(&|f| format!("<th>{}</th>", f.label()));
     let cells = each(&|f| format!("                            <td>{}</td>\n", if f.kind == Kind::Bool { format!("{{if row.{0} {{ \"yes\" }} else {{ \"no\" }}}}", f.name) } else { format!("{{row.{}}}", f.name) }));
 
+    // Its key: a number that SQLite gives, the next one, or a text that somebody writes
+    let (id, id_label) = (quoted(&key.column), label(&key.column));
+    let selected = if id == "id" { id.clone() } else { format!("{id} AS id") };
+    let (id_type, id_params, editing, given_id, no_id) = if key.text {
+        ("String", "id: &str, new_id: &str", "String::new()", "&editing, &new_id", "id.is_empty()")
+    } else {
+        ("i64", "id: i64", "0", "editing", "id == 0")
+    };
+    let (row_id, any_id, id_is, id_isnt) = if key.text {
+        ("&row.id", "&str", "editing.is_empty()", "!editing.is_empty()")
+    } else {
+        ("row.id", "i64", "editing == 0", "editing != 0")
+    };
+    let (copied, about) = if key.text {
+        ("row.id.clone()", format!("With an empty id, a new one: `new_id` is its {id_label}, and one is made when that is empty too"))
+    } else {
+        ("row.id", "With the id 0, a new one".to_string())
+    };
+    // (one that SQLite doesn't give can be missing: such a row can't be changed by its key)
+    let (of_rows, order) = match (key.given, key.text) {
+        (true, _) => (String::new(), format!("{id} DESC")),
+        (_, true) => (format!(" WHERE {id} <> ''"), id.clone()),
+        _ => (format!(" WHERE {id} <> 0"), format!("{id} DESC")),
+    };
+    let insert = match (key.given, key.text) {
+        (true, _) => format!("        db().execute(\"INSERT INTO {from_table} ({names}) VALUES ({marks})\", &[{values}])?;\n"),
+        (_, true) => format!(
+            r#"        let new_id = new_id.trim();
+        if new_id.chars().count() > 255 {{
+            return Err(RpcError::new(422, "{id_label} is too long"));
+        }}
+        let new_id = if new_id.is_empty() {{ lyn::crypto::random_hex(16)? }} else {{ new_id.to_string() }};
+        if db().execute("INSERT INTO {from_table} ({id}, {names}) VALUES (?, {marks}) ON CONFLICT ({id}) DO NOTHING", &[new_id.into(), {values}])?.0 == 0 {{
+            return Err(RpcError::new(422, "There is one with this {id_label} already"));
+        }}
+"#
+        ),
+        _ => format!("        db().execute(\"INSERT INTO {from_table} ({id}, {names}) VALUES ((SELECT COALESCE(MAX({id}), 0) + 1 FROM {from_table}), {marks})\", &[{values}])?;\n"),
+    };
+    let (id_draft, id_empty, id_input, id_head, id_cell) = if key.text {
+        (
+            "    let mut new_id = state(String::new());\n",
+            " new_id = String::new();",
+            format!("                {{if editing.is_empty() {{ <label>{id_label} <input value={{new_id}} onInput={{|e| new_id = e.target.value}} placeholder=\"made when it is empty\" /></label> }}}}\n"),
+            format!("<th>{id_label}</th>"),
+            "                            <td>{row.id}</td>\n",
+        )
+    } else {
+        ("", "", String::new(), String::new(), "")
+    };
+
     let auth = if options.auth { "\n#[auth]" } else { "" };
     // Many rows: the page has a part of them, and goes through them with two buttons
     let (most, window, from, steps) = if options.virtual_list {
@@ -462,28 +534,27 @@ use crate::bootstrap::db;
 
 #[derive(Clone)]
 pub struct {ty} {{
-    pub id: i64,
+    pub id: {id_type},
 {types}}}
 
 // (No browser can call this one: only the page and the functions below do)
 pub fn list_{table}() -> Result<Vec<{ty}>, RpcError> {{
-    Ok(db().select("SELECT id, {columns} FROM {from_table} ORDER BY id DESC LIMIT {most}", &[])?)
+    Ok(db().select("SELECT {selected}, {columns} FROM {from_table}{of_rows} ORDER BY {order} LIMIT {most}", &[])?)
 }}
 
-/// With the id 0, a new one
+/// {about}
 #[permission("{table}.save", label = "Add and change {title}", group = "{title}")]{auth}
-pub fn save_{one}(id: i64, {params}) -> Result<Vec<{ty}>, RpcError> {{
-{checks}    if id == 0 {{
-        db().execute("INSERT INTO {from_table} ({names}) VALUES ({marks})", &[{values}])?;
-    }} else if db().execute("UPDATE {from_table} SET {sets} WHERE id = ?", &[{values}, id.into()])?.0 == 0 {{
+pub fn save_{one}({id_params}, {params}) -> Result<Vec<{ty}>, RpcError> {{
+{checks}    if {no_id} {{
+{insert}    }} else if db().execute("UPDATE {from_table} SET {sets} WHERE {id} = ?", &[{values}, id.into()])?.0 == 0 {{
         return Err(RpcError::new(404, "It isn't there any more"));
     }}
     list_{table}()
 }}
 
 #[permission("{table}.delete", label = "Delete {title}", group = "{title}")]{auth}
-pub fn delete_{one}(id: i64) -> Result<Vec<{ty}>, RpcError> {{
-    db().execute("DELETE FROM {from_table} WHERE id = ?", &[id.into()])?;
+pub fn delete_{one}(id: {any_id}) -> Result<Vec<{ty}>, RpcError> {{
+    db().execute("DELETE FROM {from_table} WHERE {id} = ?", &[id.into()])?;
     list_{table}()
 }}
 
@@ -496,15 +567,15 @@ pub fn {ty}Page() -> Result<Node, RpcError> {{
 
 pub fn {ty}Editor(first: &[{ty}]) -> Node {{
     let mut rows: Vec<{ty}> = state(first.to_vec());
-    let mut editing = state(0);
+    let mut editing = state({editing});
     let mut error = state(String::new());
-{from}{drafts}
-    let clear = || {{ editing = 0; error = String::new();{empty} }};
-    let save = || match save_{one}(editing, {given}) {{
+{from}{id_draft}{drafts}
+    let clear = || {{ editing = {editing}; error = String::new();{id_empty}{empty} }};
+    let save = || match save_{one}({given_id}, {given}) {{
         Ok(all) => {{ rows = all; clear(); }}
         Err(e) => error = e,
     }};
-    let remove = |id: i64| match delete_{one}(id) {{
+    let remove = |id: {any_id}| match delete_{one}(id) {{
         Ok(all) => {{ rows = all; if editing == id {{ clear(); }} }}
         Err(e) => error = e,
     }};
@@ -513,18 +584,18 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
         <section class="page-stack">
             <h1>{title}</h1>
             <form permission="{table}.save" onSubmit={{|e| {{ e.prevent_default(); save(); }}}}>
-{inputs}                <button>{{if editing == 0 {{ "Add" }} else {{ "Save" }}}}</button>
-                {{if editing != 0 {{ <button type="button" onClick={{clear}}>Cancel</button> }}}}
+{id_input}{inputs}                <button>{{if {id_is} {{ "Add" }} else {{ "Save" }}}}</button>
+                {{if {id_isnt} {{ <button type="button" onClick={{clear}}>Cancel</button> }}}}
             </form>
             <p class="error">{{error}}</p>{steps}
             <table>
-                <thead><tr>{heads}<th></th></tr></thead>
+                <thead><tr>{id_head}{heads}<th></th></tr></thead>
                 <tbody>
                     {{rows.iter(){window}.map(|row| (
                         <tr key={{row.id}}>
-{cells}                            <td>
-                                <button permission="{table}.save" onClick={{|| {{ editing = row.id; error = String::new();{edit} }}}}>Edit</button>
-                                <button permission="{table}.delete" onClick={{|| remove(row.id)}}>Delete</button>
+{id_cell}{cells}                            <td>
+                                <button permission="{table}.save" onClick={{|| {{ editing = {copied}; error = String::new();{edit} }}}}>Edit</button>
+                                <button permission="{table}.delete" onClick={{|| remove({row_id})}}>Delete</button>
                             </td>
                         </tr>
                     ))}}
@@ -575,12 +646,14 @@ mod tests {
         db.exec(
             "CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE news (id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, \"group\" TEXT, amount INT, \"type\" TEXT); CREATE TABLE Categorys (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE \"order-items\" (id INTEGER PRIMARY KEY, a);
+             CREATE TABLE keys (id INTEGER PRIMARY KEY DESC, a); CREATE TABLE lands (Code CHAR(2) PRIMARY KEY, name TEXT NOT NULL, id INT, new_id TEXT) WITHOUT ROWID; CREATE TABLE pairs (a INT, b INT, c, PRIMARY KEY (a, b));
+             CREATE TABLE blobs (id BLOB PRIMARY KEY, a); CREATE TABLE odd (\"i d\" INTEGER PRIMARY KEY, a); CREATE TABLE both (id TEXT PRIMARY KEY, new_id TEXT NOT NULL);
              CREATE TABLE \"größen\" (id INTEGER PRIMARY KEY, a); CREATE TABLE loose (a, b); CREATE TABLE texts (id TEXT PRIMARY KEY, a); CREATE TABLE alone (id INTEGER PRIMARY KEY); CREATE TABLE words (id INTEGER PRIMARY KEY, \"type\" TEXT NOT NULL)",
         )
         .unwrap();
         drop(db);
         let made = |resource: &str| generate(&dir, resource, &[], &CrudOptions::default());
-        for (resource, table, route) in [("staff", "staff", "/staff"), ("News", "news", "/news"), ("Person", "person", "/person"), ("order", "order", "/order"), ("category", "Categorys", "/category")] {
+        for (resource, table, route) in [("staff", "staff", "/staff"), ("News", "news", "/news"), ("Person", "person", "/person"), ("order", "order", "/order"), ("category", "Categorys", "/category"), ("OrderItem", "order-items", "/order_item"), ("text", "texts", "/text"), ("land", "lands", "/land"), ("key", "keys", "/key")] {
             let c = made(resource).unwrap_or_else(|e| panic!("{resource}: {e}"));
             assert_eq!((c.table.as_str(), c.route.as_str()), (table, route));
             assert!(c.page.contains("web/screens/") && !c.files.iter().any(|f| f.ends_with(".sql")), "{:?}", c.files);
@@ -588,8 +661,13 @@ mod tests {
         assert!(!dir.join("sql").exists());
         let order = fs::read_to_string(dir.join("web/screens/order.lynrs")).unwrap();
         assert!(order.contains(r#"COALESCE(\"group\", '') AS \"group\", COALESCE(amount, 0) AS amount FROM \"order\" ORDER"#) && order.contains(r#"UPDATE \"order\" SET \"group\" = ?"#) && !order.contains("type:"), "{order}");
+        let page = |name: &str| fs::read_to_string(dir.join(format!("web/screens/{name}.lynrs"))).unwrap();
+        let (items, land, key) = (page("order_item"), page("land"), page("key"));
+        assert!(items.contains(r#"FROM \"order-items\" ORDER BY id DESC"#) && items.contains("pub fn save_order_item(id: i64, a: &str)") && !items.contains("MAX("), "{items}");
+        assert!(land.contains("SELECT Code AS id, COALESCE(name, '') AS name FROM lands WHERE Code <> '' ORDER BY Code LIMIT") && land.contains("<th>Code</th>") && land.contains("save_land(id: &str, new_id: &str, name: &str)"), "{land}");
+        assert!(key.contains("VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM keys), ?)") && key.contains("WHERE id <> 0"), "{key}");
         for (resource, why) in [
-            ("order-items", "may have only letters"), ("größen", "may have only letters"), ("loose", "needs a column id"), ("texts", "a whole number"), ("alone", "and another one"), ("words", "words.type needs a value, and can't be a name in Rust"),
+            ("größen", "may have only letters"), ("loose", "needs a primary key that is one column"), ("pairs", "needs a primary key that is one column"), ("blobs", "a whole number or a text"), ("odd", "needs a primary key"), ("alone", "has no column for a page"), ("both", "both.new_id needs a value"), ("words", "words.type needs a value, and can't be a name in Rust"),
         ] {
             let e = made(resource).unwrap_err();
             assert!(e.contains(why), "{resource}: {e}");
