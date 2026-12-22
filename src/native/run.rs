@@ -717,3 +717,39 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
     }
     Ok(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cargo's messages that aren't about a line of a page: not errors, without a place, in the setup file, in a
+    /// macro of the standard library.
+    #[test]
+    fn cargo_messages_without_a_place_in_a_page() {
+        let dir = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let b = Builder::new(&dir, false).unwrap();
+        let app = translate(vec![("ui/pages/index.lynrs".into(), "pub fn Index() -> Node {\n    return (<p>hi</p>);\n}\n".into())], "ui/pages");
+        let msg = |m: &str| b.message(&app, &format!(r#"{{"reason":"compiler-message","message":{}}}"#, m));
+        assert!(msg(r#"{"level":"warning","message":"unused"}"#).is_none());
+        assert!(msg(r#"{"level":"error","message":"aborting due to 1 previous error"}"#).is_none());
+        let e = msg(r#"{"level":"error","message":"linking failed","spans":[]}"#).unwrap();
+        assert_eq!((e.file.as_str(), e.line, e.text.as_str(), e.snippet.as_str()), ("", 1, "error: linking failed", ""));
+        let setup = format!(r#"{{"level":"error","message":"m","code":{{"code":"E0425"}},"spans":[{{"file_name":"{}","line_start":4,"is_primary":true,"label":"here"}}]}}"#, dir.join("setup.rs").display());
+        let e = msg(&setup).unwrap();
+        assert_eq!((e.file.as_str(), e.line, e.code.as_str()), ("setup.rs", 4, "E0425"));
+        let e = msg(r#"{"level":"error","message":"m","spans":[{"file_name":"/rustlib/src/fmt.rs","line_start":9,"is_primary":true,"expansion":{"span":{"file_name":"src/file0.rs","line_start":2,"is_primary":true}}}]}"#).unwrap();
+        assert_eq!((e.file.as_str(), e.line), ("ui/pages/index.lynrs", 2));
+    }
+
+    /// A file that isn't one of the project's sources is read with them.
+    #[test]
+    fn a_file_outside_the_sources_is_checked_with_them() {
+        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn check outside {}", crate::crypto::random_hex(6).unwrap()));
+        fs::create_dir_all(dir.join("ui/pages")).unwrap();
+        fs::write(dir.join("lyn.json"), "{}").unwrap();
+        fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node {\n    return (<p>hi</p>);\n}\n").unwrap();
+        let found = check_file(&dir.join("notes.lynrs"), "pub fn Bad() -> Node {\n    return (<div html={x}><span>bad</span></div>);\n}\n");
+        assert_eq!(found.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), ["LYNRS002"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

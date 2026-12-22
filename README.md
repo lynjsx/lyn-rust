@@ -3,7 +3,7 @@
 Write a web app in Rust: pages, the parts that react in the browser, and server functions, together in `.lynrs` files. The server renders HTML. Event handlers are translated to JavaScript, and a handler that calls
 a server function makes the HTTP request for you. An app becomes one native program, with no crates besides Lyn and no Node.js.
 
-**Version 0.3.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+**Version 0.4.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
 
 Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
 
