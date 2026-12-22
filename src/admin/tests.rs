@@ -130,10 +130,15 @@ fn with_cookie(p: &AdminPanel, cookie: &str) -> u16 {
 #[test]
 fn what_is_typed_can_be_anything() {
     let p = AdminPanel::new(AdminOptions { admin_password: Some("çafé \"🫖\"".into()), ..Default::default() });
-    for (n, body) in ["", "{", "null", "[]", "7", r#"{"email":null,"password":null}"#, r#"{"email":["admin"],"password":{"a":1}}"#, r#"{"email":"admin"}"#, r#"{"email":"  ","password":"x"}"#].into_iter().enumerate() {
+    let (empty, text) = ("Email/username and password are required.", "\"email\" must be text");
+    for (n, (body, status, why)) in [
+        ("", 422, empty), ("{}", 422, empty), (r#"{"email":null,"password":null}"#, 422, empty), (r#"{"email":"admin"}"#, 422, empty), (r#"{"email":"  ","password":"x"}"#, 422, empty),
+        ("{", 400, "Send a JSON object"), ("null", 400, "Send a JSON object"), ("[]", 400, "Send a JSON object"), ("7", 400, "Send a JSON object"),
+        (r#"{"email":["admin"],"password":"x"}"#, 422, text), (r#"{"email":{"a":1}}"#, 422, text), (r#"{"email":true}"#, 422, text),
+    ].into_iter().enumerate() {
         let p = if n == 0 { p.clone() } else { AdminPanel::new(p.opts.clone()) };
         let a = post(&p, "login", body);
-        assert_eq!((a.0, said(&a)), (422, "Email/username and password are required."), "{body}");
+        assert_eq!((a.0, said(&a)), (status, why), "{body}");
     }
     let p = AdminPanel::new(p.opts.clone());
     assert_eq!(sign_in(&p, "admin\0", "çafé \"🫖\"").0, 401);
@@ -232,7 +237,7 @@ fn an_account_that_was_removed() {
     perms.assign_role_to_user("1", role.id).unwrap();
     p.attach_permissions(perms.clone());
     let pick = |body: &str| { let r = p.handle_http(&request("POST", "/api/dev-login", body)); (r.status, cookie_of(&r)) };
-    for (body, status) in [("", 422), ("[]", 422), (r#"{"id":null}"#, 422), (r#"{"id":"  "}"#, 422), (r#"{"id":{"a":1}}"#, 403), (r#"{"id":"2"}"#, 403), (r#"{"id":"1'--"}"#, 403)] {
+    for (body, status) in [("", 422), ("[]", 400), (r#"{"id":null}"#, 422), (r#"{"id":"  "}"#, 422), (r#"{"id":{"a":1}}"#, 422), (r#"{"id":"1x"}"#, 403), (r#"{"id":"01"}"#, 403), (r#"{"id":"2"}"#, 403), (r#"{"id":"1'--"}"#, 403)] {
         assert_eq!(pick(body).0, status, "{body}");
     }
     let user = |cookie: &str| p.session_user(&{ let mut r = request("GET", "", ""); r.set_header("Cookie", cookie); r });
@@ -447,6 +452,20 @@ fn an_item_of_every_kind() {
     assert_eq!((p.groups().into_iter().collect::<Vec<_>>(), get(&p, "schema").1["groups"].as_array().unwrap().len()), (vec!["Elsewhere".to_string()], 2), "a group with nothing in it isn't shown");
 }
 
+/// Every tab has an address of its own, also when two names give the same one, or that of a tab that the page has itself.
+#[test]
+fn tabs_have_their_own_address() {
+    let p = console();
+    for (n, group) in ["R&D", "R D", "r-d", "R&d", "Docs", "RBAC", "Overview", "茶", "🫖", ""].iter().enumerate() {
+        p.register(AdminItem { group: group.to_string(), order: n as i32, ..AdminItem::new(format!("of_{n}"), "action", |_, _| Ok(Json::Null)) });
+    }
+    let (_, s) = get(&p, "schema");
+    let slugs: Vec<&str> = s["groups"].as_array().unwrap().iter().map(|g| g["slug"].as_str().unwrap()).collect();
+    assert_eq!(slugs, ["r-d", "r-d-2", "r-d-3", "docs-2", "rbac-2", "overview-2", "general", "general-2", "general-3"]);
+    let of = |n: usize| s["items"].as_array().unwrap().iter().find(|i| i["fn"].as_str() == Some(&format!("of_{n}"))).unwrap()["groupSlug"].as_str().unwrap();
+    assert_eq!((0..10).map(of).collect::<Vec<_>>(), ["r-d", "r-d-2", "r-d-3", "r-d", "docs-2", "rbac-2", "overview-2", "general", "general-2", "general-3"]);
+}
+
 #[test]
 fn fields_of_every_kind() {
     let p = console();
@@ -462,7 +481,7 @@ fn fields_of_every_kind() {
     ]);
     let (_, s) = get(&p, "schema");
     let f = |i: usize, k: &str| s["items"][0]["params"][i][k].to_json_string();
-    assert_eq!((f(0, "default"), f(1, "default"), f(2, "default"), f(3, "default"), f(4, "default")), ("[1,2]".into(), "9007199254740993".into(), "\"half\"".into(), "\"7\"".into(), "null".into()));
+    assert_eq!((f(0, "default"), f(1, "default"), f(2, "default"), f(3, "default"), f(4, "default")), ("[1,2]".into(), "\"9007199254740993\"".into(), "\"half\"".into(), "\"7\"".into(), "null".into()));
     assert_eq!((f(1, "min"), f(1, "max"), f(1, "step"), f(2, "step"), f(3, "step"), f(0, "step")), ("-1.5".into(), "\"many\"".into(), "\"1\"".into(), "\"any\"".into(), "\"2\"".into(), "null".into()));
     assert_eq!(f(4, "options"), r#"[{"value":"small","label":"Small"},{"value":"very_big","label":"Huge"}]"#);
     assert_eq!((f(5, "name"), f(6, "name")), ("\"csv\"".into(), "\"rows\"".into()));
@@ -478,16 +497,21 @@ fn fields_of_every_kind() {
 fn invoke_with_a_body_of_any_kind() {
     let p = console();
     p.register(AdminItem::new("echo", "action", |_, args| Ok(args.clone())));
-    for (body, status) in [("", 400), ("{", 400), ("null", 400), ("[]", 400), ("\"echo\"", 400), ("{}", 400), (r#"{"id":7}"#, 400), (r#"{"id":["echo"]}"#, 400), (r#"{"id":"  "}"#, 400), (r#"{"id":"echo\u0000"}"#, 404), (r#"{"id":"</script>🫖"}"#, 404)] {
+    for (body, status) in [("", 400), ("{", 400), ("null", 400), ("[]", 400), ("\"echo\"", 400), ("{}", 400), (r#"{"id":7}"#, 404), (r#"{"id":["echo"]}"#, 422), (r#"{"id":"  "}"#, 400), (r#"{"id":"echo\u0000"}"#, 404), (r#"{"id":"</script>🫖"}"#, 404)] {
         let a = post(&p, "invoke", body);
         assert_eq!(a.0, status, "{body}: {}", a.1.to_json_string());
         assert!(!said(&a).is_empty());
     }
-    // Arguments that are no object are none; big numbers, NUL and every letter come back as they were
-    for args in ["null", "[1]", "7", "\"x\""] {
+    // Arguments are an object; NUL and every letter come back as they were, and a number that JavaScript would round as text
+    for args in ["null", "[]", "{}"] {
         assert_eq!(post(&p, "invoke", &format!(r#"{{"id":"echo","args":{args}}}"#)).1["result"].to_json_string(), "{}", "{args}");
     }
-    let odd = r#"{"big":9007199254740993,"id":"9007199254740993","text":"é🫖\"'\n\u0000","tag":"</script>"}"#;
+    for args in ["[1]", "7", "\"x\"", "true"] {
+        let a = post(&p, "invoke", &format!(r#"{{"id":"echo","args":{args}}}"#));
+        assert_eq!((a.0, said(&a)), (422, "\"args\" must be an object"), "{args}");
+    }
+    assert_eq!(post(&p, "invoke", r#"{"id":"echo","args":{"big":9007199254740993,"most":9007199254740992}}"#).1["result"].to_json_string(), r#"{"big":"9007199254740993","most":9007199254740992}"#);
+    let odd = r#"{"id":"9007199254740993","text":"é🫖\"'\n\u0000","tag":"</script>"}"#;
     let (status, a) = post(&p, "invoke", &format!(r#"{{"id":"registered:echo","args":{odd}}}"#));
     assert_eq!((status, &a["result"]), (200, &Json::parse(odd).unwrap()));
 }
@@ -518,7 +542,7 @@ fn answers_and_errors_of_a_function() {
     assert_eq!(said_by(&p, "admin_rpc:page"), (200, r#"{"ok":true,"result":"plain words"}"#.into()));
     assert_eq!(said_by(&p, "admin_rpc:refuses"), (409, r#"{"ok":false,"result":{"error":"Taken","left":2},"error":"Taken"}"#.into()));
     assert_eq!(said_by(&p, "words"), (503, r#"{"ok":false,"result":"closed"}"#.into()));
-    assert_eq!(said_by(&p, "fields"), (422, r#"{"ok":false,"error":"Look again","errors":{"title":"Too long"}}"#.into()));
+    assert_eq!(said_by(&p, "fields"), (422, r#"{"ok":false,"error":"Look again","errors":{"title":["Too long"]}}"#.into()));
     assert_eq!(said_by(&p, "data"), (409, r#"{"ok":false,"error":"No","data":["a"]}"#.into()));
     assert_eq!(said_by(&p, "own"), (422, r#"{"ok":false,"error":"It is full"}"#.into()));
     assert!(said_by(&p, "breaks").1.contains("the secret of the server"), "a developer sees it");
@@ -553,20 +577,27 @@ fn access_control_with_a_body_of_any_kind() {
     for what in ["rbac/roles", "rbac/groups", "rbac/permissions"] {
         for body in ["{", "null", "[]", "7", "\"x\""] {
             let a = post(&p, what, body);
-            assert_eq!((a.0, said(&a)), (400, "JSON payload required"), "{what} {body}");
+            assert_eq!((a.0, said(&a)), (400, "Send a JSON object"), "{what} {body}");
         }
     }
     for (what, body, error) in [
         ("rbac/roles", "", "A role needs a name"),
         ("rbac/roles", r#"{"name":"  "}"#, "A role needs a name"),
-        ("rbac/roles", r#"{"name":null,"permissions":"all"}"#, "A role needs a name"),
+        ("rbac/roles", r#"{"name":null}"#, "A role needs a name"),
+        ("rbac/roles", r#"{"name":["a"]}"#, "\"name\" must be text"),
+        ("rbac/roles", r#"{"name":"a","permissions":"all"}"#, "\"permissions\" must be a list"),
+        ("rbac/roles", r#"{"name":"a","permissions":[["x"]]}"#, "\"permissions\" must hold only texts"),
+        ("rbac/roles", r#"{"name":"a","id":"7x"}"#, "\"id\" must be a whole number"),
+        ("rbac/groups", r#"{"name":"a","roleIds":["x"]}"#, "\"roleIds\" must be a whole number"),
+        ("rbac/groups", r#"{"name":"a","roleIds":[0]}"#, "\"roleIds\" must hold ids"),
+        ("rbac/groups", r#"{"name":"a","memberIds":{"a":1}}"#, "\"memberIds\" must be a list"),
         ("rbac/groups", "{}", "A group needs a name"),
         ("rbac/permissions", "{}", "Invalid permission key ''"),
         ("rbac/permissions", r#"{"key":"tea break"}"#, "Invalid permission key 'tea break'"),
         ("rbac/permissions", r#"{"key":".tea"}"#, "Invalid permission key"),
         ("rbac/permissions", r#"{"key":"té"}"#, "Invalid permission key"),
         ("rbac/permissions", r#"{"key":"tea\u0000"}"#, "Invalid permission key"),
-        ("rbac/permissions", r#"{"key":["a"]}"#, "Invalid permission key"),
+        ("rbac/permissions", r#"{"key":["a"]}"#, "\"key\" must be text"),
     ] {
         let a = post(&p, what, body);
         assert!(a.0 == 422 && said(&a).starts_with(error), "{what} {body}: {} {}", a.0, said(&a));
@@ -575,8 +606,11 @@ fn access_control_with_a_body_of_any_kind() {
     assert_eq!((post(&p, "rbac/permissions", &format!(r#"{{"key":"{long}"}}"#)).0, post(&p, "rbac/permissions", &format!(r#"{{"key":"{}"}}"#, &long[1..])).0), (422, 200));
     // Which one to change
     let delete = |path: &str, body: &str| answer(&p, &request("DELETE", &format!("/api/{path}"), body));
-    for (path, body) in [("rbac/roles", ""), ("rbac/groups", ""), ("rbac/roles?id=x", ""), ("rbac/groups?id=-1", ""), ("rbac/roles", r#"{"id":"x"}"#), ("rbac/roles", r#"{"id":null}"#)] {
-        assert_eq!(delete(path, body).0, 400, "{path} {body}");
+    for (path, body, status) in [
+        ("rbac/roles", "", 400), ("rbac/groups", "", 400), ("rbac/permissions", "", 400), ("rbac/roles?id=", "", 400), ("rbac/permissions?key=%20", "", 400), ("rbac/roles", r#"{"id":null}"#, 400), ("rbac/roles", r#"{"id":0}"#, 400),
+        ("rbac/roles?id=x", "", 422), ("rbac/groups?id=-1", "", 422), ("rbac/roles", r#"{"id":"x"}"#, 422), ("rbac/roles", r#"{"id":1.5}"#, 422),
+    ] {
+        assert_eq!(delete(path, body).0, status, "{path} {body}");
     }
     for path in ["rbac/roles?id=99", "rbac/groups?id=99", "rbac/permissions?key=nothing.there"] {
         let a = delete(path, "");
@@ -589,7 +623,7 @@ fn access_control_with_a_body_of_any_kind() {
 fn roles_and_groups_of_any_name() {
     let p = console();
     let name = r#"\"É🫖</script>\n'; DROP TABLE lyn_roles; --"#;
-    let (status, a) = post(&p, "rbac/roles", &format!(r#"{{"name":"{name}","description":"\u0000","permissions":[" tea.pour ","",null,7]}}"#));
+    let (status, a) = post(&p, "rbac/roles", &format!(r#"{{"name":"{name}","description":"\u0000","permissions":[" tea.pour ","",7]}}"#));
     assert_eq!(status, 200, "{}", a.to_json_string());
     let id = a["role"]["id"].as_i64().unwrap();
     assert!(a["role"]["name"].as_str().unwrap().contains("É🫖</script>") && !a["role"]["slug"].as_str().unwrap().is_empty(), "{}", a.to_json_string());
@@ -598,15 +632,17 @@ fn roles_and_groups_of_any_name() {
     let roles = get(&p, "rbac").1["roles"].as_array().unwrap().len();
     assert_eq!(roles, if twice.0 == 200 { 2 } else { 1 }, "{} {}", twice.0, twice.1.to_json_string());
     // Ids as text, roles that aren't there, members that nobody knows
-    let (status, g) = post(&p, "rbac/groups", &format!(r#"{{"name":"Tea","roleIds":["{id}",0,"x",null],"memberIds":["9007199254740993","🫖",""]}}"#));
+    let (status, g) = post(&p, "rbac/groups", &format!(r#"{{"name":"Tea","roleIds":["{id}"],"memberIds":["9007199254740993","🫖",""]}}"#));
     assert_eq!((status, g["group"]["roleIds"].to_json_string(), g["group"]["memberIds"].to_json_string()), (200, format!("[{id}]"), r#"["9007199254740993","🫖"]"#.into()));
     let (_, all) = get(&p, "rbac");
     assert_eq!((all["users"].as_array().unwrap().len(), all["dbAvailable"].as_bool()), (2, Some(false)));
     let (_, who) = get(&p, "rbac/inspect?userId=9007199254740993&check=tea.pour");
     assert_eq!((who["check"].to_json_string().as_str(), who["roles"][0]["sources"].to_json_string().as_str()), (r#"{"key":"tea.pour","allowed":true}"#, r#"["group: Tea"]"#), "{}", who.to_json_string());
     assert_eq!((get(&p, "rbac/inspect").0, get(&p, "rbac/inspect?userId=%20").0), (400, 400));
-    let (_, nobody) = get(&p, "rbac/inspect?userId=nobody&check=tea.pour");
-    assert_eq!((nobody["check"]["allowed"].as_bool(), nobody["roles"].to_json_string().as_str(), &nobody["user"]["name"]), (Some(false), "[]", &Json::Null));
+    // Somebody the app doesn't know, and who was given nothing
+    let nobody = get(&p, "rbac/inspect?userId=nobody&check=tea.pour");
+    assert_eq!((nobody.0, said(&nobody), nobody.1["ok"].as_bool()), (404, "No user has the id nobody", Some(false)));
+    assert_eq!((get(&p, "rbac/inspect?userId=007").0, get(&p, "rbac/inspect?userId=99999999999999999999").0, get(&p, "rbac/inspect?userId=9007199254740992").0), (404, 404, 404), "an id is text: none of these is another one");
 }
 
 #[test]
@@ -620,7 +656,7 @@ fn where_a_permission_comes_from() {
     post(&p, "rbac/permissions", r#"{"key":"Mine.Own"}"#);
     let (_, all) = get(&p, "rbac");
     let of = |key: &str| all["permissions"].as_array().unwrap().iter().find(|o| o["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("no {key}")).clone();
-    let summary = |key: &str| { let o = of(key); (o["label"].as_str().unwrap().to_string(), o["category"].as_str().unwrap().to_string(), o["custom"].as_bool().unwrap(), o["sources"][0]["kind"].as_str().unwrap().to_string()) };
+    let summary = |key: &str| { let o = of(key); (o["label"].as_str().unwrap().to_string(), o["category"].as_str().unwrap().to_string(), o["isCustom"].as_bool().unwrap(), o["sources"][0]["kind"].as_str().unwrap().to_string()) };
     assert_eq!(summary("orders.refund"), ("Refund".into(), "Orders".into(), false, "defined".into()));
     assert_eq!(summary("orders.see"), ("Orders — See".into(), "Orders".into(), false, "function_attr".into()));
     assert_eq!(summary("tea:pour"), ("Tea — Pour".into(), "Tea".into(), false, "jsx_tag".into()));

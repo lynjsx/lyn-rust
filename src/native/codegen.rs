@@ -776,7 +776,8 @@ fn admin_params(f: &Func, types: &Types, import: bool, place: Option<(&str, &[St
             Some((_, parts)) if parts.iter().any(|p| p == name) => "path",
             Some(_) if *file => "file",
             Some(("GET" | "HEAD" | "DELETE", _)) => "query",
-            _ => "body",
+            Some(_) => "body",
+            None => "arg",
         };
         let needs = own.and_then(|o| o.required).unwrap_or(*required && input != "checkbox");
         let mut text = format!("lyn::rt::serve::AdminParam {{ name: {:?}, value: {:?}, input: {:?}, source: {:?}, required: {}, nullable: {}, csv: {}", name, value, input, source, needs, !required, csv == Some(i));
@@ -1583,13 +1584,13 @@ mod tests {
             (format!("{} {} {} {}", of("value"), of("input"), of("source"), of("required")), file)
         };
         for (params, want) in [
-            ("n: i64", "int number body true"), ("n: Option<u8>", "int number body false"), ("n: f64", "float number body true"), ("on: bool", "bool checkbox body false"), ("on: Option<bool>", "string select body false"),
-            ("api_token: String", "string password body true"), ("email: String", "string email body true"), ("due_date: String", "string date body true"), ("site_url: String", "string url body true"), ("note: String", "string textarea body true"),
-            ("name: String", "string text body true"), ("ids: Vec<i64>", "array json body true"), ("rest: Json", "mixed json body true"),
+            ("n: i64", "int number arg true"), ("n: Option<u8>", "int number arg false"), ("n: f64", "float number arg true"), ("on: bool", "bool checkbox arg false"), ("on: Option<bool>", "string select arg false"),
+            ("api_token: String", "string password arg true"), ("email: String", "string email arg true"), ("due_date: String", "string date arg true"), ("site_url: String", "string url arg true"), ("note: String", "string textarea arg true"),
+            ("name: String", "string text arg true"), ("ids: Vec<i64>", "array json arg true"), ("rest: Json", "mixed json arg true"),
         ] {
             assert_eq!(field(params, None, "admin_rpc"), (want.into(), false), "{params}");
         }
-        assert_eq!(field("on: Option<bool>", None, "rpc").0, "bool checkbox body false");
+        assert_eq!(field("on: Option<bool>", None, "rpc").0, "bool checkbox arg false");
         let parts = ["shop".to_string()];
         assert_eq!(field("shop: String", Some(("GET", &parts)), "endpoint").0, "string text path true");
         assert_eq!(field("name: String", Some(("DELETE", &parts)), "endpoint").0, "string text query true");

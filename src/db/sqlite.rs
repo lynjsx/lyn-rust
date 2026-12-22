@@ -123,6 +123,8 @@ pub struct QueryLogEntry {
     pub bindings: Vec<Json>,
     pub duration_ms: f64,
     pub row_count: usize,
+    /// When it was done, in Unix seconds
+    pub at: f64,
 }
 
 thread_local! {
@@ -669,7 +671,7 @@ fn record_log(guard: &mut InnerDb, sql: &str, params: &[SqlValue], duration_ms: 
         SqlValue::Blob(b) => Json::from(format!("({} bytes)", b.len())),
         v => v.to_json(),
     };
-    let entry = QueryLogEntry { sql: sql.to_string(), bindings: params.iter().map(shown).collect(), duration_ms, row_count };
+    let entry = QueryLogEntry { sql: sql.to_string(), bindings: params.iter().map(shown).collect(), duration_ms, row_count, at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) };
     WATCHED.with(|w| {
         if let Some(list) = w.borrow_mut().as_mut().filter(|l| l.len() < 200) {
             list.push(entry.clone());

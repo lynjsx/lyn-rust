@@ -189,6 +189,16 @@ impl Json {
         }
     }
 
+    /// The same for JavaScript, which would round a whole number past 2^53: that one is a text.
+    pub(crate) fn for_a_page(self) -> Json {
+        match self {
+            Json::Int(n) if n.unsigned_abs() > 1 << 53 => Json::Str(n.to_string()),
+            Json::Array(all) => Json::Array(all.into_iter().map(Json::for_a_page).collect()),
+            Json::Object(all) => Json::Object(all.into_iter().map(|(k, v)| (k, v.for_a_page())).collect()),
+            v => v,
+        }
+    }
+
     pub fn to_string_value(&self) -> String {
         match self {
             Json::Null => String::new(),

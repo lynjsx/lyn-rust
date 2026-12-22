@@ -144,29 +144,44 @@ fn bodies_of_any_kind() {
         s.db = Some(database(&dir, "CREATE TABLE t (id INTEGER)"));
     }
     for action in CHANGES {
-        for junk in ["{", "nope", "{\"a\":1,}", "\u{0}", "{\"a\":\"\\ud800\"", "[1,2"] {
+        for junk in ["{", "nope", "{\"a\":1,}", "\u{0}", "{\"a\":\"\\ud800\"", "[1,2", "[]", "null", "7", "\"text\""] {
             let a = post(&s, action, junk);
-            assert_eq!((a.0, said(&a)), (400, "Invalid JSON"), "{action} {junk:?}");
+            assert_eq!((a.0, said(&a)), (400, "Send a JSON object"), "{action} {junk:?}");
         }
         assert_eq!(s.handle_http(&request("POST", action, &[], &[b'"', 0xff, b'"'])).status, 400, "{action}: not UTF-8");
     }
-    // JSON that is no object, or whose fields are something else, lacks what the action needs
-    let needs = ["impersonation/start", "env/reveal", "db/query", "queue/retry", "queue/forget", "cache/forget", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install"];
-    for action in needs {
-        for body in ["", "{}", "[]", "null", "7", "\"text\"", r#"{"sql":7,"key":null,"file":[],"name":{},"model":false,"bundle":1,"all":"","id":null,"email":3}"#] {
-            let a = post(&s, action, body);
-            assert!((400..500).contains(&a.0) && !said(&a).is_empty(), "{action} {body}: {} {}", a.0, a.1.to_json_string());
+    // Without what it needs, and with something else in its place
+    for (action, without, fields) in [
+        ("impersonation/start", 400, &["id", "email"][..]), ("env/reveal", 404, &["key"]), ("db/query", 400, &["sql", "allowWrite"]), ("queue/work", 200, &["queue", "maxJobs"]),
+        ("queue/retry", 400, &["id", "all"]), ("queue/forget", 400, &["id", "all"]), ("cache/forget", 422, &["key"]), ("ui/remote/install", 400, &["file", "commit", "force"]),
+        ("ui/add", 400, &["name", "force"]), ("ui/crud", 400, &["model"]), ("ui/export", 400, &["file", "name", "version", "author", "description"]), ("ui/install", 400, &["bundle", "force"]),
+    ] {
+        for body in ["", "{}", " \n"] {
+            assert_eq!(post(&s, action, body).0, without, "{action} {body:?}");
         }
+        // (without a database that is what is said first)
+        for field in fields.iter().filter(|_| action != "db/query" || cfg!(feature = "sqlite")) {
+            for v in ["[]", "{}", "[1]", "{\"a\":1}"] {
+                let a = post(&s, action, &format!(r#"{{"{field}":{v}}}"#));
+                assert!(a.0 == 422 && said(&a).starts_with(&format!("\"{field}\" must be ")), "{action} {field} {v}: {} {}", a.0, a.1.to_json_string());
+            }
+        }
+    }
+    for flag in ["force", "auth", "virtual"] {
+        assert_eq!(said(&post(&s, "ui/crud", &format!(r#"{{"model":"tea","{flag}":"yes"}}"#))), format!("\"{flag}\" must be true or false"));
+    }
+    for (field, to) in [("repo", "7"), ("branch", "true"), ("fields", "[\"title\"]")] {
+        let action = if field == "fields" { "ui/crud" } else { "ui/remote/install" };
+        let a = post(&s, action, &format!(r#"{{"model":"tea","file":"a.lynrs","{field}":{to}}}"#));
+        assert!(field == "repo" || a.0 == 422, "{field}: {} {}", a.0, a.1.to_json_string());
+    }
+    // Only a commit is one: another word would install what the branch is at by now
+    for commit in ["main", "abc123", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        let a = post(&s, "ui/remote/install", &format!(r#"{{"file":"a.lynrs","commit":"{commit}"}}"#));
+        assert!(a.0 == 422 && said(&a).contains("\"commit\""), "{commit}");
     }
     assert_eq!(s.handle_http(&request("HEAD", "queue/work", &[], b"")).status, 405);
     fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn flags_as_json_or_a_form_has_them() {
-    let j = Json::parse(r#"{"a":true,"b":1,"c":"1","d":"true","e":false,"f":0,"g":"0","h":"false","i":"","j":null,"k":[1]}"#).unwrap();
-    let on: String = "abcdefghijkl".chars().filter(|c| flag(&j, &c.to_string())).collect();
-    assert_eq!(on, "abcd");
 }
 
 #[test]
@@ -233,8 +248,7 @@ fn tables_and_values_of_any_kind() {
     let answer = s.handle_http(&r).body_string();
     let j = Json::parse(&answer).unwrap();
     let row = &j["items"][0];
-    assert_eq!((row["größe's 🫖"].as_str(), row["big"].as_i64(), &row["none"], row["half"].as_f64()), (Some(text), Some(9_007_199_254_740_993), &Json::Null, Some(0.5)));
-    assert!(answer.contains(":9007199254740993"), "not rounded: {answer}");
+    assert_eq!((row["größe's 🫖"].as_str(), row["big"].as_str(), &row["none"], row["half"].as_f64()), (Some(text), Some("9007199254740993"), &Json::Null, Some(0.5)), "a number that JavaScript would round is a text");
     assert_eq!(row["file"].to_json_string(), SqlValue::Blob(vec![0, 159, 146, 150]).to_json().to_json_string());
     assert_eq!(j["columns"][0]["name"].as_str(), Some("größe's 🫖"));
 
@@ -244,6 +258,7 @@ fn tables_and_values_of_any_kind() {
     assert_eq!(page("table=loose")["items"].as_array().unwrap().len(), 2, "rows without a key, twice the same");
     let m = page("table=many&page=5&perPage=100");
     assert_eq!((m["items"].as_array().unwrap().len(), m["items"][0]["n"].as_i64(), m["lastPage"].as_i64()), (50, Some(401), Some(5)));
+    assert_eq!((m["hasMore"].as_bool(), page("table=many&page=4&perPage=100")["hasMore"].as_bool(), e["hasMore"].as_bool()), (Some(false), Some(true), Some(false)));
     assert_eq!(page("table=many&page=99999999999999999999&perPage=x")["items"].as_array().unwrap().len(), 1, "what is no number is 1");
     assert_eq!(page("table=many&page=1000000000")["items"].to_json_string(), "[]");
     assert_eq!(page("table=many&page=-4&perPage=0")["page"].as_i64(), Some(1));
@@ -254,6 +269,9 @@ fn tables_and_values_of_any_kind() {
     // The first 200 are shown, and all of them counted
     let q = post(&s, "db/query", r#"{"sql":"SELECT n FROM many ORDER BY n"}"#).1;
     assert_eq!((q["rows"].as_array().unwrap().len(), q["count"].as_i64()), (200, Some(450)));
+    // The largest that is exact in a browser stays a number; bytes that are no UTF-8 are replaced
+    let q = post(&s, "db/query", r#"{"sql":"SELECT 9007199254740992 AS a, -9007199254740993 AS b, CAST(x'ff41c3' AS TEXT) AS c, x'ff' AS d, 1e300 AS e"}"#).1;
+    assert_eq!(q["rows"][0].to_json_string(), format!(r#"{{"a":9007199254740992,"b":"-9007199254740993","c":"�A�","d":{},"e":{}}}"#, SqlValue::Blob(vec![255]).to_json().to_json_string(), Json::Float(1e300).to_json_string()));
     let a = post(&s, "db/query", r#"{"sql":"SELECT * FROM nowhere"}"#);
     assert!(a.0 == 500 && said(&a).contains("nowhere"), "{}", said(&a));
     assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT 1\u0000","allowWrite":true}"#).0, 500);
@@ -261,6 +279,39 @@ fn tables_and_values_of_any_kind() {
     assert_eq!(post(&s, "db/query", r#"{"sql":"INSERT INTO empty VALUES (1)","allowWrite":true}"#).1["affected"].as_i64(), Some(1));
     assert_eq!(post(&s, "db/query", r#"{"sql":"INSERT INTO empty VALUES (1)","allowWrite":true}"#).0, 500);
     assert_eq!(page("table=empty")["total"].as_i64(), Some(1));
+    // A query that failed, or that Studio didn't run, leaves the app's connection as it was: it can write
+    let db = s.db.clone().unwrap();
+    for sql in ["SELECT * FROM nowhere", "SELECT abs(-9223372036854775808)", "DELETE FROM empty", "PRAGMA query_only = ON"] {
+        assert_ne!(post(&s, "db/query", &Json::from_pairs([("sql", Json::from(sql))]).to_json_string()).0, 200, "{sql}");
+        db.exec("DELETE FROM empty; INSERT INTO empty VALUES (7)").unwrap_or_else(|e| panic!("after {sql}: {e}"));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A table that can't be read says so, and the others are shown.
+#[cfg(feature = "sqlite")]
+#[test]
+fn one_broken_table() {
+    let dir = folder("broken table");
+    let mut s = studio(&dir, Env::default());
+    let db = database(&dir, "CREATE TABLE \"order-items\" (id INTEGER PRIMARY KEY); CREATE TABLE \"it's \"\"x\"\"\" (a); INSERT INTO \"order-items\" VALUES (1)");
+    db.exec("CREATE TABLE broken (x)").unwrap();
+    let (page, size) = (db.scalar_int("SELECT rootpage FROM sqlite_master WHERE name = 'broken'", &[]).unwrap(), db.scalar_int("PRAGMA page_size", &[]).unwrap());
+    drop(db);
+    // Its page of the file is overwritten, as a bad disk does
+    let file = dir.join("test.sqlite");
+    let mut bytes = fs::read(&file).unwrap();
+    let at = ((page - 1) * size) as usize;
+    bytes[at..at + 100].fill(0xff);
+    fs::write(&file, bytes).unwrap();
+    s.db = Some(database(&dir, ""));
+    let (status, t) = get(&s, "db/tables");
+    let all: Vec<_> = t["tables"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["rows"].as_i64(), t["columns"].as_array().unwrap().len(), t.get("error").is_some())).collect();
+    assert_eq!((status, all), (200, vec![("broken", None, 0, true), ("it's \"x\"", Some(0), 1, false), ("order-items", Some(1), 1, false)]));
+    assert!(t["tables"][0]["error"].as_str().unwrap().contains("malformed"), "{}", t.to_json_string());
+    assert_eq!(get(&s, "db/rows?table=order-items").1["total"].as_i64(), Some(1));
+    let a = get(&s, "db/rows?table=broken");
+    assert!(a.0 == 500 && said(&a).contains("malformed"));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -350,8 +401,11 @@ fn jobs_by_any_id_and_twice() {
     let odd = q.dispatch("odd 🫖", Json::parse(r#"{"big":9007199254740993,"text":"</script>\u0000"}"#).unwrap(), once()).unwrap();
     s.queue = Some(q.clone());
     let j = get(&s, "queue").1;
-    assert_eq!((j["jobs"][0]["name"].as_str(), j["jobs"][0]["payload"]["big"].as_i64()), (Some("odd 🫖"), Some(9_007_199_254_740_993)));
-    assert_eq!(post(&s, "queue/work", r#"{"queue":"other, ,","maxJobs":"many"}"#).1["processed"].as_i64(), Some(0));
+    assert_eq!((j["jobs"][0]["name"].as_str(), j["jobs"][0]["payload"]["big"].as_i64()), (Some("odd 🫖"), None));
+    assert_eq!(j["jobs"][0]["payload"]["big"].as_str(), Some("9007199254740993"));
+    assert!(["availableAt", "createdAt"].iter().all(|k| j["jobs"][0][*k].as_i64().is_some_and(|t| t > 1_700_000_000)) && j["stats"].get("completed").is_none(), "{}", j.to_json_string());
+    assert_eq!(said(&post(&s, "queue/work", r#"{"maxJobs":"many"}"#)), "\"maxJobs\" must be a whole number");
+    assert_eq!(post(&s, "queue/work", r#"{"queue":"other, ,","maxJobs":"5"}"#).1["processed"].as_i64(), Some(0));
     assert_eq!(post(&s, "queue/work", r#"{"maxJobs":-3}"#).1["processed"].as_i64(), Some(1), "at least one");
     q.dispatch("falls", Json::Null, once()).unwrap();
     assert_eq!(post(&s, "queue/work", r#"{"queue":"default","maxJobs":100000}"#).1["processed"].as_i64(), Some(1));
@@ -359,12 +413,17 @@ fn jobs_by_any_id_and_twice() {
     let f = get(&s, "queue").1["failed"].clone();
     assert_eq!((f[0]["exception_class"].as_str(), f[1]["exception_class"].as_str(), f[1]["error_message"].as_str()), (Some("panic"), Some("Error"), Some("No </script> \"tea\"\n🫖")));
 
-    for id in ["\"99\"", "99", "9007199254740993", "\"99999999999999999999\"", "1.5", "true", "\"x\"", "-1", "{}"] {
-        let a = post(&s, "queue/retry", &format!(r#"{{"id":{id}}}"#));
-        assert!(matches!(a.0, 400 | 404), "{id}: {}", a.1.to_json_string());
-        let a = post(&s, "queue/forget", &format!(r#"{{"id":{id}}}"#));
-        assert!(a.0 == 400 || a.1["ok"].as_bool() == Some(false) && a.1["removed"].as_i64() == Some(0), "{id}: {}", a.1.to_json_string());
+    // An id is compared as text: "1x" and "01" aren't 1
+    for (id, status) in [
+        ("\"99\"", 404), ("99", 404), ("9007199254740993", 404), ("\"99999999999999999999\"", 404), ("\"x\"", 404), ("-1", 404), ("0", 404), ("\"0x1\"", 404), ("\"1x\"", 404), ("\"01\"", 404), ("\"1.0\"", 404),
+        ("1.5", 422), ("true", 422), ("{}", 422), ("\"\"", 400), ("null", 400),
+    ] {
+        for action in ["queue/retry", "queue/forget"] {
+            let a = post(&s, action, &format!(r#"{{"id":{id}}}"#));
+            assert_eq!(a.0, status, "{action} {id}: {}", a.1.to_json_string());
+        }
     }
+    assert_eq!(q.failed().len(), 2, "none of them is another's");
     // Two clicks at once: it waits once
     let good = std::thread::scope(|t| {
         let both: Vec<_> = (0..2).map(|_| t.spawn(|| post(&s, "queue/retry", &format!(r#"{{"id":"{odd}"}}"#)).0)).collect();
@@ -374,6 +433,13 @@ fn jobs_by_any_id_and_twice() {
     assert_eq!(get(&s, "queue").1["stats"]["pending"].as_i64(), Some(1));
     assert_eq!(post(&s, "queue/retry", r#"{"all":true}"#).1["retried"].as_i64(), Some(1), "the one that is still failed");
     assert_eq!(post(&s, "queue/forget", r#"{"all":true}"#).1["removed"].as_i64(), Some(0));
+    // What was sent comes back as it was: a number, or a text
+    q.work("default", 9);
+    let failed = q.failed();
+    for (j, sent) in failed.iter().zip([format!("{}", failed[0].id), format!("\"{}\"", failed[1].id)]) {
+        let a = post(&s, "queue/retry", &format!(r#"{{"id":{sent}}}"#)).1;
+        assert_eq!((a["jobId"].to_json_string(), a["retried"].as_i64()), (sent, Some(1)), "{}", j.name);
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -491,7 +557,7 @@ fn acting_as_accounts_of_any_kind() {
     let mut app = App::new();
     app.studio_key = None;
     s.app = Arc::new(app);
-    assert_eq!(post(&s, "impersonation/start", r#"{"id":"9007199254740993"}"#).0, 400, "without a key there is no cookie to trust");
+    assert_eq!(post(&s, "impersonation/start", r#"{"id":"9007199254740993"}"#).0, 409, "without a key there is no cookie to trust");
     fs::remove_dir_all(&dir).unwrap();
 }
 

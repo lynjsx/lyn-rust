@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::CrudOptions;
 use crate::compiler::LynConfig;
 use crate::config::Env;
-use crate::db::Connection;
+use crate::db::{Connection, Migrator};
 
 /// What was written.
 #[derive(Debug, Clone, Default)]
@@ -76,17 +76,33 @@ impl Field {
     }
 }
 
-/// The columns of a table that is there already, but for those that nobody should see on a page.
-fn of_table(dir: &Path, table: &str) -> Result<Option<Vec<Field>>, String> {
+/// The databases that say which tables there are: the app's, and one in memory with what its migrations make (`true`).
+fn databases(dir: &Path, lyn: &LynConfig) -> Result<Vec<(bool, Connection)>, String> {
     let path = crate::native::rt::serve::database_path(dir, &Env::load_file(dir.join(".env")));
-    if !path.is_file() {
-        return Ok(None);
+    let mut all = Vec::new();
+    if path.is_file() {
+        all.push((false, Connection::open_sqlite(&path.to_string_lossy(), true)?));
     }
-    let db = Connection::open_sqlite(&path.to_string_lossy(), true)?;
+    // (migrations that can't run on an empty database say nothing here)
+    let folder = dir.join(&lyn.migrations);
+    let planned = Connection::open_memory().and_then(|db| Migrator::from_dir(&folder)?.migrate(&db).map(|_| db));
+    all.extend(planned.ok().filter(|_| folder.is_dir()).map(|db| (true, db)));
+    Ok(all)
+}
+
+/// The table that a name means, if there is one: the one with this very name, or else as its rows or all of them are called.
+fn table_of(db: &Connection, resource: &str) -> Result<Option<String>, String> {
+    let (tables, name) = (db.list_tables()?, snake(resource));
+    let names = [resource.trim().to_string(), name.clone(), plural(&name), singular(&name), format!("{}s", name)];
+    Ok(names.iter().find_map(|n| tables.iter().find(|t| *t == n).or_else(|| tables.iter().find(|t| t.eq_ignore_ascii_case(n)))).cloned())
+}
+
+/// The columns of a table, but for those that nobody should see on a page.
+fn columns_of(db: &Connection, table: &str) -> Result<Vec<Field>, String> {
+    if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || !table.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(format!("there is no page for the table {:?}: its name may have only letters, digits and _, and starts with a letter", table));
+    }
     let rows = db.query(&format!("PRAGMA table_info(\"{}\")", table), &[])?;
-    if rows.is_empty() {
-        return Ok(None);
-    }
     let mut fields = Vec::new();
     let mut id = false;
     for r in &rows {
@@ -94,14 +110,15 @@ fn of_table(dir: &Path, table: &str) -> Result<Option<Vec<Field>>, String> {
         let number = |k: &str| r.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
         let (name, ty) = (text("name"), text("type").to_ascii_uppercase());
         if name == "id" {
-            id = number("pk") == 1;
+            id = number("pk") == 1 && ty.contains("INT");
             continue;
         }
         let secret = ["password", "token", "secret", "hash"].iter().any(|w| name.to_ascii_lowercase().contains(w));
         let left_out = secret || name.ends_with("_at") || ty.contains("BLOB") || plain(&name).is_err();
         let needed = number("notnull") == 1 && !r.get("dflt_value").is_some_and(|v| *v != crate::db::SqlValue::Null);
         if left_out && needed {
-            return Err(format!("{}.{} needs a value, and is not for a page: write this page yourself", table, name));
+            let why = if plain(&name).is_err() { "can't be a name in Rust" } else { "is not for a page" };
+            return Err(format!("{}.{} needs a value, and {}: write this page yourself", table, name, why));
         }
         if left_out {
             continue;
@@ -115,9 +132,63 @@ fn of_table(dir: &Path, table: &str) -> Result<Option<Vec<Field>>, String> {
         fields.push(Field { name, kind, optional: !needed });
     }
     if !id || fields.is_empty() {
-        return Err(format!("the table {} needs a column id that is its primary key, and another one", table));
+        return Err(format!("the table {} needs a column id that is its primary key and a whole number, and another one", table));
     }
-    Ok(Some(fields))
+    Ok(fields)
+}
+
+/// One and several, where the endings don't say it.
+const IRREGULAR: [(&str, &str); 21] = [
+    ("person", "people"), ("child", "children"), ("man", "men"), ("woman", "women"), ("mouse", "mice"), ("foot", "feet"), ("tooth", "teeth"),
+    ("movie", "movies"), ("cookie", "cookies"), ("tie", "ties"), ("pie", "pies"), ("cache", "caches"), ("menu", "menus"),
+    ("status", "statuses"), ("bonus", "bonuses"), ("bus", "buses"), ("campus", "campuses"), ("virus", "viruses"), ("alias", "aliases"),
+    ("analysis", "analyses"), ("axis", "axes"),
+];
+/// The same for one and several
+const SAME: [&str; 7] = ["news", "series", "species", "staff", "equipment", "information", "money"];
+
+/// `order_items`: what stands before its last word, and that word.
+fn last_word(name: &str) -> (&str, &str) {
+    name.split_at(name.rfind('_').map_or(0, |i| i + 1))
+}
+
+fn singular(name: &str) -> String {
+    let (before, word) = last_word(name);
+    let one = if let Some((one, _)) = IRREGULAR.iter().find(|i| i.1 == word) {
+        one.to_string()
+    } else if SAME.contains(&word) || ["ss", "us", "is"].iter().any(|e| word.ends_with(e)) {
+        word.into()
+    } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() > 1 && !s.ends_with(['a', 'e', 'i', 'o', 'u'])) {
+        format!("{}y", stem)
+    } else if ["sses", "shes", "ches", "xes"].iter().any(|e| word.ends_with(e)) {
+        word[..word.len() - 2].into()
+    } else {
+        word.strip_suffix('s').filter(|s| s.len() > 1).unwrap_or(word).into()
+    };
+    format!("{}{}", before, one)
+}
+
+fn plural(name: &str) -> String {
+    let (before, word) = last_word(name);
+    let all = if let Some((_, all)) = IRREGULAR.iter().find(|i| i.0 == word) {
+        all.to_string()
+    } else if SAME.contains(&word) || singular(word) != word {
+        word.into() // (they are several already)
+    } else if let Some(stem) = word.strip_suffix('y').filter(|s| !s.is_empty() && !s.ends_with(['a', 'e', 'i', 'o', 'u'])) {
+        format!("{}ies", stem)
+    } else if ["ss", "us", "sh", "ch", "x"].iter().any(|e| word.ends_with(e)) {
+        format!("{}es", word)
+    } else {
+        format!("{}s", word)
+    };
+    format!("{}{}", before, all)
+}
+
+/// Words that SQL reads as its own, so that a name which is one needs quotes.
+const SQL_WORDS: &str = " abort action add after all alter always analyze and as asc attach autoincrement before begin between by cascade case cast check collate column commit conflict constraint create cross current current_date current_time current_timestamp database default deferrable deferred delete desc detach distinct do drop each else end escape except exclude exclusive exists explain fail filter first following for foreign from full generated glob group groups having if ignore immediate in index indexed initially inner insert instead intersect into is isnull join key last left like limit match materialized natural no not nothing notnull null nulls of offset on or order others outer over partition plan pragma preceding primary query raise range recursive references regexp reindex release rename replace restrict returning right rollback row rows savepoint select set table temp temporary then ties to transaction trigger unbounded union unique update using vacuum values view virtual when where window with without ";
+
+fn sql_name(name: &str) -> String {
+    if SQL_WORDS.contains(&format!(" {} ", name.to_ascii_lowercase())) { format!("\"{}\"", name) } else { name.into() }
 }
 
 /// Where a new app has what it does before it serves
@@ -173,22 +244,38 @@ fn snake(name: &str) -> String {
 pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOptions) -> Result<Crud, String> {
     let force = options.force;
     let lyn = LynConfig::load(dir);
+    // A table that is there is the one to use, whatever it is called
+    let (mut there, mut planned) = (None, false);
+    for (later, db) in databases(dir, &lyn)? {
+        if let Some(table) = table_of(&db, resource)? {
+            (there, planned) = (Some((columns_of(&db, &table)?, table)), later);
+            break;
+        }
+    }
     let name = snake(resource);
     plain(&name)?;
+    let table = there.as_ref().map_or_else(|| plural(&name), |t| t.1.clone());
     // (order_items and order_item are the same: the functions are for one, the table is for all)
-    let one = name.strip_suffix('s').filter(|n| n.len() > 1 && !n.ends_with('s')).unwrap_or(&name).to_string();
-    let table = if one == name { format!("{}s", name) } else { name.clone() };
-    plain(&one)?;
+    let one = singular(&snake(&table));
     let page = dir.join(crate::native::run::pages_dir(&lyn)).join(format!("{}.lynrs", name));
     if page.exists() && !force {
         return Err(format!("{} is already there (--force writes over it)", page.display()));
     }
 
-    let there = of_table(dir, &table)?;
+    let folder = dir.join(super::inside("migrations", &lyn.migrations)?);
+    let end = format!("_create_{}.sql", table);
+    let old = fs::read_dir(&folder).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().ends_with(&end)).map(|e| e.path());
+    // (its migration didn't run yet: with --force and fields it is written again)
+    if planned && force && !fields.is_empty() && old.is_some() {
+        there = None;
+    }
     let new = there.is_none();
+    if let Some(old) = old.as_ref().filter(|_| new && !force) {
+        return Err(format!("{} is there already, for the table {}: run it with lynrs migrate, or write over it with --force", old.display(), table));
+    }
     let fields = match there {
         Some(_) if !fields.is_empty() => return Err(format!("the table {} is there already: leave the fields out, and the page has its columns", table)),
-        Some(f) => f,
+        Some((f, _)) => f,
         None if fields.is_empty() => vec![Field::read("title")?],
         None => fields.iter().map(|f| Field::read(f)).collect::<Result<_, _>>()?,
     };
@@ -223,13 +310,12 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         }
     }
     if new {
-        let end = format!("_create_{}.sql", table);
-        let folder = dir.join(super::inside("migrations", &lyn.migrations)?);
-        let old = fs::read_dir(&folder).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().ends_with(&end));
-        let path = old.map_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)), |e| e.path());
+        let path = old.unwrap_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)));
         write.push((path, migration(&table, &fields)));
     }
-    write.push((page.clone(), code(&name, &one, &table, &fields, options)));
+    let source = code(&name, &one, &table, &fields, options);
+    fits(dir, &lyn, &page, &source)?;
+    write.push((page.clone(), source));
 
     let mut made = Vec::new();
     for (path, text) in write {
@@ -239,11 +325,33 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         fs::write(&path, text).map_err(|e| format!("{}: {}", path.display(), e))?;
         made.push(path.to_string_lossy().into_owned());
     }
-    Ok(Crud { files: made, page: page.to_string_lossy().into_owned(), component: format!("{}Page", camel(&one)), route: format!("/{}", name), table })
+    Ok(Crud { files: made, page: page.to_string_lossy().into_owned(), component: format!("{}Page", type_name(&one)), route: format!("/{}", name), table })
 }
 
 fn camel(s: &str) -> String {
     s.split('_').filter(|w| !w.is_empty()).map(|w| format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])).collect()
+}
+
+/// Refuses a page that the project doesn't compile with: another one has its address, or its functions' names.
+fn fits(dir: &Path, lyn: &LynConfig, page: &Path, source: &str) -> Result<(), String> {
+    use crate::native::{codegen::translate, run};
+    let rel = page.strip_prefix(dir).unwrap_or(page).to_string_lossy().replace('\\', "/");
+    let mut all = run::sources(dir, lyn);
+    all.retain(|(path, _)| *path != rel);
+    let before = translate(all.clone(), &run::pages_dir(lyn)).problems;
+    all.push((rel, source.into()));
+    let new = |p: &&crate::compiler::Diagnostic| !before.iter().any(|b| b.file == p.file && b.message == p.message);
+    match translate(all, &run::pages_dir(lyn)).problems.iter().find(new) {
+        Some(p) => Err(format!("the page wouldn't work here, so nothing was written: {}: {}", p.file, p.message)),
+        None => Ok(()),
+    }
+}
+
+/// The type of a row. One that is called as something the page's code uses gets another name.
+fn type_name(one: &str) -> String {
+    let name = camel(one);
+    let used = ["Node", "Vec", "String", "Option", "Some", "None", "Ok", "Err", "Result", "RpcError", "Box", "Json", "Request", "Response", "Clone", "Default", "From", "Into", "State", "Self", "Setup"];
+    if used.contains(&name.as_str()) { format!("{}Row", name) } else { name }
 }
 
 fn migration(table: &str, fields: &[Field]) -> String {
@@ -258,21 +366,24 @@ fn migration(table: &str, fields: &[Field]) -> String {
                 Kind::Bool => "BOOLEAN NOT NULL DEFAULT 0",
                 Kind::Date => "DATE NOT NULL",
             };
-            format!(",\n    {} {}{}", f.name, ty, if f.optional { " DEFAULT ''" } else { "" })
+            format!(",\n    {} {}{}", sql_name(&f.name), ty, if f.optional { " DEFAULT ''" } else { "" })
         })
         .collect();
-    format!("-- {0}\nCREATE TABLE {0} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT{1}\n);\n\n-- down\nDROP TABLE {0};\n", table, columns)
+    format!("-- {0}\nCREATE TABLE {1} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT{2}\n);\n\n-- down\nDROP TABLE {1};\n", table, sql_name(table), columns)
 }
 
 fn code(name: &str, one: &str, table: &str, fields: &[Field], options: &CrudOptions) -> String {
-    let (ty, title) = (camel(one), Field { name: table.into(), kind: Kind::Text, optional: false }.label());
+    // In a text of the page's code: the table and its columns as SQL has them, and the table as a name in Rust
+    let quoted = |n: &str| sql_name(n).replace('"', "\\\"");
+    let (from_table, table) = (quoted(table), snake(table));
+    let (ty, title) = (type_name(one), Field { name: table.clone(), kind: Kind::Text, optional: false }.label());
     let each = |f: &dyn Fn(&Field) -> String| fields.iter().map(f).collect::<String>();
     let list = |f: &dyn Fn(&Field) -> String| fields.iter().map(f).collect::<Vec<_>>().join(", ");
 
     let types = each(&|f| format!("    pub {}: {},\n", f.name, match f.kind { Kind::Int => "i64", Kind::Float => "f64", Kind::Bool => "bool", _ => "String" }));
     let columns = list(&|f| match f.kind {
-        Kind::Int | Kind::Float | Kind::Bool => format!("COALESCE({0}, 0) AS {0}", f.name),
-        _ => format!("COALESCE({0}, '') AS {0}", f.name),
+        Kind::Int | Kind::Float | Kind::Bool => format!("COALESCE({0}, 0) AS {0}", quoted(&f.name)),
+        _ => format!("COALESCE({0}, '') AS {0}", quoted(&f.name)),
     });
     let params = list(&|f| format!("{}: {}", f.name, if f.kind == Kind::Bool { "bool" } else { "&str" }));
     let checks = each(&|f| {
@@ -297,9 +408,9 @@ fn code(name: &str, one: &str, table: &str, fields: &[Field], options: &CrudOpti
             }
         }
     });
-    let names = list(&|f| f.name.clone());
+    let names = list(&|f| quoted(&f.name));
     let marks = list(&|_| "?".into());
-    let sets = list(&|f| format!("{} = ?", f.name));
+    let sets = list(&|f| format!("{} = ?", quoted(&f.name)));
     let values = list(&|f| format!("{}.into()", f.name));
     let drafts = each(&|f| format!("    let mut new_{} = state({});\n", f.name, if f.kind == Kind::Bool { "false" } else { "String::new()" }));
     let given = list(&|f| if f.kind == Kind::Bool { format!("new_{}", f.name) } else { format!("&new_{}", f.name) });
@@ -344,15 +455,15 @@ pub struct {ty} {{
 
 // (No browser can call this one: only the page and the functions below do)
 pub fn list_{table}() -> Result<Vec<{ty}>, RpcError> {{
-    Ok(db().select("SELECT id, {columns} FROM {table} ORDER BY id DESC LIMIT {most}", &[])?)
+    Ok(db().select("SELECT id, {columns} FROM {from_table} ORDER BY id DESC LIMIT {most}", &[])?)
 }}
 
 /// With the id 0, a new one
 #[permission("{table}.save", label = "Add and change {title}", group = "{title}")]{auth}
 pub fn save_{one}(id: i64, {params}) -> Result<Vec<{ty}>, RpcError> {{
 {checks}    if id == 0 {{
-        db().execute("INSERT INTO {table} ({names}) VALUES ({marks})", &[{values}])?;
-    }} else if db().execute("UPDATE {table} SET {sets} WHERE id = ?", &[{values}, id.into()])?.0 == 0 {{
+        db().execute("INSERT INTO {from_table} ({names}) VALUES ({marks})", &[{values}])?;
+    }} else if db().execute("UPDATE {from_table} SET {sets} WHERE id = ?", &[{values}, id.into()])?.0 == 0 {{
         return Err(RpcError::new(404, "It isn't there any more"));
     }}
     list_{table}()
@@ -360,7 +471,7 @@ pub fn save_{one}(id: i64, {params}) -> Result<Vec<{ty}>, RpcError> {{
 
 #[permission("{table}.delete", label = "Delete {title}", group = "{title}")]{auth}
 pub fn delete_{one}(id: i64) -> Result<Vec<{ty}>, RpcError> {{
-    db().execute("DELETE FROM {table} WHERE id = ?", &[id.into()])?;
+    db().execute("DELETE FROM {from_table} WHERE id = ?", &[id.into()])?;
     list_{table}()
 }}
 
@@ -412,4 +523,117 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
 }}
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_and_several() {
+        for (one, all) in [
+            ("order", "orders"), ("order_item", "order_items"), ("category", "categories"), ("day", "days"), ("address", "addresses"), ("box", "boxes"), ("branch", "branches"), ("wish", "wishes"), ("status", "statuses"),
+            ("person", "people"), ("old_person", "old_people"), ("movie", "movies"), ("size", "sizes"), ("house", "houses"), ("news", "news"), ("tv_series", "tv_series"), ("staff", "staff"), ("bus", "buses"), ("menu", "menus"),
+            ("campus", "campuses"), ("analysis", "analyses"), ("cache", "caches"), ("tie", "ties"), ("quiz", "quizs"),
+        ] {
+            assert_eq!((singular(all).as_str(), plural(one).as_str(), singular(one).as_str(), plural(all).as_str()), (one, all, one, all));
+        }
+        assert_eq!((snake("OrderItem"), snake("Order items"), snake("order-items"), snake("HTTPLog")), ("order_item".into(), "order_items".into(), "order_items".into(), "httplog".into()));
+        assert_eq!((sql_name("order"), sql_name("Group"), sql_name("orders"), sql_name("ord")), ("\"order\"".into(), "\"Group\"".into(), "orders".into(), "ord".into()));
+        assert_eq!((type_name("node"), type_name("order_item")), ("NodeRow".into(), "OrderItem".into()));
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn project(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lyn crud é {} {}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ui/pages")).unwrap();
+        fs::write(dir.join("lyn.json"), "{}").unwrap();
+        dir
+    }
+
+    /// A table that is there is used as it is: its name, its columns, and no migration that makes another one.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn tables_that_are_there() {
+        let dir = project("there");
+        fs::write(dir.join("lyn.json"), r#"{"pages":"web/screens","migrations":"sql","database":"data/shop.sqlite"}"#).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let db = Connection::open_sqlite(&dir.join("data/shop.sqlite").to_string_lossy(), true).unwrap();
+        db.exec(
+            "CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE news (id INTEGER PRIMARY KEY, title TEXT); CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, \"group\" TEXT, amount INT, \"type\" TEXT); CREATE TABLE Categorys (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE \"order-items\" (id INTEGER PRIMARY KEY, a);
+             CREATE TABLE \"größen\" (id INTEGER PRIMARY KEY, a); CREATE TABLE loose (a, b); CREATE TABLE texts (id TEXT PRIMARY KEY, a); CREATE TABLE alone (id INTEGER PRIMARY KEY); CREATE TABLE words (id INTEGER PRIMARY KEY, \"type\" TEXT NOT NULL)",
+        )
+        .unwrap();
+        drop(db);
+        let made = |resource: &str| generate(&dir, resource, &[], &CrudOptions::default());
+        for (resource, table, route) in [("staff", "staff", "/staff"), ("News", "news", "/news"), ("Person", "person", "/person"), ("order", "order", "/order"), ("category", "Categorys", "/category")] {
+            let c = made(resource).unwrap_or_else(|e| panic!("{resource}: {e}"));
+            assert_eq!((c.table.as_str(), c.route.as_str()), (table, route));
+            assert!(c.page.contains("web/screens/") && !c.files.iter().any(|f| f.ends_with(".sql")), "{:?}", c.files);
+        }
+        assert!(!dir.join("sql").exists());
+        let order = fs::read_to_string(dir.join("web/screens/order.lynrs")).unwrap();
+        assert!(order.contains(r#"COALESCE(\"group\", '') AS \"group\", COALESCE(amount, 0) AS amount FROM \"order\" ORDER"#) && order.contains(r#"UPDATE \"order\" SET \"group\" = ?"#) && !order.contains("type:"), "{order}");
+        for (resource, why) in [
+            ("order-items", "may have only letters"), ("größen", "may have only letters"), ("loose", "needs a column id"), ("texts", "a whole number"), ("alone", "and another one"), ("words", "words.type needs a value, and can't be a name in Rust"),
+        ] {
+            let e = made(resource).unwrap_err();
+            assert!(e.contains(why), "{resource}: {e}");
+        }
+        assert!(generate(&dir, "staff", &["name".into()], &CrudOptions { force: true, ..Default::default() }).unwrap_err().contains("is there already: leave the fields out"));
+        assert!(made("staff").unwrap_err().contains("--force writes over it"));
+        // A new one goes where lyn.json says
+        let c = generate(&dir, "select", &["order:int".into(), "values".into()], &CrudOptions::default()).unwrap();
+        let sql = c.files.iter().find(|f| f.ends_with("_create_selects.sql")).unwrap();
+        assert!(sql.contains("/sql/"), "{sql}");
+        Migrator::from_dir(dir.join("sql")).unwrap().migrate(&Connection::open_memory().unwrap()).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the app's migrations make is there, also before they ran, and nobody's file is written over.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn tables_of_migrations_that_wait() {
+        let dir = project("waiting");
+        let to = dir.join("database/migrations");
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("001_init.sql"), "CREATE TABLE teas (id INTEGER PRIMARY KEY, leaf TEXT NOT NULL);\n").unwrap();
+        fs::write(to.join("002_create_cups.sql"), "CREATE TABLE cups (id INTEGER PRIMARY KEY, colour TEXT);\n").unwrap();
+        let c = generate(&dir, "tea", &[], &CrudOptions::default()).unwrap();
+        assert!(!c.files.iter().any(|f| f.ends_with(".sql")) && fs::read_to_string(&c.page).unwrap().contains("leaf"), "{:?}", c.files);
+        assert!(generate(&dir, "cup", &["size".into()], &CrudOptions::default()).unwrap_err().contains("cups is there already"));
+        assert!(fs::read_to_string(to.join("002_create_cups.sql")).unwrap().contains("colour"));
+        // With --force and fields it is another table: that didn't run yet
+        let force = CrudOptions { force: true, ..Default::default() };
+        let c = generate(&dir, "cup", &["size:int".into()], &force).unwrap();
+        assert!(c.files.iter().any(|f| f.ends_with("002_create_cups.sql")) && fs::read_to_string(to.join("002_create_cups.sql")).unwrap().contains("size INTEGER"));
+        // Files that can't run say nothing about tables
+        fs::write(to.join("000_broken.sql"), "CREATE TABLE").unwrap();
+        assert!(generate(&dir, "cups", &["size:int".into()], &CrudOptions::default()).unwrap_err().contains("run it with lynrs migrate"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A page that the project doesn't compile with isn't written.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn pages_that_dont_fit() {
+        let dir = project("fit");
+        fs::write(dir.join("ui/pages/shop.lynrs"), "#[route(\"GET\", \"/tea\")]\npub fn Shop() -> Node {\n    return (<p>Tea</p>);\n}\n").unwrap();
+        fs::write(dir.join("ui/pages/broken.lynrs"), "pub fn Broken() -> Node { return (<p>); }\n").unwrap();
+        let e = generate(&dir, "tea", &[], &CrudOptions::default()).unwrap_err();
+        assert!(e.starts_with("the page wouldn't work here, so nothing was written") && e.contains("/tea"), "{e}");
+        for left in ["ui/pages/tea.lynrs", "app", "database"] {
+            assert!(!dir.join(left).exists(), "{left}");
+        }
+        assert_eq!(fs::read_to_string(dir.join("lyn.json")).unwrap(), "{}");
+        // What was wrong before is not this page's fault
+        generate(&dir, "cup", &[], &CrudOptions::default()).unwrap();
+        // The same table under its other name
+        let e = generate(&dir, "cups", &[], &CrudOptions::default()).unwrap_err();
+        assert!(e.contains("list_cups is also in ui/pages/cup.lynrs"), "{e}");
+        assert!(!dir.join("ui/pages/cups.lynrs").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

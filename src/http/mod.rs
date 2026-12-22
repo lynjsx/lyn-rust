@@ -1,4 +1,5 @@
 pub mod app;
+pub(crate) mod fields;
 pub mod middleware;
 pub mod outbound;
 pub mod request;

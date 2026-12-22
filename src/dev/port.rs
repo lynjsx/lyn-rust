@@ -196,21 +196,6 @@ pub fn builtin_middlewares() -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::sha256_hex;
-
-    /// The shared pages are lyn-php's, byte for byte. When lyn-php changes one, copy it here and change its hash.
-    #[test]
-    fn the_shared_pages_are_lyn_phps() {
-        for (name, text, hash) in [
-            ("studio.html", STUDIO_HTML, "18136b00fac241a9c38bb8352c265a16e8da3c09d256f6bf4f479a3464d09d50"),
-            ("studio-graph.js", GRAPH_JS, "71d0298774f8b8eef55f4b50b224fe12932a836da0423ee31b69691ea014965b"),
-            ("admin.html", ADMIN_HTML, "772b71a19cf9163d590966d125b33591aff79c19c3789fba5a34605f84ee336f"),
-            ("admin-login.html", LOGIN_HTML, "6ec58299edf61010c0d5f6d60b669fe87d29d733fedf72f6148bfcea0823a644"),
-            ("admin-forbidden.html", FORBIDDEN_HTML, "f3c1a9a6bf00745ce78b66305f3e0f0d41d7d054f67c0551dfe97d77e8636311"),
-        ] {
-            assert_eq!(sha256_hex(text.as_bytes()), hash, "src/dev/ui/{name}");
-        }
-    }
 
     #[test]
     fn fills_the_pages_in_one_pass() {

@@ -60,7 +60,7 @@ pub fn passed_on(req: &Request) -> Option<&str> {
     const ADDRESSES: [&str; 6] = ["x-real-ip", "x-client-ip", "x-cluster-client-ip", "cf-connecting-ip", "true-client-ip", "fly-client-ip"];
     req.headers.keys().map(String::as_str).find(|name| {
         let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-        name == "via" || name == "forwarded" || name.contains("x-forwarded-") || ADDRESSES.iter().any(|a| name.ends_with(a))
+        name == "via" || name == "forwarded" || name.starts_with("cf-") || ["x-forwarded-", "x-original-"].iter().any(|p| name.contains(p)) || ADDRESSES.iter().any(|a| name.ends_with(a))
     })
 }
 
@@ -411,6 +411,7 @@ mod tests {
         for name in [
             "X-Forwarded-For", "X_Forwarded_For", "X.Forwarded.For", "x-forwarded_for", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server", "Forwarded", "Via", "X-Real-IP", "X_REAL_IP",
             "CF-Connecting-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "Fly-Client-IP", "X-AX-Forwarded-For",
+            "X-Original-Forwarded-For", "X-Original-Host", "X-Original-URL", "CF-Ray", "CF_Visitor",
         ] {
             for value in ["203.0.113.9", "127.0.0.1", "127.0.0.1, 203.0.113.9", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\"", "unknown", ""] {
                 assert_eq!(asked("127.0.0.1", &[(name, value)]), Some(DevRefusal::Proxied), "{name}: {value}");

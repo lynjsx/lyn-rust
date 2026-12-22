@@ -31,8 +31,14 @@
   </div>
 <script>
 document.getElementById('switch-account').onclick = async () => {
-  await fetch(__BASE_JSON__ + '/api/logout', { method: 'POST', headers: { 'X-Lyn-Admin': '1' } });
-  window.location.href = __BASE_JSON__;
+  const button = document.getElementById('switch-account');
+  let problem = '';
+  try {
+    const res = await fetch(__BASE_JSON__ + '/api/logout', { method: 'POST', headers: { 'X-Lyn-Admin': '1' } });
+    if (!res.ok) problem = 'HTTP ' + res.status;
+  } catch (e) { problem = e.message; }
+  if (!problem) window.location.href = __BASE_JSON__;
+  else button.textContent = 'Not signed out (' + problem + '): try again';
 };
 </script>
 </body>

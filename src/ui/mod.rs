@@ -256,6 +256,22 @@ impl UiKit {
         Self::bundle(&file.file_stem().unwrap_or_default().to_string_lossy(), source, found, about)
     }
 
+    /// The same for a file of a project, by its path there: the bundle names the project's other components that it uses,
+    /// under `requires`.
+    pub fn export_of(project_dir: &Path, rel: &str, about: &Json) -> Result<Json, String> {
+        let mut bundle = Self::export(&project_dir.join(rel), about)?;
+        let graph = crate::native::graph::graph(project_dir);
+        let list = |j: &Json, k: &str| j.get(k).and_then(Json::as_array).unwrap_or_default().to_vec();
+        let text = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+        let (own, others): (Vec<Json>, Vec<Json>) = list(&graph, "components").into_iter().partition(|c| text(c, "file") == rel);
+        let used: Vec<String> = own.iter().flat_map(|c| list(c, "renders")).map(|r| text(&r, "component")).collect();
+        let needs: std::collections::BTreeSet<String> = others.iter().filter(|c| used.contains(&text(c, "id"))).map(|c| text(c, "name")).collect();
+        if !needs.is_empty() {
+            bundle.insert("requires", Json::from(needs.into_iter().collect::<Vec<_>>()));
+        }
+        Ok(bundle)
+    }
+
     fn bundle(name: &str, source: String, components: Vec<String>, about: &Json) -> Result<Json, String> {
         let text = |k: &str| about.get(k).and_then(Json::as_str).map(str::trim).filter(|s| !s.is_empty());
         let name = component_name(text("name").unwrap_or(name))?;
@@ -267,8 +283,6 @@ impl UiKit {
             ("author", Json::from(text("author").unwrap_or(""))),
             ("license", Json::from("MIT")),
             ("tags", Json::from(vec!["lyn-ui"])),
-            ("language", Json::from("rust")),
-            ("extension", Json::from(".lynrs")),
             ("components", Json::from(components)),
             ("source", Json::from(source)),
         ]))
@@ -279,7 +293,7 @@ impl UiKit {
         let file = Self::place(project_dir, name);
         let bundle = match Self::find(name).filter(|_| !file.is_file()) {
             Some(c) => Self::bundle(c.name, c.source.into(), vec![c.name.into()], &Json::from_pairs([("version", Json::from(c.version)), ("description", Json::from(c.description))])),
-            None => Self::export(&file, &Json::Null),
+            None => Self::export_of(project_dir, &file.strip_prefix(project_dir).unwrap_or(&file).to_string_lossy().replace('\\', "/"), &Json::Null),
         }?;
         fs::write(out_path, bundle.to_json_string()).map_err(|e| format!("{}: {}", out_path.display(), e))?;
         Ok(out_path.to_string_lossy().into_owned())
@@ -292,13 +306,15 @@ impl UiKit {
         if text("schema") != BUNDLE_SCHEMA && text("format") != OLD_BUNDLE_FORMAT {
             return Err(format!("This isn't a UI bundle: its \"schema\" isn't {}", BUNDLE_SCHEMA));
         }
-        // (a component of another port of Lyn, whose language is another)
-        if !matches!(text("language"), "" | "rust") {
-            return Err(format!("This bundle is for {}, not for Rust", text("language")));
-        }
         let name = component_name(text("name"))?;
         if text("source").trim().is_empty() {
             return Err("The bundle has no \"source\"".into());
+        }
+        let there: Vec<String> = crate::native::run::sources(project_dir, &LynConfig::load(project_dir)).iter().flat_map(|(path, source)| components_of(path, source)).collect();
+        let needs = json.get("requires").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Json::as_str);
+        let missing: Vec<&str> = needs.filter(|n| !there.iter().any(|t| t == n)).collect();
+        if !missing.is_empty() {
+            return Err(format!("{} needs {}, which this project doesn't have: install that first", name, missing.join(", ")));
         }
         install_source(project_dir, &name, text("source"), force)
     }
@@ -449,6 +465,20 @@ mod tests {
         assert!(UiKit::export_bundle(&dir, "Nothing", &file).is_err() && UiKit::install_bundle(&dir, &dir.join("gone"), false).is_err());
         fs::write(dir.join("ui/components/helpers.lynrs"), "fn helper() {}").unwrap();
         assert!(UiKit::export(&dir.join("ui/components/helpers.lynrs"), &Json::Null).unwrap_err().contains("has no component"));
+        // One that uses others of the project says so, and is installed where they are
+        fs::write(UiKit::place(&dir, "Tray"), "pub fn Tray() -> Node { return (<div><Modal title=\"a\" /><Cup /><Cup /><Saucer /></div>); }\npub fn Saucer() -> Node { return (<p>-</p>); }").unwrap();
+        fs::write(dir.join("ui/pages/cup.lynrs"), "pub fn Cup() -> Node { return (<p>c</p>); }").unwrap();
+        let tray = UiKit::export_of(&dir, "ui/components/Tray.lynrs", &Json::Null).unwrap();
+        assert_eq!((tray["requires"].to_json_string().as_str(), tray["components"].to_json_string().as_str()), (r#"["Cup","Modal"]"#, r#"["Tray","Saucer"]"#));
+        assert!(bundle.get("requires").is_none() && UiKit::export_bundle(&dir, "Tray", &file).is_ok() && fs::read_to_string(&file).unwrap().contains("requires"));
+        let other = project("share with");
+        let install = || UiKit::install_text(&other, &tray.to_json_string(), false);
+        assert_eq!(install().unwrap_err(), "Tray needs Cup, Modal, which this project doesn't have: install that first");
+        UiKit::add_to_project(&other, "Modal", false).unwrap();
+        assert!(install().unwrap_err().starts_with("Tray needs Cup, which") && !UiKit::place(&other, "Tray").exists());
+        fs::write(UiKit::place(&other, "Cup"), "pub fn Cup() -> Node { return (<p>c</p>); }").unwrap();
+        install().unwrap();
+        fs::remove_dir_all(&other).unwrap();
         // One that 0.3 wrote
         let old = Json::from_pairs([("format", Json::from("lyn-ui-v1")), ("name", Json::from("Old")), ("source", Json::from("pub fn Old() -> Node { return (<p>Old</p>); }"))]);
         assert!(UiKit::install_text(&dir, &old.to_json_string(), false).unwrap().ends_with("ui/components/Old.lynrs"));
@@ -458,7 +488,8 @@ mod tests {
             UiKit::install_text(&dir, &b.to_json_string(), true).unwrap_err()
         };
         assert!(with("name", "../Evil").contains("can't be a component's name"));
-        assert!(with("schema", "x").contains("isn't a UI bundle") && with("language", "php").contains("not for Rust"));
+        assert!(with("schema", "x").contains("isn't a UI bundle"));
+        assert!(with("source", "<?php function Modal() { return (<p>Hi</p>); }").contains("has no component"), "one of another port");
         assert!(with("source", "pub fn Modal() -> Node { return (<p>").contains("nothing was written"));
         assert!(with("source", "fn helper() {}").contains("no component"));
         #[cfg(unix)]

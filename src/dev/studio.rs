@@ -19,6 +19,7 @@ use crate::compiler::{CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::db::{Connection, Migrator};
 use crate::http::app::App;
+use crate::http::fields::{Fields, Wrong};
 use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::Response;
@@ -86,6 +87,12 @@ impl From<String> for Refused {
     }
 }
 
+impl From<Wrong> for Refused {
+    fn from(Wrong(status, message): Wrong) -> Self {
+        Refused(status, message)
+    }
+}
+
 type Answer = Result<Response, Refused>;
 
 fn no(status: u16, message: impl Into<String>) -> Refused {
@@ -93,25 +100,15 @@ fn no(status: u16, message: impl Into<String>) -> Refused {
 }
 
 fn ok<const N: usize>(pairs: [(&str, Json); N]) -> Answer {
-    Ok(Response::json(200, &Json::from_pairs(pairs)))
+    answer(Json::from_pairs(pairs))
+}
+
+fn answer(all: Json) -> Answer {
+    Ok(Response::json(200, &all.for_a_page()))
 }
 
 fn error(status: u16, message: impl Into<String>) -> Response {
     Response::json(status, &Json::from_pairs([("error", Json::from(message.into()))]))
-}
-
-fn text<'a>(j: &'a Json, key: &str) -> &'a str {
-    j.get(key).and_then(Json::as_str).map_or("", str::trim)
-}
-
-/// A flag of a request's body: `true`, or what a form makes of it.
-fn flag(j: &Json, key: &str) -> bool {
-    match j.get(key) {
-        Some(Json::Bool(b)) => *b,
-        Some(Json::Int(n)) => *n != 0,
-        Some(Json::Str(s)) => !matches!(s.as_str(), "" | "0" | "false"),
-        _ => false,
-    }
 }
 
 fn millis(since: Instant) -> Json {
@@ -177,13 +174,12 @@ impl Studio {
                 return Ok(r);
             }
             studio_call(req)?;
-            let body = if req.body.is_empty() { Json::object() } else { req.json().map_err(|_| no(400, "Invalid JSON"))? };
-            return self.change(action, req, &body);
+            return self.change(action, req, &Fields::of(req)?);
         }
         match action {
             "overview" => self.overview(),
             "routes" => self.routes(),
-            "graph" => Ok(Response::json(200, &crate::native::graph::graph(&self.project_dir))),
+            "graph" => answer(crate::native::graph::graph(&self.project_dir)),
             "services" => self.services(),
             "middlewares" => self.middlewares(),
             "impersonation" => self.who(req, self.acting(req)),
@@ -214,15 +210,15 @@ impl Studio {
         }
     }
 
-    fn change(&self, action: &str, req: &Request, body: &Json) -> Answer {
+    fn change(&self, action: &str, req: &Request, body: &Fields) -> Answer {
         let _one = (action.starts_with("ui/") || action.starts_with("migrations/")).then(|| self.changing.lock().unwrap_or_else(|e| e.into_inner()));
         match action {
             "impersonation/start" => self.impersonate(req, body),
             "impersonation/stop" => self.stop_impersonating(req),
             // A secret's full value: a POST from Studio's own page only, so no other site can read it
             "env/reveal" => {
-                let key = text(body, "key");
-                let value = self.env.get_local(key).filter(|_| !key.is_empty()).ok_or_else(|| no(404, "Unknown .env variable"))?;
+                let key = body.raw("key")?;
+                let value = self.env.get_local(&key).filter(|_| !key.is_empty()).ok_or_else(|| no(404, "Unknown .env variable"))?;
                 ok([("key", Json::from(key)), ("value", Json::from(value))])
             }
             "db/query" => self.db_query(body),
@@ -230,8 +226,8 @@ impl Studio {
             "migrations/rollback" => self.migrate("rolledBack", Migrator::rollback),
             "queue/work" | "queue/retry" | "queue/forget" => self.queue_do(action, body),
             "cache/forget" => {
-                let key = body.get("key").and_then(Json::as_str).filter(|k| !k.is_empty()).ok_or_else(|| no(422, "Missing key"))?;
-                self.the_cache().ok_or_else(|| no(404, "The app has no cache"))?.forget(key)?;
+                let key = Some(body.raw("key")?).filter(|k| !k.is_empty()).ok_or_else(|| no(422, "Missing key"))?;
+                self.the_cache().ok_or_else(|| no(404, "The app has no cache"))?.forget(&key)?;
                 ok([("ok", Json::Bool(true))])
             }
             "cache/flush" => {
@@ -244,20 +240,20 @@ impl Studio {
             }
             "ui/remote/install" => self.ui_remote_install(body),
             "ui/add" => {
-                let name = text(body, "name");
+                let (name, force) = (body.text("name")?, body.flag("force")?);
                 if name.is_empty() {
                     return Err(no(400, "Component name is required"));
                 }
-                self.installed(UiKit::add_to_project(&self.project_dir, name, flag(body, "force"))?)
+                self.installed(UiKit::add_to_project(&self.project_dir, &name, force)?)
             }
             "ui/crud" => self.ui_crud(body),
             "ui/export" => self.ui_export(body),
             _ => {
-                let bundle = text(body, "bundle");
+                let (bundle, force) = (body.text("bundle")?, body.flag("force")?);
                 if bundle.is_empty() {
                     return Err(no(400, "Paste a .lyn-ui.json bundle to install"));
                 }
-                self.installed(UiKit::install_text(&self.project_dir, bundle, flag(body, "force"))?)
+                self.installed(UiKit::install_text(&self.project_dir, &bundle, force)?)
             }
         }
     }
@@ -429,7 +425,7 @@ impl Studio {
         let accounts = self.people.accounts(50).iter().map(people::Person::to_json).collect();
         let mut out = self.identity(req, current);
         out.insert("accounts", Json::Array(accounts));
-        Ok(Response::json(200, &out))
+        answer(out)
     }
 
     fn identity(&self, req: &Request, current: Option<String>) -> Json {
@@ -451,14 +447,14 @@ impl Studio {
         ])
     }
 
-    fn impersonate(&self, req: &Request, body: &Json) -> Answer {
-        let id = body.get("id").map(Json::to_string_value).map(|s| s.trim().to_string()).unwrap_or_default();
-        let email = text(body, "email");
+    fn impersonate(&self, req: &Request, body: &Fields) -> Answer {
+        let id = body.id("id")?.map(|s| s.trim().to_string()).unwrap_or_default();
+        let email = body.text("email")?;
         if id.is_empty() && email.is_empty() {
             return Err(no(400, "Specify an account id or email to impersonate"));
         }
         let found = if id.is_empty() {
-            self.people.accounts(usize::MAX).into_iter().find(|p| p.email.eq_ignore_ascii_case(email))
+            self.people.accounts(usize::MAX).into_iter().find(|p| p.email.eq_ignore_ascii_case(&email))
         } else {
             self.people.find(&id)
         };
@@ -466,7 +462,7 @@ impl Studio {
             Some(p) => p.id,
             // (an app that doesn't list its accounts knows what the id is)
             None if !id.is_empty() && !self.people.known() && id.len() <= 200 && !id.chars().any(char::is_control) => id,
-            None => return Err(no(404, format!("There is no account {:?}", if id.is_empty() { email } else { &id }))),
+            None => return Err(no(404, format!("There is no account {:?}", if id.is_empty() { &email } else { &id }))),
         };
         self.now_as(req, Some(target))
     }
@@ -492,7 +488,7 @@ impl Studio {
     }
 
     fn now_as(&self, req: &Request, id: Option<String>) -> Answer {
-        let key = self.app.studio_key.as_ref().ok_or_else(|| no(400, "This app has no way to act as an account"))?;
+        let key = self.app.studio_key.as_ref().ok_or_else(|| no(409, "This app decides itself who is signed in: its setup says who a user is with s.user(...), and Studio can then act as one"))?;
         let mut out = self.identity(req, id.clone());
         out.insert("ok", Json::Bool(true));
         let mut res = Response::json(200, &out);
@@ -527,8 +523,21 @@ impl Studio {
         };
         let mut tables = Vec::new();
         for t in db.list_tables()? {
-            let rows = db.scalar_int(&format!("SELECT COUNT(*) FROM {}", quoted(&t)), &[])?;
-            tables.push(Json::from_pairs([("rows", Json::Int(rows)), ("columns", Json::Array(db.columns(&t)?)), ("name", Json::from(t))]));
+            // (one that can't be read, such as one of a module that isn't there, says so and leaves the others)
+            let seen = db.columns(&t).and_then(|c| Ok((c, db.scalar_int(&format!("SELECT COUNT(*) FROM {}", quoted(&t)), &[])?)));
+            let mut table = Json::from_pairs([("name", Json::from(t))]);
+            match seen {
+                Ok((columns, rows)) => {
+                    table.insert("rows", Json::Int(rows));
+                    table.insert("columns", Json::Array(columns));
+                }
+                Err(e) => {
+                    table.insert("rows", Json::Null);
+                    table.insert("columns", Json::array());
+                    table.insert("error", Json::from(e));
+                }
+            }
+            tables.push(table);
         }
         ok([("connected", Json::Bool(true)), ("driver", Json::from("sqlite")), ("tables", Json::Array(tables))])
     }
@@ -543,24 +552,27 @@ impl Studio {
         let (page, per) = (number("page", 1).min(1_000_000_000), number("perPage", 25).min(100));
         let (rows, _) = db.query_json(&format!("SELECT * FROM {} LIMIT {} OFFSET {}", quoted(table), per, (page - 1) * per), &[], per as usize, true)?;
         let total = db.scalar_int(&format!("SELECT COUNT(*) FROM {}", quoted(table)), &[])?;
+        let last = ((total + per - 1) / per).max(1);
         ok([
             ("items", Json::Array(rows)),
             ("total", Json::Int(total)),
             ("page", Json::Int(page)),
             ("perPage", Json::Int(per)),
-            ("lastPage", Json::Int(((total + per - 1) / per).max(1))),
+            ("lastPage", Json::Int(last)),
+            ("hasMore", Json::Bool(page < last)),
             ("columns", Json::Array(db.columns(table)?)),
         ])
     }
 
-    fn db_query(&self, body: &Json) -> Answer {
+    fn db_query(&self, body: &Fields) -> Answer {
         let db = self.need_db()?;
-        let sql = text(body, "sql");
+        let (sql, writes) = (body.text("sql")?, body.flag("allowWrite")?);
+        let sql = sql.as_str();
         if sql.is_empty() {
             return Err(no(400, "SQL query is required"));
         }
         let problem = sqlguard::problem(sql);
-        if let Some(why) = problem.as_ref().filter(|_| !flag(body, "allowWrite")) {
+        if let Some(why) = problem.as_ref().filter(|_| !writes) {
             return Err(no(403, format!("Not run, because {}. To run it anyway, enable \"Allow write queries\"", why)));
         }
         let start = Instant::now();
@@ -616,11 +628,11 @@ impl Studio {
         };
         let s = |t: &str| Json::from(t);
         let maybe = |t: &Option<String>| t.as_ref().map_or(Json::Null, |t| Json::from(t.as_str()));
-        let time = |t: u64| if t == 0 { Json::Null } else { Json::Int(t as i64) };
+        let time = |t: u64| Json::Int(t as i64);
         let job = |j: &JobRecord| Json::from_pairs([
             ("id", Json::Int(j.id)), ("queue", s(&j.queue)), ("name", s(&j.name)), ("payload", j.payload.clone()), ("attempts", Json::Int(j.attempts as i64)),
             ("maxAttempts", Json::Int(j.max_attempts as i64)), ("priority", Json::Int(j.priority as i64)), ("availableAt", time(j.available_at)),
-            ("reservedAt", time(j.reserved_at)), ("reservedBy", maybe(&j.reserved_by)), ("uniqueKey", maybe(&j.unique_key)),
+            ("reservedAt", if j.reserved_at == 0 { Json::Null } else { time(j.reserved_at) }), ("reservedBy", maybe(&j.reserved_by)), ("uniqueKey", maybe(&j.unique_key)),
             ("lastError", maybe(&j.last_error)), ("createdAt", time(j.created_at)),
         ]);
         let failed = |j: &JobRecord| {
@@ -628,32 +640,32 @@ impl Studio {
             Json::from_pairs([
                 ("id", Json::Int(j.id)), ("queue", s(&j.queue)), ("name", s(&j.name)), ("payload", Json::from(j.payload.to_json_string())),
                 ("exception_class", s(if error.starts_with("It panicked") { "panic" } else { "Error" })), ("error_message", Json::from(error)),
-                ("attempts", Json::Int(j.attempts as i64)), ("failed_at", time(j.updated_at)),
+                ("trace", Json::Null), ("attempts", Json::Int(j.attempts as i64)), ("failed_at", time(j.updated_at)),
             ])
         };
         let progress = |j: &JobRecord| Json::from_pairs([
             ("jobId", Json::Int(j.id)), ("queue", s(&j.queue)), ("name", s(&j.name)), ("status", s(if j.status == "reserved" { "running" } else { &j.status })),
-            ("progress", Json::Int(j.progress_pct as i64)), ("message", s(&j.progress_msg)), ("error", maybe(&j.last_error)), ("updatedAt", time(j.updated_at)),
+            ("progress", Json::Int(j.progress_pct as i64)), ("message", s(&j.progress_msg)), ("result", j.result.clone().unwrap_or(Json::Null)), ("error", maybe(&j.last_error)), ("updatedAt", time(j.updated_at)),
         ]);
         let mut dead = q.failed();
         dead.reverse();
         ok([
             ("connected", Json::Bool(true)),
             ("initialized", Json::Bool(true)),
-            ("stats", q.stats_json()),
+            ("stats", stats(q)),
             ("jobs", Json::Array(q.waiting(50).iter().map(job).collect())),
             ("failed", Json::Array(dead.iter().take(50).map(failed).collect())),
             ("progress", Json::Array(q.latest_progress(25).iter().map(progress).collect())),
         ])
     }
 
-    fn queue_do(&self, action: &str, body: &Json) -> Answer {
+    fn queue_do(&self, action: &str, body: &Fields) -> Answer {
         let Some(q) = &self.queue else {
             return Err(no(400, if self.db().is_some() { "The app has no job queue: its setup opens one with s.open_queue()" } else { NO_DB }));
         };
         if action == "queue/work" {
-            let most = body.get("maxJobs").and_then(Json::as_i64).unwrap_or(25).clamp(1, 100) as usize;
-            let mut names: Vec<String> = text(body, "queue").split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+            let most = body.number("maxJobs", 25, 1, 100)? as usize;
+            let mut names: Vec<String> = body.text("queue")?.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
             if names.is_empty() {
                 names = q.stats_json().get("queues").and_then(Json::as_object).map_or(vec![], |o| o.iter().map(|(k, _)| k.clone()).collect());
             }
@@ -666,33 +678,24 @@ impl Studio {
                     done += q.work(n, most - done);
                 }
             }
-            return ok([("ok", Json::Bool(true)), ("processed", Json::from(done)), ("stats", q.stats_json())]);
+            return ok([("ok", Json::Bool(true)), ("processed", Json::from(done)), ("stats", stats(q))]);
         }
-        let id = match body.get("id") {
-            Some(Json::Str(s)) => s.trim().parse().unwrap_or(0),
-            Some(v) => v.as_i64().unwrap_or(0),
-            None => 0,
-        };
-        let all = flag(body, "all");
-        if !all && id <= 0 {
+        let (id, all) = (body.id("id")?, body.flag("all")?);
+        if !all && id.is_none() {
             return Err(no(400, "Specify a failed job id or all=true"));
         }
         // (only those that failed: Studio offers it for no others)
-        let ids: Vec<i64> = q.failed().iter().map(|j| j.id).filter(|j| all || *j == id).collect();
-        if action == "queue/retry" {
-            let n = ids.iter().filter(|j| q.retry(**j)).count();
-            if !all && n == 0 {
-                return Err(no(404, format!("There is no failed job {}", id)));
-            }
-            let mut out = Json::from_pairs([("ok", Json::Bool(true)), ("retried", Json::from(n))]);
-            if !all {
-                out.insert("jobId", Json::Int(id));
-            }
-            out.insert("stats", q.stats_json());
-            return Ok(Response::json(200, &out));
+        let ids: Vec<i64> = q.failed().iter().map(|j| j.id).filter(|j| all || id.as_deref() == Some(j.to_string().as_str())).collect();
+        let retry = action == "queue/retry";
+        let n = ids.iter().filter(|j| if retry { q.retry(**j) } else { q.forget(**j) }).count();
+        if let Some(id) = id.filter(|_| !all && n == 0) {
+            return Err(no(404, format!("There is no failed job {}", id)));
         }
-        let n = ids.iter().filter(|j| q.forget(**j)).count();
-        ok([("ok", Json::Bool(all || n > 0)), ("removed", Json::from(n)), ("stats", q.stats_json())])
+        let mut out = Json::from_pairs([("ok", Json::Bool(true)), (if retry { "retried" } else { "removed" }, Json::from(n)), ("stats", stats(q))]);
+        if retry && !all {
+            out.insert("jobId", body.sent("id"));
+        }
+        answer(out)
     }
 
     fn the_cache(&self) -> Option<Cache> {
@@ -758,13 +761,13 @@ impl Studio {
         let mut list = self.remote.list(&repo, &branch, req.query_param("refresh") == Some("1"))?;
         if let Some(Json::Array(items)) = list.get_mut("items") {
             for i in items {
-                let there = UiKit::place(&self.project_dir, text(i, "name")).exists();
+                let there = UiKit::place(&self.project_dir, i.get("name").and_then(Json::as_str).unwrap_or("")).exists();
                 i.insert("installed", Json::Bool(there));
             }
         }
         list.insert("componentsDir", Json::from(LynConfig::load(&self.project_dir).components));
         list.insert("componentsNamespace", Json::from(""));
-        Ok(Response::json(200, &list))
+        answer(list)
     }
 
     fn ui_remote_preview(&self, req: &Request) -> Answer {
@@ -773,7 +776,7 @@ impl Studio {
             return Err(no(400, "File parameter is required"));
         }
         let (repo, branch) = remote_of(req);
-        Ok(Response::json(200, &self.remote.preview(file, &repo, &branch)?.to_json()))
+        answer(self.remote.preview(file, &repo, &branch)?.to_json())
     }
 
     /// A component and its demo, as an app of their own that is built, asked once for its page, and ended.
@@ -791,15 +794,18 @@ impl Studio {
         Ok(Response::html(200, demo::page(&self.project_dir, &component.source, &example.source, &format!("{} Demo", name))?))
     }
 
-    fn ui_remote_install(&self, body: &Json) -> Answer {
-        let file = text(body, "file");
+    fn ui_remote_install(&self, body: &Fields) -> Answer {
+        let (file, force, commit) = (body.text("file")?, body.flag("force")?, body.text("commit")?);
         if file.is_empty() {
             return Err(no(400, "Component file is required"));
         }
-        let or = |k: &str, default: &str| Some(text(body, k)).filter(|v| !v.is_empty()).unwrap_or(default).to_string();
+        let or = |k: &str, default: &str| body.text(k).map(|v| if v.is_empty() { default.to_string() } else { v });
         // Install the commit that was looked at, not whatever the branch is at by now
-        let commit = Some(text(body, "commit")).filter(|c| matches!(c.len(), 40 | 64) && c.bytes().all(|b| b.is_ascii_hexdigit()));
-        let done = self.remote.install(&self.project_dir, file, &or("repo", DEFAULT_REPO), &or("branch", DEFAULT_BRANCH), commit, flag(body, "force"))?;
+        if !commit.is_empty() && !(matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(no(422, "\"commit\" must be the 40 or 64 hexadecimal digits of a commit"));
+        }
+        let commit = Some(commit.as_str()).filter(|c| !c.is_empty());
+        let done = self.remote.install(&self.project_dir, &file, &or("repo", DEFAULT_REPO)?, &or("branch", DEFAULT_BRANCH)?, commit, force)?;
         ok([
             ("ok", Json::Bool(true)),
             ("path", Json::from(self.rel(&done.path))),
@@ -809,15 +815,15 @@ impl Studio {
         ])
     }
 
-    fn ui_crud(&self, body: &Json) -> Answer {
-        let model = text(body, "model");
+    fn ui_crud(&self, body: &Fields) -> Answer {
+        let model = body.text("model")?;
         if model.is_empty() {
             return Err(no(400, "Model or table name is required"));
         }
         // `notes:string:nullable` is how lyn-php writes `notes:string?`
-        let fields: Vec<String> = text(body, "fields").split([',', ' ', '\n']).filter(|f| !f.is_empty()).map(|f| f.strip_suffix(":nullable").map_or(f.to_string(), |f| format!("{}?", f))).collect();
-        let options = CrudOptions { force: flag(body, "force"), auth: flag(body, "auth"), virtual_list: flag(body, "virtual") };
-        let made = UiKit::crud(&self.project_dir, model, &fields, &options)?;
+        let fields: Vec<String> = body.text("fields")?.split([',', ' ', '\n']).filter(|f| !f.is_empty()).map(|f| f.strip_suffix(":nullable").map_or(f.to_string(), |f| format!("{}?", f))).collect();
+        let options = CrudOptions { force: body.flag("force")?, auth: body.flag("auth")?, virtual_list: body.flag("virtual")? };
+        let made = UiKit::crud(&self.project_dir, &model, &fields, &options)?;
         ok([
             ("ok", Json::Bool(true)),
             ("path", Json::from(self.rel(&made.page))),
@@ -825,12 +831,16 @@ impl Studio {
             ("table", Json::from(made.table)),
             ("route", Json::from(made.route)),
             ("mode", Json::from(if options.virtual_list { "VirtualList" } else { "Table" })),
-            ("files", Json::from(made.files.iter().map(|f| self.rel(f)).collect::<Vec<_>>())),
         ])
     }
 
-    fn ui_export(&self, body: &Json) -> Answer {
-        let file = text(body, "file").trim_start_matches(['/', '\\']);
+    fn ui_export(&self, body: &Fields) -> Answer {
+        let file = body.text("file")?;
+        let file = file.trim_start_matches(['/', '\\']);
+        let mut about = Json::object();
+        for k in ["name", "version", "author", "description"] {
+            about.insert(k, Json::from(body.text(k)?));
+        }
         if file.is_empty() || file.contains("..") {
             return Err(no(400, "Valid project .lynrs file is required"));
         }
@@ -841,7 +851,7 @@ impl Studio {
         if !known || !file.ends_with(".lynrs") || !inside(&path) {
             return Err(no(404, "Only .lynrs files inside configured project sources can be exported"));
         }
-        ok([("ok", Json::Bool(true)), ("bundle", UiKit::export(&path, body)?)])
+        ok([("ok", Json::Bool(true)), ("bundle", UiKit::export_of(&self.project_dir, file, &about)?)])
     }
 
     fn diagnostics(&self) -> Answer {
@@ -851,6 +861,12 @@ impl Studio {
         });
         ok([("files", Json::from(project.files.len())), ("problems", Json::Array(problems.collect()))])
     }
+}
+
+/// How many jobs wait, run and failed. (Those that are done aren't a number that every port has.)
+fn stats(q: &Queue) -> Json {
+    let all = q.stats_json();
+    Json::from_pairs(all.as_object().unwrap_or_default().iter().filter(|(k, _)| k != "completed").cloned())
 }
 
 /// The name of a table that is there, whatever it is made of.

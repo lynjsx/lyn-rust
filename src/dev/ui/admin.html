@@ -9,6 +9,7 @@
   :root{--bg:#262626;--panel:#303030;--panel2:#3a3a3a;--code-bg:#1c1c1c;--border:#444444;--border-hover:#5c6385;--th-bg:rgba(255,255,255,.04);--text:#e6e6e6;--muted:#a6a6a6;--group:#8c8c8c;--accent:#8892bf;--accent2:#4f5b93;--accent-text:#c8cff0;--accent-soft:rgba(136,146,191,.2);--accent-border:rgba(136,146,191,.45);--btn-text:#ffffff;--link:#99a7e0;--ok:#34d399;--ok-text:#6ee7b7;--warn:#f59e0b;--warn-text:#fcd34d;--err:#f43f5e;--err-text:#fda4af;--info-text:#93c5fd;--teal-text:#c8cff0;--h1-border:#4f5b93;--tb-bg:#4f5b93;--tb-border:#353d66;--tb-active:#353d66;--tb-text:#eef0fa;--tb-pill-bg:rgba(0,0,0,.22);--tb-pill-border:rgba(255,255,255,.22);--side-bg:#222222;--side-border:#383838;--side-text:#cccccc;--side-muted:#8f8f8f;--side-hover:#2e2e2e;--side-active:#3d4775;--side-active-text:#ffffff;--topbar-h:52px;color-scheme:dark}
   :root[data-theme="light"]{--bg:#f2f2f2;--panel:#ffffff;--panel2:#e6e8f2;--code-bg:#f7f7f7;--border:#cccccc;--border-hover:#8892bf;--th-bg:#eceef6;--text:#333333;--muted:#666666;--group:#999999;--accent:#4f5b93;--accent2:#8892bf;--accent-text:#364070;--accent-soft:rgba(79,91,147,.12);--accent-border:rgba(79,91,147,.35);--btn-text:#ffffff;--link:#336699;--ok:#059669;--ok-text:#047857;--warn:#d97706;--warn-text:#b45309;--err:#cc2244;--err-text:#b91c1c;--info-text:#336699;--teal-text:#4f5b93;--h1-border:#c4c9df;--tb-bg:#8892bf;--tb-border:#4f5b93;--tb-active:#4f5b93;--tb-text:#ffffff;--tb-pill-bg:rgba(53,61,102,.32);--tb-pill-border:rgba(255,255,255,.28);--side-bg:#333333;--side-border:#444444;--side-text:#d4d4d4;--side-muted:#999999;--side-hover:#404040;--side-active:#4f5b93;--side-active-text:#ffffff;color-scheme:light}
   *{box-sizing:border-box}
+  [hidden]{display:none!important}
   body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Fira Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;overflow-x:hidden}
   .ico{display:inline-block;vertical-align:middle;flex-shrink:0}
   .topbar{position:sticky;top:0;z-index:30;height:var(--topbar-h);background:var(--tb-bg);border-bottom:4px solid var(--tb-border);display:flex;align-items:stretch;justify-content:space-between;gap:8px;padding:0 14px;color:var(--tb-text);box-shadow:0 2px 6px rgba(0,0,0,.18)}
@@ -30,7 +31,7 @@
   .topbar .pill:hover{background:rgba(0,0,0,.34);border-color:rgba(255,255,255,.45)}
   .shell{display:flex;flex:1;min-height:calc(100vh - var(--topbar-h));min-width:0}
   aside.sidebar{width:248px;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-border);padding:0;display:flex;flex-direction:column;flex-shrink:0;position:sticky;top:var(--topbar-h);height:calc(100vh - var(--topbar-h));overflow:hidden;transition:width .15s ease}
-  body.sidebar-collapsed aside.sidebar{width:0;border-right:none}
+  body.sidebar-collapsed aside.sidebar{width:0;border-right:none;visibility:hidden}
   .side-main{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px 10px 10px;display:flex;flex-direction:column;gap:3px}
   .side-docs{flex:0 0 auto;max-height:46%;min-height:0;display:flex;flex-direction:column;border-top:1px solid var(--side-border);background:rgba(0,0,0,.14)}
   .side-docs-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 12px 7px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--side-muted);border-bottom:1px dotted rgba(255,255,255,.12);background:rgba(0,0,0,.18)}
@@ -153,7 +154,6 @@
   /* Menus: the Sections menu replaces the tabs when the bar is narrow; the ⋯ menu holds the less used actions */
   .tb-drop{position:relative;display:flex;align-items:center}
   .tb-menu{position:absolute;top:calc(100% + 8px);right:0;min-width:220px;max-height:calc(100vh - var(--topbar-h) - 20px);overflow-y:auto;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(0,0,0,.3);padding:5px;z-index:40;display:flex;flex-direction:column;gap:1px}
-  .tb-menu[hidden]{display:none}
   .tb-sections .tb-menu{left:0;right:auto}
   .menu-item{display:flex;align-items:center;gap:9px;width:100%;background:none;border:none;color:var(--text);padding:8px 10px;border-radius:3px;font:500 13px/1.2 "Fira Sans",ui-sans-serif,system-ui;text-align:left;text-decoration:none;cursor:pointer;white-space:nowrap}
   .menu-item:hover,.menu-item:focus-visible{background:var(--accent-soft);outline:none}
@@ -171,7 +171,7 @@
 <body>
 <header class="topbar">
   <div class="tb-left">
-    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">
+    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Sidebar" aria-expanded="true" aria-controls="sidebar">
       <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
     </button>
     <div class="tb-brand"><span class="lyn-mark">lyn</span> <span id="tb-title">__ADMIN_TITLE__</span></div>
@@ -183,11 +183,11 @@
   <nav class="tb-center" id="top-tabs" aria-label="Admin groups"></nav>
   <div class="tb-right">
     <span class="pill" id="tb-user" title="Active admin session">Local Dev</span>
-    <button class="pill" id="btn-logout" style="display:none" title="Sign out of Admin Console">
+    <button class="pill" id="btn-logout" hidden title="Sign out of Admin Console">
       <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       <span>Sign Out</span>
     </button>
-    <a class="pill" id="btn-login-link" href="__ADMIN_PREFIX__/login" style="display:none" title="Sign in">
+    <a class="pill" id="btn-login-link" href="__ADMIN_PREFIX__/login" hidden title="Sign in">
       <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
       <span>Sign In</span>
     </a>
@@ -201,7 +201,7 @@
         <button class="menu-item" role="menuitem" id="btn-docs" onclick="switchTab('docs', 'quickstart')" title="Admin Console Documentation"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg><span>Docs</span></button>
         <button class="menu-item" role="menuitem" id="toggle-theme" title="Switch theme" aria-label="Switch theme"></button>
         <div class="menu-sep"></div>
-        <a class="menu-item" role="menuitem" id="tb-studio" href="/_lyn/studio" style="display:none"><span>Lyn Studio</span><span class="menu-note"><svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></span></a>
+        <a class="menu-item" role="menuitem" id="tb-studio" href="/_lyn/studio" hidden><span>Lyn Studio</span><span class="menu-note"><svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></span></a>
         <a class="menu-item" role="menuitem" href="/"><span>Open the app</span><span class="menu-note"><svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></span></a>
       </div>
     </div>
@@ -216,6 +216,19 @@ const BASE = __BASE_JSON__;
 const API = BASE + '/api/';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const jsArg = s => esc(JSON.stringify(String(s ?? '')));
+// Any value as data for a handler, inside an attribute: JSON.parse(this.dataset.x) gives it back with its type, so an
+// id that is text doesn't become a number, nor the other way round
+const jsonAttr = v => esc(JSON.stringify(v ?? null));
+// Whole numbers past 2^53 keep their digits: they arrive as text, and leave as the number they are
+const parseJson = text => JSON.parse(text, (k, v, at) => typeof v === 'number' && Number.isInteger(v) && !Number.isSafeInteger(v) && at && /^-?\d+$/.test(at.source) ? at.source : v);
+const wholeNumber = text => !/^\s*[+-]?\d+\s*$/.test(text) ? text : (Number.isSafeInteger(Number(text)) ? Number(text) : BigInt(text.trim().replace(/^\+/, '')));
+function jsonBody(value) {
+  const mark = 'n' + Math.random().toString(36).slice(2) + ':';
+  return JSON.stringify(value, (k, v) => typeof v === 'bigint' ? mark + v : v).replace(new RegExp(`"${mark}(-?\\d+)"`, 'g'), '$1');
+}
+// Only a page of this site or an http(s) address may become a link
+const pageUrl = u => /^(https?:\/\/|\/(?![\/\\]))/i.test(String(u ?? '')) ? String(u) : '';
+const plural = (n, one, many = one + 's') => `${esc(n)} ${Number(n) === 1 ? one : many}`;
 const humanize = s => String(s ?? '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
 const ICONS = {
@@ -278,24 +291,41 @@ function itemIcon(it, size = 14) {
   return svgIcon(it.type || 'layers', size);
 }
 
+// Whatever goes wrong is in the answer's data.error: every view and action shows it. An `ok` in what the app's own
+// endpoints answer is theirs, and says nothing here
+async function answer(request, own = false) {
+  try {
+    const res = await request;
+    const text = await res.text();
+    let data = null;
+    try { data = parseJson(text); } catch {}
+    const ok = res.ok && (own || !(data && typeof data === 'object' && data.ok === false));
+    if (!ok && !(data && typeof data === 'object' && data.error)) data = { ...(data && typeof data === 'object' ? data : {}), error: `The server answered HTTP ${res.status}` };
+    return { status: res.status, ok, data, text };
+  } catch (e) {
+    return { status: 0, ok: false, data: { error: 'No answer from the server: ' + e.message }, text: '' };
+  }
+}
 async function adminApi(path, opts = {}) {
-  const res = await fetch(API + path, {
+  const res = await answer(fetch(API + path, {
     ...opts,
     headers: { 'X-Lyn-Admin': '1', ...(opts.body ? {'Content-Type': 'application/json'} : {}), ...(opts.headers || {}) }
-  });
-  const text = await res.text();
-  let data = null;
-  try { data = JSON.parse(text); } catch { data = { error: text }; }
-  return { status: res.status, ok: res.ok, data };
+  }));
+  if (res.ok && (res.data === null || typeof res.data !== 'object')) return { ...res, ok: false, data: { error: `The server answered HTTP ${res.status} without data` } };
+  return res;
 }
+const errorBanner = text => `<div class="status-banner err" role="alert"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>${esc(text)}</span></span></div>`;
 
 let schema = null;
 // What differs between Lyn ports comes from the API (schema): framework, text (trusted HTML written by the port),
 // features (none listed = all), and the Docs tab's sections (api/docs)
 const T = k => ((schema && schema.text) || {})[k] ?? '';
 const has = f => !schema || !Array.isArray(schema.features) || schema.features.includes(f);
+// A button to a page of the Docs tab, where there is one
+const docsButton = (sub, label, icon = 'book', size = 13, cls = 'btn sec') => has('docs')
+  ? `<button class="${cls}" onclick="switchTab('docs', ${jsArg(sub)})">${svgIcon(icon, size)}<span>${label}</span></button>` : '';
 let DOC_SECTIONS = [];
-let docsLoaded = false;
+let docsError = '';
 let activeTab = 'overview';
 let activeSub = null;
 let overviewQuery = '';
@@ -344,45 +374,71 @@ document.getElementById('toggle-theme').onclick = () => {
 };
 syncThemeBtn();
 
-function closeMenus(except) {
+// Menus open and close by click and keyboard: arrows, Home and End move in one, Escape and leaving it close it. The
+// focus goes back to the button when the item that had it is hidden
+const openerOf = menu => document.querySelector(`[aria-controls="${menu.id}"]`);
+const menuItems = menu => [...menu.querySelectorAll('.menu-item')].filter(item => !item.hidden);
+function closeMenus() {
   document.querySelectorAll('.tb-menu').forEach(menu => {
-    if (menu === except) return;
+    if (menu.hidden) return;
+    const hadFocus = menu.contains(document.activeElement);
     menu.hidden = true;
-    const opener = document.querySelector(`[aria-controls="${menu.id}"]`);
-    if (opener) opener.setAttribute('aria-expanded', 'false');
+    openerOf(menu).setAttribute('aria-expanded', 'false');
+    if (hadFocus) openerOf(menu).focus();
   });
 }
-document.querySelectorAll('[aria-haspopup="menu"]').forEach(opener => {
+function openMenu(menu, at) {
+  closeMenus();
+  menu.hidden = false;
+  openerOf(menu).setAttribute('aria-expanded', 'true');
+  const items = menuItems(menu);
+  items.forEach(item => item.setAttribute('tabindex', '-1'));
+  const item = at === 'last' ? items[items.length - 1] : (items.find(i => i.classList.contains('active')) || items[0]);
+  if (item) item.focus();
+}
+document.querySelectorAll('.tb-menu').forEach(menu => {
+  const opener = openerOf(menu);
   opener.onclick = (ev) => {
     ev.stopPropagation();
-    const menu = document.getElementById(opener.getAttribute('aria-controls'));
-    closeMenus(menu);
-    menu.hidden = !menu.hidden;
-    opener.setAttribute('aria-expanded', String(!menu.hidden));
-    if (!menu.hidden) {
-      const first = menu.querySelector('.menu-item.active') || menu.querySelector('.menu-item');
-      if (first) first.focus();
-    }
+    if (menu.hidden) openMenu(menu); else closeMenus();
   };
+  opener.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    ev.preventDefault();
+    openMenu(menu, ev.key === 'ArrowUp' ? 'last' : 'first');
+  });
+  menu.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Tab') closeMenus(); // and Tab goes on from the button
+    const items = menuItems(menu);
+    const at = items.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[ev.key];
+    if (to === undefined || !items.length) return;
+    ev.preventDefault();
+    items[(to + items.length) % items.length].focus();
+  });
+  menu.addEventListener('focusout', (ev) => {
+    if (ev.relatedTarget && ev.relatedTarget !== opener && !menu.contains(ev.relatedTarget)) closeMenus();
+  });
 });
 document.addEventListener('click', (ev) => { if (!ev.target.closest('.tb-menu')) closeMenus(); });
 document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape') return;
-  const open = document.querySelector('.tb-menu:not([hidden])');
+  const open = ev.key === 'Escape' && document.querySelector('.tb-menu:not([hidden])');
   if (!open) return;
   closeMenus();
-  const opener = document.querySelector(`[aria-controls="${open.id}"]`);
-  if (opener) opener.focus();
+  openerOf(open).focus();
 });
-window.addEventListener('resize', () => closeMenus());
+window.addEventListener('resize', closeMenus);
 
 document.getElementById('toggle-sidebar').onclick = () => {
-  document.body.classList.toggle('sidebar-collapsed');
+  const collapsed = document.body.classList.toggle('sidebar-collapsed');
+  document.getElementById('toggle-sidebar').setAttribute('aria-expanded', String(!collapsed));
+  document.getElementById('sidebar').inert = collapsed; // what can't be seen can't be reached with Tab either
 };
 document.getElementById('btn-refresh').onclick = () => refreshActive();
 document.getElementById('btn-logout').onclick = async () => {
-  await adminApi('logout', { method: 'POST' });
-  window.location.href = BASE;
+  const res = await adminApi('logout', { method: 'POST' });
+  if (res.ok) window.location.href = BASE;
+  else document.getElementById('admin-main').insertAdjacentHTML('afterbegin', errorBanner('Not signed out: ' + res.data.error));
 };
 
 function typeBadgeClass(t) {
@@ -413,10 +469,10 @@ function renderTopTabs() {
   const groups = schema.groups || [];
   let html = `<button class="top-nav ${activeTab === 'overview' ? 'active' : ''}" data-tab="overview" onclick="switchTab('overview', null)">${svgIcon('layers', 14)}<span>Overview</span></button>`;
   for (const g of groups) {
-    html += `<button class="top-nav ${activeTab === g.slug ? 'active' : ''}" data-tab="${esc(g.slug)}" onclick="switchTab(${jsArg(g.slug)}, null)">${groupIcon(g, 14)}<span>${esc(g.name)}</span><span class="top-count">${g.count}</span></button>`;
+    html += `<button class="top-nav ${activeTab === g.slug ? 'active' : ''}" data-tab="${esc(g.slug)}" onclick="switchTab(${jsArg(g.slug)}, null)">${groupIcon(g, 14)}<span>${esc(g.name)}</span><span class="top-count">${esc(g.count)}</span></button>`;
   }
   const rbacSum = schema.rbacSummary || { roles: 0, permissions: 0, groups: 0 };
-  if (has('rbac')) html += `<button class="top-nav ${activeTab === 'rbac' ? 'active' : ''}" data-tab="rbac" onclick="switchTab('rbac', 'roles')">${svgIcon('shield', 14)}<span>Access Control</span><span class="top-count">${rbacSum.roles}</span></button>`;
+  if (has('rbac')) html += `<button class="top-nav ${activeTab === 'rbac' ? 'active' : ''}" data-tab="rbac" onclick="switchTab('rbac', 'roles')">${svgIcon('shield', 14)}<span>Access Control</span><span class="top-count">${esc(rbacSum.roles)}</span></button>`;
   if (has('docs')) html += `<button class="top-nav ${activeTab === 'docs' ? 'active' : ''}" data-tab="docs" onclick="switchTab('docs', 'quickstart')">${svgIcon('book', 14)}<span>Docs</span></button>`;
   nav.innerHTML = html;
   // The Sections menu lists the same tabs, standing in for the bar when it is too narrow
@@ -434,15 +490,12 @@ function renderTopTabs() {
   }
   const u = schema.user;
   document.getElementById('tb-user').textContent = u ? ((u.name || u.email || ('#' + u.id)) + (u.role ? ` (${u.role})` : '')) : (schema.mode === 'dev-loopback' ? 'Local Dev' : 'Admin');
-  document.getElementById('btn-logout').style.display = schema.loggedIn ? 'inline-flex' : 'none';
-  document.getElementById('btn-login-link').style.display = (!schema.loggedIn && schema.loginAvailable) ? 'inline-flex' : 'none';
+  document.getElementById('btn-logout').hidden = !schema.loggedIn;
+  document.getElementById('btn-login-link').hidden = !!schema.loggedIn || !schema.loginAvailable;
   const studioEl = document.getElementById('tb-studio');
-  if (schema.studioUrl) {
-    studioEl.href = schema.studioUrl;
-    studioEl.style.display = 'flex';
-  } else {
-    studioEl.style.display = 'none';
-  }
+  const studioUrl = pageUrl(schema.studioUrl);
+  if (studioUrl) studioEl.href = studioUrl;
+  studioEl.hidden = !studioUrl;
 }
 
 function syncHash() {
@@ -452,7 +505,11 @@ function syncHash() {
   } catch {}
 }
 
+// Whether there is such a tab: the overview, one of this port's features, or a group
+const tabExists = tab => tab === 'overview' || (['rbac', 'docs'].includes(tab) ? has(tab) : (schema.groups || []).some(g => g.slug === tab));
+
 function switchTab(tab, sub = null) {
+  if (!schema || !tabExists(tab)) return;
   activeTab = tab;
   activeSub = sub;
   closeMenus();
@@ -482,8 +539,8 @@ function renderCurrentView() {
 }
 
 async function refreshActive() {
-  if (activeTab === 'overview' || activeTab === 'docs') {
-    await boot(false);
+  if (!schema || activeTab === 'overview' || activeTab === 'docs') {
+    await boot(!schema);
     return;
   }
   if (activeTab === 'rbac') {
@@ -512,13 +569,13 @@ function renderOverview() {
   if (groups.length) {
     side += `<div class="side-group">Group Tabs</div>`;
     for (const g of groups) {
-      side += `<button class="nav" onclick="switchTab(${jsArg(g.slug)}, null)"><span class="nav-label">${groupIcon(g, 14)}<span>${esc(g.name)}</span></span><span class="nav-count">${g.count}</span></button>`;
+      side += `<button class="nav" onclick="switchTab(${jsArg(g.slug)}, null)"><span class="nav-label">${groupIcon(g, 14)}<span>${esc(g.name)}</span></span><span class="nav-count">${esc(g.count)}</span></button>`;
     }
   }
   if (typeKeys.length) {
     side += `<div class="side-group">Filter by Type</div>`;
     for (const t of typeKeys) {
-      side += `<button class="nav ${filterType === t ? 'active' : ''}" onclick="switchTab('overview', ${jsArg('type:' + t)})"><span class="nav-label">${svgIcon(t, 14)}<span>${esc(humanize(t))}</span></span><span class="nav-count">${byType[t]}</span></button>`;
+      side += `<button class="nav ${filterType === t ? 'active' : ''}" onclick="switchTab('overview', ${jsArg('type:' + t)})"><span class="nav-label">${svgIcon(t, 14)}<span>${esc(humanize(t))}</span></span><span class="nav-count">${esc(byType[t])}</span></button>`;
     }
   }
   renderSidebar(side, null, null);
@@ -527,7 +584,7 @@ function renderOverview() {
     document.getElementById('admin-main').innerHTML = `
       <h1>
         <span class="h1-title">${svgIcon('layers', 18)}<span>${esc(schema.title)}</span> <span class="badge b-attr">0 discovered</span></span>
-        <button class="btn sec" onclick="switchTab('docs', 'quickstart')">${svgIcon('book', 13)}<span>Open Admin Docs</span></button>
+        ${docsButton('quickstart', 'Open Admin Docs')}
       </h1>
       <div class="card">
         <div class="card-head"><span>${T('emptyTitle')}</span></div>
@@ -556,7 +613,7 @@ function renderOverview() {
     return `<div class="card" style="margin-bottom:0;display:flex;flex-direction:column">
       <div class="card-head">
         <span class="card-title">${groupIcon(g, 15)}<span>${esc(g.name)}</span></span>
-        <span class="badge b-attr">${g.count} item${g.count === 1 ? '' : 's'}</span>
+        <span class="badge b-attr">${plural(g.count, 'item')}</span>
       </div>
       <div class="pad" style="flex:1;display:flex;flex-direction:column;gap:8px">
         ${g.description ? `<div class="muted" style="font-size:12px">${esc(g.description)}</div>` : ''}
@@ -583,14 +640,14 @@ function renderOverview() {
       <div class="row">
         <label for="ov-search" class="muted" style="font-size:12px">Search</label>
         <input id="ov-search" name="ov-search" value="${esc(overviewQuery)}" placeholder="Filter endpoints, RPCs, groups..." style="width:240px" oninput="overviewQuery=this.value;renderOverview()">
-        <button class="btn sec" onclick="switchTab('docs', 'quickstart')">${svgIcon('book', 13)}<span>Admin Docs</span></button>
+        ${docsButton('quickstart', 'Admin Docs')}
       </div>
     </h1>
     <div class="grid">
-      <div class="stat"><div class="label">Admin Items</div><div class="val">${schema.counts.total}</div></div>
-      <div class="stat"><div class="label">Group Tabs</div><div class="val">${schema.counts.groups}</div></div>
-      <div class="stat"><div class="label">HTTP Endpoints</div><div class="val">${schema.counts.endpoints}</div></div>
-      <div class="stat"><div class="label">RPC Functions</div><div class="val">${schema.counts.rpcs + schema.counts.adminRpcs}</div></div>
+      <div class="stat"><div class="label">Admin Items</div><div class="val">${esc(schema.counts.total)}</div></div>
+      <div class="stat"><div class="label">Group Tabs</div><div class="val">${esc(schema.counts.groups)}</div></div>
+      <div class="stat"><div class="label">HTTP Endpoints</div><div class="val">${esc(schema.counts.endpoints)}</div></div>
+      <div class="stat"><div class="label">RPC Functions</div><div class="val">${esc(schema.counts.rpcs + schema.counts.adminRpcs)}</div></div>
     </div>
     ${groupCards}
     <div class="card">
@@ -672,8 +729,8 @@ function fillDoc(src) {
     if (t === 'prefix') return esc(schema.prefix);
     if (t === 'rpcPath') return esc(schema.rpcPath || '/_lyn/rpc');
     if (t === 'mode') return esc(schema.mode);
-    if (t === 'count:rpcsAll') return String((counts.rpcs || 0) + (counts.adminRpcs || 0));
-    if (t.startsWith('count:')) return String(counts[t.slice(6)] ?? 0);
+    if (t === 'count:rpcsAll') return esc((counts.rpcs || 0) + (counts.adminRpcs || 0));
+    if (t.startsWith('count:')) return esc(counts[t.slice(6)] ?? 0);
     if (t === 'widget:discoveryRows') return docRows();
     return m;
   });
@@ -722,7 +779,7 @@ function renderDocs(sec = 'quickstart') {
   if (groups.length) {
     side += `<div class="side-group">Group Tabs</div>`;
     for (const g of groups) {
-      side += `<button class="nav" onclick="switchTab(${jsArg(g.slug)}, null)"><span class="nav-label">${groupIcon(g, 14)}<span>${esc(g.name)}</span></span><span class="nav-count">${g.count}</span></button>`;
+      side += `<button class="nav" onclick="switchTab(${jsArg(g.slug)}, null)"><span class="nav-label">${groupIcon(g, 14)}<span>${esc(g.name)}</span></span><span class="nav-count">${esc(g.count)}</span></button>`;
     }
   }
   renderSidebar(side, valid, null, docsQuery);
@@ -730,7 +787,7 @@ function renderDocs(sec = 'quickstart') {
   const idx = DOC_SECTIONS.findIndex(s => s.id === valid);
   const prevSec = idx > 0 ? DOC_SECTIONS[idx - 1] : null;
   const nextSec = idx >= 0 && idx < DOC_SECTIONS.length - 1 ? DOC_SECTIONS[idx + 1] : null;
-  const content = fillDoc((DOC_SECTIONS.find(s => s.id === valid) || {}).html);
+  const content = docsError ? errorBanner('The docs didn\'t load: ' + docsError) : fillDoc((DOC_SECTIONS.find(s => s.id === valid) || {}).html);
 
   const pager = `<div class="doc-pager">
     <div>${prevSec ? `<button class="btn sec" onclick="switchTab('docs', ${jsArg(prevSec.id)})">${svgIcon('arrow-left', 13)}<span>Previous: ${esc(prevSec.label)}</span></button>` : ''}</div>
@@ -824,13 +881,10 @@ function visibleGroupItems(slug) {
 
 function renderGroup(slug) {
   const group = (schema.groups || []).find(g => g.slug === slug);
-  if (!group) {
-    switchTab('overview', null);
-    return;
-  }
+  if (!group) return switchTab('overview', null); // the refreshed console doesn't have it any more
   const allItems = (schema.items || []).filter(x => x.groupSlug === slug);
   const focusedId = activeSub && activeSub.startsWith('item:') ? activeSub.slice(5) : null;
-  const docsVisible = !!groupDocsOpen[slug];
+  const docsVisible = has('docs') && !!groupDocsOpen[slug];
 
   let side = `
     <div class="side-group">${esc(group.name)}</div>
@@ -850,7 +904,7 @@ function renderGroup(slug) {
 
   const shown = focusedId ? allItems.filter(x => x.id === focusedId) : allItems;
   const headerRight = `
-    <button class="btn sec" id="btn-tab-docs" onclick="toggleGroupDocs(${jsArg(slug)})">${svgIcon('book', 13)}<span>${docsVisible ? 'Hide Tab Docs' : 'Tab Docs'}</span></button>
+    ${has('docs') ? `<button class="btn sec" id="btn-tab-docs" onclick="toggleGroupDocs(${jsArg(slug)})">${svgIcon('book', 13)}<span>${docsVisible ? 'Hide Tab Docs' : 'Tab Docs'}</span></button>` : ''}
     ${focusedId
       ? `<button class="btn sec" onclick="switchTab(${jsArg(slug)}, null)">${svgIcon('arrow-left', 13)}<span>All in ${esc(group.name)}</span></button>`
       : `<button class="btn sec" onclick="refreshActive()">${svgIcon('refresh', 13)}<span>Refresh Group</span></button>`}`;
@@ -877,6 +931,29 @@ function renderGroup(slug) {
 function setRbacFlash(ok, text) {
   rbacFlash = { ok, text };
 }
+const rbacFlashHtml = () => !rbacFlash ? '' : `<div class="status-banner ${rbacFlash.ok ? 'ok' : 'err'}" role="${rbacFlash.ok ? 'status' : 'alert'}"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon(rbacFlash.ok ? 'check' : 'alert', 14)}<span>${esc(rbacFlash.text)}</span></span><button class="btn sec sm" onclick="rbacFlash=null;showRbacFlash()">Dismiss</button></div>`;
+// Puts the message in the page as it is, so what was typed in a form that the server refused stays
+function showRbacFlash() {
+  const box = document.getElementById('rbac-flash');
+  if (!box) return;
+  box.innerHTML = rbacFlashHtml();
+  if (rbacFlash) box.scrollIntoView({ block: 'nearest' });
+}
+
+// Runs one change and gives the server's answer, or null when it wasn't done (the page then says why). A second
+// click while one runs does nothing
+let rbacBusy = false;
+async function rbacChange(path, method, body, failed) {
+  if (rbacBusy) return null;
+  rbacBusy = true;
+  const res = await adminApi(path, { method, body: JSON.stringify(body) });
+  rbacBusy = false;
+  if (res.ok) return res.data;
+  setRbacFlash(false, res.data.error || failed);
+  if (method === 'DELETE') renderRbacView(); // its question is answered
+  else showRbacFlash();
+  return null;
+}
 
 async function loadRbac(force = false) {
   if (rbacData && !force) return;
@@ -884,8 +961,8 @@ async function loadRbac(force = false) {
   renderRbacView();
   const res = await adminApi('rbac');
   rbacLoading = false;
-  if (!res.ok || !res.data || res.data.ok === false) {
-    rbacData = { dbAvailable: false, permissions: [], roles: [], groups: [], users: [], error: (res.data && res.data.error) || ('HTTP ' + res.status) };
+  if (!res.ok) {
+    rbacData = { dbAvailable: false, permissions: [], roles: [], groups: [], users: [], error: res.data.error };
   } else {
     rbacData = res.data;
     if (schema) {
@@ -977,11 +1054,8 @@ function renderRbacView() {
     return;
   }
 
-  const flashHtml = rbacFlash
-    ? `<div class="status-banner ${rbacFlash.ok ? 'ok' : 'err'}"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon(rbacFlash.ok ? 'check' : 'alert', 14)}<span>${esc(rbacFlash.text)}</span></span><button class="btn sec sm" onclick="rbacFlash=null;renderRbacView()">Dismiss</button></div>`
-    : '';
-  const dbWarn = !data.dbAvailable
-    ? `<div class="doc-callout warn">${T('rbacDbWarn')}</div>`
+  const dbWarn = data.error ? errorBanner('Access Control didn\'t load: ' + data.error)
+    : !data.dbAvailable ? `<div class="doc-callout warn">${T('rbacDbWarn')}</div>`
     : '';
 
   const statsHtml = `
@@ -1050,10 +1124,10 @@ function renderRbacView() {
       editorHtml = `<div class="card">
         <div class="card-head">
           <span class="card-title">${svgIcon('shield', 14)}<span>Edit Role: ${esc(activeRole.name)}</span> <span class="badge b-attr">${esc(activeRole.slug)}</span></span>
-          <span class="muted">${activeRole.permissionCount} permission${activeRole.permissionCount === 1 ? '' : 's'} · ${activeRole.groupCount} user group${activeRole.groupCount === 1 ? '' : 's'}</span>
+          <span class="muted">${plural(activeRole.permissionCount, 'permission')} · ${plural(activeRole.groupCount, 'user group')}</span>
         </div>
         <div class="pad">
-          <form id="rbac-edit-role-form" onsubmit="event.preventDefault();rbacSaveRole(${activeRole.id})">
+          <form id="rbac-edit-role-form" data-id="${jsonAttr(activeRole.id)}" onsubmit="event.preventDefault();rbacSaveRole(JSON.parse(this.dataset.id))">
             <div class="form-grid">
               <div class="field">
                 <label for="edit-role-name">Role Name <span class="req">*</span></label>
@@ -1094,7 +1168,7 @@ function renderRbacView() {
             ${isConfirming ? `<div class="confirm-bar">
               <span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>Delete role "${esc(activeRole.name)}" and remove it from all user groups?</span></span>
               <div class="row">
-                <button type="button" class="btn danger sm" onclick="rbacDeleteRole(${activeRole.id})">Confirm Delete</button>
+                <button type="button" class="btn danger sm" data-id="${jsonAttr(activeRole.id)}" onclick="rbacDeleteRole(JSON.parse(this.dataset.id))">Confirm Delete</button>
                 <button type="button" class="btn sec sm" onclick="rbacConfirmDelete=null;renderRbacView()">Cancel</button>
               </div>
             </div>` : ''}
@@ -1131,7 +1205,7 @@ function renderRbacView() {
         </div>
       </div>
 
-      ${roles.length ? `<div class="role-pills">${roles.map(r => `<button type="button" class="role-pill ${activeRole && activeRole.id === r.id ? 'active' : ''}" onclick="rbacSelectedRoleId=${r.id};rbacConfirmDelete=null;renderRbacView()">${svgIcon('shield', 12)}<span>${esc(r.name)}</span><span class="top-count">${r.permissions.includes('*') ? '*' : r.permissionCount}</span></button>`).join('')}</div>` : '<div class="card"><div class="pad muted">No roles created yet. Create your first role above to configure granular permissions.</div></div>'}
+      ${roles.length ? `<div class="role-pills">${roles.map(r => `<button type="button" class="role-pill ${activeRole && activeRole.id === r.id ? 'active' : ''}" data-id="${jsonAttr(r.id)}" onclick="rbacSelectedRoleId=JSON.parse(this.dataset.id);rbacConfirmDelete=null;renderRbacView()">${svgIcon('shield', 12)}<span>${esc(r.name)}</span><span class="top-count">${r.permissions.includes('*') ? '*' : esc(r.permissionCount)}</span></button>`).join('')}</div>` : '<div class="card"><div class="pad muted">No roles created yet. Create your first role above to configure granular permissions.</div></div>'}
       ${editorHtml}`;
   } else if (sub === 'groups') {
     const groupCards = groups.map(g => {
@@ -1145,18 +1219,18 @@ function renderRbacView() {
       return `<div class="card">
         <div class="card-head">
           <span class="card-title">${svgIcon('users', 14)}<span>${esc(g.name)}</span> <span class="badge b-attr">${esc(g.slug)}</span></span>
-          <span class="muted">${(g.roles || []).length} role${(g.roles || []).length === 1 ? '' : 's'} · ${g.memberCount} member${g.memberCount === 1 ? '' : 's'}</span>
+          <span class="muted">${plural((g.roles || []).length, 'role')} · ${plural(g.memberCount, 'member')}</span>
         </div>
         <div class="pad">
-          <form id="rbac-group-form-${g.id}" onsubmit="event.preventDefault();rbacSaveGroup(${g.id})">
+          <form id="rbac-group-form-${cssId(g.id)}" data-id="${jsonAttr(g.id)}" onsubmit="event.preventDefault();rbacSaveGroup(JSON.parse(this.dataset.id))">
             <div class="form-grid">
               <div class="field">
-                <label for="grp-name-${g.id}">Group Name <span class="req">*</span></label>
-                <input id="grp-name-${g.id}" name="name" value="${esc(g.name)}" required>
+                <label for="grp-name-${cssId(g.id)}">Group Name <span class="req">*</span></label>
+                <input id="grp-name-${cssId(g.id)}" name="name" value="${esc(g.name)}" required>
               </div>
               <div class="field">
-                <label for="grp-desc-${g.id}">Description</label>
-                <input id="grp-desc-${g.id}" name="description" value="${esc(g.description || '')}" placeholder="Team or department scope">
+                <label for="grp-desc-${cssId(g.id)}">Description</label>
+                <input id="grp-desc-${cssId(g.id)}" name="description" value="${esc(g.description || '')}" placeholder="Team or department scope">
               </div>
             </div>
 
@@ -1164,10 +1238,10 @@ function renderRbacView() {
             <div class="perm-grid" style="padding:8px 0 12px">${roles.length ? roles.map(r => {
               const checked = assignedRoles.has(r.id);
               return `<label class="perm-check ${checked ? 'checked' : ''}">
-                <input type="checkbox" name="group_role" value="${r.id}" ${checked ? 'checked' : ''} onchange="this.closest('.perm-check').classList.toggle('checked', this.checked)">
+                <input type="checkbox" name="group_role" value="${jsonAttr(r.id)}" ${checked ? 'checked' : ''} onchange="this.closest('.perm-check').classList.toggle('checked', this.checked)">
                 <span class="perm-meta">
                   <span class="perm-key">${esc(r.name)} <span class="muted">(${esc(r.slug)})</span></span>
-                  <span class="perm-lbl">${r.permissions.includes('*') ? 'Full Access (*)' : r.permissionCount + ' permission object' + (r.permissionCount === 1 ? '' : 's')}</span>
+                  <span class="perm-lbl">${r.permissions.includes('*') ? 'Full Access (*)' : plural(r.permissionCount, 'permission object')}</span>
                 </span>
               </label>`;
             }).join('') : '<div class="muted">Create roles in Roles &amp; Permissions first.</div>'}</div>
@@ -1183,6 +1257,7 @@ function renderRbacView() {
                 </span>
               </label>`;
             }).join('') : '<div class="muted">No user accounts found in database.</div>'}</div>
+            ${unlisted(g).length ? `<div class="muted" style="font-size:12px;margin:-4px 0 12px">${plural(unlisted(g).length, 'more member')} of this group ${unlisted(g).length === 1 ? "isn't" : "aren't"} in this list, and ${unlisted(g).length === 1 ? 'stays' : 'stay'} in the group.</div>` : ''}
 
             <div style="margin-bottom:12px">
               <div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">Effective Group Permissions</div>
@@ -1196,7 +1271,7 @@ function renderRbacView() {
             ${isConfirming ? `<div class="confirm-bar">
               <span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>Delete user group "${esc(g.name)}"?</span></span>
               <div class="row">
-                <button type="button" class="btn danger sm" onclick="rbacDeleteGroup(${g.id})">Confirm Delete</button>
+                <button type="button" class="btn danger sm" data-id="${jsonAttr(g.id)}" onclick="rbacDeleteGroup(JSON.parse(this.dataset.id))">Confirm Delete</button>
                 <button type="button" class="btn sec sm" onclick="rbacConfirmDelete=null;renderRbacView()">Cancel</button>
               </div>
             </div>` : ''}
@@ -1226,7 +1301,7 @@ function renderRbacView() {
             </div>
             ${roles.length ? `<div style="margin-bottom:10px">
               <div class="muted" style="font-size:12px;margin-bottom:6px">Initial Roles</div>
-              <div class="row" style="gap:10px">${roles.map(r => `<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" name="init_role" value="${r.id}"><span>${esc(r.name)}</span></label>`).join('')}</div>
+              <div class="row" style="gap:10px">${roles.map(r => `<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" name="init_role" value="${jsonAttr(r.id)}"><span>${esc(r.name)}</span></label>`).join('')}</div>
             </div>` : ''}
             <button type="submit" class="btn" ${!data.dbAvailable ? 'disabled' : ''}>${svgIcon('users', 13)}<span>Create User Group</span></button>
           </form>
@@ -1304,6 +1379,7 @@ function renderRbacView() {
     const selUid = rbacInspectUserId || (users[0] ? String(users[0].id) : '');
     const userOptions = users.map(u => `<option value="${esc(u.id)}" ${String(u.id) === String(selUid) ? 'selected' : ''}>${esc(u.name)} (${esc(u.email || '#' + u.id)}${u.role ? ' · ' + esc(u.role) : ''})</option>`).join('');
     let resultHtml = '<div class="muted">Select a user and click Inspect to view their User Groups, Roles, and Effective Permission Objects.</div>';
+    if (rbacInspectResult && !rbacInspectResult.ok) resultHtml = errorBanner(rbacInspectResult.error);
     if (rbacInspectResult && rbacInspectResult.ok) {
       const ins = rbacInspectResult;
       const checkBanner = ins.check
@@ -1373,11 +1449,11 @@ function renderRbacView() {
     <h1>
       <span class="h1-title">${svgIcon('shield', 18)}<span>Access Control — Roles, User Groups &amp; Permission Objects</span></span>
       <div class="row">
-        <button class="btn sec" onclick="switchTab('docs', 'rbac')">${svgIcon('book', 13)}<span>RBAC Docs</span></button>
+        ${docsButton('rbac', 'RBAC Docs')}
         <button class="btn sec" onclick="loadRbac(true)">${svgIcon('refresh', 13)}<span>Refresh</span></button>
       </div>
     </h1>
-    ${flashHtml}
+    <div id="rbac-flash">${rbacFlashHtml()}</div>
     ${dbWarn}
     ${statsHtml}
     ${body}`;
@@ -1387,6 +1463,12 @@ function renderRbacView() {
     psEl.focus();
     psEl.setSelectionRange(rbacPermQuery.length, rbacPermQuery.length);
   }
+}
+
+// A group's members that the list of users doesn't show (it ends after a number of them)
+function unlisted(group) {
+  const listed = new Set(((rbacData || {}).users || []).map(u => String(u.id)));
+  return (group.memberIds || []).filter(id => !listed.has(String(id)));
 }
 
 function rbacTogglePerm(key, checked, inputEl) {
@@ -1420,17 +1502,10 @@ async function rbacCreateRole() {
   const slug = form.querySelector('[name="slug"]').value.trim();
   const description = form.querySelector('[name="description"]').value.trim();
   const wildcard = form.querySelector('[name="wildcard"]').checked;
-  const res = await adminApi('rbac/roles', {
-    method: 'POST',
-    body: JSON.stringify({ name, slug, description, permissions: wildcard ? ['*'] : [] }),
-  });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to create role');
-    renderRbacView();
-    return;
-  }
-  const newId = res.data.role.id;
-  setRbacFlash(true, `Created role "${res.data.role.name}" — configure its granular permissions below.`);
+  const done = await rbacChange('rbac/roles', 'POST', { name, slug, description, permissions: wildcard ? ['*'] : [] }, 'Failed to create role');
+  if (!done) return;
+  const newId = done.role.id;
+  setRbacFlash(true, `Created role "${done.role.name}" — configure its granular permissions below.`);
   await loadRbac(true);
   rbacSelectedRoleId = newId;
   rbacDraftRoleId = null;
@@ -1445,28 +1520,16 @@ async function rbacSaveRole(roleId) {
   const slug = form.querySelector('[name="slug"]').value.trim();
   const description = form.querySelector('[name="description"]').value.trim();
   const permissions = Array.from(rbacDraftPerms);
-  const res = await adminApi('rbac/roles', {
-    method: 'POST',
-    body: JSON.stringify({ id: roleId, name, slug, description, permissions }),
-  });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to save role');
-    renderRbacView();
-    return;
-  }
-  setRbacFlash(true, `Saved role "${res.data.role.name}" with ${res.data.role.permissionCount} granular permission(s).`);
+  const done = await rbacChange('rbac/roles', 'POST', { id: roleId, name, slug, description, permissions }, 'Failed to save role');
+  if (!done) return;
+  setRbacFlash(true, `Saved role "${done.role.name}" with ${done.role.permissionCount} granular permission(s).`);
   await loadRbac(true);
 }
 window.rbacSaveRole = rbacSaveRole;
 
 async function rbacDeleteRole(roleId) {
   rbacConfirmDelete = null;
-  const res = await adminApi('rbac/roles', { method: 'DELETE', body: JSON.stringify({ id: roleId }) });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to delete role');
-    renderRbacView();
-    return;
-  }
+  if (!await rbacChange('rbac/roles', 'DELETE', { id: roleId }, 'Failed to delete role')) return;
   setRbacFlash(true, 'Role deleted.');
   await loadRbac(true);
 }
@@ -1478,50 +1541,32 @@ async function rbacCreateGroup() {
   const name = form.querySelector('[name="name"]').value.trim();
   const slug = form.querySelector('[name="slug"]').value.trim();
   const description = form.querySelector('[name="description"]').value.trim();
-  const roleIds = Array.from(form.querySelectorAll('input[name="init_role"]:checked')).map(cb => Number(cb.value));
-  const res = await adminApi('rbac/groups', {
-    method: 'POST',
-    body: JSON.stringify({ name, slug, description, roleIds, memberIds: [] }),
-  });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to create user group');
-    renderRbacView();
-    return;
-  }
-  setRbacFlash(true, `Created user group "${res.data.group.name}".`);
+  const roleIds = Array.from(form.querySelectorAll('input[name="init_role"]:checked')).map(cb => JSON.parse(cb.value));
+  const done = await rbacChange('rbac/groups', 'POST', { name, slug, description, roleIds, memberIds: [] }, 'Failed to create user group');
+  if (!done) return;
+  setRbacFlash(true, `Created user group "${done.group.name}".`);
   await loadRbac(true);
 }
 window.rbacCreateGroup = rbacCreateGroup;
 
 async function rbacSaveGroup(groupId) {
-  const form = document.getElementById('rbac-group-form-' + groupId);
-  if (!form) return;
+  const form = document.getElementById('rbac-group-form-' + cssId(groupId));
+  const group = ((rbacData || {}).groups || []).find(g => g.id === groupId);
+  if (!form || !group) return;
   const name = form.querySelector('[name="name"]').value.trim();
   const description = form.querySelector('[name="description"]').value.trim();
-  const roleIds = Array.from(form.querySelectorAll('input[name="group_role"]:checked')).map(cb => Number(cb.value));
-  const memberIds = Array.from(form.querySelectorAll('input[name="group_member"]:checked')).map(cb => cb.value);
-  const res = await adminApi('rbac/groups', {
-    method: 'POST',
-    body: JSON.stringify({ id: groupId, name, description, roleIds, memberIds }),
-  });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to save user group');
-    renderRbacView();
-    return;
-  }
-  setRbacFlash(true, `Saved user group "${res.data.group.name}" (${roleIds.length} role(s), ${memberIds.length} member(s)).`);
+  const roleIds = Array.from(form.querySelectorAll('input[name="group_role"]:checked')).map(cb => JSON.parse(cb.value));
+  const memberIds = Array.from(form.querySelectorAll('input[name="group_member"]:checked')).map(cb => cb.value).concat(unlisted(group));
+  const done = await rbacChange('rbac/groups', 'POST', { id: groupId, name, description, roleIds, memberIds }, 'Failed to save user group');
+  if (!done) return;
+  setRbacFlash(true, `Saved user group "${done.group.name}" (${roleIds.length} role(s), ${memberIds.length} member(s)).`);
   await loadRbac(true);
 }
 window.rbacSaveGroup = rbacSaveGroup;
 
 async function rbacDeleteGroup(groupId) {
   rbacConfirmDelete = null;
-  const res = await adminApi('rbac/groups', { method: 'DELETE', body: JSON.stringify({ id: groupId }) });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to delete user group');
-    renderRbacView();
-    return;
-  }
+  if (!await rbacChange('rbac/groups', 'DELETE', { id: groupId }, 'Failed to delete user group')) return;
   setRbacFlash(true, 'User group deleted.');
   await loadRbac(true);
 }
@@ -1534,27 +1579,15 @@ async function rbacCreatePermission() {
   const label = form.querySelector('[name="label"]').value.trim();
   const category = form.querySelector('[name="category"]').value.trim();
   const description = form.querySelector('[name="description"]').value.trim();
-  const res = await adminApi('rbac/permissions', {
-    method: 'POST',
-    body: JSON.stringify({ key, label, category, description }),
-  });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to save permission object');
-    renderRbacView();
-    return;
-  }
-  setRbacFlash(true, `Saved permission object "${res.data.permission.key}".`);
+  const done = await rbacChange('rbac/permissions', 'POST', { key, label, category, description }, 'Failed to save permission object');
+  if (!done) return;
+  setRbacFlash(true, `Saved permission object "${done.permission.key}".`);
   await loadRbac(true);
 }
 window.rbacCreatePermission = rbacCreatePermission;
 
 async function rbacDeletePermission(key) {
-  const res = await adminApi('rbac/permissions', { method: 'DELETE', body: JSON.stringify({ key }) });
-  if (!res.ok || !res.data || res.data.ok === false) {
-    setRbacFlash(false, (res.data && res.data.error) || 'Failed to remove permission object');
-    renderRbacView();
-    return;
-  }
+  if (!await rbacChange('rbac/permissions', 'DELETE', { key }, 'Failed to remove permission object')) return;
   setRbacFlash(true, `Removed custom permission "${key}".`);
   await loadRbac(true);
 }
@@ -1570,13 +1603,14 @@ async function rbacInspect() {
   rbacInspectCheck = check;
   const qs = 'userId=' + encodeURIComponent(uid) + (check ? '&check=' + encodeURIComponent(check) : '');
   const res = await adminApi('rbac/inspect?' + qs);
-  rbacInspectResult = res.data || { ok: false };
+  rbacInspectResult = { ...res.data, ok: res.ok };
   renderRbacView();
 }
 window.rbacInspect = rbacInspect;
 
+// An id for the page's own elements: two items never share one, whatever is in their names
 function cssId(id) {
-  return String(id).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return String(id).replace(/[^a-zA-Z0-9-]/g, c => '_' + c.charCodeAt(0).toString(16));
 }
 
 // --- RFC-4180 CSV PARSER (for live CSV import preview & RPC fallback) ---
@@ -1613,7 +1647,7 @@ function parseCsv(text) {
 }
 
 function renderInputControl(it, p, val, fieldErr) {
-  const fid = `f_${cssId(it.id)}_${p.name}`;
+  const fid = `f_${cssId(it.id)}_${cssId(p.name)}`;
   const req = p.required ? '<span class="req">*</span>' : '';
   const help = p.help ? `<div class="help">${esc(p.help)}</div>` : '';
   const errHtml = fieldErr ? `<div class="ferr">${esc(fieldErr)}</div>` : '';
@@ -1641,7 +1675,7 @@ function renderInputControl(it, p, val, fieldErr) {
     const ph = p.placeholder || (p.input === 'json' ? '[]' : '');
     return `<div class="field full">
       <label for="${fid}">${esc(p.label)}${req} ${p.input === 'json' ? '<span class="badge b-attr">JSON</span>' : ''}</label>
-      <textarea id="${fid}" name="${esc(p.name)}" rows="${p.rows || 3}" placeholder="${esc(ph)}">${esc(textVal)}</textarea>
+      <textarea id="${fid}" name="${esc(p.name)}" rows="${esc(p.rows || 3)}" placeholder="${esc(ph)}">${esc(textVal)}</textarea>
       ${help}${errHtml}
     </div>`;
   }
@@ -1695,7 +1729,7 @@ function readFormValues(it) {
       continue;
     }
 
-    const el = document.getElementById(`f_${cssId(it.id)}_${p.name}`);
+    const el = document.getElementById(`f_${cssId(it.id)}_${cssId(p.name)}`);
     if (!el) {
       if (p.default !== null && p.default !== undefined) vals[p.name] = p.default;
       continue;
@@ -1709,15 +1743,15 @@ function readFormValues(it) {
       continue;
     }
     const raw = el.value;
+    if (el.validity && el.validity.badInput) throw new Error(p.label + ' is not a number.'); // (its value is '')
     if (raw === '' && !p.required) {
       if (p.nullable) vals[p.name] = null;
       else if (p.default !== null && p.default !== undefined) vals[p.name] = p.default;
       continue;
     }
-    if (p.valueType === 'int') {
-      vals[p.name] = raw === '' ? 0 : parseInt(raw, 10);
-    } else if (p.valueType === 'float') {
-      vals[p.name] = raw === '' ? 0 : parseFloat(raw);
+    if (p.valueType === 'int' || p.valueType === 'float') {
+      if (raw === '') throw new Error(p.label + ' is required.');
+      vals[p.name] = p.valueType === 'int' ? wholeNumber(raw) : (Number.isFinite(Number(raw)) ? Number(raw) : raw);
     } else if (p.input === 'json' || p.valueType === 'array') {
       vals[p.name] = raw.trim() === '' ? [] : JSON.parse(raw);
     } else {
@@ -1862,7 +1896,7 @@ function renderItemCard(it) {
 
   const curVals = {};
   for (const p of (it.params || [])) {
-    const el = document.getElementById(`f_${cssId(it.id)}_${p.name}`);
+    const el = document.getElementById(`f_${cssId(it.id)}_${cssId(p.name)}`);
     if (el) {
       curVals[p.name] = p.input === 'checkbox' ? el.checked : el.value;
     } else {
@@ -1870,7 +1904,7 @@ function renderItemCard(it) {
     }
   }
 
-  const latency = st.durationMs !== null ? `<span class="badge ${st.ok ? 'b-get' : 'b-err'}">HTTP ${st.status} · ${st.durationMs} ms</span>` : '';
+  const latency = st.durationMs !== null ? `<span class="badge ${st.ok ? 'b-get' : 'b-err'}">HTTP ${esc(st.status)} · ${esc(st.durationMs)} ms</span>` : '';
   const focusBtn = !focused
     ? `<button class="btn sec sm" onclick="switchTab(${jsArg(it.groupSlug)}, ${jsArg('item:' + it.id)})">Focus</button>`
     : '';
@@ -1911,7 +1945,7 @@ function renderItemCard(it) {
   if (st.loading && st.result === undefined) {
     bodyHtml = `<div class="pad muted">Loading ${esc(it.title)}...</div>`;
   } else if (st.error) {
-    bodyHtml = `<div class="pad"><div class="status-banner err"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>${esc(st.error)}</span></span>${st.status ? `<code>HTTP ${st.status}</code>` : ''}</div></div>`;
+    bodyHtml = `<div class="pad"><div class="status-banner err"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>${esc(st.error)}</span></span>${st.status ? `<code>HTTP ${esc(st.status)}</code>` : ''}</div></div>`;
   } else if (st.result !== undefined) {
     if (st.rawOpen) {
       bodyHtml = `<div class="pad"><pre>${esc(JSON.stringify(st.result, null, 2))}</pre></div>`;
@@ -1979,6 +2013,7 @@ async function executeItem(id, userTriggered) {
   const it = (schema.items || []).find(x => x.id === id);
   if (!it) return;
   const st = stOf(id);
+  if (st.loading && ['form', 'action', 'import'].includes(it.type)) return; // a second click doesn't do it twice
 
   let vals = {}, files = {};
   try {
@@ -2026,30 +2061,26 @@ async function executeItem(id, userTriggered) {
         fetchOpts.body = fd;
       } else {
         fetchOpts.headers['Content-Type'] = 'application/json';
-        fetchOpts.body = JSON.stringify(rest);
+        fetchOpts.body = jsonBody(rest);
       }
-      const res = await fetch(url, fetchOpts);
-      status = res.status;
-      ok = res.ok;
-      const text = await res.text();
-      try { payload = text ? JSON.parse(text) : null; } catch { payload = text; }
+      const res = await answer(fetch(url, fetchOpts), true);
+      ({ status, ok } = res);
+      payload = ok && res.data === null && res.text !== 'null' ? (res.text || null) : res.data;
     } else if (it.kind === 'rpc') {
-      const res = await fetch(schema.rpcPath || '/_lyn/rpc', {
+      const res = await answer(fetch(schema.rpcPath || '/_lyn/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Lyn-Rpc': '1' },
-        body: JSON.stringify({ fn: it.fn, args: vals }),
-      });
-      status = res.status;
-      const data = await res.json();
-      ok = res.ok && data.ok !== false;
-      payload = ok ? data.result : data;
+        body: jsonBody({ fn: it.fn, args: vals }),
+      }));
+      ({ status, ok } = res);
+      payload = ok ? (res.data || {}).result : res.data;
     } else {
       const res = await adminApi('invoke', {
         method: 'POST',
-        body: JSON.stringify({ id: it.id, args: vals }),
+        body: jsonBody({ id: it.id, args: vals }),
       });
       status = res.status;
-      ok = res.ok && res.data && res.data.ok !== false;
+      ok = res.ok;
       payload = ok ? res.data.result : res.data;
     }
 
@@ -2144,7 +2175,7 @@ function renderStats(it, data) {
     const cols = shownCols(null, rows[0]);
     html += `<div class="card" style="margin-bottom:12px"><div class="card-head"><span>${esc(humanize(k))}</span><span>${rows.length}</span></div>
       <div class="tbl-wrap"><table><thead><tr>${cols.map(c => `<th>${esc(humanize(c))}</th>`).join('')}</tr></thead>
-      <tbody>${rows.map(r => `<tr>${cols.map(c => `<td>${formatCell(r[c])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>`;
+      <tbody>${rows.map(r => `<tr>${cols.map(c => `<td>${formatCell(r?.[c])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div>`;
   }
   return html + '</div>';
 }
@@ -2186,13 +2217,13 @@ function renderTable(it, st, isLog = false) {
     : allCols;
 
   const q = (st.search || '').trim().toLowerCase();
-  let filtered = q ? rows.filter(r => cols.some(c => String(r[c] ?? '').toLowerCase().includes(q))) : rows.slice();
+  let filtered = q ? rows.filter(r => cols.some(c => String(r?.[c] ?? '').toLowerCase().includes(q))) : rows.slice();
 
   if (st.sortCol) {
     const sc = st.sortCol;
     const dir = st.sortDir === 'desc' ? -1 : 1;
     filtered.sort((a, b) => {
-      const av = a[sc], bv = b[sc];
+      const av = a?.[sc], bv = b?.[sc];
       if (av === bv) return 0;
       if (av === null || av === undefined) return 1;
       if (bv === null || bv === undefined) return -1;
@@ -2227,7 +2258,7 @@ function renderTable(it, st, isLog = false) {
           const arrow = st.sortCol === c ? svgIcon(st.sortDir === 'asc' ? 'chevron-up' : 'chevron-down', 12) : '';
           return `<th class="sortable" onclick="tableSort(${jsArg(it.id)}, ${jsArg(c)})"><span>${esc(humanize(c))}</span> ${arrow}</th>`;
         }).join('')}</tr></thead>
-        <tbody>${slice.map(r => `<tr>${cols.map(c => `<td>${formatCell(r[c])}</td>`).join('')}</tr>`).join('')}</tbody>
+        <tbody>${slice.map(r => `<tr>${cols.map(c => `<td>${formatCell(r?.[c])}</td>`).join('')}</tr>`).join('')}</tbody>
       </table>
     </div>
     ${totalPages > 1 ? `<div class="pager">
@@ -2271,13 +2302,13 @@ window.tablePage = tablePage;
 function exportCsv(id) {
   const it = (schema.items || []).find(x => x.id === id);
   const rows = extractRows(stOf(id).result);
-  if (!rows || !rows.length || typeof rows[0] !== 'object') return;
+  if (!rows || !rows.length || typeof rows[0] !== 'object' || rows[0] === null) return;
   const cols = shownCols(it, rows[0]);
   // Excel and Sheets run a cell that starts with = + - or @ as a formula, and what visitors typed ends up in cells:
   // those get a ' in front, which shows the text as it is. Plain numbers (-12.5) stay numbers
   const csvText = s => /^[\s]*[=+@-]|^[\t\r\n]/.test(s) && !/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s) ? "'" + s : s;
   const escCsv = v => '"' + csvText(String(v ?? '')).replace(/"/g, '""') + '"';
-  const lines = [cols.map(escCsv).join(','), ...rows.map(r => cols.map(c => escCsv(typeof r[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : r[c])).join(','))];
+  const lines = [cols.map(escCsv).join(','), ...rows.map(r => cols.map(c => escCsv(typeof r?.[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : r?.[c])).join(','))];
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -2290,12 +2321,12 @@ window.exportCsv = exportCsv;
 function renderChart(data) {
   let series = [];
   const rows = extractRows(data);
-  if (rows && rows.length && typeof rows[0] === 'object') {
+  if (rows && rows.length && typeof rows[0] === 'object' && rows[0] !== null) {
     const keys = Object.keys(rows[0]);
     const labelKey = keys.find(k => ['label', 'name', 'title', 'category', 'status', 'column', 'role', 'key'].includes(k.toLowerCase())) || keys[0];
     const valKey = keys.find(k => ['value', 'count', 'total', 'amount', 'points', 'score', 'pct'].includes(k.toLowerCase())) || keys.find(k => typeof rows[0][k] === 'number');
     if (valKey) {
-      series = rows.map(r => ({ label: String(r[labelKey] ?? ''), value: Number(r[valKey] ?? 0), color: r.color || null }));
+      series = rows.map(r => ({ label: String(r?.[labelKey] ?? ''), value: Number(r?.[valKey] ?? 0) || 0, color: r?.color || null }));
     }
   } else if (data && typeof data === 'object' && !Array.isArray(data)) {
     for (const [k, v] of Object.entries(data)) {
@@ -2308,10 +2339,10 @@ function renderChart(data) {
   return `<div class="pad"><div class="bar-chart">${series.map(s => {
     const pct = Math.max(0, Math.min(100, (Math.abs(s.value) / max) * 100));
     const share = total > 0 ? ` (${Math.round((Math.max(0, s.value) / total) * 100)}%)` : '';
-    const bg = s.color ? `background:${esc(s.color)}` : '';
+    const bg = /^(#[0-9a-f]{3,8}|[a-z]+|(rgb|hsl)a?\([\d\s.,%/]+\)|var\(--[a-z0-9-]+\))$/i.test(s.color || '') ? `background:${esc(s.color)}` : '';
     return `<div class="bar-row">
       <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s.label)}">${esc(s.label)}</div>
-      <div class="bar-track"><div class="bar-fill" style="width:${pct}%;${bg}"></div></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${esc(pct)}%;${bg}"></div></div>
       <div class="bar-val">${esc(s.value)}${share}</div>
     </div>`;
   }).join('')}</div></div>`;
@@ -2341,11 +2372,11 @@ function renderTypedResult(it, st) {
   if (it.type === 'chart') return renderChart(st.result);
   if (it.type === 'detail') return renderDetail(st.result, it);
   if (it.type === 'import') {
-    const banner = `<div class="status-banner ok"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('check', 14)}<span>${esc(it.title)} completed</span></span><code>HTTP ${st.status} · ${st.durationMs} ms</code></div>`;
+    const banner = `<div class="status-banner ok"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('check', 14)}<span>${esc(it.title)} completed</span></span><code>HTTP ${esc(st.status)} · ${esc(st.durationMs)} ms</code></div>`;
     return `<div class="pad" style="padding-bottom:0">${banner}</div>${renderStats(it, st.result)}`;
   }
 
-  const banner = `<div class="status-banner ok"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('check', 14)}<span>${esc(it.title)} succeeded</span></span><code>HTTP ${st.status} · ${st.durationMs} ms</code></div>`;
+  const banner = `<div class="status-banner ok"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('check', 14)}<span>${esc(it.title)} succeeded</span></span><code>HTTP ${esc(st.status)} · ${esc(st.durationMs)} ms</code></div>`;
   const rows = extractRows(st.result);
   const inner = rows ? renderTable(it, st, false)
     : (st.result !== null && typeof st.result === 'object' ? renderDetail(st.result) : `<pre>${esc(JSON.stringify(st.result, null, 2))}</pre>`);
@@ -2354,25 +2385,26 @@ function renderTypedResult(it, st) {
 
 async function boot(readHash = true) {
   const res = await adminApi('schema');
-  if (!res.ok || !res.data || res.data.ok === false) {
-    document.getElementById('admin-main').innerHTML = `<div class="card danger-card"><div class="pad" style="color:var(--err-text)">Failed to load Admin schema: ${esc((res.data && res.data.error) || ('HTTP ' + res.status))}</div></div>`;
+  if (!res.ok) {
+    document.getElementById('admin-main').innerHTML = errorBanner('Failed to load the Admin schema: ' + res.data.error)
+      + `<button class="btn sec" onclick="boot(!schema)">${svgIcon('refresh', 13)}<span>Try again</span></button>`;
     return;
   }
   schema = res.data;
-  if (has('docs') && !docsLoaded) {
+  if (has('docs') && !DOC_SECTIONS.length) {
     const d = await adminApi('docs');
-    if (d.ok && d.data && Array.isArray(d.data.sections)) DOC_SECTIONS = d.data.sections;
-    docsLoaded = true;
+    DOC_SECTIONS = d.ok && Array.isArray(d.data.sections) ? d.data.sections : [];
+    docsError = DOC_SECTIONS.length ? '' : (d.data.error || 'The server sent no docs');
   }
   if (readHash && location.hash.length > 1) {
-    const parts = location.hash.slice(1).split('/');
-    const tab = decodeURIComponent(parts[0] || 'overview');
-    const sub = parts[1] ? decodeURIComponent(parts.slice(1).join('/')) : null;
-    if (tab === 'overview' || (tab === 'rbac' && has('rbac')) || (tab === 'docs' && has('docs')) || (schema.groups || []).some(g => g.slug === tab)) {
-      activeTab = tab;
-      activeSub = sub;
+    let parts = [];
+    try { parts = location.hash.slice(1).split('/').map(decodeURIComponent); } catch {} // a % that is no escape
+    if (parts[0] && tabExists(parts[0])) {
+      activeTab = parts[0];
+      activeSub = parts[1] ? parts.slice(1).join('/') : null;
     }
   }
+  if (!tabExists(activeTab)) activeTab = 'overview';
   renderTopTabs();
   renderCurrentView();
 }

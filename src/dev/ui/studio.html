@@ -9,6 +9,7 @@
   :root{--bg:#262626;--panel:#303030;--panel2:#3a3a3a;--code-bg:#1c1c1c;--border:#444444;--border-hover:#5c6385;--th-bg:rgba(255,255,255,.04);--text:#e6e6e6;--muted:#a6a6a6;--group:#8c8c8c;--accent:#8892bf;--accent2:#4f5b93;--accent-text:#c8cff0;--accent-soft:rgba(136,146,191,.2);--accent-border:rgba(136,146,191,.45);--btn-text:#ffffff;--link:#99a7e0;--ok:#34d399;--ok-text:#6ee7b7;--warn:#f59e0b;--warn-text:#fcd34d;--err:#f43f5e;--err-text:#fda4af;--info-text:#93c5fd;--teal-text:#c8cff0;--h1-border:#4f5b93;--tb-bg:#4f5b93;--tb-border:#353d66;--tb-active:#353d66;--tb-text:#eef0fa;--tb-pill-bg:rgba(0,0,0,.22);--tb-pill-border:rgba(255,255,255,.22);--side-bg:#222222;--side-border:#383838;--side-text:#cccccc;--side-muted:#8f8f8f;--side-hover:#2e2e2e;--side-active:#3d4775;--side-active-text:#ffffff;--hl-k:#a5b4fc;--hl-s:#6ee7b7;--hl-v:#7dd3fc;--hl-c:#7c8299;--hl-a:#fcd34d;--hl-n:#fdba74;--hl-f:#67e8f9;--hl-t:#fda4af;--topbar-h:52px;color-scheme:dark}
   :root[data-theme="light"]{--bg:#f2f2f2;--panel:#ffffff;--panel2:#e6e8f2;--code-bg:#f7f7f7;--border:#cccccc;--border-hover:#8892bf;--th-bg:#eceef6;--text:#333333;--muted:#666666;--group:#999999;--accent:#4f5b93;--accent2:#8892bf;--accent-text:#364070;--accent-soft:rgba(79,91,147,.12);--accent-border:rgba(79,91,147,.35);--btn-text:#ffffff;--link:#336699;--ok:#059669;--ok-text:#047857;--warn:#d97706;--warn-text:#b45309;--err:#cc2244;--err-text:#b91c1c;--info-text:#336699;--teal-text:#4f5b93;--h1-border:#c4c9df;--tb-bg:#8892bf;--tb-border:#4f5b93;--tb-active:#4f5b93;--tb-text:#ffffff;--tb-pill-bg:rgba(53,61,102,.32);--tb-pill-border:rgba(255,255,255,.28);--side-bg:#333333;--side-border:#444444;--side-text:#d4d4d4;--side-muted:#999999;--side-hover:#404040;--side-active:#4f5b93;--side-active-text:#ffffff;--hl-k:#4f5b93;--hl-s:#047857;--hl-v:#0369a1;--hl-c:#6b7280;--hl-a:#b45309;--hl-n:#c2410c;--hl-f:#0f766e;--hl-t:#be123c;color-scheme:light}
   *{box-sizing:border-box}
+  [hidden]{display:none!important}
   body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Fira Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;overflow-x:hidden}
   .topbar{position:sticky;top:0;z-index:30;height:var(--topbar-h);background:var(--tb-bg);border-bottom:4px solid var(--tb-border);display:flex;align-items:stretch;justify-content:space-between;gap:8px;padding:0 14px;color:var(--tb-text);box-shadow:0 2px 6px rgba(0,0,0,.18)}
   .tb-left,.tb-center,.tb-right{display:flex;align-items:center;gap:6px;min-width:0}
@@ -30,7 +31,7 @@
   .pill.imp{background:#883b5d;border-color:rgba(255,255,255,.35);color:#ffffff}
   .shell{display:flex;flex:1;min-height:calc(100vh - var(--topbar-h));min-width:0}
   aside.sidebar{width:228px;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-border);padding:14px 10px;display:flex;flex-direction:column;gap:3px;flex-shrink:0;position:sticky;top:var(--topbar-h);height:calc(100vh - var(--topbar-h));overflow-y:auto;transition:width .15s ease,padding .15s ease}
-  body.sidebar-collapsed aside.sidebar{width:0;padding:0;border-right:none;overflow:hidden}
+  body.sidebar-collapsed aside.sidebar{width:0;padding:0;border-right:none;overflow:hidden;visibility:hidden}
   .side-group{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--side-muted);padding:12px 10px 4px;border-bottom:1px dotted rgba(255,255,255,.12);margin-bottom:4px}
   .side-group:first-child{padding-top:2px}
   .nav{background:none;border:none;color:var(--side-text);text-align:left;padding:7px 10px;border-radius:3px;cursor:pointer;font:500 13px/1.3 "Fira Sans",ui-sans-serif,system-ui;display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%}
@@ -81,7 +82,6 @@
   /* Menus: the Sections menu replaces the tabs when the bar is narrow; the ⋯ menu holds the less used actions */
   .tb-drop{position:relative;display:flex;align-items:center}
   .tb-menu{position:absolute;top:calc(100% + 8px);right:0;min-width:210px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(0,0,0,.3);padding:5px;z-index:40;display:flex;flex-direction:column;gap:1px}
-  .tb-menu[hidden]{display:none}
   .tb-sections .tb-menu{left:0;right:auto}
   .menu-item{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;background:none;border:none;color:var(--text);padding:8px 10px;border-radius:3px;font:500 13px/1.2 "Fira Sans",ui-sans-serif,system-ui;text-align:left;text-decoration:none;cursor:pointer;white-space:nowrap}
   .menu-item:hover,.menu-item:focus-visible{background:var(--accent-soft);outline:none}
@@ -97,7 +97,7 @@
 <body>
 <header class="topbar">
   <div class="tb-left">
-    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Sidebar" aria-expanded="true" aria-controls="sidebar">☰</button>
     <div class="tb-brand"><span class="lyn-mark">lyn</span> <span class="tb-word">Studio</span></div>
     <div class="tb-drop tb-sections">
       <button class="pill" id="tb-section-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="tb-section-menu" title="Sections">Overview ▾</button>
@@ -136,13 +136,50 @@
 <script>
 const API = '/_lyn/studio/api/';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Any value as data for a handler, inside an attribute: JSON.parse(this.dataset.x) gives it back with its type, so an
+// id that is text doesn't become a number, nor the other way round
+const jsonAttr = v => esc(JSON.stringify(v ?? null));
+// Only these may become a link or an image: what a component's author writes could be a javascript: address
+const webUrl = u => /^https?:\/\//i.test(String(u ?? '')) ? String(u) : '';
+
+// The answer's data. Whatever goes wrong is in its `error`: every view and action shows it
 async function api(path, opts = {}) {
-  const res = await fetch(API + path, {
-    ...opts,
-    headers: { 'X-Lyn-Studio': '1', ...(opts.body ? {'Content-Type':'application/json'} : {}), ...(opts.headers || {}) }
-  });
-  return res.json();
+  let data = null;
+  try {
+    const res = await fetch(API + path, {
+      ...opts,
+      headers: { 'X-Lyn-Studio': '1', ...(opts.body ? {'Content-Type':'application/json'} : {}), ...(opts.headers || {}) }
+    });
+    const text = await res.text();
+    try { data = JSON.parse(text); } catch {}
+    if (data === null || typeof data !== 'object') data = { error: `The server answered HTTP ${res.status} without data` };
+    if (!res.ok && !data.error) data.error = `The server answered HTTP ${res.status}`;
+  } catch (e) {
+    data = { error: 'No answer from the server: ' + e.message };
+  }
+  if (path === 'overview' && !data.error) useFramework(data);
+  return data;
 }
+const errorCard = text => `<div class="card" role="alert" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(text)}</div></div>`;
+const okCard = html => `<div class="card" role="status" style="border-left:3px solid var(--ok)"><div class="pad" style="color:var(--ok-text)">${html}</div></div>`;
+
+// Runs an action and reloads the view, with the outcome above it: `said` is what to say (HTML) when it worked.
+// A second click while it runs does nothing
+let notice = '';
+const running = new Set();
+async function act(path, body, said, reload) {
+  if (running.has(path)) return null;
+  running.add(path);
+  try {
+    const res = await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
+    notice = res.error ? errorCard(res.error) : (res.ok === false ? errorCard('The server didn\'t do it.') : okCard(said(res)));
+    await reload();
+    return res;
+  } finally {
+    running.delete(path);
+  }
+}
+const plural = (n, one, many = one + 's') => `${esc(n)} ${Number(n) === 1 ? one : many}`;
 
 let activeTab = 'overview';
 let activeSub = null;
@@ -156,6 +193,28 @@ let FEATURES = null;
 const T = k => TEXT[k] ?? '';
 const has = f => !FEATURES || FEATURES.includes(f);
 const tabHas = tab => !FEATURES || FEATURES.some(f => f === tab || f.startsWith(tab + '.'));
+// The sections of the tabs that have them, each a feature
+const SECTIONS = {
+  overview: ['summary', 'env', 'cache'],
+  routes: ['pages', 'endpoints', 'rpc', 'services', 'playground'],
+  auth: ['impersonation', 'matrix', 'global', 'builtin'],
+  db: ['tables', 'sql', 'migrations', 'queue'],
+  ui: ['catalog', 'remote', 'crud', 'export', 'install'],
+};
+// The section to show: the one asked for if this port has it, else the first it has
+function section(tab, sub) {
+  const wanted = String(sub || '').startsWith('table:') ? 'tables' : sub;
+  if (wanted && has(`${tab}.${wanted}`)) return sub;
+  return SECTIONS[tab].find(s => has(`${tab}.${s}`)) || SECTIONS[tab][0];
+}
+// Every overview answer has them: a server that was restarting, or was changed, is caught up with
+function useFramework(d) {
+  FW = d.framework || {};
+  TEXT = d.text || {};
+  FEATURES = Array.isArray(d.features) ? d.features : null;
+  HL_EXTRA = (FW.keywords || []).filter(k => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).map(k => '|' + k).join('');
+  applyFeatures();
+}
 function applyFeatures() {
   document.querySelectorAll('.top-nav, #tb-section-menu .menu-item').forEach(b => { b.hidden = !tabHas(b.dataset.tab); });
   const user = document.getElementById('tb-user');
@@ -165,6 +224,7 @@ function applyFeatures() {
 }
 
 function switchTab(tab, sub = null) {
+  if (!tabHas(tab)) return;
   activeTab = tab;
   activeSub = sub;
   document.querySelectorAll('.top-nav, #tb-section-menu .menu-item').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
@@ -191,39 +251,65 @@ document.querySelectorAll('.top-nav').forEach(btn => {
   sectionMenu.appendChild(item);
 });
 
-function closeMenus(except) {
+// Menus open and close by click and keyboard: arrows, Home and End move in one, Escape and leaving it close it. The
+// focus goes back to the button when the item that had it is hidden
+const openerOf = menu => document.querySelector(`[aria-controls="${menu.id}"]`);
+const menuItems = menu => [...menu.querySelectorAll('.menu-item')].filter(item => !item.hidden);
+function closeMenus() {
   document.querySelectorAll('.tb-menu').forEach(menu => {
-    if (menu === except) return;
+    if (menu.hidden) return;
+    const hadFocus = menu.contains(document.activeElement);
     menu.hidden = true;
-    const opener = document.querySelector(`[aria-controls="${menu.id}"]`);
-    if (opener) opener.setAttribute('aria-expanded', 'false');
+    openerOf(menu).setAttribute('aria-expanded', 'false');
+    if (hadFocus) openerOf(menu).focus();
   });
 }
-document.querySelectorAll('[aria-haspopup="menu"]').forEach(opener => {
+function openMenu(menu, at) {
+  closeMenus();
+  menu.hidden = false;
+  openerOf(menu).setAttribute('aria-expanded', 'true');
+  const items = menuItems(menu);
+  const item = at === 'last' ? items[items.length - 1] : (items.find(i => i.classList.contains('active')) || items[0]);
+  if (item) item.focus();
+}
+document.querySelectorAll('.tb-menu').forEach(menu => {
+  const opener = openerOf(menu);
+  menu.querySelectorAll('.menu-item').forEach(item => item.setAttribute('tabindex', '-1'));
   opener.onclick = (ev) => {
     ev.stopPropagation();
-    const menu = document.getElementById(opener.getAttribute('aria-controls'));
-    closeMenus(menu);
-    menu.hidden = !menu.hidden;
-    opener.setAttribute('aria-expanded', String(!menu.hidden));
-    if (!menu.hidden) {
-      const first = menu.querySelector('.menu-item.active') || menu.querySelector('.menu-item');
-      if (first) first.focus();
-    }
+    if (menu.hidden) openMenu(menu); else closeMenus();
   };
+  opener.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    ev.preventDefault();
+    openMenu(menu, ev.key === 'ArrowUp' ? 'last' : 'first');
+  });
+  menu.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Tab') closeMenus(); // and Tab goes on from the button
+    const items = menuItems(menu);
+    const at = items.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[ev.key];
+    if (to === undefined || !items.length) return;
+    ev.preventDefault();
+    items[(to + items.length) % items.length].focus();
+  });
+  menu.addEventListener('focusout', (ev) => {
+    if (ev.relatedTarget && ev.relatedTarget !== opener && !menu.contains(ev.relatedTarget)) closeMenus();
+  });
 });
 document.addEventListener('click', (ev) => { if (!ev.target.closest('.tb-menu')) closeMenus(); });
 document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape') return;
-  const open = document.querySelector('.tb-menu:not([hidden])');
+  const open = ev.key === 'Escape' && document.querySelector('.tb-menu:not([hidden])');
   if (!open) return;
   closeMenus();
-  const opener = document.querySelector(`[aria-controls="${open.id}"]`);
-  if (opener) opener.focus();
+  openerOf(open).focus();
 });
-window.addEventListener('resize', () => closeMenus());
+window.addEventListener('resize', closeMenus);
+
 document.getElementById('toggle-sidebar').onclick = () => {
-  document.body.classList.toggle('sidebar-collapsed');
+  const collapsed = document.body.classList.toggle('sidebar-collapsed');
+  document.getElementById('toggle-sidebar').setAttribute('aria-expanded', String(!collapsed));
+  document.getElementById('sidebar').inert = collapsed; // what can't be seen can't be reached with Tab either
 };
 
 function syncThemeBtn() {
@@ -246,15 +332,27 @@ syncThemeBtn();
 function setSidebar(html) {
   const side = document.getElementById('sidebar');
   side.innerHTML = html;
-  side.querySelectorAll('[data-f]').forEach(el => { if (!has(el.dataset.f)) el.remove(); });
+  keepFeatures(side);
 }
 function setMain(html) {
-  document.getElementById('studio-main').innerHTML = html;
+  const main = document.getElementById('studio-main');
+  main.innerHTML = notice + html;
+  notice = '';
+  keepFeatures(main);
+}
+// What belongs to a section this port doesn't have goes
+function keepFeatures(box) {
+  box.querySelectorAll('[data-f]').forEach(el => { if (!has(el.dataset.f)) el.remove(); });
+}
+// A view whose data didn't come: says why, and offers to try again
+function setFailed(title, error) {
+  setMain(`<h1>${esc(title)} <button class="btn sec" onclick="loadTab(activeTab, activeSub)">Try again</button></h1>${errorCard(error)}`);
 }
 
 async function refreshChrome() {
-  try {
+  {
     const [ov, imp] = await Promise.all([api('overview'), api('impersonation')]);
+    if (ov.error || imp.error) return; // the view says it
     document.getElementById('tb-db-note').textContent = ov.dbConnected ? `${ov.dbDriver} · ${ov.tablesCount} tables` : 'none';
     const userEl = document.getElementById('tb-user');
     const u = imp.currentUser;
@@ -268,15 +366,17 @@ async function refreshChrome() {
       userEl.classList.remove('imp');
       userEl.textContent = 'Guest';
     }
-  } catch (_) {}
+  }
 }
 
 async function loadTab(tab, sub = null) {
+  if (!FW.name) await api('overview'); // the first one failed
+  if (!tabHas(tab)) return;
   if (tab === 'overview') return renderOverview(sub || 'summary');
   if (tab === 'routes') return renderRoutes(sub || 'pages');
   if (tab === 'graph') return renderGraph();
   if (tab === 'auth') return renderAuth(sub || 'impersonation');
-  if (tab === 'db') return renderDb(sub || 'tables');
+  if (tab === 'db') return renderDb(sub || 'tables', dbPage);
   if (tab === 'ui') return renderUi(sub || 'catalog');
   if (tab === 'profiler') return renderProfiler(sub || 'all');
   if (tab === 'diagnostics') return renderDiagnostics();
@@ -289,7 +389,7 @@ async function renderGraph() {
   const data = await api('graph');
   const box = document.getElementById('lyn-graph');
   if (!box) return;
-  if (data.error) { box.innerHTML = `<div class="card pad"><span class="badge b-err">Error</span> ${esc(data.error)}</div>`; return; }
+  if (data.error) { box.innerHTML = errorCard(data.error); return; }
   LynGraph.mount(box, data);
 }
 
@@ -352,8 +452,9 @@ window.copyEnv = async (i) => {
 
 // --- 1. OVERVIEW ---
 async function renderOverview(sub) {
-  activeSub = sub;
   const d = await api('overview');
+  sub = activeSub = section('overview', sub);
+  if (d.error) return setFailed('Overview', d.error);
   const envList = envRowsFrom(d.env);
   setSidebar(`
     <div class="side-group">Overview</div>
@@ -361,10 +462,10 @@ async function renderOverview(sub) {
     <button class="nav ${sub === 'env' ? 'active' : ''}" data-f="overview.env" onclick="renderOverview('env')"><span>Environment (.env)</span><span class="nav-count">${envList.length}</span></button>
     <button class="nav ${sub === 'cache' ? 'active' : ''}" data-f="overview.cache" onclick="renderOverview('cache')"><span>Cache</span></button>
     <div class="side-group">Quick Jump</div>
-    <button class="nav" data-f="routes.pages" onclick="switchTab('routes','pages')"><span>Pages</span><span class="nav-count">${d.pagesCount}</span></button>
-    <button class="nav" data-f="routes.endpoints" onclick="switchTab('routes','endpoints')"><span>JSON Endpoints</span><span class="nav-count">${d.endpointsCount}</span></button>
-    <button class="nav" data-f="routes.rpc" onclick="switchTab('routes','rpc')"><span>Server Functions</span><span class="nav-count">${d.serverFunctionsCount}</span></button>
-    <button class="nav" data-f="db.tables" onclick="switchTab('db','tables')"><span>DB Tables</span><span class="nav-count">${d.dbConnected ? d.tablesCount : '—'}</span></button>
+    <button class="nav" data-f="routes.pages" onclick="switchTab('routes','pages')"><span>Pages</span><span class="nav-count">${esc(d.pagesCount)}</span></button>
+    <button class="nav" data-f="routes.endpoints" onclick="switchTab('routes','endpoints')"><span>JSON Endpoints</span><span class="nav-count">${esc(d.endpointsCount)}</span></button>
+    <button class="nav" data-f="routes.rpc" onclick="switchTab('routes','rpc')"><span>Server Functions</span><span class="nav-count">${esc(d.serverFunctionsCount)}</span></button>
+    <button class="nav" data-f="db.tables" onclick="switchTab('db','tables')"><span>DB Tables</span><span class="nav-count">${d.dbConnected ? esc(d.tablesCount) : '—'}</span></button>
   `);
 
   if (sub === 'env') {
@@ -385,8 +486,9 @@ async function renderOverview(sub) {
 
   if (sub === 'cache') {
     const c = await api('cache');
+    if (c.error && !c.store) return setFailed('Cache', c.error);
     const left = e => e.expiresAt === null ? 'until forgotten' : Math.max(0, e.expiresAt - c.now) + ' s';
-    const rows = (c.entries || []).map(e => `<tr><td><code>${esc(e.key)}</code></td><td>${e.bytes} B</td><td>${esc(left(e))}</td><td style="text-align:right"><button class="btn sec" data-k="${esc(e.key)}" onclick="cacheForget(this.dataset.k)">Forget</button></td></tr>`).join('')
+    const rows = (c.entries || []).map(e => `<tr><td><code>${esc(e.key)}</code></td><td>${esc(e.bytes)} B</td><td>${esc(left(e))}</td><td style="text-align:right"><button class="btn sec" data-k="${jsonAttr(e.key)}" onclick="cacheForget(JSON.parse(this.dataset.k))">Forget</button></td></tr>`).join('')
       || `<tr><td colspan="4" class="muted">${c.error ? esc(c.error) : (c.listed ? T('cacheEmpty') : 'This store can\'t list its keys.')}</td></tr>`;
     setMain(`
       <h1>Cache (${esc(c.store)}) <div class="row"><button class="btn sec" onclick="cacheFlush()">Flush</button><button class="btn sec" onclick="renderOverview('cache')">Refresh</button></div></h1>
@@ -401,34 +503,35 @@ async function renderOverview(sub) {
   setMain(`
     <h1>Overview <button class="btn sec" onclick="renderOverview('summary')">Refresh</button></h1>
     <div class="grid">
-      <div class="stat"><div class="label">Components</div><div class="val">${d.componentsCount ?? 0}</div><div class="muted" style="font-size:11px;margin-top:2px">${d.interactiveComponentsCount ?? 0} interactive · ${d.staticComponentsCount ?? 0} static</div></div>
+      <div class="stat"><div class="label">Components</div><div class="val">${esc(d.componentsCount ?? 0)}</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(d.interactiveComponentsCount ?? 0)} interactive · ${esc(d.staticComponentsCount ?? 0)} static</div></div>
       <div class="stat"><div class="label">Last Compile</div><div class="val">${esc(compileVal)}</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(compileNote)}</div></div>
-      <div class="stat"><div class="label">Pages</div><div class="val">${d.pagesCount}</div></div>
-      <div class="stat"><div class="label">JSON Endpoints</div><div class="val">${d.endpointsCount}</div></div>
-      <div class="stat"><div class="label">Server Functions</div><div class="val">${d.serverFunctionsCount}</div></div>
-      <div class="stat"><div class="label">DB Tables</div><div class="val">${d.dbConnected ? d.tablesCount : '—'}</div></div>
+      <div class="stat"><div class="label">Pages</div><div class="val">${esc(d.pagesCount)}</div></div>
+      <div class="stat"><div class="label">JSON Endpoints</div><div class="val">${esc(d.endpointsCount)}</div></div>
+      <div class="stat"><div class="label">Server Functions</div><div class="val">${esc(d.serverFunctionsCount)}</div></div>
+      <div class="stat"><div class="label">DB Tables</div><div class="val">${d.dbConnected ? esc(d.tablesCount) : '—'}</div></div>
       <div class="stat"><div class="label">${esc(FW.runtime)} Version</div><div class="val">${esc(FW.runtimeVersion)}</div></div>
-      <div class="stat"><div class="label">Recent Errors</div><div class="val" style="color:${d.recentErrors ? 'var(--err)' : 'var(--ok)'}">${d.recentErrors}</div></div>
+      <div class="stat"><div class="label">Recent Errors</div><div class="val" style="color:${d.recentErrors ? 'var(--err)' : 'var(--ok)'}">${esc(d.recentErrors)}</div></div>
     </div>
     <div class="card">
       <div class="card-head"><span>Project Info</span><span>Navigation: ${esc(d.navigation)}</span></div>
       <table><tbody>
         <tr><td class="muted" style="width:180px">Root</td><td><code>${esc(d.root)}</code></td></tr>
-        <tr><td class="muted">Source Files</td><td>${d.filesCount ?? 0} <code>${esc(FW.fileExt)}</code> files</td></tr>
-        <tr><td class="muted">Last Compile Run</td><td><code>${esc(compileVal)}</code> (${esc(compileNote)}, check: ${d.refreshMs ?? 0} ms)</td></tr>
-        <tr><td class="muted">Database</td><td><code>${d.dbConnected ? esc(d.dbDriver) + ' (' + d.tablesCount + ' tables)' : 'Not connected'}</code></td></tr>
-        <tr><td class="muted">Recorded Requests</td><td>${d.recentRequests}</td></tr>
+        <tr><td class="muted">Source Files</td><td>${esc(d.filesCount ?? 0)} <code>${esc(FW.fileExt)}</code> files</td></tr>
+        <tr><td class="muted">Last Compile Run</td><td><code>${esc(compileVal)}</code> (${esc(compileNote)}, check: ${esc(d.refreshMs ?? 0)} ms)</td></tr>
+        <tr><td class="muted">Database</td><td><code>${d.dbConnected ? esc(`${d.dbDriver} (${d.tablesCount} tables)`) : 'Not connected'}</code></td></tr>
+        <tr><td class="muted">Recorded Requests</td><td>${esc(d.recentRequests)}</td></tr>
       </tbody></table>
     </div>`);
 }
 
-window.cacheForget = async (key) => { await api('cache/forget', {method:'POST', body: JSON.stringify({key})}); renderOverview('cache'); };
-window.cacheFlush = async () => { await api('cache/flush', {method:'POST'}); renderOverview('cache'); };
+window.cacheForget = key => act('cache/forget', { key }, () => `Forgot <code>${esc(key)}</code>.`, () => renderOverview('cache'));
+window.cacheFlush = () => act('cache/flush', null, () => 'The cache is empty.', () => renderOverview('cache'));
 
 // --- 2. ROUTES & RPC ---
 async function renderRoutes(sub) {
-  activeSub = sub;
+  sub = activeSub = section('routes', sub);
   const [d, svc] = await Promise.all([api('routes'), api('services')]);
+  if (d.error || (sub === 'services' && svc.error)) return setFailed('Routes & RPC', d.error || svc.error);
   cache.routes = d;
   setSidebar(`
     <div class="side-group">Routes &amp; RPC</div>
@@ -447,7 +550,7 @@ async function renderRoutes(sub) {
       <td><strong>${esc(s.name)}</strong></td>
       <td><code>${esc(s.url)}</code></td>
       <td>${(s.prefixes || []).map(p => `<span class="badge b-attr">${esc(p)}</span>`).join('') || '<span class="muted">manual</span>'}</td>
-      <td>${s.timeoutSeconds}s · ${s.retries} retr${s.retries === 1 ? 'y' : 'ies'}</td>
+      <td>${esc(s.timeoutSeconds)}s · ${plural(s.retries, 'retry', 'retries')}</td>
       <td>${s.signed ? '<span class="badge b-get">HMAC Signed</span>' : '<span class="badge b-warn">Unsigned</span>'}</td>
     </tr>`).join('') || `<tr><td colspan="5" class="muted">${T('servicesEmpty')}</td></tr>`;
     setMain(`
@@ -479,7 +582,7 @@ async function renderRoutes(sub) {
   }
 
   if (sub === 'rpc') {
-    const rows = d.serverFunctions.map(f => `<tr><td><code>${esc(f.signature ?? (f.function + '(' + f.params.map(p => p.type + ' ' + p.name).join(', ') + ')'))}</code></td><td>${attrs(f.attributes)}</td><td style="text-align:right"><button class="btn sec" data-fn="${esc(f.function)}" onclick="fillRpc(this.dataset.fn)">Test</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">No server functions</td></tr>';
+    const rows = d.serverFunctions.map(f => `<tr><td><code>${esc(f.signature ?? (f.function + '(' + f.params.map(p => p.type + ' ' + p.name).join(', ') + ')'))}</code></td><td>${attrs(f.attributes)}</td><td style="text-align:right"><button class="btn sec" data-f="routes.playground" data-fn="${esc(f.function)}" onclick="fillRpc(this.dataset.fn)">Test</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">No server functions</td></tr>';
     setMain(`<h1>Server Functions (${d.serverFunctions.length}) <button class="btn sec" onclick="renderRoutes('rpc')">Refresh</button></h1>
       <div class="card"><table><thead><tr><th>Signature</th><th>Attributes</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
     return;
@@ -512,8 +615,10 @@ let mwFilter = 'all';
 let mwDataCache = null;
 
 async function renderAuth(sub) {
-  activeSub = sub;
+  sub = activeSub = section('auth', sub);
   const [imp, mw] = await Promise.all([api('impersonation'), api('middlewares')]);
+  const wrong = sub === 'impersonation' ? imp.error : mw.error;
+  if (wrong) return setFailed('Auth & Middleware', wrong);
   mwDataCache = mw;
 
   setSidebar(`
@@ -577,7 +682,7 @@ async function renderAuth(sub) {
       <td><span class="badge b-attr">${esc(role)}</span></td>
       <td style="text-align:right">${isCurrent
         ? '<span class="badge b-get">Active</span>'
-        : `<button class="btn sec" data-id="${esc(id)}" data-email="${esc(email)}" onclick="impersonateAccount(this.dataset.id, this.dataset.email)">Impersonate</button>`}</td>
+        : `<button class="btn sec" data-id="${jsonAttr(a.id)}" data-email="${esc(email)}" onclick="impersonateAccount(JSON.parse(this.dataset.id), this.dataset.email)">Impersonate</button>`}</td>
     </tr>`;
   }).join('') || `<tr><td colspan="4" class="muted">${T('accountsEmpty')}</td></tr>`;
 
@@ -617,29 +722,22 @@ function renderMwMatrix() {
 }
 
 window.setMwFilter = f => { mwFilter = f; renderMwMatrix(); };
-window.impersonateAccount = async (id, email) => {
-  await api('impersonation/start', {method:'POST', body: JSON.stringify({id, email})});
-  renderAuth('impersonation');
-  refreshChrome();
-};
-window.impersonateManual = async () => {
+const impersonate = who => act('impersonation/start', who, () => 'You are now signed in as that account.', () => renderAuth('impersonation')).then(refreshChrome);
+window.impersonateAccount = (id, email) => impersonate({ id, email });
+window.impersonateManual = () => {
   const v = document.getElementById('imp-id').value.trim();
-  if (!v) return;
-  const payload = v.includes('@') ? {email: v} : {id: v};
-  await api('impersonation/start', {method:'POST', body: JSON.stringify(payload)});
-  renderAuth('impersonation');
-  refreshChrome();
+  if (v) return impersonate(v.includes('@') ? { email: v } : { id: v });
 };
-window.stopImpersonating = async () => {
-  await api('impersonation/stop', {method:'POST'});
-  renderAuth('impersonation');
-  refreshChrome();
-};
+window.stopImpersonating = () => act('impersonation/stop', null, () => 'Stopped.', () => renderAuth('impersonation')).then(refreshChrome);
 
 // --- 4. DATABASE & MIGRATIONS (Sidebar lists every table directly!) ---
-async function renderDb(sub) {
-  activeSub = sub;
+let dbPage = 1; // of the table that is open
+async function renderDb(sub, page = 1) {
+  sub = activeSub = section('db', sub);
+  dbPage = page;
   const [t, m, q] = await Promise.all([api('db/tables'), api('migrations'), api('queue')]);
+  const wrong = t.error || (sub === 'migrations' && m.error) || (sub === 'queue' && q.error);
+  if (wrong) return setFailed('Database & Migrations', wrong);
   if (!t.connected) {
     setSidebar('<div class="side-group">Database</div><div class="pad muted" style="font-size:12px">Not connected</div>');
     setMain(`<h1>Database &amp; Migrations</h1><div class="card"><div class="pad muted">${T('dbNotConnected')}</div></div>`);
@@ -651,15 +749,15 @@ async function renderDb(sub) {
 
   const tableNav = (t.tables || []).map(tb => {
     const key = 'table:' + tb.name;
-    return `<button class="nav ${sub === key ? 'active' : ''}" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)"><span>${esc(tb.name)}</span><span class="nav-count">${tb.rows}</span></button>`;
+    return `<button class="nav ${sub === key ? 'active' : ''}" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)"><span>${esc(tb.name)}</span><span class="nav-count">${esc(tb.rows ?? '?')}</span></button>`;
   }).join('');
 
   setSidebar(`
     <div class="side-group">Tools</div>
-    <button class="nav ${sub === 'tables' ? 'active' : ''}" data-f="db.tables" onclick="renderDb('tables')"><span>All Tables</span><span class="nav-count">${t.tables.length}</span></button>
+    <button class="nav ${sub === 'tables' ? 'active' : ''}" data-f="db.tables" onclick="renderDb('tables')"><span>All Tables</span><span class="nav-count">${(t.tables || []).length}</span></button>
     <button class="nav ${sub === 'sql' ? 'active' : ''}" data-f="db.sql" onclick="renderDb('sql')"><span>SQL Runner</span></button>
     <button class="nav ${sub === 'migrations' ? 'active' : ''}" data-f="db.migrations" onclick="renderDb('migrations')"><span>Migrations</span><span class="nav-count">${(m.migrations || []).length}</span></button>
-    <button class="nav ${sub === 'queue' ? 'active' : ''}" data-f="db.queue" onclick="renderDb('queue')"><span>Queue &amp; Jobs</span><span class="nav-count">${qTotal}</span></button>
+    <button class="nav ${sub === 'queue' ? 'active' : ''}" data-f="db.queue" onclick="renderDb('queue')"><span>Queue &amp; Jobs</span><span class="nav-count">${esc(qTotal)}</span></button>
     <div class="side-group">Tables (${esc(t.driver)})</div>
     ${tableNav}
   `);
@@ -672,11 +770,11 @@ async function renderDb(sub) {
         ? '<span class="badge b-warn">reserved</span>'
         : (j.availableAt > nowSec ? '<span class="badge b-post">delayed</span>' : '<span class="badge b-get">ready</span>');
       return `<tr>
-        <td><code>#${j.id}</code></td>
+        <td><code>#${esc(j.id)}</code></td>
         <td><code>${esc(j.queue)}</code></td>
         <td><code>${esc(j.name)}</code> ${stateBadge}</td>
-        <td>${j.priority}</td>
-        <td>${j.attempts}/${j.maxAttempts}</td>
+        <td>${esc(j.priority)}</td>
+        <td>${esc(j.attempts)}/${esc(j.maxAttempts)}</td>
         <td style="white-space:nowrap">${esc(fmtTs(j.availableAt))}</td>
         <td><code style="font-size:11px">${esc(JSON.stringify(j.payload || {}))}</code></td>
         <td style="color:var(--err);font-size:11px">${esc(j.lastError || '')}</td>
@@ -684,15 +782,15 @@ async function renderDb(sub) {
     }).join('') || `<tr><td colspan="8" class="muted">${T('queueEmpty')}</td></tr>`;
 
     const failRows = (q.failed || []).map(f => `<tr>
-      <td><code>#${f.id}</code></td>
+      <td><code>#${esc(f.id)}</code></td>
       <td><code>${esc(f.queue)}</code></td>
       <td><code>${esc(f.name)}</code></td>
       <td><code>${esc(f.exception_class || '')}</code></td>
       <td style="color:var(--err);font-size:11px">${esc(f.error_message || '')}</td>
       <td><code style="font-size:11px">${esc(f.payload || '{}')}</code></td>
       <td style="white-space:nowrap;text-align:right">
-        <button class="btn sec" data-id="${f.id}" onclick="queueRetry(Number(this.dataset.id))">Retry</button>
-        <button class="btn sec" data-id="${f.id}" onclick="queueForget(Number(this.dataset.id))">Forget</button>
+        <button class="btn sec" data-id="${jsonAttr(f.id)}" onclick="queueRetry({ id: JSON.parse(this.dataset.id) })">Retry</button>
+        <button class="btn sec" data-id="${jsonAttr(f.id)}" onclick="queueForget({ id: JSON.parse(this.dataset.id) })">Forget</button>
       </td>
     </tr>`).join('') || '<tr><td colspan="7" class="muted">No failed jobs in dead-letter table.</td></tr>';
 
@@ -702,7 +800,7 @@ async function renderDb(sub) {
       const stCls = p.status === 'completed' ? 'b-get' : (p.status === 'failed' ? 'b-post' : 'b-warn');
       const barCol = p.status === 'failed' ? 'var(--err)' : (p.status === 'completed' ? 'var(--ok)' : 'var(--accent)');
       return `<tr>
-        <td><code>#${p.jobId}</code></td>
+        <td><code>#${esc(p.jobId)}</code></td>
         <td><code>${esc(p.queue)}</code></td>
         <td><code>${esc(p.name)}</code></td>
         <td><span class="badge ${stCls}">${esc(p.status)}</span></td>
@@ -720,17 +818,16 @@ async function renderDb(sub) {
     setMain(`
       <h1>Queue &amp; Jobs <div class="row">
         <button class="btn" onclick="queueWork()">Work Ready Jobs</button>
-        <button class="btn sec" onclick="queueRetry(0, true)">Retry All Failed</button>
-        <button class="btn sec" onclick="queueForget(0, true)">Flush Failed</button>
+        <button class="btn sec" onclick="queueRetry({ all: true })">Retry All Failed</button>
+        <button class="btn sec" onclick="queueForget({ all: true })">Flush Failed</button>
         <button class="btn sec" onclick="renderDb('queue')">Refresh</button>
       </div></h1>
       <div class="grid">
-        <div class="stat"><div class="label">Pending (Ready)</div><div class="val">${qStats.pending || 0}</div></div>
-        <div class="stat"><div class="label">Delayed</div><div class="val">${qStats.delayed || 0}</div></div>
-        <div class="stat"><div class="label">Reserved</div><div class="val">${qStats.reserved || 0}</div></div>
-        <div class="stat"><div class="label">Failed (Dead-Letter)</div><div class="val" style="color:${qStats.failed ? 'var(--err)' : 'var(--ok)'}">${qStats.failed || 0}</div></div>
+        <div class="stat"><div class="label">Pending (Ready)</div><div class="val">${esc(qStats.pending || 0)}</div></div>
+        <div class="stat"><div class="label">Delayed</div><div class="val">${esc(qStats.delayed || 0)}</div></div>
+        <div class="stat"><div class="label">Reserved</div><div class="val">${esc(qStats.reserved || 0)}</div></div>
+        <div class="stat"><div class="label">Failed (Dead-Letter)</div><div class="val" style="color:${qStats.failed ? 'var(--err)' : 'var(--ok)'}">${esc(qStats.failed || 0)}</div></div>
       </div>
-      <div id="queue-msg" class="muted" style="font-size:12px;margin-bottom:10px"></div>
       <div class="card">
         <div class="card-head"><span>Active &amp; Delayed Jobs</span><span>${(q.jobs || []).length} shown</span></div>
         <div style="overflow:auto"><table><thead><tr><th>ID</th><th>Queue</th><th>Job</th><th>Prio</th><th>Attempts</th><th>Available</th><th>Payload</th><th>Last Error</th></tr></thead><tbody>${jobRows}</tbody></table></div>
@@ -748,12 +845,16 @@ async function renderDb(sub) {
 
   if (sub.startsWith('table:')) {
     const name = sub.slice(6);
-    const d = await api('db/rows?table=' + encodeURIComponent(name));
+    const d = await api(`db/rows?table=${encodeURIComponent(name)}&page=${encodeURIComponent(page)}`);
+    if (d.error) return setFailed('Table: ' + name, d.error);
     const cols = (d.columns || []).map(c => c.name);
     const head = cols.map(c => `<th>${esc(c)}</th>`).join('');
-    const body = (d.items || []).map(r => '<tr>' + cols.map(c => `<td><code>${esc(r[c])}</code></td>`).join('') + '</tr>').join('') || `<tr><td colspan="${cols.length}" class="muted">Empty table</td></tr>`;
+    const body = (d.items || []).map(r => '<tr>' + cols.map(c => `<td><code>${sqlCell(r[c])}</code></td>`).join('') + '</tr>').join('') || `<tr><td colspan="${cols.length}" class="muted">Empty table</td></tr>`;
     setMain(`
-      <h1>Table: ${esc(name)} <span class="badge b-get">${d.total} rows</span></h1>
+      <h1>Table: ${esc(name)} <div class="row"><span class="badge b-get">${esc(d.total)} rows</span>${Number(d.lastPage) > 1 ? `
+        <button class="btn sec sm" data-t="${esc(name)}" ${Number(d.page) > 1 ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage - 1)">Previous</button>
+        <span class="muted" style="font-size:12px;font-weight:400">Page ${esc(d.page)} of ${esc(d.lastPage)}</span>
+        <button class="btn sec sm" data-t="${esc(name)}" ${Number(d.page) < Number(d.lastPage) ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage + 1)">Next</button>` : ''}</div></h1>
       <div class="card"><div style="overflow:auto"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`);
     return;
   }
@@ -773,16 +874,16 @@ async function renderDb(sub) {
   }
 
   if (sub === 'migrations') {
-    const migRows = (m.migrations || []).map(r => `<tr><td><code>${esc(r.migration)}</code></td><td><span class="badge ${r.status === 'ran' ? 'b-get' : 'b-warn'}">${esc(r.status)}</span></td><td>${r.batch ?? '—'}</td><td>${esc(r.ran_at ?? '—')}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No migrations found in ' + esc(m.directory) + '</td></tr>';
+    const migRows = (m.migrations || []).map(r => `<tr><td><code>${esc(r.migration)}</code></td><td><span class="badge ${r.status === 'ran' ? 'b-get' : 'b-warn'}">${esc(r.status)}</span></td><td>${esc(r.batch ?? '—')}</td><td>${esc(r.ran_at ?? '—')}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No migrations found in ' + esc(m.directory) + '</td></tr>';
     setMain(`
       <h1>Migrations <div class="row"><button class="btn" onclick="runMigrate()">Run Migrations</button><button class="btn sec" onclick="runRollback()">Rollback Last Batch</button></div></h1>
       <div class="card"><div class="card-head"><span>Directory</span><code>${esc(m.directory)}</code></div><table><thead><tr><th>File</th><th>Status</th><th>Batch</th><th>Ran At</th></tr></thead><tbody>${migRows}</tbody></table></div>`);
     return;
   }
 
-  const tableRows = t.tables.map(tb => `<tr><td><code>${esc(tb.name)}</code></td><td>${tb.rows}</td><td>${tb.columns.map(c => `<code>${esc(c.name)}</code>`).join(', ')}</td><td style="text-align:right"><button class="btn sec" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)">Browse</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tables yet</td></tr>';
+  const tableRows = (t.tables || []).map(tb => `<tr><td><code>${esc(tb.name)}</code></td><td>${esc(tb.rows ?? '?')}</td><td>${tb.error ? `<span style="color:var(--err-text)">${esc(tb.error)}</span>` : (tb.columns || []).map(c => `<code>${esc(c.name)}</code>`).join(', ')}</td><td style="text-align:right"><button class="btn sec" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)">Browse</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tables yet</td></tr>';
   setMain(`
-    <h1>Database Tables (${esc(t.driver)}) <div class="row"><button class="btn sec" onclick="renderDb('sql')">SQL Runner</button><button class="btn" onclick="renderDb('migrations')">Migrations</button></div></h1>
+    <h1>Database Tables (${esc(t.driver)}) <div class="row"><button class="btn sec" data-f="db.sql" onclick="renderDb('sql')">SQL Runner</button><button class="btn" data-f="db.migrations" onclick="renderDb('migrations')">Migrations</button></div></h1>
     <div class="card"><table><thead><tr><th>Table</th><th>Rows</th><th>Columns</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div>`);
 }
 
@@ -792,13 +893,7 @@ window.runSql = async () => {
   const out = document.getElementById('sql-out');
   out.className = 'muted';
   out.textContent = 'Running...';
-  let res;
-  try {
-    res = await api('db/query', {method:'POST', body: JSON.stringify({sql, allowWrite})});
-  } catch (err) {
-    res = { error: err.message };
-  }
-  sqlResult = res;
+  sqlResult = await api('db/query', {method:'POST', body: JSON.stringify({sql, allowWrite})});
   showSqlResult('table');
 };
 // The last result, shown as a table of its rows, or as the JSON the server sent
@@ -840,31 +935,18 @@ window.showSqlResult = (view) => {
       <span class="muted">${esc(res.count ?? rows.length)} row(s)${shown}${time}</span>${views}</div>`
     + (view === 'json' ? `<pre>${esc(JSON.stringify(res, null, 2))}</pre>` : sqlTable(rows));
 };
-window.runMigrate = async () => { await api('migrations/run', {method:'POST'}); renderDb('migrations'); refreshChrome(); };
-window.runRollback = async () => { await api('migrations/rollback', {method:'POST'}); renderDb('migrations'); refreshChrome(); };
-window.queueWork = async () => {
-  const res = await api('queue/work', {method:'POST', body: JSON.stringify({})});
-  await renderDb('queue');
-  const el = document.getElementById('queue-msg');
-  if (el) el.textContent = res.error ? ('Error: ' + res.error) : (`Processed ${res.processed ?? 0} job(s).`);
-};
-window.queueRetry = async (id, all = false) => {
-  const res = await api('queue/retry', {method:'POST', body: JSON.stringify(all ? {all:true} : {id})});
-  await renderDb('queue');
-  const el = document.getElementById('queue-msg');
-  if (el) el.textContent = res.error ? ('Error: ' + res.error) : (`Re-queued ${res.retried ?? 0} failed job(s).`);
-};
-window.queueForget = async (id, all = false) => {
-  const res = await api('queue/forget', {method:'POST', body: JSON.stringify(all ? {all:true} : {id})});
-  await renderDb('queue');
-  const el = document.getElementById('queue-msg');
-  if (el) el.textContent = res.error ? ('Error: ' + res.error) : (`Removed ${res.removed ?? 0} failed job(s).`);
-};
+const migrated = (list, did, none) => (list || []).length ? `${did} ${plural(list.length, 'migration')}: ${list.map(m => `<code>${esc(m)}</code>`).join(', ')}` : none;
+window.runMigrate = () => act('migrations/run', null, res => migrated(res.applied, 'Ran', 'Nothing to migrate.'), () => renderDb('migrations')).then(refreshChrome);
+window.runRollback = () => act('migrations/rollback', null, res => migrated(res.rolledBack, 'Rolled back', 'Nothing to roll back.'), () => renderDb('migrations')).then(refreshChrome);
+window.queueWork = () => act('queue/work', null, res => `Processed ${plural(res.processed ?? 0, 'job')}.`, () => renderDb('queue'));
+window.queueRetry = what => act('queue/retry', what, res => `Queued ${plural(res.retried ?? 0, 'failed job')} again.`, () => renderDb('queue'));
+window.queueForget = what => act('queue/forget', what, res => `Removed ${plural(res.removed ?? 0, 'failed job')}.`, () => renderDb('queue'));
 
 // --- 4B. UI LIBRARY & MODEL CRUD GENERATOR ---
 async function renderUi(sub) {
-  activeSub = sub;
+  sub = activeSub = section('ui', sub);
   const d = await api('ui/catalog');
+  if (d.error) return setFailed('UI & Generator', d.error);
   cache.ui = d;
 
   setSidebar(`
@@ -879,7 +961,7 @@ async function renderUi(sub) {
   `);
 
   if (sub === 'remote') {
-    const repo = cache.remoteRepo || FW.componentsRepo;
+    const repo = cache.remoteRepo || FW.componentsRepo || '';
     const branch = cache.remoteBranch || 'main';
     cache.remCategory = '';
     cache.remTag = '';
@@ -992,27 +1074,19 @@ async function renderUi(sub) {
 
   setMain(`
     <h1>Shareable UI Kit <span class="muted" style="font-size:13px;font-weight:400">Installs into <code>${esc(d.componentsDir)}</code> (${esc(d.componentsNamespace)})</span></h1>
-    <div id="ui-msg"></div>
     ${cards}`);
 }
 
 window.loadRemoteCatalog = async (refresh = false) => {
-  const repo = (document.getElementById('rem-repo')?.value || FW.componentsRepo).trim();
+  const repo = (document.getElementById('rem-repo')?.value || FW.componentsRepo || '').trim();
   const branch = (document.getElementById('rem-branch')?.value || 'main').trim();
   cache.remoteRepo = repo;
   cache.remoteBranch = branch;
   const box = document.getElementById('rem-list');
-  try {
-    const res = await api(`ui/remote?repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}&refresh=${refresh ? '1' : '0'}`);
-    if (res.error) {
-      box.innerHTML = `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(res.error)}</div></div>`;
-      return;
-    }
-    cache.remoteData = res;
-    renderRemoteList();
-  } catch (e) {
-    box.innerHTML = `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(e.message)}</div></div>`;
-  }
+  const res = await api(`ui/remote?repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}&refresh=${refresh ? '1' : '0'}`);
+  cache.remoteData = res.error ? null : res;
+  if (res.error) box.innerHTML = errorCard(res.error);
+  else renderRemoteList();
 };
 
 window.renderRemoteList = () => {
@@ -1081,14 +1155,14 @@ window.renderRemoteList = () => {
   box.innerHTML = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">' + items.map(c => {
     const idx = (d.items || []).indexOf(c);
     const tags = (c.tags || []).map(t => `<button class="badge b-attr" style="border:none;cursor:pointer" data-tag="${esc(t)}" onclick="cache.remTag=this.dataset.tag;renderRemoteList()">#${esc(t)}</button>`).join('');
-    const imgHtml = c.imageUrl
+    const imgHtml = webUrl(c.imageUrl)
       ? `<div style="background:var(--code-bg);border-bottom:1px solid var(--border);aspect-ratio:16/9;overflow:hidden;display:flex;align-items:center;justify-content:center;cursor:pointer" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'file')">
            <img src="${esc(c.imageUrl)}" alt="${esc(c.name)} preview" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block">
          </div>`
       : '';
     const byHtml = c.author
-      ? (c.website
-          ? `<a href="${esc(c.website)}" target="_blank" rel="noopener" style="color:var(--link);text-decoration:none">${esc(c.author)}</a>`
+      ? (webUrl(c.website)
+          ? `<a href="${esc(webUrl(c.website))}" target="_blank" rel="noopener" style="color:var(--link);text-decoration:none">${esc(c.author)}</a>`
           : `<span>${esc(c.author)}</span>`)
       : '';
     const metaLine = (byHtml || c.contributedAt)
@@ -1128,7 +1202,7 @@ function renderMarkdown(md) {
     out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    out = out.replace(/\[([^[\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
     return out;
   };
   const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
@@ -1160,9 +1234,9 @@ function renderMarkdown(md) {
         + '</tbody></table>';
       continue;
     }
-    const h = line.match(/^(#{1,3})\s+(.+)$/);
+    const h = line.match(/^\s*(#{1,6})\s+(.+)$/);
     if (h) {
-      const lvl = h[1].length;
+      const lvl = Math.min(3, h[1].length);
       html += `<h${lvl}>${inline(h[2])}</h${lvl}>`;
       i++;
       continue;
@@ -1187,8 +1261,8 @@ function renderMarkdown(md) {
       i++;
       continue;
     }
-    const para = [];
-    while (i < lines.length && lines[i].trim() !== '' && !/^(#{1,3}\s|```|\||> |\s*[-*]\s)/.test(lines[i].trim())) {
+    const para = [lines[i++]]; // whatever it is: every turn of this loop takes a line, or a page could hang here
+    while (i < lines.length && lines[i].trim() !== '' && !/^(#{1,6}\s|```|\||> |[-*]\s)/.test(lines[i].trim())) {
       para.push(lines[i++]);
     }
     html += `<p>${inline(para.join(' '))}</p>`;
@@ -1201,7 +1275,7 @@ let HL_EXTRA = '';
 function highlightCode(code, lang = '') {
   const s = String(code ?? '');
   if (lang === 'text' || lang === 'plain' || lang === 'txt') return esc(s);
-  const re = new RegExp(String.raw`(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|(#\[[^\]]+\])|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\$[A-Za-z_][A-Za-z0-9_]*)|(<\/?[A-Za-z][A-Za-z0-9_:-]*|\/?>)|\b(function|return|use|namespace|class|final|readonly|public|private|protected|static|if|elseif|else|foreach|for|while|as|new|match|fn|try|catch|finally|throw|true|false|null|string|int|float|bool|array|mixed|void|object|declare|const|echo|require|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|DELETE|CREATE|TABLE|ORDER|BY|LIMIT|AND|OR|JOIN|ON|git|curl|ssh|lyn${HL_EXTRA})\b|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()`, 'g');
+  const re = new RegExp(String.raw`(\/\*[\s\S]{0,4000}?\*\/|\/\/[^\n]*)|(#\[[^\]\n]{1,200}\])|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\$[A-Za-z_][A-Za-z0-9_]*)|(<\/?[A-Za-z][A-Za-z0-9_:-]*|\/?>)|\b(function|return|use|namespace|class|final|readonly|public|private|protected|static|if|elseif|else|foreach|for|while|as|new|match|fn|try|catch|finally|throw|true|false|null|string|int|float|bool|array|mixed|void|object|declare|const|echo|require|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|DELETE|CREATE|TABLE|ORDER|BY|LIMIT|AND|OR|JOIN|ON|git|curl|ssh|lyn${HL_EXTRA})\b|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()`, 'g');
   let out = '', last = 0, m;
   while ((m = re.exec(s)) !== null) {
     if (m.index > last) out += esc(s.slice(last, m.index));
@@ -1213,18 +1287,30 @@ function highlightCode(code, lang = '') {
   return out;
 }
 
+// A demo is code its repository's owner wrote, and showing it runs it on this machine (the server, in a process of its
+// own) and in this browser (in a frame that can't reach this page). Only the framework's own library runs without
+// asking; for another one the answer counts for the commit that is listed
+const demosAllowed = new Set();
+// The commit the listing was read at, so a preview, a demo and an install are what the list showed
+const listedRef = () => cache.remoteData?.commit || cache.remoteBranch || 'main';
+const demoKey = () => `${cache.remoteRepo}@${listedRef()}`;
+const isOwnLibrary = repo => repo === FW.componentsRepo && (cache.remoteBranch || 'main') === 'main';
+window.runRemoteDemo = idx => {
+  demosAllowed.add(demoKey());
+  return inspectRemoteComponent(idx, 'demo');
+};
+
 window.inspectRemoteComponent = async (idx, section = 'file') => {
   const item = (cache.remoteData?.items || [])[idx];
   if (!item) return;
   const targetFile = item[section] || item.file;
-  const repo = cache.remoteRepo || FW.componentsRepo;
-  // The commit the listing was read at, so the preview and demo show what the list showed
-  const branch = cache.remoteData?.commit || cache.remoteBranch || 'main';
+  const repo = cache.remoteRepo || FW.componentsRepo || '';
+  const branch = listedRef();
   const box = document.getElementById('rem-preview');
   box.innerHTML = '<div class="card"><div class="pad muted">Fetching ' + esc(targetFile) + '...</div></div>';
   const res = await api(`ui/remote/preview?file=${encodeURIComponent(targetFile)}&repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`);
   if (res.error) {
-    box.innerHTML = `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(res.error)}</div></div>`;
+    box.innerHTML = errorCard(res.error);
     return;
   }
   const tabs = [
@@ -1237,9 +1323,15 @@ window.inspectRemoteComponent = async (idx, section = 'file') => {
   let content;
   if (section === 'demo' && item.demo) {
     const demoUrl = `${API}ui/remote/demo?file=${encodeURIComponent(item.file)}&demo=${encodeURIComponent(item.demo)}&repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`;
-    content = `
-      <iframe src="${esc(demoUrl)}" title="${esc(item.name)} live demo" style="width:100%;height:460px;border:1px solid var(--border);border-radius:8px;background:#f8fafc;display:block"></iframe>
-      <details style="margin-top:12px">
+    const ask = !isOwnLibrary(repo) && !demosAllowed.has(demoKey());
+    content = (ask ? `
+      <div style="padding:14px;border:1px solid var(--border);border-left:3px solid var(--warn);border-radius:3px">
+        <strong>This runs code from <code>${esc(repo)}</code></strong>
+        <p class="muted" style="margin:6px 0 10px">The demo is compiled and run on this machine, without your app's files, settings or database, and shown in a sandboxed frame. Read its source below first, and run it only if you trust whoever wrote it.</p>
+        <button class="btn" data-idx="${idx}" onclick="runRemoteDemo(+this.dataset.idx)">Run the demo</button>
+      </div>` : `
+      <iframe src="${esc(demoUrl)}" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${esc(item.name)} live demo" style="width:100%;height:460px;border:1px solid var(--border);border-radius:8px;background:#f8fafc;display:block"></iframe>`) + `
+      <details style="margin-top:12px" ${ask ? 'open' : ''}>
         <summary style="cursor:pointer;color:var(--muted);font-size:12px;user-select:none">View Demo${esc(FW.fileExt)} source</summary>
         <pre style="margin-top:8px"><code>${highlightCode(res.source, FW.lang)}</code></pre>
       </details>`;
@@ -1250,8 +1342,8 @@ window.inspectRemoteComponent = async (idx, section = 'file') => {
   }
 
   const byName = item.author ? esc(item.author) : '';
-  const byHtml = item.website
-    ? `<a href="${esc(item.website)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none">${byName || esc(item.website)}</a>`
+  const byHtml = webUrl(item.website)
+    ? `<a href="${esc(webUrl(item.website))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none">${byName || esc(item.website)}</a>`
     : byName;
   const contribMeta = (byHtml || item.contributedAt)
     ? `<div class="muted" style="font-size:11px;margin-top:2px">${byHtml ? 'By ' + byHtml : ''}${byHtml && item.contributedAt ? ' · ' : ''}${item.contributedAt ? esc(item.contributedAt) : ''}</div>`
@@ -1263,34 +1355,26 @@ window.inspectRemoteComponent = async (idx, section = 'file') => {
         <span>${esc(item.name)} — <code>${esc(res.file)}</code></span>
         ${contribMeta}
       </div>
-      <div class="row">${tabs}<button class="btn sec" onclick="document.getElementById('rem-preview').innerHTML=''">Close</button></div>
+      <div class="row">${tabs}<button class="btn sec" onclick="document.getElementById('rem-preview').innerHTML = ''">Close</button></div>
     </div>
     <div class="pad">${content}</div>
   </div>`;
 };
 
 window.installRemoteComponent = async (file, force) => {
-  const repo = cache.remoteRepo || FW.componentsRepo;
+  const repo = cache.remoteRepo || FW.componentsRepo || '';
   const branch = cache.remoteBranch || 'main';
   const commit = cache.remoteData?.commit || null;
   const res = await api('ui/remote/install', {method:'POST', body: JSON.stringify({file, repo, branch, commit, force})});
   const msg = document.getElementById('rem-msg');
   msg.innerHTML = res.ok
-    ? `<div class="card" style="border-left:3px solid var(--ok)"><div class="pad" style="color:var(--ok-text)">Installed <code>${esc(res.path)}</code> (${esc(res.namespace)})${res.commit ? ` at <code>${esc(String(res.commit).slice(0, 12))}</code>` : ''}</div></div>`
-    : `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(res.error)}</div></div>`;
+    ? okCard(`${installed(res)}${res.commit ? ` at <code>${esc(String(res.commit).slice(0, 12))}</code>` : ''}`)
+    : errorCard(res.error || 'It was not installed.');
   if (res.ok) loadRemoteCatalog(false);
 };
 
-window.addUiComponent = async (name, force) => {
-  const res = await api('ui/add', {method:'POST', body: JSON.stringify({name, force})});
-  const msg = document.getElementById('ui-msg');
-  if (msg) {
-    msg.innerHTML = res.ok
-      ? `<div class="card" style="border-left:3px solid var(--ok)"><div class="pad" style="color:var(--ok-text)">Installed <code>${esc(res.path)}</code> (${esc(res.namespace)})</div></div>`
-      : `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(res.error)}</div></div>`;
-  }
-  renderUi('catalog');
-};
+const installed = res => `Installed <code>${esc(res.path)}</code> (${esc(res.namespace)})`;
+window.addUiComponent = (name, force) => act('ui/add', { name, force }, installed, () => renderUi('catalog'));
 window.generateCrudUi = async () => {
   const out = document.getElementById('crud-out');
   const res = await api('ui/crud', {method:'POST', body: JSON.stringify({
@@ -1300,7 +1384,7 @@ window.generateCrudUi = async () => {
     auth: document.getElementById('crud-auth').checked,
     force: document.getElementById('crud-force').checked,
   })});
-  out.textContent = JSON.stringify(res, null, 2);
+  out.textContent = res.error ? ('Error: ' + res.error) : JSON.stringify(res, null, 2);
   refreshChrome();
 };
 window.exportBundleUi = async () => {
@@ -1320,13 +1404,14 @@ window.installBundleUi = async () => {
     bundle: document.getElementById('inst-json').value,
     force: document.getElementById('inst-force').checked,
   })});
-  out.textContent = JSON.stringify(res, null, 2);
+  out.textContent = res.error ? ('Error: ' + res.error) : JSON.stringify(res, null, 2);
 };
 
 // --- 5. PROFILER & SQL (Full Request Inspector: context, params, headers, response, SQL) ---
 async function renderProfiler(sub) {
   activeSub = sub;
   const d = await api('profiler');
+  if (d.error) return setFailed('Requests & SQL Profiler', d.error);
   const all = d.entries || [];
   cache.profiler = all;
   const withSql = all.filter(e => (e.queryCount || 0) > 0);
@@ -1337,8 +1422,8 @@ async function renderProfiler(sub) {
     const key = 'req:' + e.id;
     const cls = e.status >= 500 ? 'b-err' : (e.status >= 400 ? 'b-warn' : 'b-get');
     return `<button class="nav ${sub === key ? 'active' : ''}" data-id="${esc(e.id)}" onclick="renderProfiler('req:' + this.dataset.id)" title="${esc(e.method + ' ' + e.uri)}">
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="badge ${cls}" style="margin-right:5px">${e.status}</span>${esc(e.path || e.uri)}</span>
-      <span class="nav-count">${e.durationMs}ms</span>
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="badge ${cls}" style="margin-right:5px">${esc(e.status)}</span>${esc(e.path || e.uri)}</span>
+      <span class="nav-count">${esc(e.durationMs)}ms</span>
     </button>`;
   }).join('');
 
@@ -1357,7 +1442,7 @@ async function renderProfiler(sub) {
 
   if (sub.startsWith('req:')) {
     const id = sub.slice(4);
-    const e = all.find(x => x.id === id);
+    const e = all.find(x => String(x.id) === id);
     if (!e) {
       setMain('<h1>Request not found</h1><div class="card"><div class="pad muted">This request is no longer in the buffer.</div></div>');
       return;
@@ -1368,7 +1453,7 @@ async function renderProfiler(sub) {
       if (!entries.length) return '<div class="pad muted">None</div>';
       return '<table><tbody>' + entries.map(([k, v]) => `<tr><td style="width:200px"><code>${esc(k)}</code></td><td><code>${esc(typeof v === 'object' && v !== null ? JSON.stringify(v) : v)}</code></td></tr>`).join('') + '</tbody></table>';
     };
-    const qRows = (e.queries || []).map((q, i) => `<tr><td>${i + 1}</td><td><code>${esc(q.sql)}</code>${q.bindings && q.bindings.length ? `<div class="muted" style="font-size:11px;margin-top:3px">Bindings: <code>${esc(JSON.stringify(q.bindings))}</code></div>` : ''}</td><td>${q.rows}</td><td>${q.durationMs} ms</td></tr>`).join('')
+    const qRows = (e.queries || []).map((q, i) => `<tr><td>${i + 1}</td><td><code>${esc(q.sql)}</code>${q.bindings && q.bindings.length ? `<div class="muted" style="font-size:11px;margin-top:3px">Bindings: <code>${esc(JSON.stringify(q.bindings))}</code></div>` : ''}</td><td>${esc(q.rows)}</td><td>${esc(q.durationMs)} ms</td></tr>`).join('')
       || '<tr><td colspan="4" class="muted">No SQL queries executed.</td></tr>';
 
     const ctx = e.context || {};
@@ -1377,15 +1462,15 @@ async function renderProfiler(sub) {
     const resp = e.response || {};
 
     setMain(`
-      <h1><span><span class="badge ${cls}" style="margin-right:8px">${e.status}</span>${esc(e.method)} ${esc(e.uri)}</span>
+      <h1><span><span class="badge ${cls}" style="margin-right:8px">${esc(e.status)}</span>${esc(e.method)} ${esc(e.uri)}</span>
         <button class="btn sec" onclick="renderProfiler('all')">← All Requests</button>
       </h1>
       ${e.error ? `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)"><strong>Error:</strong> ${esc(e.error)}</div></div>` : ''}
       <div class="grid">
-        <div class="stat"><div class="label">Duration</div><div class="val">${e.durationMs} ms</div></div>
-        <div class="stat"><div class="label">SQL Queries</div><div class="val">${e.queryCount} <span class="muted" style="font-size:13px">(${e.totalSqlMs ?? 0}ms)</span></div></div>
-        <div class="stat"><div class="label">Memory Peak</div><div class="val">${e.memoryMb ?? '—'} MB</div></div>
-        <div class="stat"><div class="label">Response Size</div><div class="val">${resp.size ?? 0} B</div></div>
+        <div class="stat"><div class="label">Duration</div><div class="val">${esc(e.durationMs)} ms</div></div>
+        <div class="stat"><div class="label">SQL Queries</div><div class="val">${esc(e.queryCount)} <span class="muted" style="font-size:13px">(${esc(e.totalSqlMs ?? 0)}ms)</span></div></div>
+        <div class="stat"><div class="label">Memory Peak</div><div class="val">${esc(e.memoryMb ?? '—')} MB</div></div>
+        <div class="stat"><div class="label">Response Size</div><div class="val">${esc(resp.size ?? 0)} B</div></div>
         <div class="stat"><div class="label">Client IP</div><div class="val" style="font-size:16px">${esc(e.ip || '—')}</div></div>
       </div>
       <div class="card"><div class="card-head"><span>Context &amp; Route</span>${ctx.isImpersonating ? '<span class="badge b-warn">IMPERSONATING</span>' : ''}</div>
@@ -1401,11 +1486,11 @@ async function renderProfiler(sub) {
         ${kvTable({ ...(params.route || {}), ...(params.query || {}) })}
       </div>
       ${params.body !== null && params.body !== undefined ? `<div class="card"><div class="card-head"><span>Request Payload / RPC Args (secrets redacted)</span></div><div class="pad"><pre>${esc(typeof params.body === 'string' ? params.body : JSON.stringify(params.body, null, 2))}</pre></div></div>` : ''}
-      <div class="card"><div class="card-head"><span>SQL Queries (${e.queryCount})</span><span>Total: ${e.totalSqlMs ?? 0} ms</span></div>
+      <div class="card"><div class="card-head"><span>SQL Queries (${esc(e.queryCount)})</span><span>Total: ${esc(e.totalSqlMs ?? 0)} ms</span></div>
         <table><thead><tr><th>#</th><th>Query &amp; Bindings</th><th>Rows</th><th>Time</th></tr></thead><tbody>${qRows}</tbody></table>
       </div>
       <div class="card"><div class="card-head"><span>Request Headers (sensitive redacted)</span></div>${kvTable(e.headers)}</div>
-      <div class="card"><div class="card-head"><span>Response Headers &amp; Preview</span><span>${resp.size ?? 0} bytes</span></div>
+      <div class="card"><div class="card-head"><span>Response Headers &amp; Preview</span><span>${esc(resp.size ?? 0)} bytes</span></div>
         ${kvTable(resp.headers)}
         ${resp.preview ? `<div class="pad" style="border-top:1px solid var(--border)"><pre>${esc(typeof resp.preview === 'string' ? resp.preview : JSON.stringify(resp.preview, null, 2))}</pre></div>` : ''}
       </div>`);
@@ -1419,47 +1504,42 @@ async function renderProfiler(sub) {
     const who = e.context && e.context.user ? `<span class="badge b-attr">${esc(e.context.user.email || e.context.user.name || ('#' + e.context.user.id))}</span>` : '<span class="muted">Guest</span>';
     return `<tr>
       <td>${esc(e.time)}</td>
-      <td><span class="badge ${cls}">${e.status}</span></td>
+      <td><span class="badge ${cls}">${esc(e.status)}</span></td>
       <td><code>${esc(e.method)} ${esc(e.uri)}</code>${handler}${e.error ? `<div style="color:var(--err);margin-top:3px;font-size:12px">${esc(e.error)}</div>` : ''}</td>
       <td>${who}</td>
-      <td>${e.durationMs} ms</td>
-      <td>${e.queryCount}</td>
+      <td>${esc(e.durationMs)} ms</td>
+      <td>${esc(e.queryCount)}</td>
       <td style="text-align:right"><button class="btn sec" data-id="${esc(e.id)}" onclick="renderProfiler('req:' + this.dataset.id)">Inspect</button></td>
     </tr>`;
   }).join('') || '<tr><td colspan="7" class="muted">No matching requests recorded.</td></tr>';
 
   setMain(`
-    <h1>Requests &amp; SQL Profiler <div class="row"><button class="btn sec" onclick="renderProfiler('${esc(sub)}')">Refresh</button><button class="btn danger" onclick="clearProfiler()">Clear</button></div></h1>
+    <h1>Requests &amp; SQL Profiler <div class="row"><button class="btn sec" onclick="renderProfiler(activeSub)">Refresh</button><button class="btn danger" onclick="clearProfiler()">Clear</button></div></h1>
     <div class="card"><table><thead><tr><th>Time</th><th>Status</th><th>Request &amp; Handler</th><th>User</th><th>Time</th><th>SQL</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
 }
-window.clearProfiler = async () => { await api('profiler/clear', {method:'POST'}); renderProfiler('all'); };
+window.clearProfiler = () => act('profiler/clear', null, () => 'The list is empty.', () => renderProfiler('all'));
 
 // --- 6. DIAGNOSTICS ---
 async function renderDiagnostics() {
   const d = await api('diagnostics');
+  if (d.error) return setFailed('Diagnostics', d.error);
   const cnt = (d.problems || []).length;
   setSidebar(`
     <div class="side-group">Diagnostics</div>
     <button class="nav active" onclick="renderDiagnostics()"><span>lyn check</span><span class="nav-count">${cnt}</span></button>
-    <div class="pad muted" style="font-size:12px">Checked ${d.files} file(s).</div>
+    <div class="pad muted" style="font-size:12px">Checked ${esc(d.files)} file(s).</div>
   `);
-  const rows = (d.problems || []).map(p => `<tr><td><code>${esc(p.file)}:${p.line}:${p.column}</code></td><td>${esc(p.message)}</td></tr>`).join('')
-    || '<tr><td colspan="2" style="color:var(--ok)">✓ No problems found across ' + d.files + ' file(s).</td></tr>';
+  const rows = (d.problems || []).map(p => `<tr><td><code>${esc(p.file)}:${esc(p.line)}:${esc(p.column)}</code></td><td>${esc(p.message)}</td></tr>`).join('')
+    || '<tr><td colspan="2" style="color:var(--ok)">✓ No problems found across ' + esc(d.files) + ' file(s).</td></tr>';
   setMain(`
     <h1>Diagnostics (lyn check) <button class="btn sec" onclick="renderDiagnostics()">Re-check</button></h1>
     <div class="card"><table><thead><tr><th>Location</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></div>`);
 }
 
 (async () => {
-  try {
-    const d = await api('overview');
-    FW = d.framework || {};
-    TEXT = d.text || {};
-    FEATURES = Array.isArray(d.features) ? d.features : null;
-    HL_EXTRA = (FW.keywords || []).filter(k => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).map(k => '|' + k).join('');
-  } catch (_) {}
-  applyFeatures();
-  renderOverview('summary');
+  await api('overview');
+  const tabs = [...document.querySelectorAll('.top-nav')].map(b => b.dataset.tab);
+  switchTab(tabs.find(tabHas) || 'overview');
   refreshChrome();
 })();
 </script>

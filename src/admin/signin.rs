@@ -15,6 +15,7 @@ use crate::crypto::{ct_eq, hex_encode, pbkdf2_hmac_sha256, random_hex, sha256_he
 use crate::db::{Connection, SqlValue};
 use crate::dev::people::Person;
 use crate::dev::port;
+use crate::http::fields::Fields;
 use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
@@ -262,10 +263,12 @@ impl AdminPanel {
         if !r.allowed {
             return wait(r.retry_after);
         }
-        let body = req.json().unwrap_or(Json::Null);
-        let text = |k: &str| body.get(k).filter(|v| !matches!(v, Json::Array(_) | Json::Object(_) | Json::Null)).map(Json::to_string_value);
-        let name = text("email").or_else(|| text("username")).unwrap_or_default().trim().to_string();
-        let password = text("password").unwrap_or_default();
+        let read = Fields::of(req).and_then(|f| Ok((f.text("email")?, f.text("username")?, f.raw("password")?)));
+        let (email, username, password) = match read {
+            Ok(r) => r,
+            Err(e) => return e.into(),
+        };
+        let name = if email.is_empty() { username } else { email };
         if name.is_empty() || password.is_empty() {
             return refused(422, "Email/username and password are required.");
         }
@@ -329,10 +332,11 @@ impl AdminPanel {
         if !self.is_one_click(req) {
             return refused(403, "Quick admin picker is only available on localhost in development");
         }
-        let id = req.json().ok().and_then(|b| b.get("id").map(Json::to_string_value)).unwrap_or_default();
-        if id.trim().is_empty() {
-            return refused(422, "Specify an admin account id");
-        }
+        let id = match Fields::of(req).and_then(|f| f.id("id")) {
+            Ok(Some(id)) => id,
+            Ok(None) => return refused(422, "Specify an admin account id"),
+            Err(e) => return e.into(),
+        };
         match self.administrators().into_iter().find(|p| p.id == id) {
             Some(p) => self.begin(req, AdminSession { user: Some(p.id.clone()), mark: self.picked_mark(&p.id), id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, expires_at: 0 }),
             None => refused(403, "Admin account not found or does not have an admin role"),

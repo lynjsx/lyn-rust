@@ -228,7 +228,7 @@
         html += `<div class="lg-group">${label} (${cs.length})</div>` + cs.map(c => `<button type="button" class="lg-item${selected === c.id ? ' on' : ''}" data-id="${esc(c.id)}"><span>${esc(c.name)}</span><small>${c.kind === 'page' ? esc(c.route || '') : c.props.length}</small></button>`).join('');
       }
       const xs = data.contexts.filter(x => match(x.key, x.kind));
-      if (xs.length) html += `<div class="lg-group">Contexts (${xs.length})</div>` + xs.map(x => `<button type="button" class="lg-item${selected === 'ctx:' + x.id ? ' on' : ''}" data-id="ctx:${esc(x.id)}"><span>${esc(x.key)}</span><small>${x.kind}</small></button>`).join('');
+      if (xs.length) html += `<div class="lg-group">Contexts (${xs.length})</div>` + xs.map(x => `<button type="button" class="lg-item${selected === 'ctx:' + x.id ? ' on' : ''}" data-id="ctx:${esc(x.id)}"><span>${esc(x.key)}</span><small>${esc(x.kind)}</small></button>`).join('');
       items.innerHTML = html || '<div class="lg-group">Nothing matches</div>';
       items.querySelectorAll('.lg-item').forEach(b => b.onclick = () => select(b.dataset.id));
     }
@@ -246,11 +246,11 @@
         info.innerHTML = `<h3>Component graph</h3><div class="lg-sub">${data.components.length} components · ${pages} pages · ${data.contexts.length} contexts</div>
 <p>Click a component or a context to see its props and what it is connected to.</p>
 ${unused.length ? `<h4>Not rendered anywhere (${unused.length})</h4><ul>${unused.map(c => `<li>${link(c.id)}</li>`).join('')}</ul>` : ''}
-${data.problems.length ? `<h4 class="lg-warn">Files the graph could not read (${data.problems.length})</h4><ul>${data.problems.map(p => `<li><code>${esc(p.file)}:${p.line}</code> ${esc(p.message)}</li>`).join('')}</ul>` : ''}`;
+${data.problems.length ? `<h4 class="lg-warn">Files the graph could not read (${data.problems.length})</h4><ul>${data.problems.map(p => `<li><code>${esc(p.file)}:${esc(p.line)}</code> ${esc(p.message)}</li>`).join('')}</ul>` : ''}`;
       } else if (selected.startsWith('ctx:')) {
         const x = ctxById.get(selected.slice(4));
         const who = id => byId.has(id) ? link(id) : `<code>${esc(id)}</code>`;
-        info.innerHTML = `<h3><span class="lg-badge lg-k-${x.kind}">${x.kind}</span>${esc(x.key)}</h3>
+        info.innerHTML = `<h3><span class="lg-badge lg-k-${esc(x.kind)}">${esc(x.kind)}</span>${esc(x.key)}</h3>
 <div class="lg-sub">${x.kind === 'server' ? 'Request value on the server (Context)' : 'Shared browser state (context())'}${x.default != null ? ` · default <code>${esc(x.default)}</code>` : ''}</div>
 <h4>Written by (${x.writers.length})</h4>${x.writers.length ? `<ul>${x.writers.map(w => `<li>${who(w)}</li>`).join('')}</ul>` : '<p>Nobody: it keeps its default.</p>'}
 <h4>Read by (${x.readers.length})</h4>${x.readers.length ? `<ul>${x.readers.map(r => `<li>${who(r)}</li>`).join('')}</ul>` : '<p>Nobody.</p>'}`;
@@ -261,14 +261,14 @@ ${data.problems.length ? `<h4 class="lg-warn">Files the graph could not read (${
         const required = c.props.filter(p => p.required).map(p => p.name);
         const propRows = c.props.map(p => `<tr><td><code>${esc(p.name)}</code>${p.required ? '' : ' <span class="lg-sub">optional</span>'}</td><td><code>${esc(p.type || '')}</code></td><td><code>${esc(p.default ?? '')}</code></td></tr>`).join('');
         const missing = props => required.filter(r => r !== 'children' && !props.includes(r));
-        info.innerHTML = `<h3><span class="lg-badge lg-k-${c.kind}">${c.kind}</span>${esc(c.name)}</h3>
-<div class="lg-sub">${esc(c.file)}:${c.line}${c.route ? ` · ${esc(c.route)}` : ''}</div>
+        info.innerHTML = `<h3><span class="lg-badge lg-k-${esc(c.kind)}">${esc(c.kind)}</span>${esc(c.name)}</h3>
+<div class="lg-sub">${esc(c.file)}:${esc(c.line)}${c.route ? ` · ${esc(c.route)}` : ''}</div>
 <h4>Props (${c.props.length})</h4>${c.props.length ? `<table><tr><th>Name</th><th>Type</th><th>Default</th></tr>${propRows}</table>` : '<p>None.</p>'}
-<h4>Renders (${c.renders.length})</h4>${c.renders.length ? `<ul>${c.renders.map(r => `<li>${r.component ? link(r.component) : `<code class="lg-warn">&lt;${esc(r.tag)}&gt;</code> <span class="lg-warn">unknown</span>`} <span class="lg-sub">line ${r.line}</span><br><code>${esc(r.props.join(', ') || '(no props)')}</code></li>`).join('')}</ul>` : '<p>No other components.</p>'}
-<h4>Rendered by (${users.length})</h4>${users.length ? `<ul>${users.map(u => { const m = missing(u.use.props); return `<li>${link(u.from.id)} <span class="lg-sub">${esc(u.from.file)}:${u.use.line}</span><br><code>${esc(u.use.props.join(', ') || '(no props)')}</code>${m.length ? `<br><span class="lg-warn">missing ${esc(m.join(', '))}</span>` : ''}</li>`; }).join('')}</ul>` : `<p>${c.kind === 'component' ? 'Nothing: no page or component uses it.' : 'Nothing: it is a ' + c.kind + '.'}</p>`}
+<h4>Renders (${c.renders.length})</h4>${c.renders.length ? `<ul>${c.renders.map(r => `<li>${r.component ? link(r.component) : `<code class="lg-warn">&lt;${esc(r.tag)}&gt;</code> <span class="lg-warn">unknown</span>`} <span class="lg-sub">line ${esc(r.line)}</span><br><code>${esc(r.props.join(', ') || '(no props)')}</code></li>`).join('')}</ul>` : '<p>No other components.</p>'}
+<h4>Rendered by (${users.length})</h4>${users.length ? `<ul>${users.map(u => { const m = missing(u.use.props); return `<li>${link(u.from.id)} <span class="lg-sub">${esc(u.from.file)}:${esc(u.use.line)}</span><br><code>${esc(u.use.props.join(', ') || '(no props)')}</code>${m.length ? `<br><span class="lg-warn">missing ${esc(m.join(', '))}</span>` : ''}</li>`; }).join('')}</ul>` : `<p>${c.kind === 'component' ? 'Nothing: no page or component uses it.' : 'Nothing: it is a ' + c.kind + '.'}</p>`}
 ${c.layouts && c.layouts.length ? `<h4>Inside layouts</h4><ul>${c.layouts.map(l => `<li>${link(l)}</li>`).join('')}</ul>` : ''}
 ${wrapped.length ? `<h4>Wraps (${wrapped.length})</h4><ul>${wrapped.map(o => `<li>${link(o.id)}</li>`).join('')}</ul>` : ''}
-<h4>Contexts (${c.contexts.length})</h4>${c.contexts.length ? `<ul>${c.contexts.map(u => `<li>${link('ctx:' + u.id)} <span class="lg-badge lg-k-${u.kind}">${u.kind}</span>${u.access === 'write' ? 'reads and writes' : 'reads'}${u.variable ? ` as <code>${esc(u.variable)}</code>` : ''}</li>`).join('')}</ul>` : '<p>None.</p>'}`;
+<h4>Contexts (${c.contexts.length})</h4>${c.contexts.length ? `<ul>${c.contexts.map(u => `<li>${link('ctx:' + u.id)} <span class="lg-badge lg-k-${esc(u.kind)}">${esc(u.kind)}</span>${u.access === 'write' ? 'reads and writes' : 'reads'}${u.variable ? ` as <code>${esc(u.variable)}</code>` : ''}</li>`).join('')}</ul>` : '<p>None.</p>'}`;
       }
       info.querySelectorAll('[data-go]').forEach(b => b.onclick = () => select(b.dataset.go));
     }

@@ -26,6 +26,7 @@ use crate::auth::{AuthManager, Permissions};
 use crate::compiler::AdminPanelType;
 use crate::dev::people::People;
 use crate::dev::port;
+use crate::http::fields::Wrong;
 use crate::http::middleware::RateLimiter;
 use crate::http::request::Request;
 use crate::http::response::Response;
@@ -539,6 +540,12 @@ impl AdminPanel {
 /// An answer that something can't be done.
 fn refused(status: u16, why: impl Into<String>) -> Response {
     Response::json(status, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(why.into()))]))
+}
+
+impl From<Wrong> for Response {
+    fn from(Wrong(status, why): Wrong) -> Self {
+        refused(status, why)
+    }
 }
 
 fn only(methods: &str) -> Response {

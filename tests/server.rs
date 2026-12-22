@@ -215,8 +215,8 @@ fn the_consoles_page_gets_what_it_reads() {
     let id = group["group"]["id"].as_i64().unwrap();
     assert_eq!(group["group"]["effectivePermissions"].to_json_string(), r#"["orders.see"]"#);
     send("POST", "groups", &format!(r#"{{"id":{id},"name":"Staff","roleIds":[{role}],"memberIds":["7"]}}"#));
-    let may = |user: &str| get(&format!("rbac/inspect?userId={user}&check=orders.see"))["check"]["allowed"].as_bool();
-    assert_eq!((may("7"), may("8")), (Some(true), Some(false)));
+    let may = |user: &str| get(&format!("rbac/inspect?userId={user}&check=orders.see"));
+    assert_eq!((may("7")["check"]["allowed"].as_bool(), may("8")["error"].as_str()), (Some(true), Some("No user has the id 8")), "8 isn't in it anymore, and in no list of the app");
     assert_eq!(send("POST", "roles", r#"{"name":"Help two","slug":"support"}"#).0, 422);
     // A Permission Object of the code stays, one made here can go
     send("POST", "permissions", r#"{"key":"reports.view","category":"Reports"}"#);
