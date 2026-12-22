@@ -276,9 +276,25 @@ impl RateLimiter {
         self.buckets.lock().unwrap().len()
     }
 
+    /// Whether something was counted for `key` that still counts.
+    pub fn is_counted(&self, key: &str) -> bool {
+        let now = now_unix();
+        match &self.dir {
+            Some(dir) => fs::read_to_string(bucket_file(dir, key)).ok().and_then(|t| t.trim().split_once(':')?.1.parse::<u64>().ok()).is_some_and(|until| now < until),
+            None => self.buckets.lock().unwrap().get(key).is_some_and(|b| now < b.reset_at),
+        }
+    }
+
+    /// Starts to count again for `key`.
+    pub fn forget(&self, key: &str) {
+        match &self.dir {
+            Some(dir) => drop(fs::remove_file(bucket_file(dir, key))),
+            None => drop(self.buckets.lock().unwrap().remove(key)),
+        }
+    }
+
     fn check_file(&self, dir: &PathBuf, key: &str, max_attempts: u32, decay_seconds: u64, now: u64) -> RateLimitResult {
-        let fname = format!("{}.rl", &sha256_hex(key.as_bytes())[..32]);
-        let path = dir.join(fname);
+        let path = bucket_file(dir, key);
         let (mut count, mut reset_at) = if let Ok(raw) = fs::read_to_string(&path) {
             let mut parts = raw.trim().split(':');
             let c = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -311,6 +327,10 @@ impl RateLimiter {
             retry_after: 0,
         }
     }
+}
+
+fn bucket_file(dir: &std::path::Path, key: &str) -> PathBuf {
+    dir.join(format!("{}.rl", &sha256_hex(key.as_bytes())[..32]))
 }
 
 pub type MiddlewareFn = Arc<dyn Fn(&mut Request, &dyn Fn(&mut Request) -> Response) -> Response + Send + Sync>;

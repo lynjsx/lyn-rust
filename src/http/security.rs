@@ -111,6 +111,20 @@ pub fn dev_request_refusal_as(req: &Request, names: &[String]) -> Option<DevRefu
     None
 }
 
+/// Whether the `Origin` of a request, if it says one, is the address it was sent to: scheme, name and port. (`null`, as a
+/// sandboxed frame or a file sends it, is nobody's.)
+pub(crate) fn is_own_origin(req: &Request) -> bool {
+    let Some(origin) = req.header("origin").map(|o| o.trim().to_ascii_lowercase()) else { return true };
+    let Some((scheme, host)) = origin.split_once("://") else { return false };
+    let usual = if scheme == "https" { ":443" } else { ":80" };
+    let with_port = |h: &str| {
+        let has = h.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) && !h.ends_with(']');
+        if has { h.to_string() } else { format!("{}{}", h, usual) }
+    };
+    let here = req.header("host").map(|h| h.trim().to_ascii_lowercase()).unwrap_or_default();
+    !host.is_empty() && !here.is_empty() && with_port(host) == with_port(&here)
+}
+
 pub fn is_dev_request_allowed(req: &Request) -> bool {
     dev_request_refusal(req).is_none()
 }

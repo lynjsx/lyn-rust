@@ -51,7 +51,7 @@ pub struct FileItems {
     pub errors: Vec<SyntaxError>,
 }
 
-const LYN_ATTRS: &[&str] = &["route", "auth", "permission", "admin", "rate_limit", "ratelimit", "middleware", "service"];
+const LYN_ATTRS: &[&str] = &["route", "auth", "permission", "admin", "field", "rate_limit", "ratelimit", "middleware", "service"];
 
 impl Func {
     /// `<Name />`

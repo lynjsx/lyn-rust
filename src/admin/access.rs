@@ -1,7 +1,14 @@
 //! Access Control in the Admin Console: roles, user groups, Permission Objects, and what a user may do.
+//!
+//! Being let in to the Console isn't enough for it: whoever has only the Console's ability could give themselves `*`. It is
+//! for administrators, and for holders of `admin.rbac`, who can hand out only what they hold.
 
-use super::AdminPanel;
-use crate::auth::Permissions;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{only, refused, AdminPanel};
+use crate::auth::permissions::{category_of, humanize_key, perm_matches};
+use crate::auth::{Permissions, Role, UserGroup};
+use crate::dev::people::Person;
 use crate::http::{Request, Response};
 use crate::json::Json;
 
@@ -14,210 +21,308 @@ pub struct ConsoleUser {
     pub email: String,
 }
 
-fn text<'a>(body: &'a Json, name: &str) -> Option<&'a str> {
-    body.get(name).and_then(Json::as_str).map(str::trim)
+/// A place in the app's code that asks for a permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionSource {
+    pub key: &'static str,
+    /// `jsx_tag`, `jsx_component`, `jsx_flow`, `component_body`, `component_attr` or `function_attr`
+    pub kind: &'static str,
+    pub tag: &'static str,
+    /// The function it is in
+    pub component: &'static str,
+    pub file: &'static str,
+    pub line: usize,
 }
 
-fn texts(body: &Json, name: &str) -> Option<Vec<String>> {
-    Some(body.get(name)?.as_array()?.iter().map(Json::to_string_value).filter(|s| !s.trim().is_empty()).collect())
+/// Where a Permission Object comes from that was made in the Console.
+const CUSTOM: &str = "admin";
+const ABILITY: &str = "admin.rbac";
+
+fn text(body: &Json, name: &str) -> String {
+    body.get(name).map(Json::to_string_value).unwrap_or_default().trim().to_string()
 }
 
-fn ids(body: &Json, name: &str) -> Option<Vec<i64>> {
-    Some(body.get(name)?.as_array()?.iter().filter_map(Json::as_i64).collect())
+fn texts(body: &Json, name: &str) -> Vec<String> {
+    let list = body.get(name).and_then(Json::as_array).unwrap_or_default().iter().map(|v| v.to_string_value().trim().to_string());
+    list.filter(|s| !s.is_empty()).collect()
 }
 
-fn refused(status: u16, why: impl Into<String>) -> Response {
-    Response::json(status, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(why.into()))]))
+fn id_of(v: &Json) -> i64 {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()).unwrap_or(0)
+}
+
+fn ok(name: &str, value: Json) -> Response {
+    Response::json(200, &Json::from_pairs([("ok", Json::Bool(true)), (name, value)]))
+}
+
+fn sorted<T>(mut list: Vec<T>, by: impl Fn(&T) -> String) -> Vec<T> {
+    list.sort_by_cached_key(|x| by(x).to_lowercase());
+    list
+}
+
+fn role_json(r: &Role, groups: &[UserGroup]) -> Json {
+    let of: Vec<i64> = groups.iter().filter(|g| g.role_ids.contains(&r.id)).map(|g| g.id).collect();
+    Json::from_pairs([
+        ("id", Json::Int(r.id)),
+        ("slug", Json::from(r.slug.as_str())),
+        ("name", Json::from(r.name.as_str())),
+        ("description", Json::from(r.description.as_str())),
+        ("permissions", Json::from(sorted(r.permissions.clone(), String::clone))),
+        ("permissionCount", Json::from(r.permissions.len())),
+        ("groupCount", Json::from(of.len())),
+        ("groupIds", Json::Array(of.into_iter().map(Json::Int).collect())),
+    ])
+}
+
+fn group_json(g: &UserGroup, roles: &[Role]) -> Json {
+    let mine: Vec<&Role> = roles.iter().filter(|r| g.role_ids.contains(&r.id)).collect();
+    let keys: BTreeSet<String> = mine.iter().flat_map(|r| r.permissions.iter().cloned()).collect();
+    Json::from_pairs([
+        ("id", Json::Int(g.id)),
+        ("slug", Json::from(g.slug.as_str())),
+        ("name", Json::from(g.name.as_str())),
+        ("description", Json::from(g.description.as_str())),
+        ("roleIds", Json::Array(g.role_ids.iter().map(|i| Json::Int(*i)).collect())),
+        ("roles", Json::Array(mine.iter().map(|r| Json::from_pairs([
+            ("id", Json::Int(r.id)), ("slug", Json::from(r.slug.as_str())), ("name", Json::from(r.name.as_str())), ("permissionCount", Json::from(r.permissions.len())),
+        ])).collect())),
+        ("memberIds", Json::from(g.members.clone())),
+        ("memberCount", Json::from(g.members.len())),
+        ("effectivePermissions", Json::from(keys.into_iter().collect::<Vec<_>>())),
+    ])
 }
 
 impl AdminPanel {
-    pub(super) fn api_rbac(&self, what: &str, req: &Request) -> Response {
-        let perms = self.permissions.read().unwrap().clone();
-        let body = if req.is_safe_method() { Json::Null } else { req.json().unwrap_or(Json::Null) };
-        let done = match (what, req.method.as_str()) {
-            ("rbac", "GET") => Ok(None),
-            ("rbac/inspect", "GET") => return self.inspect(&perms, req),
-            ("rbac/roles", "POST" | "PUT" | "PATCH") => save_role(&perms, &body).map(|id| Some(("role", "roles", id))),
-            ("rbac/groups", "POST" | "PUT" | "PATCH") => save_group(&perms, &body).map(|id| Some(("group", "groups", id))),
-            ("rbac/permissions", "POST") => {
-                let key = text(&body, "key").unwrap_or("");
-                if key.is_empty() || key.contains(char::is_whitespace) {
-                    Err("A permission needs a key without spaces, like orders.refund".to_string())
-                } else {
-                    let category = text(&body, "category").or_else(|| text(&body, "group")).unwrap_or("");
-                    perms.define(key, text(&body, "label").unwrap_or(""), category, text(&body, "description").unwrap_or(""), CUSTOM);
-                    let saved = self.state(&perms);
-                    let one = saved["permissions"].as_array().and_then(|l| l.iter().find(|p| p["key"].as_str() == Some(key))).cloned();
-                    return Response::json(200, &with(saved, "permission", one));
-                }
-            }
-            ("rbac/roles", "DELETE") => perms.delete_role(body["id"].as_i64().unwrap_or(0)).map(|_| None),
-            ("rbac/groups", "DELETE") => perms.delete_user_group(body["id"].as_i64().unwrap_or(0)).map(|_| None),
-            ("rbac/permissions", "DELETE") => perms.undefine(text(&body, "key").unwrap_or(""), CUSTOM).map(|_| None),
-            _ => return refused(405, "Method Not Allowed"),
-        };
-        match done {
-            Err(e) => refused(400, e),
-            Ok(saved) => {
-                let state = self.state(&perms);
-                let Some((name, list, id)) = saved else { return Response::json(200, &state) };
-                let one = state[list].as_array().and_then(|l| l.iter().find(|x| x["id"].as_i64() == Some(id))).cloned();
-                Response::json(200, &with(state, name, one))
-            }
-        }
+    /// Where the app's code asks for permissions, for Access Control to show.
+    pub fn set_permission_sources(&self, sources: Vec<PermissionSource>) {
+        *self.sources.write().unwrap() = sources;
     }
 
-    /// The accounts of the app that its setup lists, and every other user who is in a group or has a role.
-    fn users(&self, perms: &Permissions) -> Vec<ConsoleUser> {
-        let f = self.own.read().unwrap().users.clone();
-        let mut users = f.map_or(Vec::new(), |f| f());
-        if let Some(a) = self.auth.read().unwrap().as_ref() {
-            users.extend(a.list_users().into_iter().map(|u| ConsoleUser { id: u.id, name: u.name, email: u.email }));
+    pub(super) fn api_rbac(&self, what: &str, req: &Request) -> Response {
+        let perms = self.permissions.read().unwrap().clone();
+        // (`None`: may do everything)
+        let limits = self.limits(req, &perms);
+        if limits.is_some() && !self.console_user(req).is_some_and(|u| self.has_as(req, &u, ABILITY)) {
+            return refused(403, format!("Access Control is for administrators and accounts with the '{}' permission.", ABILITY));
         }
-        for id in perms.known_users() {
-            users.push(ConsoleUser { name: id.clone(), id, email: String::new() });
+        let changes = matches!(what, "rbac/roles" | "rbac/groups" | "rbac/permissions");
+        match (changes, req.method.as_str()) {
+            (false, "GET") | (true, "POST" | "DELETE") => {}
+            (false, _) => return only("GET"),
+            (true, _) => return only("POST, DELETE"),
         }
-        let mut seen = std::collections::BTreeSet::new();
-        users.retain(|u| seen.insert(u.id.clone()));
+        let body = if req.is_safe_method() || req.body.is_empty() { Json::object() } else {
+            match req.json() {
+                Ok(b) if b.as_object().is_some() => b,
+                _ => return refused(400, "JSON payload required"),
+            }
+        };
+        let delete = req.method == "DELETE";
+        let done = match what {
+            "rbac" => return self.rbac_state(&perms),
+            "rbac/inspect" => return self.inspect(&perms, req),
+            "rbac/permissions" => self.change_permission(&perms, &limits, if delete { None } else { Some(&body) }, &if delete && body.get("key").is_none() { req.query_param("key").unwrap_or("").to_string() } else { text(&body, "key") }),
+            _ => {
+                let id = body.get("id").map(id_of).or_else(|| req.query_param("id").and_then(|i| i.parse().ok())).unwrap_or(0);
+                match (what, delete) {
+                    ("rbac/roles", true) if id <= 0 => return refused(400, "Role id is required"),
+                    (_, true) if id <= 0 => return refused(400, "User group id is required"),
+                    ("rbac/roles", _) => self.change_role(&perms, &limits, id, (!delete).then_some(&body)),
+                    _ => self.change_group(&perms, &limits, id, (!delete).then_some(&body)),
+                }
+            }
+        };
+        done.unwrap_or_else(|e| e)
+    }
+
+    /// Who uses the Console: the app's user, or whom somebody signed in to it as.
+    fn console_user(&self, req: &Request) -> Option<String> {
+        self.app_user(req).or_else(|| self.session_user(req))
+    }
+
+    /// What somebody who isn't an administrator may hand out, which is what they hold; `None` for an administrator.
+    fn limits(&self, req: &Request, perms: &Permissions) -> Option<Vec<String>> {
+        if !self.has_guard() && self.ability().is_none() {
+            return None; // LYN_ADMIN_PASSWORD, the app's own sign-in, an administrator's account, or this computer
+        }
+        if self.session(req).is_some_and(|s| s.how == super::signin::How::Password) {
+            return None;
+        }
+        let Some(user) = self.console_user(req) else {
+            // (a guard that lets somebody in without saying who it is)
+            return if self.has_guard() { None } else { Some(Vec::new()) };
+        };
+        let roles = self.people.read().unwrap().find(&user).map(|p| p.role).unwrap_or_default();
+        if self.is_administrator(&user, &roles) || self.has_as(req, &user, "admin") {
+            return None;
+        }
+        Some(perms.effective_permissions(&user))
+    }
+
+    fn change_permission(&self, perms: &Permissions, limits: &Option<Vec<String>>, body: Option<&Json>, key: &str) -> Result<Response, Response> {
+        let key = key.trim().to_ascii_lowercase();
+        // (to remove one takes it away from every role that has it)
+        grantable(limits, std::slice::from_ref(&key))?;
+        let Some(body) = body else {
+            let there = perms.objects().iter().any(|o| o.key == key && o.source_file == CUSTOM);
+            if there {
+                perms.undefine(&key, CUSTOM).map_err(|e| refused(422, e))?;
+            }
+            return Ok(ok("deleted", Json::Bool(there)));
+        };
+        let fits = key.len() <= 189 && key.starts_with(|c: char| c.is_ascii_alphanumeric()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:*-".contains(&b));
+        if !fits {
+            return Err(refused(422, format!("Invalid permission key '{}'. Use lowercase letters, numbers, dots, colons, underscores, or hyphens (e.g. 'tasks.delete').", key)));
+        }
+        if perms.objects().iter().any(|o| o.key == key && o.source_file != CUSTOM) {
+            return Err(refused(422, format!("'{}' is a permission of the app's code already", key)));
+        }
+        perms.define(&key, &text(body, "label"), &text(body, "category"), &text(body, "description"), CUSTOM);
+        let saved = self.permission_objects().into_iter().find(|p| p.get("key").and_then(Json::as_str) == Some(key.as_str()));
+        Ok(ok("permission", saved.unwrap_or(Json::Null)))
+    }
+
+    fn change_role(&self, perms: &Permissions, limits: &Option<Vec<String>>, id: i64, body: Option<&Json>) -> Result<Response, Response> {
+        let old = perms.roles().into_iter().find(|r| r.id == id);
+        let had = old.as_ref().map(|r| r.permissions.clone()).unwrap_or_default();
+        let Some(body) = body else {
+            grantable(limits, &had)?;
+            if old.is_some() {
+                perms.delete_role(id).map_err(|e| refused(422, e))?;
+            }
+            return Ok(ok("deleted", Json::Bool(old.is_some())));
+        };
+        let gives = texts(body, "permissions");
+        grantable(limits, &[gives.clone(), had].concat())?;
+        let (name, slug, about) = (text(body, "name"), text(body, "slug"), text(body, "description"));
+        if name.is_empty() {
+            return Err(refused(422, "A role needs a name"));
+        }
+        let made = if id > 0 { perms.update_role(id, Some(&name), Some(&slug), Some(&about)).map(|_| id) } else { perms.create_role(&name, &slug, &about).map(|r| r.id) };
+        let id = made.and_then(|id| perms.set_role_permissions(id, gives).map(|_| id)).map_err(|e| refused(422, e))?;
+        let groups = perms.user_groups();
+        Ok(ok("role", perms.roles().iter().find(|r| r.id == id).map_or(Json::Null, |r| role_json(r, &groups))))
+    }
+
+    fn change_group(&self, perms: &Permissions, limits: &Option<Vec<String>>, id: i64, body: Option<&Json>) -> Result<Response, Response> {
+        let of = |ids: &[i64]| -> Vec<String> { perms.roles().iter().filter(|r| ids.contains(&r.id)).flat_map(|r| r.permissions.clone()).collect() };
+        let old = perms.user_groups().into_iter().find(|g| g.id == id);
+        let had = old.as_ref().map(|g| of(&g.role_ids)).unwrap_or_default();
+        let Some(body) = body else {
+            grantable(limits, &had)?;
+            if old.is_some() {
+                perms.delete_user_group(id).map_err(|e| refused(422, e))?;
+            }
+            return Ok(ok("deleted", Json::Bool(old.is_some())));
+        };
+        let roles: Vec<i64> = body.get("roleIds").and_then(Json::as_array).unwrap_or_default().iter().map(id_of).filter(|i| *i > 0).collect();
+        grantable(limits, &[of(&roles), had].concat())?;
+        let (name, about) = (text(body, "name"), text(body, "description"));
+        if name.is_empty() {
+            return Err(refused(422, "A group needs a name"));
+        }
+        let made = if id > 0 { perms.update_user_group(id, Some(&name), Some(&about)).map(|_| id) } else { perms.create_user_group(&name, &text(body, "slug"), &about).map(|g| g.id) };
+        let id = made.and_then(|id| perms.set_group_roles(id, &roles).and_then(|_| perms.set_group_members(id, &texts(body, "memberIds"))).map(|_| id)).map_err(|e| refused(422, e))?;
+        let all = perms.roles();
+        Ok(ok("group", perms.user_groups().iter().find(|g| g.id == id).map_or(Json::Null, |g| group_json(g, &all))))
+    }
+
+    /// The accounts of the app, and every other user who is in a group or has a role.
+    fn users(&self, perms: &Permissions) -> Vec<Person> {
+        let mut users = self.people.read().unwrap().accounts(200);
+        let known: BTreeSet<String> = users.iter().map(|u| u.id.clone()).collect();
+        users.extend(perms.known_users().into_iter().filter(|id| !known.contains(id)).map(|id| Person { name: id.clone(), id, ..Default::default() }));
         users
     }
 
-    fn state(&self, perms: &Permissions) -> Json {
-        let mut all = perms.snapshot_json();
-        let roles = all["roles"].as_array().unwrap_or_default().to_vec();
-        let groups = all["groups"].as_array().unwrap_or_default().to_vec();
-        let role_ids = |g: &Json| -> Vec<i64> { g["roleIds"].as_array().unwrap_or_default().iter().filter_map(Json::as_i64).collect() };
-        let permissions = all["permissions"].as_array().unwrap_or_default().iter().map(|p| {
-            let source = p["source"].as_str().unwrap_or("");
-            let custom = source == CUSTOM;
-            Json::from_pairs([
-                ("key", p["key"].clone()),
-                ("label", p["label"].clone()),
-                ("category", p["group"].clone()),
-                ("description", p["description"].clone()),
-                ("isCustom", Json::Bool(custom)),
-                ("sources", Json::Array(if custom || source.is_empty() { vec![] } else { vec![Json::from_pairs([("file", Json::from(source))])] })),
-            ])
+    /// Every permission that the app's code names, or somebody made here, with the places that ask for it.
+    pub(super) fn permission_objects(&self) -> Vec<Json> {
+        let sources = self.sources.read().unwrap().clone();
+        let mut of: BTreeMap<&str, Vec<Json>> = BTreeMap::new();
+        for s in &sources {
+            of.entry(s.key).or_default().push(Json::from_pairs([
+                ("kind", Json::from(s.kind)), ("tag", Json::from(s.tag)), ("component", Json::from(s.component)), ("file", Json::from(s.file)), ("line", Json::from(s.line)),
+            ]));
+        }
+        let mut objects: Vec<(String, String, Json)> = Vec::new();
+        let mut add = |key: &str, label: &str, category: &str, about: &str, custom: bool, sources: Vec<Json>| {
+            objects.push((category.to_lowercase(), key.to_lowercase(), Json::from_pairs([
+                ("key", Json::from(key)), ("label", Json::from(label)), ("category", Json::from(category)), ("description", Json::from(about)), ("isCustom", Json::Bool(custom)), ("custom", Json::Bool(custom)),
+                ("sources", Json::Array(sources)),
+            ])));
+        };
+        for o in self.permissions.read().unwrap().objects() {
+            let custom = o.source_file == CUSTOM;
+            let mut places = of.remove(o.key.as_str()).unwrap_or_default();
+            if custom {
+                places.push(Json::from_pairs([("kind", Json::from("custom")), ("tag", Json::from("Admin Custom"))]));
+            } else if places.is_empty() {
+                places.push(Json::from_pairs([("kind", Json::from("defined")), ("tag", Json::from("s.permissions.define()"))]));
+            }
+            add(&o.key, &o.label, &o.group, &o.description, custom, places);
+        }
+        for (key, places) in of {
+            add(key, &humanize_key(key), &category_of(key), "", false, places);
+        }
+        objects.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        objects.into_iter().map(|o| o.2).collect()
+    }
+
+    fn rbac_state(&self, perms: &Permissions) -> Response {
+        let (roles, groups) = (sorted(perms.roles(), |r| r.name.clone()), sorted(perms.user_groups(), |g| g.name.clone()));
+        let users = self.users(perms).into_iter().map(|u| {
+            let name = [&u.name, &u.email, &u.id].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_default();
+            Json::from_pairs([("id", Json::from(u.id)), ("name", Json::from(name)), ("email", Json::from(u.email)), ("role", Json::from(u.role))])
         });
-        let permissions = Json::Array(permissions.collect());
-        let full_roles = roles.iter().map(|r| {
-            let mut r = r.clone();
-            let id = r["id"].as_i64().unwrap_or(0);
-            r.insert("permissionCount", Json::from(r["permissions"].as_array().map_or(0, <[Json]>::len)));
-            r.insert("groupCount", Json::from(groups.iter().filter(|g| role_ids(g).contains(&id)).count()));
-            r
-        });
-        let full_roles = Json::Array(full_roles.collect());
-        let full_groups = groups.iter().map(|g| {
-            let mut g = g.clone();
-            let mine: Vec<&Json> = roles.iter().filter(|r| r["id"].as_i64().is_some_and(|id| role_ids(&g).contains(&id))).collect();
-            let mut keys: Vec<String> = mine.iter().flat_map(|r| r["permissions"].as_array().unwrap_or_default()).map(Json::to_string_value).collect();
-            keys.sort();
-            keys.dedup();
-            g.insert("memberIds", g["members"].clone());
-            g.insert("memberCount", Json::from(g["members"].as_array().map_or(0, <[Json]>::len)));
-            g.insert("roles", Json::Array(mine.iter().map(|r| Json::from_pairs([("id", r["id"].clone()), ("name", r["name"].clone())])).collect()));
-            g.insert("effectivePermissions", Json::from(keys));
-            g
-        });
-        let full_groups = Json::Array(full_groups.collect());
-        let users = self.users(perms).into_iter().map(|u| Json::from_pairs([("id", Json::from(u.id)), ("name", Json::from(u.name)), ("email", Json::from(u.email))]));
-        all.insert("ok", Json::Bool(true));
-        all.insert("persistent", Json::Bool(perms.is_persistent()));
-        all.insert("permissions", permissions);
-        all.insert("roles", full_roles);
-        all.insert("groups", full_groups);
-        all.insert("users", Json::Array(users.collect()));
-        all
+        Response::json(200, &Json::from_pairs([
+            ("ok", Json::Bool(true)),
+            // (without one, a change is gone when the app restarts, so the page offers none)
+            ("dbAvailable", Json::Bool(perms.is_persistent())),
+            ("permissions", Json::Array(self.permission_objects())),
+            ("roles", Json::Array(roles.iter().map(|r| role_json(r, &groups)).collect())),
+            ("groups", Json::Array(groups.iter().map(|g| group_json(g, &roles)).collect())),
+            ("users", Json::Array(users.collect())),
+        ]))
     }
 
     fn inspect(&self, perms: &Permissions, req: &Request) -> Response {
-        let user = req.query_param("userId").or_else(|| req.query_param("user")).unwrap_or("").trim();
-        if user.is_empty() {
-            return refused(400, "Say which user: ?userId=7");
+        let id = req.query_param("userId").unwrap_or("").trim();
+        if id.is_empty() {
+            return refused(400, "Specify userId");
         }
-        let snap = perms.snapshot_json();
-        let groups: Vec<&Json> = snap["groups"].as_array().unwrap_or_default().iter().filter(|g| g["members"].as_array().is_some_and(|m| m.iter().any(|x| x.as_str() == Some(user)))).collect();
-        let direct = perms.roles_of(user);
-        let roles = snap["roles"].as_array().unwrap_or_default().iter().filter_map(|r| {
-            let id = r["id"].as_i64()?;
-            let mut from: Vec<String> = groups.iter().filter(|g| g["roleIds"].as_array().is_some_and(|l| l.iter().any(|x| x.as_i64() == Some(id)))).map(|g| format!("group {}", g["name"].to_string_value())).collect();
-            if direct.contains(&id) {
-                from.insert(0, "directly".into());
+        let person = self.people.read().unwrap().find(id).unwrap_or_else(|| Person { id: id.into(), ..Default::default() });
+        let groups: Vec<UserGroup> = perms.user_groups().into_iter().filter(|g| g.members.iter().any(|m| m == id)).collect();
+        let direct = perms.roles_of(id);
+        let roles = sorted(perms.roles(), |r| r.name.clone()).into_iter().filter_map(|r| {
+            let mut from: Vec<String> = groups.iter().filter(|g| g.role_ids.contains(&r.id)).map(|g| format!("group: {}", g.name)).collect();
+            if direct.contains(&r.id) {
+                from.push("direct assignment".into());
             }
-            let mut r = r.clone();
-            r.insert("sources", Json::from(from.clone()));
-            (!from.is_empty()).then_some(r)
+            (!from.is_empty()).then(|| Json::from_pairs([
+                ("id", Json::Int(r.id)), ("slug", Json::from(r.slug)), ("name", Json::from(r.name)), ("permissions", Json::from(sorted(r.permissions, String::clone))), ("sources", Json::from(from)),
+            ]))
         });
+        let held = perms.effective_permissions(id);
         let mut out = Json::from_pairs([
             ("ok", Json::Bool(true)),
-            ("user", Json::from_pairs([("id", Json::from(user))])),
+            ("user", person.to_json()),
             ("roles", Json::Array(roles.collect())),
-            ("groups", Json::Array(groups.iter().map(|g| Json::from_pairs([("id", g["id"].clone()), ("name", g["name"].clone())])).collect())),
-            ("permissions", Json::from(perms.effective_permissions(user))),
+            ("groups", Json::Array(groups.iter().map(|g| Json::from_pairs([("id", Json::Int(g.id)), ("slug", Json::from(g.slug.as_str())), ("name", Json::from(g.name.as_str()))])).collect())),
+            ("permissions", Json::from(held.clone())),
+            ("effectivePermissions", Json::from(held)),
         ]);
         if let Some(key) = req.query_param("check").map(str::trim).filter(|c| !c.is_empty()) {
-            out.insert("check", Json::from_pairs([("key", Json::from(key)), ("allowed", Json::Bool(perms.check(Some(user), key)))]));
+            out.insert("check", Json::from_pairs([("key", Json::from(key)), ("allowed", Json::Bool(perms.check(Some(id), key)))]));
         }
         Response::json(200, &out)
     }
 }
 
-/// Where a Permission Object comes from that was made in the Console.
-const CUSTOM: &str = "admin";
-
-fn with(mut all: Json, name: &str, one: Option<Json>) -> Json {
-    all.insert(name, one.unwrap_or(Json::Null));
-    all
-}
-
-/// A new role, or with an `id` what changes of one.
-fn save_role(perms: &Permissions, body: &Json) -> Result<i64, String> {
-    let id = match body.get("id").and_then(Json::as_i64) {
-        Some(id) => {
-            perms.update_role(id, text(body, "name"), text(body, "slug"), text(body, "description"))?;
-            id
-        }
-        None => {
-            let name = text(body, "name").filter(|n| !n.is_empty()).ok_or("A role needs a name")?;
-            perms.create_role(name, text(body, "slug").unwrap_or(""), text(body, "description").unwrap_or(""))?.id
-        }
-    };
-    if let Some(keys) = texts(body, "permissions") {
-        perms.set_role_permissions(id, keys)?;
+/// Whether somebody with these permissions may hand out those (403 when not).
+fn grantable(limits: &Option<Vec<String>>, gives: &[String]) -> Result<(), Response> {
+    let Some(held) = limits else { return Ok(()) };
+    match gives.iter().find(|p| !held.iter().any(|h| perm_matches(h, p))) {
+        Some(p) => Err(refused(403, format!("This needs the '{}' permission, which your account doesn't have.", p))),
+        None => Ok(()),
     }
-    Ok(id)
-}
-
-/// A new group, or with an `id` what changes of one: its name, all its roles, all its members, or one of them.
-fn save_group(perms: &Permissions, body: &Json) -> Result<i64, String> {
-    if let Some(action) = text(body, "action") {
-        let id = body.get("groupId").or_else(|| body.get("id")).and_then(Json::as_i64).unwrap_or(0);
-        let user = body["userId"].to_string_value();
-        match action {
-            "addMember" | "removeMember" if user.trim().is_empty() => return Err("Say which user: userId".into()),
-            "addMember" => perms.add_user_to_group(id, user.trim())?,
-            "removeMember" => perms.remove_user_from_group(id, user.trim())?,
-            "assignRole" => perms.assign_role_to_group(id, body["roleId"].as_i64().unwrap_or(0))?,
-            _ => return Err(format!("There is no action {:?}", action)),
-        }
-        return Ok(id);
-    }
-    let id = match body.get("id").and_then(Json::as_i64) {
-        Some(id) => {
-            perms.update_user_group(id, text(body, "name"), text(body, "description"))?;
-            id
-        }
-        None => {
-            let name = text(body, "name").filter(|n| !n.is_empty()).ok_or("A group needs a name")?;
-            perms.create_user_group(name, text(body, "slug").unwrap_or(""), text(body, "description").unwrap_or(""))?.id
-        }
-    };
-    if let Some(roles) = ids(body, "roleIds") {
-        perms.set_group_roles(id, &roles)?;
-    }
-    if let Some(members) = texts(body, "memberIds") {
-        perms.set_group_members(id, &members)?;
-    }
-    Ok(id)
 }

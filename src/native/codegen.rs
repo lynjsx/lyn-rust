@@ -11,7 +11,7 @@ use super::items::{is_request, scan, FileItems, Func};
 use super::parse::SyntaxError;
 use super::scope::{has_handlers, hook_of, turbofish, Call, Scope, ITER_MORE, ITER_START};
 use super::ty::{generic, strip_ref, Ty, Types};
-use crate::compiler::directives::FunctionDirectives;
+use crate::compiler::directives::{AdminDirective, FunctionDirectives};
 use crate::compiler::diagnostics::{loc_at, Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::infer_route_from_file;
 
@@ -709,53 +709,193 @@ fn wrap_params(f: &Func, req: &str, read: &dyn Fn(&str, &str) -> String, problem
     (lets, format!("{}({})", f.name, args.join(", ")))
 }
 
-/// The fields of the form that the Admin Console makes of a function's parameters.
-fn admin_params(f: &Func, types: &Types, import: bool) -> Vec<String> {
-    let params: Vec<(&str, bool, Ty)> = f
+/// An option of a struct in the text of a program.
+fn some(o: &Option<String>) -> String {
+    o.as_ref().map_or("None".into(), |o| format!("Some({:?})", o))
+}
+
+/// The fields of the form that the Admin Console makes of a function's parameters, and whether one of them is a file.
+/// `place`: the method and the parts of the address of an endpoint. `kind`: how the Console calls it.
+fn admin_params(f: &Func, types: &Types, import: bool, place: Option<(&str, &[String])>, kind: &str) -> (Vec<String>, bool) {
+    let params: Vec<(&str, bool, Ty, bool)> = f
         .params
         .iter()
         .filter(|p| !is_request(&p.ty))
-        .map(|p| match types.parse(&p.ty) {
-            Ty::Opt(t) => (p.name.as_str(), false, *t),
-            t => (p.name.as_str(), true, t),
+        .map(|p| {
+            let file = p.ty.contains("UploadedFile");
+            match types.parse(&p.ty) {
+                Ty::Opt(t) => (p.name.as_str(), false, *t, file),
+                t => (p.name.as_str(), true, t, file),
+            }
         })
         .collect();
-    // What gets the file: by its name, or else the first that can hold it
-    let csv = if !import { None } else {
+    let any_file = params.iter().any(|p| p.3);
+    // What gets the file: by its name, or else the first that can hold it. (Only `invoke` can give it another name.)
+    let csv = if !import || any_file { None } else {
         let is = |t: &Ty| matches!(t, Ty::List(_) | Ty::Str);
-        params.iter().position(|p| matches!(p.0, "csv" | "rows") && is(&p.2)).or_else(|| params.iter().position(|p| matches!(p.2, Ty::List(_)))).or_else(|| params.iter().position(|p| p.2 == Ty::Str))
+        params.iter().position(|p| matches!(p.0, "csv" | "rows") && is(&p.2)).or_else(|| params.iter().position(|p| matches!(p.2, Ty::List(_)))).or_else(|| if kind == "admin_rpc" { params.iter().position(|p| p.2 == Ty::Str) } else { None })
     };
-    params
-        .iter()
-        .enumerate()
-        .map(|(i, (name, required, t))| {
-            let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-            let mut options: Vec<String> = Vec::new();
-            let (value, input) = match t {
-                Ty::Int(..) => ("int", "number"),
-                Ty::Float => ("float", "number"),
-                Ty::Bool if *required => ("bool", "checkbox"),
-                Ty::Bool => {
-                    options = vec!["true".into(), "false".into()];
-                    ("string", "select")
+    let fields = params.iter().enumerate().map(|(i, (name, required, t, file))| {
+        let own = f.directives.fields.iter().find(|o| o.name == *name);
+        let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+        let mut options: Vec<(String, String)> = Vec::new();
+        let (value, input) = match t {
+            _ if *file => ("mixed", "file"),
+            Ty::Int(..) => ("int", "number"),
+            Ty::Float => ("float", "number"),
+            Ty::Bool if *required || kind == "rpc" => ("bool", "checkbox"),
+            Ty::Bool => {
+                options = vec![("true".into(), "Yes".into()), ("false".into(), "No".into())];
+                ("string", "select")
+            }
+            Ty::Enum(e) => {
+                options = types.enums.get(e).into_iter().flatten().map(|v| (v.clone(), String::new())).collect();
+                ("string", "select")
+            }
+            Ty::Str | Ty::Char => ("string", match () {
+                _ if has(&["password", "passwd", "secret", "token"]) => "password",
+                _ if has(&["email"]) => "email",
+                _ if *name == "date" || name.ends_with("_date") => "date",
+                _ if *name == "url" || name.ends_with("_url") || has(&["website", "webhook"]) => "url",
+                _ if has(&["body", "content", "description", "note", "bio", "message", "reason", "sql", "json", "payload", "markdown", "html", "csv"]) => "textarea",
+                _ => "text",
+            }),
+            Ty::List(_) => ("array", "json"),
+            _ => ("mixed", "json"),
+        };
+        let mut input = input.to_string();
+        if let Some(o) = own {
+            if !o.options.is_empty() {
+                (options, input) = (o.options.clone(), "select".into());
+            }
+            if let Some(i) = &o.input {
+                input = i.trim().to_ascii_lowercase();
+            }
+        }
+        let source = match place {
+            Some((_, parts)) if parts.iter().any(|p| p == name) => "path",
+            Some(_) if *file => "file",
+            Some(("GET" | "HEAD" | "DELETE", _)) => "query",
+            _ => "body",
+        };
+        let needs = own.and_then(|o| o.required).unwrap_or(*required && input != "checkbox");
+        let mut text = format!("lyn::rt::serve::AdminParam {{ name: {:?}, value: {:?}, input: {:?}, source: {:?}, required: {}, nullable: {}, csv: {}", name, value, input, source, needs, !required, csv == Some(i));
+        if !options.is_empty() {
+            text.push_str(&format!(", options: &{:?}, labels: &{:?}", options.iter().map(|o| &o.0).collect::<Vec<_>>(), options.iter().map(|o| &o.1).collect::<Vec<_>>()));
+        }
+        if let Some(o) = own {
+            for (key, v) in [("label", &o.label), ("placeholder", &o.placeholder), ("help", &o.help), ("default", &o.default), ("min", &o.min), ("max", &o.max), ("step", &o.step)] {
+                if v.is_some() {
+                    text.push_str(&format!(", {}: {}", key, some(v)));
                 }
-                Ty::Enum(e) => {
-                    options = types.enums.get(e).cloned().unwrap_or_default();
-                    ("string", "select")
+            }
+            if let Some(n) = o.rows {
+                text.push_str(&format!(", rows: {}", n));
+            }
+        }
+        text + ", ..lyn::rt::serve::AdminParam::NEW }"
+    });
+    (fields.collect(), any_file)
+}
+
+/// What the Admin Console makes of a function without `#[admin]` that is one of its own by where it is or what it is
+/// called: an address below `/admin` or `/api/admin`, a name `admin_...`, a file in a folder `admin`, `#[auth("admin")]`.
+fn found_for_admin(f: &Func, file: &str, place: Option<(&str, &str)>) -> Option<AdminDirective> {
+    let lower = f.name.to_ascii_lowercase();
+    let path = place.map_or(String::new(), |p| format!("{}/", p.1.to_ascii_lowercase()));
+    let ability = f.directives.auth.as_ref().and_then(|a| a.ability.as_ref()).is_some_and(|a| a.to_ascii_lowercase().contains("admin"));
+    if !(path.contains("/admin/") || lower.starts_with("admin_") || file.contains("/admin/") || ability) {
+        return None;
+    }
+    let skip = ["ui", "api", "admin", "actions", "pages", "components"];
+    let part = match place {
+        Some((_, p)) => p.split('/').find(|s| !s.is_empty() && !s.starts_with(['{', ':']) && !skip.contains(&s.to_ascii_lowercase().as_str())),
+        None => file.rsplit_once('/').and_then(|d| d.0.rsplit('/').next()).filter(|d| !skip.contains(&d.to_ascii_lowercase().as_str())),
+    };
+    // (word by word: "login" is no log)
+    let words: Vec<&str> = lower.strip_prefix("admin_").unwrap_or(&lower).split('_').filter(|w| !w.is_empty()).collect();
+    let has = |of: &[&str]| words.iter().any(|w| of.contains(w));
+    let starts = |of: &[&str]| words.first().is_some_and(|w| of.contains(w));
+    let danger = place.is_some_and(|p| p.0 == "DELETE") || has(&["delete", "remove", "purge", "prune", "clear", "flush", "revoke", "reset", "drop", "destroy", "ban", "suspend"]);
+    let import = has(&["import", "csv", "bulk"]) || ["import", "csv", "bulk"].iter().any(|w| path.contains(w));
+    let file_of_rows = import && f.params.iter().any(|p| p.ty.contains("UploadedFile"));
+    // (a function that changes something is no report, whatever it is about)
+    let asks = place.map_or(!starts(&["save", "add", "create", "update", "set", "edit", "send", "sign", "login", "logout", "import", "run", "trigger", "dispatch", "approve", "reject", "toggle", "move", "post", "mark"]), |p| p.0 == "GET");
+    use crate::compiler::AdminPanelType as T;
+    let kind = match () {
+        // (what deletes is never asked just to show something)
+        _ if danger => if f.params.iter().any(|p| !is_request(&p.ty)) { T::Form } else { T::Action },
+        _ if file_of_rows || starts(&["import"]) || (starts(&["csv", "bulk"]) && has(&["import"])) => T::ImportCsv,
+        _ if !asks => if starts(&["run", "trigger", "dispatch"]) || !f.params.iter().any(|p| !is_request(&p.ty)) { T::Action } else { T::Form },
+        _ if has(&["stats", "metrics", "kpi", "summary", "overview", "counts"]) => T::Stats,
+        _ if has(&["audit", "log", "logs", "activity", "activities", "events", "feed", "history"]) => T::Log,
+        _ if has(&["chart", "breakdown", "series", "trend", "distribution"]) => T::Chart,
+        _ if has(&["health", "status", "info", "config", "detail", "details", "inspect"]) || starts(&["get", "show"]) => T::Detail,
+        _ if place.is_some() || starts(&["list", "all", "search", "find", "browse", "fetch"]) => T::Table,
+        _ if !f.params.iter().any(|p| !is_request(&p.ty)) => T::Action,
+        _ => T::Form,
+    };
+    let title = crate::admin::humanize(&f.name);
+    let reads = matches!(kind, T::Stats | T::Log | T::Chart | T::Detail | T::Table);
+    Some(AdminDirective {
+        group: part.map_or("General".into(), crate::admin::humanize),
+        panel_type: Some(kind),
+        confirm: danger.then(|| format!("Are you sure you want to run {}?", title)),
+        title: Some(title),
+        danger,
+        // (nothing runs by itself that may change something)
+        auto_load: if reads && place.is_none_or(|p| p.0 == "GET") { None } else { Some(false) },
+        ..Default::default()
+    })
+}
+
+/// Where a component asks for a permission: `permission="..."` in its markup, `is_allowed("...")` in it or before it.
+fn grants_in(f: &Func, file: &str, src: &str, out: &mut Vec<String>) {
+    struct Walk<'a> {
+        add: &'a mut dyn FnMut(&str, &str, String, usize),
+    }
+    impl Walk<'_> {
+        fn expr(&mut self, e: &Expr, inside: bool) {
+            match &e.kind {
+                Kind::Jsx(el) => return self.element(el),
+                Kind::Call(f, args) if f.name() == Some("is_allowed") => {
+                    if let Some(Kind::Str(key)) = args.first().map(|a| &a.bare().kind) {
+                        (self.add)(key, if inside { "jsx_flow" } else { "component_body" }, "is_allowed()".into(), e.span.start);
+                    }
                 }
-                Ty::Str | Ty::Char => ("string", match () {
-                    _ if has(&["password", "secret", "token"]) => "password",
-                    _ if has(&["email"]) => "email",
-                    _ if *name == "date" || name.ends_with("_date") => "date",
-                    _ if *name == "url" || name.ends_with("_url") || has(&["website"]) => "url",
-                    _ if has(&["body", "content", "description", "note", "message", "reason", "markdown", "html", "csv"]) => "textarea",
-                    _ => "text",
-                }),
-                _ => ("json", "json"),
-            };
-            format!("lyn::rt::serve::AdminParam {{ name: {:?}, value: {:?}, input: {:?}, options: &{:?}, required: {}, csv: {} }}", name, value, input, options, *required && input != "checkbox", csv == Some(i))
-        })
-        .collect()
+                _ => {}
+            }
+            e.children(&mut |x| self.expr(x, inside));
+        }
+        fn element(&mut self, el: &Element) {
+            for a in &el.attrs {
+                match &a.value {
+                    AttrValue::Str(key) if a.name == "permission" => (self.add)(key, if el.component { "jsx_component" } else { "jsx_tag" }, format!("<{} permission>", el.tag), a.span.start),
+                    AttrValue::Expr(e) => self.expr(e, true),
+                    _ => {}
+                }
+            }
+            for c in &el.children {
+                match c {
+                    Child::Element(x) => self.element(x),
+                    Child::Expr(e) => self.expr(e, true),
+                    Child::Text(..) => {}
+                }
+            }
+        }
+    }
+    let mut add = |key: &str, kind: &str, tag: String, at: usize| {
+        for key in key.split('|').map(str::trim).filter(|k| !k.is_empty()) {
+            out.push(format!("lyn::admin::PermissionSource {{ key: {:?}, kind: {:?}, tag: {:?}, component: {:?}, file: {:?}, line: {} }}", key, kind, tag, f.name, file, line_of(src, at)));
+        }
+    };
+    for p in &f.directives.permissions {
+        add(&p.key, if f.is_component() { "component_attr" } else { "function_attr" }, "#[permission]".into(), f.at);
+    }
+    if let Some(code) = &f.code {
+        let mut w = Walk { add: &mut add };
+        code.exprs(&mut |e| w.expr(e, false));
+    }
 }
 
 fn guard_text(d: &FunctionDirectives, file: &str) -> String {
@@ -1161,8 +1301,17 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 probs.push(Problem { at: func.at, code: "LYNRS016", message: format!("{}() can't be {}: the server calls it with plain values", func.name, if func.is_async { "async" } else { "generic" }) });
             }
             for p in &d.permissions {
-                spec.permissions.push(format!("({:?}, {:?}, {:?}, {:?}, {:?})", p.key, p.label.clone().unwrap_or_else(|| p.key.clone()), p.group.clone().unwrap_or_else(|| "App".into()), p.description.clone().unwrap_or_default(), f.path));
+                spec.permissions.push(format!("({:?}, {:?}, {:?}, {:?}, {:?})", p.key, p.label.clone().unwrap_or_default(), p.group.clone().unwrap_or_default(), p.description.clone().unwrap_or_default(), f.path));
             }
+            grants_in(func, &f.path, &f.source, &mut spec.grants);
+            for o in &d.fields {
+                if d.admin.is_none() {
+                    probs.push(Problem { at: func.at, code: "LYNRS011", message: format!("#[field] is for a function with #[admin], and {}() has none", func.name) });
+                } else if !func.params.iter().any(|p| p.name == o.name) {
+                    probs.push(Problem { at: func.at, code: "LYNRS011", message: format!("#[field({:?})]: {}() has no parameter of that name", o.name, func.name) });
+                }
+            }
+            let mut endpoint: Option<(String, String, Vec<String>)> = None;
             if let Some((method, path)) = here {
                 let path = if path.starts_with('/') { path } else { format!("/{}", path) };
                 if let Some(other) = seen.insert((method.clone(), path.clone()), format!("{} in {}", func.name, f.path)) {
@@ -1201,6 +1350,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                     extras[i].push((line, format!("pub(crate) fn __end_{}(__req: &mut lyn::Request) -> ::std::result::Result<lyn::Response, lyn::Response> {{ {}Ok(lyn::rt::{}({})) }}", func.name, lets, kind, tried)));
                     spec.endpoints.push(format!("lyn::rt::serve::Endpoint {{ method: {:?}, path: {:?}, name: {:?}, file: {:?}, call: file{}::__end_{}, guard: {} }}", method, path, func.name, f.path, i, func.name, guard_text(d, &f.path)));
                     app.endpoints.push(route);
+                    endpoint = Some((method, path, in_path));
                 }
             }
             if rpcs.contains(&(i, func.name.clone())) && func.code.is_none() && d.admin.is_none() {
@@ -1213,16 +1363,32 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 spec.rpcs.push(format!("lyn::rt::serve::Rpc {{ name: {:?}, file: {:?}, params: &[{}], call: file{}::__rpc_{}, service: {:?}, guard: {} }}", func.name, f.path, names.join(", "), i, func.name, d.service.clone().unwrap_or_default(), guard_text(d, &f.path)));
                 app.rpcs.push((func.name.clone(), i));
             }
-            if let Some(a) = d.admin.as_ref().filter(|a| func.code.is_none() && !a.hidden) {
-                let (lets, call) = wrap_params(func, "__req", &|n, t| format!("lyn::rt::admin_arg::<{}>(__args, {:?})?", t, n), &mut probs, "a form");
-                extras[i].push((line, format!("pub(crate) fn __admin_{}(__req: &lyn::Request, __args: &lyn::Json) -> ::std::result::Result<lyn::Json, lyn::RpcError> {{ {}{} }}", func.name, lets, reply(&func.ret, &call))));
+            let called = rpcs.contains(&(i, func.name.clone())) && d.admin.is_none();
+            let place = endpoint.as_ref().map(|(m, p, _)| (m.as_str(), p.as_str()));
+            let found = (d.admin.is_none() && func.code.is_none() && (called || endpoint.is_some())).then(|| found_for_admin(func, &f.path, place)).flatten();
+            if let Some(a) = d.admin.as_ref().filter(|a| func.code.is_none() && !a.hidden).or(found.as_ref()) {
+                // An endpoint is called at its address, and what browsers call by its name; the rest only here
+                let kind = if endpoint.is_some() { "endpoint" } else if called { "rpc" } else { "admin_rpc" };
+                let call = if kind == "admin_rpc" {
+                    let (lets, call) = wrap_params(func, "__req", &|n, t| format!("lyn::rt::admin_arg::<{}>(__args, {:?})?", t, n), &mut probs, "a form");
+                    extras[i].push((line, format!("pub(crate) fn __admin_{}(__req: &lyn::Request, __args: &lyn::Json) -> ::std::result::Result<lyn::Json, lyn::RpcError> {{ {}{} }}", func.name, lets, reply(&func.ret, &call))));
+                    if func.params.iter().any(|p| p.ty.contains("UploadedFile")) {
+                        probs.push(Problem { at: func.at, code: "LYNRS016", message: format!("{}() gets a file only at an address: add #[route(\"POST\", \"/api/admin/...\")], or take the text of the file as `csv: String`", func.name) });
+                    }
+                    format!("Some(file{}::__admin_{})", i, func.name)
+                } else {
+                    "None".into()
+                };
                 let cols: Vec<String> = a.columns.iter().flat_map(|c| c.split(',')).map(|c| format!("{:?}", c.trim())).collect();
+                let (params, upload) = admin_params(func, &known.types, a.panel_type == Some(crate::compiler::AdminPanelType::ImportCsv), endpoint.as_ref().map(|e| (e.0.as_str(), e.2.as_slice())), kind);
+                let (method, path) = place.unwrap_or(("POST", ""));
+                // (the Console writes the values into `/orders/{id}`)
+                let path = path.split('/').map(|s| if let Some(p) = s.strip_prefix(':') { format!("{{{}}}", p) } else { s.replace("*}", "}") }).collect::<Vec<_>>().join("/");
                 spec.admin.push(format!(
-                    "lyn::rt::serve::Admin {{ name: {:?}, file: {:?}, group: {:?}, kind: {:?}, title: {:?}, description: {:?}, icon: {:?}, order: {}, columns: &[{}], confirm: {}, danger: {}, ability: {}, submit: {:?}, auto_load: {}, params: &[{}], call: file{}::__admin_{}, guard: {} }}",
-                    func.name, f.path, a.group, a.panel_type.unwrap_or(crate::compiler::AdminPanelType::Table).as_str(),
+                    "lyn::rt::serve::Admin {{ name: {:?}, file: {:?}, line: {}, called: {:?}, method: {:?}, path: {:?}, in_path: &{:?}, upload: {}, found: {}, group: {:?}, group_order: {:?}, kind: {:?}, title: {:?}, description: {:?}, icon: {:?}, order: {}, columns: &[{}], confirm: {}, danger: {}, ability: {}, submit: {:?}, auto_load: {:?}, params: &[{}], call: {}, guard: {} }}",
+                    func.name, f.path, line, kind, method, path, endpoint.as_ref().map_or(vec![], |e| e.2.clone()), upload, found.is_some(), a.group, a.group_order, a.panel_type.unwrap_or(crate::compiler::AdminPanelType::Table).as_str(),
                     a.title.clone().unwrap_or_default(), a.description.clone().or_else(|| d.doc_summary.clone()).unwrap_or_default(), a.icon.clone().unwrap_or_default(),
-                    a.order, cols.join(", "), a.confirm.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.danger,
-                    a.ability.as_ref().map_or("None".into(), |c| format!("Some({:?})", c)), a.submit_label.clone().unwrap_or_default(), a.auto_load.unwrap_or(true), admin_params(func, &known.types, a.panel_type == Some(crate::compiler::AdminPanelType::ImportCsv)).join(", "), i, func.name, guard_text(d, &f.path)
+                    a.order, cols.join(", "), some(&a.confirm), a.danger, some(&a.ability), a.submit_label.clone().unwrap_or_default(), a.auto_load, params.join(", "), call, guard_text(d, &f.path)
                 ));
             }
             problems.extend(probs.into_iter().map(|p| (i, p)));
@@ -1327,6 +1493,7 @@ struct Spec {
     rpcs: Vec<String>,
     admin: Vec<String>,
     permissions: Vec<String>,
+    grants: Vec<String>,
     layouts: Vec<String>,
     outer: Vec<usize>,
     not_found: Option<String>,
@@ -1346,6 +1513,7 @@ impl Spec {
         s.push_str(&format!("    rpcs: &[{}],\n", self.rpcs.join(",\n        ")));
         s.push_str(&format!("    admin: &[{}],\n", self.admin.join(",\n        ")));
         s.push_str(&format!("    permissions: &[{}],\n", self.permissions.join(", ")));
+        s.push_str(&format!("    grants: &[{}],\n", self.grants.join(", ")));
         s.push_str(&format!("    channels: &{:?},\n", channels.iter().collect::<Vec<_>>()));
         s.push_str(&format!("    layouts: &[{}],\n    outer: &{:?},\n    not_found: {},\n    setup: SETUP,\n}};\n", self.layouts.join(", "), self.outer, opt(&self.not_found)));
         s.push_str("fn main() -> std::process::ExitCode {\n    lyn::rt::serve::main(&SPEC)\n}\n");

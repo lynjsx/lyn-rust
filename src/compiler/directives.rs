@@ -87,6 +87,27 @@ pub struct AdminDirective {
     pub ability: Option<String>,
     pub submit_label: Option<String>,
     pub auto_load: Option<bool>,
+    /// Where its tab stands, when no `register_group` says so
+    pub group_order: Option<i32>,
+}
+
+/// `#[field("role", label = "Role", options = "admin: Administrator, member")]`: what a field of the Admin Console's form
+/// is, when the parameter's name and type don't say it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldDirective {
+    pub name: String,
+    pub input: Option<String>,
+    pub label: Option<String>,
+    /// Each with its label
+    pub options: Vec<(String, String)>,
+    pub placeholder: Option<String>,
+    pub help: Option<String>,
+    pub default: Option<String>,
+    pub required: Option<bool>,
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub step: Option<String>,
+    pub rows: Option<u32>,
 }
 
 impl Default for AdminDirective {
@@ -105,6 +126,7 @@ impl Default for AdminDirective {
             ability: None,
             submit_label: None,
             auto_load: None,
+            group_order: None,
         }
     }
 }
@@ -132,6 +154,7 @@ pub struct FunctionDirectives {
     pub auth: Option<AuthDirective>,
     pub permissions: Vec<PermissionDirective>,
     pub admin: Option<AdminDirective>,
+    pub fields: Vec<FieldDirective>,
     pub rate_limit: Option<RateLimitDirective>,
     pub middlewares: Vec<String>,
     pub service: Option<String>,
@@ -254,6 +277,7 @@ fn parse_directive_line(out: &mut FunctionDirectives, rest: &str) {
                     Some("description") => adm.description = Some(v),
                     Some("icon") => adm.icon = Some(v),
                     Some("order") => adm.order = v.parse().unwrap_or(100),
+                    Some("group_order") | Some("grouporder") => adm.group_order = v.parse().ok(),
                     Some("columns") => adm.columns = Some(v),
                     Some("confirm") => adm.confirm = Some(v),
                     Some("danger") => adm.danger = matches!(v.to_ascii_lowercase().as_str(), "true" | "1"),
@@ -267,6 +291,29 @@ fn parse_directive_line(out: &mut FunctionDirectives, rest: &str) {
                 }
             }
             out.admin = Some(adm);
+        }
+        "field" => {
+            let mut f = FieldDirective::default();
+            for (k, v) in tokens {
+                match k.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("name") => f.name = v,
+                    Some("input") | Some("type") => f.input = Some(v),
+                    Some("label") => f.label = Some(v),
+                    Some("options") => {
+                        f.options = v.split(',').map(str::trim).filter(|o| !o.is_empty()).map(|o| o.split_once(':').map_or((o.to_string(), o.to_string()), |(v, l)| (v.trim().to_string(), l.trim().to_string()))).collect();
+                    }
+                    Some("placeholder") => f.placeholder = Some(v),
+                    Some("help") => f.help = Some(v),
+                    Some("default") => f.default = Some(v),
+                    Some("required") => f.required = Some(matches!(v.to_ascii_lowercase().as_str(), "true" | "1")),
+                    Some("min") => f.min = Some(v),
+                    Some("max") => f.max = Some(v),
+                    Some("step") => f.step = Some(v),
+                    Some("rows") => f.rows = v.parse().ok(),
+                    _ => {}
+                }
+            }
+            out.fields.push(f);
         }
         "ratelimit" | "rate_limit" => {
             let mut rl = RateLimitDirective::default();

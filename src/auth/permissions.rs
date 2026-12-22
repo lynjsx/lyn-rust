@@ -63,6 +63,23 @@ pub struct Permissions {
     inner: Arc<RwLock<RbacInner>>,
 }
 
+/// `orders.refund` as "Orders — Refund", when nothing says what a permission is called.
+pub fn humanize_key(key: &str) -> String {
+    if key == "*" {
+        return "Full Access (All Permissions)".into();
+    }
+    key.split(['.', ':']).filter(|p| !p.is_empty()).map(crate::admin::humanize).collect::<Vec<_>>().join(" — ")
+}
+
+/// The group of `orders.refund` is "Orders", when nothing says another.
+pub fn category_of(key: &str) -> String {
+    match key.find(['.', ':']) {
+        _ if key == "*" => "System".into(),
+        Some(at) if at > 0 => crate::admin::humanize(&key[..at]),
+        _ => "General".into(),
+    }
+}
+
 impl Permissions {
     pub fn new() -> Self {
         Self {
@@ -213,8 +230,8 @@ impl Permissions {
 
     pub fn define(&self, key: &str, label: &str, group: &str, description: &str, source_file: &str) {
         let mut g = self.inner.write().unwrap();
-        let lbl = if label.is_empty() { key.to_string() } else { label.to_string() };
-        let grp = if group.is_empty() { "General".to_string() } else { group.to_string() };
+        let lbl = if label.is_empty() { humanize_key(key) } else { label.to_string() };
+        let grp = if group.is_empty() { category_of(key) } else { group.to_string() };
         if let Some(db) = &g.db {
             let _ = db.execute(
                 "INSERT INTO lyn_permission_objects (perm_key, label, grp, description, source_file) VALUES (?, ?, ?, ?, ?) ON CONFLICT(perm_key) DO UPDATE SET label=excluded.label, grp=excluded.grp, description=excluded.description",

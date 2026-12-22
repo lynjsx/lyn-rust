@@ -22,7 +22,7 @@ use crate::http::app::App;
 use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::Response;
-use crate::http::security::is_dev_request_allowed_as;
+use crate::http::security::{is_dev_request_allowed_as, is_own_origin};
 use crate::json::Json;
 use crate::live::LiveHub;
 use crate::queue::{JobRecord, Queue};
@@ -139,8 +139,8 @@ impl Studio {
         if self.production || self.app.production || !is_dev_request_allowed_as(req, &self.app.studio_hosts) {
             return error(403, "Lyn Studio is restricted to localhost in development mode");
         }
-        if let Some(r) = other_origin(req) {
-            return r;
+        if !is_own_origin(req) {
+            return error(403, "Cross-origin requests to Lyn Studio are not allowed");
         }
         let sub = req.path.strip_prefix("/_lyn/studio").unwrap_or("");
         if sub.is_empty() || sub == "/" {
@@ -862,16 +862,6 @@ fn studio_call(req: &Request) -> Result<(), Refused> {
         return Err(no(403, "Cross-site requests to Lyn Studio are not allowed"));
     }
     Ok(())
-}
-
-/// The refusal of a request that another origin sent, such as a page on another port of this computer.
-fn other_origin(req: &Request) -> Option<Response> {
-    let origin = req.header("origin")?.trim().to_ascii_lowercase();
-    let (scheme, host) = origin.split_once("://").unwrap_or(("", ""));
-    let usual = if scheme == "https" { ":443" } else { ":80" };
-    let full = |h: &str| if h.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) && !h.ends_with(']') { h.to_string() } else { format!("{}{}", h, usual) };
-    let here = req.header("host").map(|h| h.trim().to_ascii_lowercase()).unwrap_or_default();
-    (host.is_empty() || here.is_empty() || full(host) != full(&here)).then(|| error(403, "Cross-origin requests to Lyn Studio are not allowed"))
 }
 
 /// Where `lynrs serve` notes how long the last build took.

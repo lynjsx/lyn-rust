@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::auth::AuthManager;
 use super::{object, Comp, Given, Here, HERE};
 pub use crate::admin::AdminParam;
-use crate::admin::{AdminGroupMeta, AdminItem, AdminOptions, AdminPanel};
+use crate::admin::{AdminAnswer, AdminItem, AdminOptions, AdminPanel, ItemMore, PermissionSource};
 use crate::auth::Permissions;
 use crate::cache::Cache;
 use crate::compiler::{AdminPanelType, LynConfig};
@@ -87,6 +87,17 @@ pub struct Rpc {
 pub struct Admin {
     pub name: &'static str,
     pub file: &'static str,
+    pub line: usize,
+    /// "endpoint" and "rpc", which the Console calls as everyone does, or "admin_rpc", which only it calls
+    pub called: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    /// The parts of the address
+    pub in_path: &'static [&'static str],
+    pub upload: bool,
+    /// Without `#[admin]`: by its address, name or folder
+    pub found: bool,
+    pub group_order: Option<i32>,
     pub group: &'static str,
     pub kind: &'static str,
     pub title: &'static str,
@@ -98,9 +109,10 @@ pub struct Admin {
     pub danger: bool,
     pub ability: Option<&'static str>,
     pub submit: &'static str,
-    pub auto_load: bool,
+    pub auto_load: Option<bool>,
     pub params: &'static [AdminParam],
-    pub call: fn(&Request, &Json) -> Result<Json, RpcError>,
+    /// Of an "admin_rpc"
+    pub call: Option<fn(&Request, &Json) -> Result<Json, RpcError>>,
     pub guard: Guard,
 }
 
@@ -111,6 +123,8 @@ pub struct Spec {
     pub admin: &'static [Admin],
     /// Key, label, group, description, file
     pub permissions: &'static [(&'static str, &'static str, &'static str, &'static str, &'static str)],
+    /// Where the code asks for permissions
+    pub grants: &'static [PermissionSource],
     /// Each with a function whose data it tells about
     pub channels: &'static [(&'static str, &'static str)],
     pub layouts: &'static [Layout],
@@ -200,8 +214,7 @@ impl Setup<'_> {
     /// `open_auth()` are there without it.
     pub fn users(&mut self, f: impl Fn() -> Vec<crate::admin::ConsoleUser> + Send + Sync + 'static) {
         let f: crate::dev::people::UserList = Arc::new(f);
-        self.users = Some(f.clone());
-        self.admin.set_users(move || f());
+        self.users = Some(f);
     }
     /// Names `#[service]` functions that may run twice, such as those that only read: when a copy of the service fails
     /// during such a call, another one gets it.
@@ -318,6 +331,19 @@ impl Shared {
         match &self.user {
             Some(f) => f(req),
             None => self.admin.identity(req).map(|_| ADMIN_USER.to_string()),
+        }
+    }
+
+    /// The app's own user: nobody, in an app that has none.
+    fn app_user(&self, req: &Request) -> Option<String> {
+        req.user_id.clone().or_else(|| req.acting_as().map(str::to_string)).or_else(|| self.user.as_ref()?(req))
+    }
+
+    /// Something of the Console is asked for at its own address, or as the function of a page: whoever signed in to the
+    /// Console is who asks, when the app doesn't know them.
+    fn from_console(&self, req: &mut Request) {
+        if req.user_id.is_none() && !self.inner {
+            req.user_id = self.user(req).or_else(|| self.admin.session_user(req));
         }
     }
 
@@ -676,7 +702,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let name = config.name.clone().or_else(|| env.get("APP_NAME")).filter(|n| !n.trim().is_empty());
 
     let admin = AdminPanel::new(AdminOptions {
-        title: env.get("APP_NAME").unwrap_or_else(|| "Admin".into()),
+        title: name.as_ref().map_or("Lyn Admin".into(), |n| format!("{} Admin", n)),
         prefix: "/_lyn/admin".into(),
         production,
         allow_loopback_dev: !production,
@@ -688,6 +714,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
     admin.attach_permissions(perms.clone());
+    admin.set_permission_sources(spec.grants.to_vec());
+    admin.set_hosts(host_names(&env.get("LYN_ADMIN_HOSTS").unwrap_or_default()));
+    if let Some(name) = env.get("LYN_ADMIN_EMAIL").or_else(|| env.get("LYN_ADMIN_USER")).filter(|n| !n.trim().is_empty()) {
+        admin.set_admin_name(name.trim());
+    }
     let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, cache: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new(), repeatable: Vec::new(), auth: None, users: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
@@ -733,6 +764,9 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         }
     }
     let (user, ability, db, queue, cache) = (setup.user.take(), setup.ability.take(), setup.db.take(), setup.queue.take(), setup.cache.take());
+    if let Some(db) = &db {
+        admin.use_database(db);
+    }
     let people = People { list: setup.users.take(), auth: setup.auth.take(), db: db.clone(), permissions: Some(perms.clone()) };
 
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
@@ -758,6 +792,9 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     if admin.own_ability().is_some() && sh.user.is_none() {
         return Err("admin_ability() asks for the app's users: say who they are with user()".into());
     }
+    admin.set_people(people.clone());
+    let s = sh.clone();
+    admin.set_who(move |req| s.app_user(req));
     let s = sh.clone();
     admin.set_asks(move |req, ability| s.has(req, ability));
     let s = sh.clone();
@@ -773,14 +810,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         });
     }
 
-    let mut groups: BTreeSet<String> = admin.groups();
+    let all = functions(spec);
     for a in spec.admin {
-        if groups.insert(a.group.into()) {
-            admin.register_group(AdminGroupMeta { name: a.group.into(), icon: String::new(), order: 100, description: String::new() });
-        }
-        let (call, name, s) = (a.call, a.name, sh.clone());
         admin.set_params(a.name, a.params.to_vec());
-        admin.register(AdminItem {
+        let s = sh.clone();
+        let item = AdminItem {
             id: a.name.into(),
             group: a.group.into(),
             panel_type: AdminPanelType::from_str(a.kind),
@@ -793,21 +827,29 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             danger: a.danger,
             ability: a.ability.map(Into::into),
             submit_label: a.submit.into(),
-            auto_load: a.auto_load,
-            kind: "admin_rpc".into(),
-            method: "POST".into(),
-            path: None,
+            auto_load: a.auto_load.unwrap_or(true),
+            kind: a.called.into(),
+            method: a.method.into(),
+            path: (!a.path.is_empty()).then(|| a.path.into()),
             fn_name: a.name.into(),
-            source: a.file.into(),
-            handler: Arc::new(move |req, args| match catch_unwind(AssertUnwindSafe(|| {
-                let req = &s.in_console(req);
-                s.check(&a.guard, name, req).map_err(|r| RpcError::new(r.status, r.message))?;
-                s.around_call(&a.guard, name, req, &|r| call(r, args))
-            })) {
-                Ok(r) => r.map_err(|e| if e.user_facing || !production { e.message } else { "Internal Server Error".into() }),
-                Err(_) => Err(format!("{}() panicked: the server's log says where", name)),
-            }),
-        });
+            source: format!("{}:{}", a.file, a.line),
+            handler: Arc::new(|_, _| Err("this has a function of its own".into())),
+        };
+        let more = ItemMore {
+            found: if a.found { "convention" } else { "attribute" },
+            attributes: all.iter().find(|f| f.name == a.name && f.file == a.file).map(|f| f.guards.clone()).unwrap_or_default(),
+            in_path: a.in_path.iter().map(|p| p.to_string()).collect(),
+            upload: a.upload,
+            group_order: a.group_order,
+            asks: a.guard.ability.or(a.guard.permissions.first().copied()).map(Into::into),
+            call: Some(Arc::new(move |req, args| {
+                catch_unwind(AssertUnwindSafe(|| run_for_console(&s, a, &mut s.in_console(req), args))).unwrap_or_else(|e| {
+                    let _ = failed(production, a.name, e);
+                    Err(RpcError::internal(format!("{}() panicked: the server's log says where", a.name)))
+                })
+            })),
+        };
+        admin.register_found(item, more);
     }
 
     for p in spec.pages {
@@ -831,6 +873,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     }
     for e in spec.endpoints {
         let s = sh.clone();
+        let of_console = spec.admin.iter().find(|a| a.name == e.name && a.file == e.file);
         app.add_route(Route {
             method: e.method.into(),
             pattern: e.path.into(),
@@ -840,6 +883,12 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
             permissions: e.guard.permissions.iter().map(|p| p.to_string()).collect(),
             middlewares: e.guard.middleware.iter().map(|m| m.to_string()).collect(),
             handler: Arc::new(move |req| {
+                if let Some(a) = of_console {
+                    s.from_console(req);
+                    if a.ability.is_some_and(|x| !s.has(req, x)) {
+                        return refuse(Refused { status: 403, message: "Forbidden", retry: 0 }, None, false);
+                    }
+                }
                 if let Err(r) = s.check(&e.guard, e.name, req) {
                     return refuse(r, None, false);
                 }
@@ -879,6 +928,11 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
                 // The process that signed the call has checked the rest
                 return if req.user_id.is_none() && (r.guard.auth || !r.guard.permissions.is_empty()) { Err(RpcError::unauthorized("Please sign in")) } else { call(req) };
             }
+            let mut of_console = None;
+            if req.user_id.is_none() && spec.admin.iter().any(|a| a.name == r.name && a.file == r.file) {
+                s.from_console(of_console.insert(req.clone()));
+            }
+            let req = of_console.as_ref().unwrap_or(req);
             s.check(&r.guard, r.name, req).map_err(|x| RpcError::new(x.status, x.message))?;
             s.around_call(&r.guard, r.name, req, &|req| match split.elsewhere(r.service) {
                 Some(mesh) => mesh.forward_rpc(r.service, r.name, args, req),
@@ -922,6 +976,35 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         }
     }
     Ok((app, Tools { queue, schedule }))
+}
+
+/// Runs a function for the Console, with the values of its form by their names.
+fn run_for_console(s: &Shared, a: &'static Admin, req: &mut Request, args: &Json) -> Result<AdminAnswer, RpcError> {
+    let here = |name: &str, file: &str| a.name == name && a.file == file;
+    // (an endpoint and a server function guard themselves; so does the page, when it calls them where they are)
+    if let Some(e) = s.spec.endpoints.iter().find(|e| here(e.name, e.file)) {
+        let given = args.as_object().unwrap_or_default();
+        let mut r = req.clone();
+        (r.method, r.path, r.body, r.query, r.form, r.files) = (e.method.into(), a.path.into(), Vec::new(), BTreeMap::new(), BTreeMap::new(), Vec::new());
+        r.params = given.iter().filter(|(k, _)| a.in_path.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.to_string_value())).collect();
+        let rest = given.iter().filter(|(k, v)| !a.in_path.contains(&k.as_str()) && !v.is_null());
+        if matches!(e.method, "GET" | "HEAD" | "DELETE") {
+            r.query = rest.map(|(k, v)| (k.clone(), if v.as_str().is_some() { v.to_string_value() } else { v.to_json_string() })).collect();
+        } else {
+            r.set_header("Content-Type", "application/json");
+            r.body = Json::Object(rest.cloned().collect()).to_json_string().into_bytes();
+        }
+        s.check(&e.guard, e.name, &r).map_err(|x| RpcError::new(x.status, x.message))?;
+        let call = |r: &mut Request| (e.call)(r).unwrap_or_else(|r| r);
+        return Ok(AdminAnswer::Response(s.around(&e.guard, e.name, &mut r, &call).unwrap_or_else(|| call(&mut r))));
+    }
+    s.check(&a.guard, a.name, req).map_err(|r| RpcError::new(r.status, r.message))?;
+    if let Some(r) = s.spec.rpcs.iter().find(|r| here(r.name, r.file)) {
+        let list: Vec<Json> = r.params.iter().map(|p| args.get(p).cloned().unwrap_or(Json::Null)).collect();
+        return s.around_call(&r.guard, r.name, req, &|req| (r.call)(req, &list)).map(AdminAnswer::Value);
+    }
+    let call = a.call.ok_or_else(|| RpcError::internal(format!("{} has no function", a.name)))?;
+    s.around_call(&a.guard, a.name, req, &|r| call(r, args)).map(AdminAnswer::Value)
 }
 
 /// The app's pages and functions, for Studio.
