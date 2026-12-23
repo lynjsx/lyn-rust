@@ -341,6 +341,76 @@ fn serve_starts_the_services_too() {
     }
 }
 
+/// A page of a table that is there leaves what nobody touched as it is: NULL, spaces, numbers of any size. And it says "saved"
+/// of nothing that the database refused.
+#[test]
+fn a_made_page_keeps_what_was_there() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("kept");
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
+        for k in ["LYN_ENV", "APP_ENV", "DB_PATH", "APP_KEY", "APP_SECRET", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
+            cmd.env_remove(k);
+        }
+        cmd.args(args);
+        cmd
+    };
+    assert!(run(&["new", dir.to_str().unwrap()]).output().unwrap().status.success());
+    std::fs::create_dir_all(dir.join("database")).unwrap();
+    let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
+    db.exec(
+        "CREATE TABLE ids (id INT PRIMARY KEY, a TEXT, big INTEGER); INSERT INTO ids VALUES (9007199254740993, 'x', NULL), (2, 'y', -9007199254740993);
+         CREATE TABLE guests (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone VARCHAR(20) UNIQUE, note TEXT, age INTEGER, weight REAL, vip BOOLEAN, born DATE, state TEXT NOT NULL DEFAULT 'new', nick TEXT NOT NULL DEFAULT '', seen DATETIME, big BIGINT NOT NULL DEFAULT 0);
+         INSERT INTO guests (id, name) VALUES (1, ' Ann ');
+         INSERT INTO guests VALUES (9007199254740993, 'Bo', '007', '', 0, 1.5, 0, '2026-01-02', 'old', 'b', 1700000000, 9223372036854775807);
+         CREATE TRIGGER no_dan BEFORE INSERT ON guests WHEN NEW.name = 'Dan' BEGIN SELECT RAISE(IGNORE); END;
+         CREATE TRIGGER still_dan BEFORE UPDATE ON guests WHEN NEW.name = 'Dan' BEGIN SELECT RAISE(IGNORE); END;
+         CREATE TRIGGER stays BEFORE DELETE ON guests WHEN OLD.id = 1 BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .unwrap();
+    let rows = || db.query_json("SELECT * FROM guests ORDER BY id", &[], 9, true).unwrap().0.iter().map(lyn::Json::to_json_string).collect::<Vec<_>>();
+    let before = rows();
+    for args in [&["make:crud", "guest"][..], &["make:crud", "ids"], &["check", "--full"]] {
+        let out = run(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+    let port = common::free_port();
+    let s = Server::wait_for(run(&["serve", "--no-hot", "--port", &port.to_string()]).current_dir(&dir), port).unwrap();
+    s.has("/guest", &["Ann", "<td>0</td>", "<td>1.5</td>", "9223372036854775807", "<td>1700000000</td>"]);
+    // A browser would round numbers past 2^53, and change another row
+    assert_eq!(s.rpc("save_id", r#"["2","z",""]"#, &[]).1, r#"{"ok":true,"result":[{"id":"9007199254740993","a":"x","big":""},{"id":"2","a":"z","big":""}]}"#);
+    assert_eq!(s.rpc("save_id", r#"["","new","-9007199254740995"]"#, &[]).1, r#"{"ok":true,"result":[{"id":"9007199254740994","a":"new","big":"-9007199254740995"},{"id":"9007199254740993","a":"x","big":""},{"id":"2","a":"z","big":""}]}"#);
+    assert_eq!(s.rpc("delete_id", r#"["9007199254740994"]"#, &[]).1.matches("\"id\"").count(), 2);
+    // What the page's form sends of rows that nobody changed
+    for args in [r#"["1"," Ann ","","","","",false,"","new","","","0"]"#, r#"["9007199254740993","Bo","007","","0","1.5",false,"2026-01-02","old","b","1700000000","9223372036854775807"]"#] {
+        let (status, said) = s.rpc("save_guest", args, &[]);
+        assert_eq!(status, 200, "{said}");
+    }
+    assert_eq!(rows(), before);
+    // A new one, a text that is emptied (two may be without a phone), and what must be there
+    assert_eq!(s.rpc("save_guest", r#"["","Cy","0123","","","",false,"","new","","","1"]"#, &[]).0, 200);
+    for id in ["\"9007199254740993\"", "\"9007199254740994\""] {
+        let (status, said) = s.rpc("save_guest", &format!(r#"[{id},"Cy","","","","",true,"","new","","","1"]"#), &[]);
+        assert_eq!(status, 200, "{said}");
+    }
+    let one = db.query_json("SELECT phone, note, age, weight, vip, born, seen, big FROM guests WHERE id > 1 ORDER BY id", &[], 9, true).unwrap().0;
+    assert_eq!(one.iter().map(lyn::Json::to_json_string).collect::<Vec<_>>(), [r#"{"phone":null,"note":"","age":null,"weight":null,"vip":1,"born":null,"seen":null,"big":1}"#, r#"{"phone":null,"note":null,"age":null,"weight":null,"vip":1,"born":null,"seen":null,"big":1}"#]);
+    for (args, status, why) in [
+        (r#"[""," ","","","","",false,"","new","","","1"]"#, 422, "Name is missing"),
+        (r#"["","Eve","","","","",false,""," ","","","1"]"#, 422, "State is missing"),
+        (r#"["","Eve","","","x","",false,"","new","","","1"]"#, 422, "Age is a whole number"),
+        (r#"["","Eve","","","","x",false,"","new","","","1"]"#, 422, "Weight is a number"),
+        (r#"["","Dan","","","","",false,"","new","","","1"]"#, 422, "The database didn't take it"),
+        (r#"["1","Dan","","","","",false,"","new","","","1"]"#, 404, "can't be changed"),
+    ] {
+        let r = s.rpc("save_guest", args, &[]);
+        assert!(r.0 == status && r.1.contains(why), "{args}: {r:?}");
+    }
+    let r = s.rpc("delete_guest", r#"["1"]"#, &[]);
+    assert!(r.0 == 404 && r.1.contains("can't be deleted"), "{r:?}");
+    assert_eq!((s.rpc("delete_guest", r#"["9007199254740993"]"#, &[]).0, rows().len()), (200, 2));
+}
+
 /// `lynrs new`, `lynrs make:crud`, `lynrs serve`: a page whose rows are in the database, for who may see it.
 #[test]
 fn a_made_page_keeps_its_rows() {
@@ -386,7 +456,7 @@ fn a_made_page_keeps_its_rows() {
     let port = common::free_port();
     let s = Server::wait_for(run(&["serve", "--no-hot", "--port", &port.to_string()]).current_dir(&dir), port).unwrap();
     let save = |args: &str| s.rpc("save_product", args, &[]);
-    assert_eq!(save(r#"[0," Tea ","","3","4.5",true,"2026-01-02"]"#), (200, r#"{"ok":true,"result":[{"id":1,"title":"Tea","note":"","pieces":3,"price":4.5,"in_stock":true,"since":"2026-01-02"}]}"#.into()));
+    assert_eq!(save(r#"[0," Tea ","","3","4.5",true,"2026-01-02"]"#), (200, r#"{"ok":true,"result":[{"id":1,"title":" Tea ","note":"","pieces":3,"price":4.5,"in_stock":true,"since":"2026-01-02"}]}"#.into()));
     for (args, no) in [(r#"[0,"","","3","4",true,""]"#, "Title is missing"), (r#"[0,"a","","x","4",true,""]"#, "Pieces is a whole number"), (r#"[0,"a","","3","inf",true,""]"#, "Price is a number"), (r#"[0,"a","","3","4",true,"soon"]"#, "Since is a date")] {
         let (status, said) = save(args);
         assert!(status == 422 && said.contains(no), "{args}: {said}");
@@ -398,11 +468,11 @@ fn a_made_page_keeps_its_rows() {
     assert_eq!((s.rpc("save_order", r#"[1,"","4","1"]"#, &[]).0, s.rpc("delete_order", "[1]", &[]).1), (200, r#"{"ok":true,"result":[]}"#.into()));
     assert!(s.rpc("save_node", r#"[0,"a","1","b","c","d","1.5"]"#, &[]).1.contains(r#""rows":"a","editing":1,"clear":"b""#));
     let land = |f: &str, args: &str| s.rpc(f, args, &[]);
-    assert_eq!(land("save_land", r#"["","SE"," Sweden",true]"#), (200, r#"{"ok":true,"result":[{"id":"NO","name":"Norway","eu":false},{"id":"SE","name":"Sweden","eu":true}]}"#.into()));
+    assert_eq!(land("save_land", r#"["","SE"," Sweden",true]"#), (200, r#"{"ok":true,"result":[{"id":"NO","name":"Norway","eu":false},{"id":"SE","name":" Sweden","eu":true}]}"#.into()));
     assert!(land("save_land", r#"["","SE","Sweden",true]"#).1.contains("There is one with this Group already"));
     assert!(land("save_land", &format!(r#"["","{}","Sweden",true]"#, "é".repeat(256))).1.contains("Group is too long"));
     assert_eq!((land("save_land", r#"["FI","","Finland",true]"#).0, land("save_land", "[0,1,2,3]").0), (404, 422));
-    assert_eq!(land("save_land", r#"["NO","XX","Noreg <3",false]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false},{"id":"SE","name":"Sweden","eu":true}]}"#);
+    assert_eq!(land("save_land", r#"["NO","XX","Noreg <3",false]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false},{"id":"SE","name":" Sweden","eu":true}]}"#);
     assert_eq!(land("delete_land", r#"["SE"]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false}]}"#);
     s.has("/land", &["<th>Group</th>", "<td>NO</td>", "<td>Noreg &lt;3</td>"]);
     assert_eq!(land("save_order_item", r#"[0,"tea"]"#).1, r#"{"ok":true,"result":[{"id":8,"name":"tea"},{"id":7,"name":"cup"}]}"#);
@@ -430,8 +500,8 @@ fn a_made_page_keeps_its_rows() {
     // A table that is there gives the fields, but not those that nobody should see
     let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     db.exec("CREATE TABLE members (id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, age INTEGER, api_token TEXT, created_at TEXT)").unwrap();
-    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT 'none', remember_token TEXT)").unwrap();
-    db.exec("INSERT INTO users VALUES (1, 'ann@example.com', '$2y$12$hash-of-ann', 'token-of-ann')").unwrap();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT 'none', remember_token TEXT, role TEXT NOT NULL DEFAULT 'member-as-ann')").unwrap();
+    db.exec("INSERT INTO users (id, email, password_hash, remember_token) VALUES (1, 'ann@example.com', '$2y$12$hash-of-ann', 'token-of-ann')").unwrap();
     db.exec("CREATE TABLE logins (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL)").unwrap();
     drop(db);
     assert!(says(&["make:crud", "member", "name"]).1.contains("is there already"));
@@ -442,9 +512,9 @@ fn a_made_page_keeps_its_rows() {
     assert!(std::fs::read_to_string(dir.join("ui/pages/login.lynrs")).unwrap().contains("password_hash (can't be empty)"));
     let (fine, said) = says(&["make:crud", "member"]);
     let page = std::fs::read_to_string(dir.join("ui/pages/member.lynrs")).unwrap();
-    assert!(page.contains("// Left out, as they hold secrets: api_token\n"), "{page}");
+    assert!(page.contains("// Left out, as they hold secrets or rights: api_token\n"), "{page}");
     let page = page.split_once("#[derive").unwrap().1;
-    assert!(fine && !said.contains(".sql") && page.contains("pub age: i64") && !page.contains("token") && !page.contains("created_at"), "{said}");
+    assert!(fine && !said.contains(".sql") && page.contains("pub age: Option<i64>") && !page.contains("token") && !page.contains("created_at"), "{said}");
     let (fine, said) = says(&["check", "--full"]);
     assert!(fine, "{said}");
     // The browser gets a page's own columns: not in the page, in its data, or in what its functions answer
@@ -459,7 +529,7 @@ fn a_made_page_keeps_its_rows() {
     ];
     for (i, (status, head, body)) in answers.iter().enumerate() {
         assert!(*status == 200 && body.contains("ann@example."), "{i}: {status} {body}");
-        for secret in ["hash-of-ann", "token-of-ann", "password_hash", "remember_token"] {
+        for secret in ["hash-of-ann", "token-of-ann", "member-as-ann", "password_hash", "remember_token", "role"] {
             assert!(!body.contains(secret) && !head.contains(secret), "{i}: {secret}: {body}");
         }
     }
