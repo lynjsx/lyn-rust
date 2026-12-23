@@ -573,7 +573,7 @@ mod tests {
         let all = s.tasks();
         let key = &task_keys(["digest"].into_iter())[0];
         let running = || store.runs().get(key).is_some_and(|r| r.running);
-        // Somebody holds the list of last runs, so an end takes a tenth of a second to be noted. In that time the task is free
+        // Somebody holds the list of last runs, so an end takes half a second to be noted. In that time the task is free
         store.runs_folder().unwrap();
         let list = lock::lock_file(&dir.join("studio/schedule.lock")).unwrap();
         assert!(lock::alone(&list));

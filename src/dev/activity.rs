@@ -10,14 +10,14 @@
 //!   copied to a server would go on collecting mail there;
 //! - the process is the app's server or one of its commands (`keep_in`), not a test run.
 //!
-//! Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than 100 ms.
+//! Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than half a second.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{lock, mask};
 use crate::http::middleware::now_unix;
@@ -32,6 +32,8 @@ const BODY_BYTES: usize = 256 * 1024;
 const CHARACTERS: usize = 1000;
 const ITEMS: usize = 100;
 /// Why a run failed whose process is gone.
+/// How long the end of a run waits for the list: enough on a busy computer
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 const DIED: &str = "The task's process ended before it finished";
 
 /// The store of this process, when it is one that keeps.
@@ -261,11 +263,10 @@ impl ActivityStore {
 
     fn remember(&self, runs: BTreeMap<String, Last>, tasks: &[String]) {
         let Ok(file) = lock::lock_file(&self.dir.join("schedule.lock")) else { return };
-        let mut tries = 0;
+        let begun = Instant::now();
         while !lock::alone(&file) {
-            tries += 1;
-            if tries > 20 {
-                return; // the task isn't held up for this
+            if begun.elapsed() >= LOCK_WAIT {
+                return; // the task isn't held up for longer
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -543,5 +544,15 @@ mod tests {
         let (run, at) = (s.run_started(&keys[1]).unwrap(), std::time::Instant::now());
         s.run_ended(run, Some(1.0), None, &keys);
         assert!(at.elapsed() < Duration::from_secs(2) && !s.runs().contains_key(&keys[1]));
+        // Somebody has it for a moment: the end is noted all the same
+        let run = s.run_started(&keys[1]).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                lock::give_back(held);
+            });
+            s.run_ended(run, Some(1.0), None, &keys);
+        });
+        assert!(s.runs().contains_key(&keys[1]));
     }
 }
