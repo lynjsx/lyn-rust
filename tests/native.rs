@@ -244,6 +244,45 @@ fn the_admin_callback_keeps_ordinary_users_out() {
     }
 }
 
+/// What a visitor typed or chose in a page before its scripts ran stays, when the server wrote the input for the same value.
+#[test]
+fn what_was_typed_before_the_scripts_ran() {
+    let changes = [
+        ("typed-before.js", "../../src/Testing/js/fake-dom.js", "./fake-dom.js"),
+        ("typed-before.js", "querySelector('[data-pe-id]')", "querySelector('[data-pe-comp=\"Typed\"]')"), // (its layout has a state too)
+        // Lyn-Rust's blocks have no templates to copy: both keep the elements of the server
+        ("typed-before.js", r"['C:\\fakepath\\a.txt', '']", r"['C:\\fakepath\\a.txt', 'C:\\fakepath\\a.txt']"),
+    ];
+    let Some(dir) = common::cases_of_pages("typed", &changes) else { return };
+    let s = Server::start(APP, &[]);
+    // The runtime is in the pages, instead of its address; without the part that opens other pages, which asks for a `location`
+    let save = |path: &str, file: &str| {
+        let (status, mut page) = s.get(path);
+        assert_eq!(status, 200, "{path}: {page}");
+        while let Some(at) = page.find("<script src=\"") {
+            let end = at + page[at..].find("</script>").unwrap() + "</script>".len();
+            let from = page[at..end].split('"').nth(1).unwrap().replace("&amp;", "&");
+            let (status, code) = s.get(&from);
+            assert_eq!(status, 200, "{from}");
+            page.replace_range(at..end, &if from.contains("nav.js") { String::new() } else { format!("<script>{}</script>", code.replace("</script", "<\\/script")) });
+        }
+        std::fs::write(dir.join(file), &page).unwrap();
+        page
+    };
+    let page = save("/typed", "page.html");
+    assert!(page.contains(r#"<input id="keep-text" value="saved""#), "{page}");
+    let areas = save("/typed/area", "areas.html");
+    let text = "\n\n Two &lt;lines&gt;\nof &quot;text&quot; &amp; é🫖</textarea>";
+    assert!(areas.matches(text).count() == 2 && areas.contains("<textarea id=\"yes\">1</textarea>") && areas.contains("<option value=\"m\" selected>"), "{areas}");
+    let doms: &[&str] = if common::has_jsdom() { &["fake", "jsdom"] } else { &["fake"] };
+    for dom in doms {
+        for case in ["inputs", "untouched", "typed", "reported", "chosen", "anotherState", "anotherChoice", "chosenFile"] {
+            assert_eq!(common::node(&dir, &["typed-before.js", "page.html", case, dom], &[]), (true, format!("{case}: ok\n")), "{dom}");
+        }
+        assert_eq!(common::node(&dir, &["areas.js", "areas.html", dom], &[]), (true, "ok\n".into()), "{dom}");
+    }
+}
+
 fn cli(args: &[&str]) -> (u8, String) {
     let mut out = Vec::new();
     let all: Vec<String> = std::iter::once("lynrs").chain(args.iter().copied()).map(str::to_string).collect();

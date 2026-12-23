@@ -695,9 +695,10 @@ mod app {
             let (status, head, b) = s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", JSON], &format!(r#"{{"email":"{name}","password":"{password}"}}"#));
             assert_eq!(status, 200, "{b}");
             assert!(header(&head, "Set-Cookie").unwrap().contains("HttpOnly"));
-            // (signing in to the Console signs in to the app too)
+            // (and nobody is signed in to the app by that)
             let all: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("Set-Cookie: ")).map(|c| c.split(';').next().unwrap()).collect();
-            format!("Cookie: {}", all.join("; "))
+            assert!(all.len() == 1 && all[0].starts_with("lyn_admin"), "{all:?}");
+            format!("Cookie: {}", all[0])
         }
         fn new(s: &'a Server, name: &str, password: &str) -> Self {
             Self(s, Self::sign_in(s, name, password))

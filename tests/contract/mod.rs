@@ -140,7 +140,7 @@ pub fn actions() -> Vec<String> {
 
 #[test]
 fn an_answer_that_is_almost_right_is_wrong() {
-    assert!(actions().len() == 39 && actions().contains(&"queue/work".to_string()));
+    assert!(actions().len() == 52 && actions().contains(&"queue/work".to_string()));
     let is = |action: &'static str, text: &str| {
         let v = Json::parse(text).unwrap();
         std::panic::catch_unwind(move || check(action, &v)).map_err(|e| e.downcast_ref::<String>().unwrap().lines().next().unwrap().to_string())

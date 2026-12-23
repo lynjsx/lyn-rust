@@ -210,7 +210,8 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
             }
         }
     } else if let Some(cl_str) = req.header("content-length") {
-        let Ok(cl) = cl_str.trim().parse::<usize>() else {
+        // (digits alone: `parse` would take a sign too)
+        let Some(cl) = cl_str.parse::<usize>().ok().filter(|_| cl_str.bytes().all(|b| b.is_ascii_digit())) else {
             let _ = stream.write_all(&Response::text(400, "Invalid Content-Length").to_http1_bytes());
             return;
         };
@@ -263,8 +264,8 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
         if !size_line.ends_with('\n') {
             return Err(400);
         }
-        let hex = size_line.trim().split(';').next().unwrap_or("");
-        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| 400u16)?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|b| b.is_ascii_hexdigit())).ok_or(400u16)?;
         if chunk_len == 0 {
             let mut trailer = String::new();
             let _ = reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut trailer);
@@ -314,13 +315,17 @@ mod tests {
         }
         // Sizes of chunks: more than there is room for, more than a number can say, none, and a line without an end
         let chunked = |body: &str| asked(server.addr, &format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{body}"));
-        for (body, status) in [("1\r\na\r\nffffffffffffffff\r\n", 413), ("fffffffffffffffff\r\n", 400), ("-1\r\n", 400), (&"0".repeat(5000), 400)] {
+        for (body, status) in [("1\r\na\r\nffffffffffffffff\r\n", 413), ("fffffffffffffffff\r\n", 400), ("-1\r\n", 400), ("+1\r\na\r\n0\r\n\r\n", 400), (&"0".repeat(5000), 400)] {
             for _ in 0..3 {
                 assert!(ok());
                 let r = chunked(body);
                 assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
             }
         }
-        assert!(ok() && chunked("2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").ends_with("\r\n\r\n3"));
+        for (length, status) in [("3", 200), ("+3", 400), ("-3", 400), ("0x3", 400), ("3.0", 400), ("", 400), ("99999999999999999999", 400), ("18446744073709551615", 413)] {
+            let r = asked(server.addr, &format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\nabc"));
+            assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{length}: {r}");
+        }
+        assert!(ok() && chunked("2 ;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").ends_with("\r\n\r\n3"));
     }
 }

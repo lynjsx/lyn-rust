@@ -48,6 +48,57 @@ pub fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// The app in a folder of this test's own, with this `.env`, and its program.
+pub fn app_in(app: &'static str, folder: &str, env: &str) -> (PathBuf, &'static Path) {
+    let (from, exe) = program(app);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
+    let _ = std::fs::remove_dir_all(&dir);
+    copy(from, &dir);
+    std::fs::write(dir.join(".env"), env).unwrap();
+    (dir, exe)
+}
+
+/// The cases of `tests/js`, which are lyn-php's files as they are (but for areas.js), in a folder of their own: `changes` says where this
+/// port's words are others, (file, what it says, what it says here). Each is somewhere in its file, or it was changed there.
+/// None: there is no Node here (GitHub's systems have it).
+pub fn cases_of_pages(folder: &str, changes: &[(&str, &str, &str)]) -> Option<PathBuf> {
+    if Command::new("node").arg("--version").output().is_err() {
+        assert!(std::env::var_os("CI").is_none(), "CI has Node");
+        eprintln!("skipped: there is no node");
+        return None;
+    }
+    let (from, dir) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js"), Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let name = e.file_name().into_string().unwrap();
+        let mut code = std::fs::read_to_string(e.path()).unwrap();
+        for (_, theirs, ours) in changes.iter().filter(|(file, ..)| *file == name) {
+            assert!(code.contains(theirs), "{name} says no more: {theirs}");
+            code = code.replace(theirs, ours);
+        }
+        std::fs::write(dir.join(name), code).unwrap();
+    }
+    Some(dir)
+}
+
+/// jsdom, a browser's own rules for reading HTML (`npm ci --ignore-scripts`); CI has it.
+pub fn has_jsdom() -> bool {
+    let there = Path::new(env!("CARGO_MANIFEST_DIR")).join("node_modules/jsdom").is_dir();
+    assert!(there || std::env::var_os("CI").is_none(), "CI has jsdom: npm ci --ignore-scripts");
+    if !there {
+        eprintln!("without jsdom: npm ci --ignore-scripts");
+    }
+    there
+}
+
+/// Runs a script of `cases_of_pages`: whether it went well, and what it printed.
+pub fn node(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("node_modules");
+    let out = Command::new("node").current_dir(dir).args(args).env("NODE_PATH", modules).envs(env.iter().copied()).output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -93,6 +144,11 @@ impl Server {
             cmd.env_remove(k);
         }
         Self::wait_for(cmd.envs(env.iter().copied()), port) // (None: the port was taken)
+    }
+
+    /// The app in a folder of its own.
+    pub fn start_in(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Self {
+        (0..5).find_map(|_| Self::try_start(dir, exe, env)).expect("the app starts")
     }
 
     /// Runs a command that serves on a port, and waits until it does.

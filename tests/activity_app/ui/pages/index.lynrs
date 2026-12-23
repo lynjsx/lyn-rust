@@ -1,0 +1,35 @@
+use crate::bootstrap::{later, parts, send};
+
+pub fn count() -> i64 {
+    parts().db.scalar_int("SELECT COUNT(*) FROM orders", &[]).unwrap_or(-1)
+}
+
+pub fn mail(kind: String) -> String {
+    send(&kind).err().unwrap_or("sent".into())
+}
+
+pub fn mail_later(kind: String) -> Result<i64, String> {
+    later(&kind)
+}
+
+pub fn tell(channel: String, times: i64) -> i64 {
+    for n in 0..times {
+        parts().live.publish(&channel, Json::from_pairs([("n", Json::Int(n))]));
+    }
+    times
+}
+
+#[route("GET", "/")]
+pub fn Home() -> Node {
+    let mut said = state("");
+    let n: i64 = live("orders", count());
+    return (
+        <main>
+            <h1>Orders</h1>
+            <p>{n} {said}</p>
+            <button onClick={|| said = mail("plain")}>Mail</button>
+            <button onClick={|| mail_later("plain")}>Later</button>
+            <button onClick={|| tell("orders", 1)}>Tell</button>
+        </main>
+    );
+}

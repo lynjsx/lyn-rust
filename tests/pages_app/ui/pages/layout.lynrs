@@ -1,0 +1,4 @@
+pub fn Layout(children: Node) -> Node {
+    let mut cart: i64 = context("cart");
+    return (<main><span>{cart}</span>{children}</main>);
+}

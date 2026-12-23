@@ -188,7 +188,8 @@ s.admin_login(|name, password| {                        // the Console's sign-in
 });
 ```
 
-With `admin_login` and with an account, the Console's functions run for that user, who is signed in to an app with `s.open_auth()` too.
+With `admin_login` and with an account, the Console's functions and endpoints run for that user, or for the one who is signed in to the app in the same browser. Signing in to the
+Console signs nobody in to the app; signing out ends both.
 
 In development, the sign-in page lists the administrators' accounts of `s.open_auth()`, for signing in with one click and without a password. Production has no such list, and refuses the call behind it. As it asks for no password, it is only for you, at this computer:
 

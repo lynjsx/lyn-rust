@@ -375,13 +375,7 @@ impl AdminPanel {
         session.expires_at = now_unix() + ADMIN_SESSION_TTL_SECS;
         let mut res = Response::json(200, &Json::from_pairs([("ok", Json::Bool(true)), ("user", session.to_json())]));
         let _ = res.set_cookie(ADMIN_SESSION_COOKIE, &token, &self.cookie(req, ADMIN_SESSION_TTL_SECS as i64));
-        // They are signed in to the app too: its own endpoints and server functions ask for that
-        let auth = self.people.read().held().auth.clone();
-        if let Some((a, id)) = auth.zip(session.user.as_ref()).filter(|(a, id)| a.find_user(id).is_some()) {
-            if let Err(e) = a.login(id, req.is_https, &mut res) {
-                eprintln!("[lyn] {} isn't signed in to the app: {}", id, e);
-            }
-        }
+        // (of the Console alone: it signs nobody in to the app, see `Shared::from_console` for what is called from there)
         self.sessions.put(&token, session);
         res
     }
@@ -401,6 +395,7 @@ impl AdminPanel {
         }
         let mut res = Response::json_raw(200, r#"{"ok":true}"#);
         let _ = res.set_cookie(ADMIN_SESSION_COOKIE, "", &self.cookie(req, 0));
+        // (the app's own session too: with an ability it may be what opens the Console)
         if let Some(a) = self.people.read().held().auth.as_ref() {
             a.logout(req, &mut res);
         }
