@@ -661,6 +661,28 @@ mod tests {
         assert!(a.user(&Request::new("GET", "/")).is_none());
     }
 
+    /// A right password isn't called wrong because the database can't say, and nobody is half signed in.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn signing_in_without_the_database() {
+        let db = crate::db::Connection::open_memory().unwrap();
+        let mut a = AuthManager::with_database(SECRET, false, &db).unwrap();
+        a.password_rounds = 1000;
+        a.create_user_with_password("1", "ann@lyn.test", "", "correct horse", vec![]).unwrap();
+        let sign_in = |password: &str| a.sign_in(&Request::new("POST", "/"), "ann@lyn.test", password).map(|u| u.id).map_err(|e| (e.status, e.message));
+        let away = Err((503, "Signing in doesn't work at the moment. Please try again later".to_string()));
+        assert_eq!((sign_in("correct horse"), sign_in("wrong").map_err(|e| e.0)), (Ok("1".into()), Err(401)));
+        for (breaks, mends) in [
+            ("ALTER TABLE users RENAME COLUMN password_hash TO away", "ALTER TABLE users RENAME COLUMN away TO password_hash"),
+            ("ALTER TABLE _lyn_sessions RENAME TO away", "ALTER TABLE away RENAME TO _lyn_sessions"),
+        ] {
+            db.exec(breaks).unwrap();
+            assert_eq!(sign_in("correct horse"), away, "{breaks}");
+            db.exec(mends).unwrap();
+        }
+        assert_eq!(sign_in("correct horse"), Ok("1".into()));
+    }
+
     /// A request with the cookies that the answer to the last one set.
     fn next(req: &mut Request) -> Request {
         let mut res = Response::text(200, "");

@@ -574,6 +574,16 @@ fn accounts_of_a_table() {
     assert_eq!(j["currentUser"].to_json_string(), r#"{"id":"2","name":null,"email":null,"role":null}"#);
     db.exec("DROP TABLE users; CREATE TABLE users (name TEXT)").unwrap();
     assert_eq!(get(&s, "impersonation").1["accounts"].to_json_string(), "[]", "a table without ids has no accounts to be");
+    // Accounts that can't be read aren't taken for none
+    db.exec("DROP TABLE users").unwrap();
+    s.people.auth = Some(crate::auth::AuthManager::with_database("0123456789abcdef0123456789abcdef", false, &db).unwrap());
+    let act = |s: &Studio, who: &str| { let a = post(s, "impersonation/start", who); (a.0, said(&a).to_string()) };
+    let nobody = |who: &str| (404, format!("There is no account {who}"));
+    assert_eq!((act(&s, r#"{"id":"1"}"#), act(&s, r#"{"email":"a@b.c"}"#)), (nobody("\"1\""), nobody("\"a@b.c\"")));
+    db.exec("ALTER TABLE users RENAME COLUMN password_hash TO away").unwrap();
+    for who in [r#"{"id":"1"}"#, r#"{"email":"a@b.c"}"#] {
+        assert_eq!(act(&s, who), (503, crate::admin::CLOSED.to_string()), "{who}");
+    }
 }
 
 /// "Stop" also ends what the app itself began in its session, or else the session.
