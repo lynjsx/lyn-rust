@@ -638,6 +638,7 @@ fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
 
     #[test]
     fn lsp_handles_initialize_diagnostics_and_symbols() {
@@ -667,7 +668,7 @@ mod tests {
 
     #[test]
     fn rustc_says_what_lyn_does_not() {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp rustc {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = Temp::new("lyn lsp rustc");
         std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
         std::fs::write(dir.join("lyn.json"), "{}").unwrap();
         let clean = "pub fn Index() -> Node {\n    let mut n = state(0);\n    let total = n * 2;\n    return (<div><p>{total}</p><button onClick={|| n += 1}>add</button></div>);\n}\n";
@@ -716,12 +717,11 @@ mod tests {
         open(&mut srv, clean);
         assert!(inbox.recv_timeout(QUIET * 10).is_err());
         drop(srv);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn lsp_says_what_a_name_is_and_where_it_comes_from() {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = Temp::new("lyn lsp");
         std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
         std::fs::write(dir.join("lyn.json"), "{}").unwrap();
         std::fs::write(dir.join("ui/shop.lynrs"), "#[derive(Clone)]\npub struct Tea {\n    pub id: i64,\n}\n\n// What is in stock\n#[auth]\npub fn teas(most: i64) -> Vec<Tea> { vec![] }\n\nfn secret() -> i64 { 1 }\n").unwrap();
@@ -748,12 +748,11 @@ mod tests {
         let there = ask("textDocument/definition", 2, "teas");
         assert_eq!((there[0]["uri"].as_str().unwrap(), there[0]["range"]["start"]["line"].as_i64()), (uri("ui/shop.lynrs").as_str(), Some(7)));
         assert_eq!(ask("textDocument/definition", 4, "n}")[0]["range"]["start"]["line"].as_i64(), Some(3));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A project in a new temporary folder, with `ui/pages/index.lynrs`: its folder, the page and its URI.
-    fn project(name: &str, page: &str) -> (PathBuf, PathBuf, String) {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp {} {}", name, crate::crypto::random_hex(6).unwrap()));
+    fn project(name: &str, page: &str) -> (Temp, PathBuf, String) {
+        let dir = Temp::new(&format!("lyn lsp {name}"));
         std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
         std::fs::write(dir.join("lyn.json"), "{}").unwrap();
         let file = dir.join("ui/pages/index.lynrs");
@@ -842,14 +841,13 @@ mod tests {
         assert_eq!(crate::native::run::rust_errors(&outside, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
         std::fs::write(dir.join("lyn.json"), "{ not json").unwrap();
         assert_eq!(crate::native::run::rust_errors(&file, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The server's flow around the checks: change, close, a check that can't run.
     #[test]
     fn checks_follow_changes_and_closes() {
         let undefined = CLEAN.replace("n * 2", "nosuchvar * 2");
-        let (dir, _, uri) = project("flow", CLEAN);
+        let (_dir, _, uri) = project("flow", CLEAN);
         let (out, inbox) = mpsc::channel();
         let mut srv = LspServer::with_host_checks(out);
         let open = |srv: &mut LspServer, text: &str| {
@@ -898,13 +896,12 @@ mod tests {
         open(&mut srv, &undefined.replace("nosuchvar", "nosuchva2"));
         assert!(inbox.recv_timeout(QUIET * 10).is_err());
         drop(srv);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The protocol's other requests, and the frames of stdio.
     #[test]
     fn the_protocols_other_requests() {
-        let (dir, _, uri) = project("requests", CLEAN);
+        let (_dir, _, uri) = project("requests", CLEAN);
         let mut srv = LspServer::default();
         let ask = |srv: &mut LspServer, method: &str, params: Json| {
             srv.handle_message(&Json::from_pairs([("jsonrpc", Json::from("2.0")), ("id", Json::Int(7)), ("method", Json::from(method)), ("params", params)])).remove(0)
@@ -946,6 +943,5 @@ mod tests {
         let mut written = Vec::new();
         write_lsp_message(&mut written, &Json::from_pairs([("id", Json::Int(3))])).unwrap();
         assert_eq!(String::from_utf8(written).unwrap(), "Content-Length: 8\r\n\r\n{\"id\":3}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

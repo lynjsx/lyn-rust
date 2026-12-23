@@ -888,13 +888,13 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
 
     /// What isn't the project's own gets so much time and no more.
     #[cfg(unix)]
     #[test]
     fn a_program_that_doesnt_end() {
-        let dir = std::env::temp_dir().join(format!("lyn run é {}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Temp::new("lyn run é");
         let limits = |time: u64, bytes: u64| Limits { time: Duration::from_millis(time), bytes, memory: 1 << 40 };
         let ran = |script: &str, time: u64, bytes: u64| output(Command::new("sh").args(["-c", script]).current_dir(&dir), limits(time, bytes));
         // Whoever a program started is gone with it: this one would say so later
@@ -946,12 +946,11 @@ mod tests {
     /// A file that isn't one of the project's sources is read with them.
     #[test]
     fn a_file_outside_the_sources_is_checked_with_them() {
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn check outside {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = Temp::new("lyn check outside");
         fs::create_dir_all(dir.join("ui/pages")).unwrap();
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node {\n    return (<p>hi</p>);\n}\n").unwrap();
         let found = check_file(&dir.join("notes.lynrs"), "pub fn Bad() -> Node {\n    return (<div html={x}><span>bad</span></div>);\n}\n");
         assert_eq!(found.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), ["LYNRS002"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

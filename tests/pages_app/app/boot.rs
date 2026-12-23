@@ -71,7 +71,7 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
 
     s.schedule.call("clean-up", "0 3 * * *", true, || Ok(()))?;
     s.schedule.call("report", "0 0 31 2 *", false, || Err("No space left".into()))?;
-    s.schedule.call("odd", "59 23 1-7 */3 1", false, || Ok(()))?;
+    s.schedule.daily_at("odd", 24, 0, || Ok(())); // (24 is no hour: it is there with that problem)
     s.middleware_everywhere(|req, next| next(req));
     s.context("cart", |_| 0i64);
     s.admin.register_group(AdminGroupMeta { name: "Cards".into(), icon: "tasks".into(), order: 1, description: "Every card".into() });

@@ -25,6 +25,14 @@ pub fn did(what: &str) -> Result<(), String> {
     std::fs::File::options().create(true).append(true).open("effects.txt").and_then(|mut f| writeln!(f, "{what}")).map_err(|e| e.to_string())
 }
 
+fn wait(which: &str) -> Result<(), String> {
+    did(&format!("began{which}"))?;
+    while !std::path::Path::new("go").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    did(&format!("waited{which}"))
+}
+
 /// Sends a mail of a kind: what the caller hears.
 pub fn send(kind: &str) -> Result<(), String> {
     let log = Mailer::log_to("storage/mail.log");
@@ -74,13 +82,9 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
             }
             did("cleans up too much")
         });
-        t.every_minute("waits", || {
-            did("began")?;
-            while !std::path::Path::new("go").exists() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            did("waited")
-        });
+        t.every_minute("waits", || wait(""));
+        // (one that may run several times at once: only Run now has a lock for it)
+        t.call("waits too", "0 0 31 2 *", false, || wait(" too"))?;
         t.every_minute("leaves a transaction", || parts().db.exec("BEGIN; INSERT INTO orders (title) VALUES ('half')"));
     }
     t.every_minute("twin", || did("first twin"));

@@ -13,11 +13,11 @@ use crate::db::SqlValue;
 use crate::http::outbound::{OutboundClient, OutboundResponse};
 use crate::http::Cors;
 use crate::queue::DispatchOptions;
+use crate::temp::Temp;
 
 /// A folder for an app, with letters in its name that a path can have.
-fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lyn studio é🫖 {} {}", name, std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+fn folder(name: &str) -> Temp {
+    let dir = Temp::new(&format!("lyn studio é🫖 {name}"));
     fs::create_dir_all(dir.join("ui/pages")).unwrap();
     dir
 }
@@ -104,7 +104,6 @@ fn an_app_with_nothing() {
         assert_eq!((a.0, said(&a)), (400, "Database is not connected"), "{action}");
     }
     assert_eq!(post(&s, "env/reveal", r#"{"key":"HOME"}"#).0, 404, "the process's own aren't shown");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The database that lyn.json names is there without the setup opening it, and never made by looking.
@@ -128,7 +127,6 @@ fn the_database_of_lyn_json() {
     assert_eq!((m["connected"].as_bool(), m["migrations"].to_json_string().as_str()), (Some(true), "[]"));
     assert_eq!(post(&s, "migrations/run", "").1["applied"].to_json_string(), "[]");
     assert_eq!(post(&s, "migrations/rollback", "").1["rolledBack"].to_json_string(), "[]");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- What is sent ------------------------------------------------------------------------------------------------------
@@ -181,7 +179,6 @@ fn bodies_of_any_kind() {
         assert!(a.0 == 422 && said(&a).contains("\"commit\""), "{commit}");
     }
     assert_eq!(s.handle_http(&request("HEAD", "queue/work", &[], b"")).status, 405);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -200,7 +197,6 @@ fn only_for_this_computer() {
     assert!(r.status == 403 && r.body_string().contains("only shows this page inside Studio"), "{}", r.body_string());
     s.production = true;
     assert_eq!((get(&s, "overview").0, s.handle_http(&Request::new("GET", "/_lyn/studio")).status), (403, 403));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// What `.env` has comes back as it was, and secrets only when they are asked for.
@@ -219,7 +215,6 @@ fn odd_variables() {
     assert!(!o.to_json_string().contains("0123456789") && !o.to_json_string().contains("abc"), "{}", o["env"].to_json_string());
     assert_eq!(post(&s, "env/reveal", r#"{"key":"API_TOKEN"}"#).1["value"].as_str(), Some("sk_live_é🫖_0123456789"));
     assert_eq!(post(&s, "env/reveal", r#"{"key":"API_TOKEN\u0000"}"#).0, 404);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- Database ----------------------------------------------------------------------------------------------------------
@@ -293,7 +288,6 @@ fn tables_and_values_of_any_kind() {
         assert_ne!(post(&s, "db/query", &Json::from_pairs([("sql", Json::from(sql))]).to_json_string()).0, 200, "{sql}");
         db.exec("DELETE FROM empty; INSERT INTO empty VALUES (7)").unwrap_or_else(|e| panic!("after {sql}: {e}"));
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A table that can't be read says so, and the others are shown.
@@ -320,7 +314,6 @@ fn one_broken_table() {
     assert_eq!(get(&s, "db/rows?table=order-items").1["total"].as_i64(), Some(1));
     let a = get(&s, "db/rows?table=broken");
     assert!(a.0 == 500 && said(&a).contains("malformed"));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "sqlite")]
@@ -361,7 +354,6 @@ fn migrations_that_fail_and_that_run_twice() {
     fs::remove_file(to.join("002_broken.sql")).unwrap();
     let a = post(&s, "migrations/rollback", "{}");
     assert!(a.0 == 500 && said(&a).contains("its file is gone"), "{}", said(&a));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Two processes run the same files: whoever comes second finds them done.
@@ -393,7 +385,6 @@ fn migrations_of_two_processes() {
         count(&Migrator::rollback);
     }
     assert_eq!(open().list_tables().unwrap(), ["_lyn_migrations"]);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- Queue and cache ---------------------------------------------------------------------------------------------------
@@ -448,7 +439,6 @@ fn jobs_by_any_id_and_twice() {
         let a = post(&s, "queue/retry", &format!(r#"{{"id":{sent}}}"#)).1;
         assert_eq!((a["jobId"].to_json_string(), a["retried"].as_i64()), (sent, Some(1)), "{}", j.name);
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 struct Broken;
@@ -528,7 +518,6 @@ fn caches_of_any_kind() {
     let j = get(&s, "cache").1;
     assert_eq!((j["listed"].as_bool(), j["store"].as_str()), (Some(false), Some("CacheStore")));
     assert_eq!(said(&post(&s, "cache/flush", "")), "This store can't be emptied");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- Acting as an account ----------------------------------------------------------------------------------------------
@@ -566,7 +555,6 @@ fn acting_as_accounts_of_any_kind() {
     app.studio_key = None;
     s.app = Arc::new(app);
     assert_eq!(post(&s, "impersonation/start", r#"{"id":"9007199254740993"}"#).0, 409, "without a key there is no cookie to trust");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "sqlite")]
@@ -586,7 +574,6 @@ fn accounts_of_a_table() {
     assert_eq!(j["currentUser"].to_json_string(), r#"{"id":"2","name":null,"email":null,"role":null}"#);
     db.exec("DROP TABLE users; CREATE TABLE users (name TEXT)").unwrap();
     assert_eq!(get(&s, "impersonation").1["accounts"].to_json_string(), "[]", "a table without ids has no accounts to be");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// "Stop" also ends what the app itself began in its session, or else the session.
@@ -617,7 +604,6 @@ fn stopping_ends_the_apps_own_session() {
     let r = ask("POST", "impersonation/stop");
     assert_eq!((json(&r)["currentUser"].clone(), json(&r)["ok"].as_bool()), (Json::Null, Some(true)));
     assert_eq!(json(&ask("GET", "impersonation"))["currentUser"], Json::Null);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- Routes, services, problems ----------------------------------------------------------------------------------------
@@ -649,7 +635,6 @@ fn services_and_middlewares() {
     let split = env("INTERNAL_SERVICE_KEY=0123456789abcdef0123456789abcdef\nLYN_SERVICE=reports\n");
     s.split = Some(Arc::new(Split::from_env(&split, &dir).unwrap()));
     assert_eq!(get(&s, "services").1["self"].as_str(), Some("reports"));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -679,7 +664,6 @@ fn problems_of_the_project() {
     assert_eq!(post(&s, "ui/add", r#"{"name":"Modal"}"#).1["path"].as_str(), Some("ui/parts/Modal.lynrs"));
     let d = get(&s, "diagnostics").1;
     assert!(d["problems"][0]["message"].as_str().unwrap().contains("\"port\" must be a number"), "{}", d.to_json_string());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- UI kit ------------------------------------------------------------------------------------------------------------
@@ -733,7 +717,6 @@ fn components_are_added_once_and_only_here() {
         assert!(said(&post(&s, "ui/add", r#"{"name":"Modal"}"#)).contains("is not a folder of the project"), "{to}");
         assert!(said(&install(&b, true)).contains("is not a folder of the project"), "{to}");
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -756,7 +739,6 @@ fn a_project_that_cant_be_written() {
     }
     mode(0o755);
     assert_eq!(fs::read_dir(dir.join("ui/components")).unwrap().count(), 0, "nothing was half written");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "sqlite")]
@@ -800,7 +782,6 @@ fn pages_for_tables() {
         let a = post(&s, "ui/crud", &Json::from_pairs([("model", Json::from(model)), ("fields", Json::from(fields))]).to_json_string());
         assert!(a.0 == 422 && !said(&a).is_empty(), "{model} {fields}: {}", a.1.to_json_string());
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- Components of others ----------------------------------------------------------------------------------------------
@@ -852,7 +833,6 @@ fn components_of_a_repository() {
     fs::write(dir.join("lyn-ui.lock.json"), "broken").unwrap();
     assert!(said(&post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs","force":true}"#)).contains("not a Lyn UI lock file"));
     assert_eq!(fs::read_to_string(dir.join("lyn-ui.lock.json")).unwrap(), "broken", "it is never written over");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -880,7 +860,6 @@ fn github_is_away_or_says_something_else() {
     assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 422);
     github(&mut s, |u| Ok(if u.contains("/commits/") { (200, format!(r#"{{"sha":"{SHA}"}}"#)) } else { (429, "".into()) }));
     assert!(said(&get(&s, "ui/remote?refresh=1")).contains("HTTP 429") && said(&get(&s, "ui/remote/preview?file=x/a.lynrs")).contains("HTTP 429"));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- Activity ----------------------------------------------------------------------------------------------------------
@@ -937,7 +916,6 @@ fn who_may_ask_for_activity() {
     }
     let a = get(&s, "mail/message");
     assert_eq!((a.0, said(&a)), (400, "An id is required"));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -995,7 +973,6 @@ fn live_events_in_memory() {
         hub.publish(&format!("more:{i}"), Json::Null);
     }
     assert_eq!(get(&s, "live").1["channels"].as_array().unwrap().len(), 200);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "sqlite")]
@@ -1022,7 +999,6 @@ fn live_events_in_a_database() {
     db.exec("CREATE TABLE _lyn_live (id INTEGER PRIMARY KEY)").unwrap();
     let a = get(&s, "live");
     assert!(a.0 == 200 && a.1["events"].is_null() && text_of(&a.1["error"]).contains("channel"), "{}", a.1.to_json_string());
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1050,7 +1026,6 @@ fn a_store_of_live_events_that_is_down() {
     }
     let l = get(&s, "live").1;
     assert_eq!((l["transport"].as_str(), l["scope"].as_str(), l["events"].as_array().unwrap().len()), (Some("mercure"), Some("process"), 6));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -1063,9 +1038,12 @@ fn tasks_and_mails_of_an_app() {
     tasks.daily_at("clean-up", 3, 0, || Ok(()));
     tasks.call("never", "0 0 31 2 *", false, || Err("no answer from redis://app:S3cr/et@1@host".into())).unwrap();
     assert!(tasks.call("not a cron", "every day", false, || Ok(())).is_err());
+    tasks.daily_at("midnight", 24, 0, || Ok(()));
     s.use_schedule(&tasks);
     let l = get(&s, "schedules").1;
-    assert_eq!((l["scope"].as_str(), l["tasks"].as_array().unwrap().len()), (Some("shared"), 2));
+    assert_eq!((l["scope"].as_str(), l["tasks"].as_array().unwrap().len()), (Some("shared"), 3));
+    let t = &l["tasks"][2];
+    assert_eq!((t["expression"].as_str(), t["problem"].as_str(), t["nextRun"].is_null()), (Some("0 24 * * *"), Some("Cron value 24 out of bounds 0..=23"), true));
     let t = &l["tasks"][0];
     assert_eq!((t["id"].as_str(), t["name"].as_str(), t["expression"].as_str(), t["timezone"].as_str(), t["running"].as_bool()), (Some("0:clean-up"), Some("clean-up"), Some("0 3 * * *"), Some("UTC"), Some(false)));
     let next = t["nextRun"].as_i64().unwrap();
@@ -1073,6 +1051,7 @@ fn tasks_and_mails_of_an_app() {
     assert!(["description", "problem", "lastRun"].iter().all(|k| t[*k].is_null()) && l["tasks"][1]["nextRun"].is_null());
     let run = |id: &str| post(&s, "schedules/run", &Json::from_pairs([("id", Json::from(id))]).to_json_string());
     assert_eq!(run("0:clean-up").1["status"].as_str(), Some("ran"));
+    assert_eq!(run("2:midnight").1["status"].as_str(), Some("ran"));
     let a = run("1:never");
     assert_eq!((a.0, a.1["status"].as_str(), said(&a)), (200, Some("failed"), "no answer from redis://••••••••@host"));
     assert_eq!(run("1:clean-up").0, 404);
@@ -1095,7 +1074,6 @@ fn tasks_and_mails_of_an_app() {
     }
     assert_eq!(post(&s, "mail/clear", "").1.to_json_string(), r#"{"ok":true}"#);
     assert_eq!(get(&s, &format!("mail/message?id={id}")).0, 404);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 // --- The connection, and a database that can't be reached --------------------------------------------------------------
@@ -1132,7 +1110,6 @@ fn another_connection_than_the_one_there_is() {
     assert_eq!(a.0, 404);
     s.db = None;
     assert_eq!(post(&s, "migrations/run", r#"{"connection":"reports"}"#).0, 404);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "sqlite")]
@@ -1172,7 +1149,6 @@ fn a_database_that_cant_be_reached() {
     for a in [get(&s, "queue"), post(&s, "queue/work", ""), post(&s, "queue/retry", r#"{"id":1}"#), post(&s, "queue/forget", r#"{"all":true}"#)] {
         assert!(a.0 == 500 && said(&a).contains("_lyn_jobs"), "{}", a.1.to_json_string());
     }
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Reading makes nothing: no table of migrations, jobs or locks.
@@ -1203,7 +1179,6 @@ fn reading_changes_nothing() {
     assert_eq!((m["migrations"][0]["status"].as_str(), m["migrations"][0]["batch"].is_null()), (Some("pending"), true));
     assert_eq!(post(&s, "migrations/run", "").1["applied"].to_json_string(), r#"["001_teas"]"#);
     assert_eq!(get(&s, "migrations").1["migrations"][0]["status"].as_str(), Some("ran"));
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A long question of somebody in Studio doesn't hold up the app, which has one connection.
@@ -1232,7 +1207,6 @@ fn a_slow_query_of_studio_leaves_the_app_alone() {
     db.exec("ATTACH ':memory:' AS more; CREATE TABLE more.cups (id INTEGER)").unwrap();
     assert!(db.aside().is_none() && Connection::open_memory().unwrap().aside().is_none());
     assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT * FROM more.cups"}"#).0, 200);
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// No message shows a password: of a refusal as well as of a failure, and of what jobs say.
@@ -1258,5 +1232,4 @@ fn messages_without_secrets() {
     assert!(!all.contains("S3cr") && !all.contains("s3cr3t") && !all.contains("et@1"), "{all}");
     let a = post(&s, "ui/add", &Json::from_pairs([("name", Json::from("é".repeat(3000)))]).to_json_string());
     assert_eq!(said(&a).chars().count(), 1001);
-    fs::remove_dir_all(&dir).unwrap();
 }

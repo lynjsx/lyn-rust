@@ -1136,8 +1136,9 @@ fn command(spec: &'static Spec, name: &str, args: &[String]) -> ExitCode {
     if name.starts_with("schedule:") {
         return match name {
             "schedule:list" => {
-                for (task, cron, _) in tools.schedule.list() {
-                    println!("{:20} {}", cron, task);
+                for t in tools.schedule.tasks() {
+                    let never = t.expression.problem.map_or(String::new(), |why| format!(" (never runs: {why})"));
+                    println!("{:20} {}{}", t.expression.raw, t.name, never);
                 }
                 ExitCode::SUCCESS
             }

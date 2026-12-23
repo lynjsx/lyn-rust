@@ -245,12 +245,13 @@ pub(crate) fn run_for_studio(schedule: Result<Scheduler, String>, file: &Path) -
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
     use std::sync::mpsc;
 
-    fn runs(tasks: Scheduler) -> (PathBuf, TaskRuns) {
-        let dir = std::env::temp_dir().join(format!("lyn runs é {}", crate::crypto::random_hex(6).unwrap()));
-        fs::create_dir_all(&dir).unwrap();
-        (dir.clone(), TaskRuns::new(tasks, ActivityStore::new(dir), None))
+    fn runs(tasks: Scheduler) -> (Temp, TaskRuns) {
+        let dir = Temp::new("lyn runs é");
+        let store = ActivityStore::new(dir.clone());
+        (dir, TaskRuns::new(tasks, store, None))
     }
 
     fn short(j: Option<Json>) -> (String, bool, Option<String>) {
@@ -271,7 +272,7 @@ mod tests {
         s.every_minute("a:b é", || Ok(()));
         s.every_minute("throws", || panic!("with redis://app:S3cr/et@1@host"));
         s.every_minute("silent", || Err(String::new()));
-        let (dir, mut r) = runs(s);
+        let (_dir, mut r) = runs(s);
         for id in ["", "0", "waits", "1:waits", "00:waits", "+0:waits", "9:waits", "-1:waits", "0:waits ", "99999999999999999999:waits"] {
             assert!(r.run(id).is_none(), "{id}");
         }
@@ -300,7 +301,6 @@ mod tests {
         go.send(()).unwrap();
         r.wait = Duration::from_secs(20);
         assert_eq!(short(r.run("0:waits")).0, "ran");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A program of each kind in the place of the app's, which `tests/parity.rs` runs for real.
@@ -364,18 +364,15 @@ mod tests {
         fs::remove_dir(&r.temp).unwrap();
         fs::write(&r.temp, "a file").unwrap();
         assert_eq!(short(r.run("0:t")), ("failed".into(), false, Some("The app's program doesn't start: there is no folder for its answer".into())));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn the_other_end() {
-        let dir = std::env::temp_dir().join(format!("lyn answers {}", crate::crypto::random_hex(6).unwrap()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Temp::new("lyn answers");
         let file = dir.join("a.answer");
         assert!(!run_for_studio(Err("x".into()), &file) && !file.exists(), "nobody waits for it");
         fs::write(&file, "").unwrap();
         assert!(run_for_studio(Err("no database at redis://a:b@h".into()), &file));
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"ok":false,"status":"failed","durationMs":null,"error":"The app doesn't start: no database at redis://••••••••@h"}"#);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

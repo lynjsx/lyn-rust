@@ -387,12 +387,13 @@ fn write(file: &Path, data: &Json) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
     use std::os::unix::fs::PermissionsExt;
 
-    fn store() -> (PathBuf, ActivityStore) {
-        let dir = std::env::temp_dir().join(format!("lyn activity é {}", crate::crypto::random_hex(6).unwrap()));
-        fs::create_dir_all(&dir).unwrap();
-        (dir.clone(), ActivityStore::new(dir))
+    fn store() -> (Temp, ActivityStore) {
+        let dir = Temp::new("lyn activity é");
+        let store = ActivityStore::new(dir.clone());
+        (dir, store)
     }
 
     fn mail(subject: &str) -> Message {
@@ -433,7 +434,6 @@ mod tests {
 
         // This process: only when it was told to
         assert!(keeping().is_none() && !is_keeping());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -477,7 +477,6 @@ mod tests {
         fs::write(folder.join("new.tmp"), "half").unwrap();
         File::options().write(true).open(folder.join("left.tmp")).unwrap().set_modified(at(61)).unwrap();
         assert!(s.mails().is_empty() && !folder.join("left.tmp").exists() && folder.join("new.tmp").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -488,7 +487,6 @@ mod tests {
         s.add_mail(&mail("a"), "log", "logged", SystemTime::now(), None, &[]);
         assert!(!s.may_keep() && s.mails().is_empty() && s.run_started("k").is_none() && s.runs().is_empty() && s.runs_folder().is_none());
         s.clear_mails();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -545,6 +543,5 @@ mod tests {
         let (run, at) = (s.run_started(&keys[1]).unwrap(), std::time::Instant::now());
         s.run_ended(run, Some(1.0), None, &keys);
         assert!(at.elapsed() < Duration::from_secs(2) && !s.runs().contains_key(&keys[1]));
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -143,8 +143,7 @@ mod tests {
 
     #[test]
     fn keeps_the_latest_demos() {
-        let dir = std::env::temp_dir().join(format!("lyn_demos_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::temp::Temp::new("lyn_demos");
         for i in 0..KEPT + 3 {
             let page = dir.join(format!("{}.html", i));
             save(&page, "").unwrap();
@@ -154,7 +153,6 @@ mod tests {
         forget_old(&dir);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), KEPT);
         assert!(!dir.join("2.html").exists() && dir.join("3.html").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -662,8 +662,7 @@ mod tests {
     /// Two processes with one database: they see the same jobs, and each job is run by one of them.
     #[test]
     fn workers_share_the_jobs_of_a_database() {
-        let dir = std::env::temp_dir().join(format!("lyn_queue_{}", crate::crypto::random_hex(8).unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::Temp::new("lyn_queue");
         let file = dir.join("jobs.db");
         let open = || Queue::with_sqlite(Connection::open_sqlite(&file.to_string_lossy(), true).unwrap()).unwrap();
         let (app, worker) = (open(), open());
@@ -687,7 +686,6 @@ mod tests {
         ids.sort();
         assert_eq!((a + b, ids), (40, (1..=40).collect()));
         assert_eq!(app.stats_json()["completed"].as_i64(), Some(40));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A database of an earlier version gets the columns that came later, and Studio's lists work in both kinds.

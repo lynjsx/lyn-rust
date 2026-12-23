@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn files_and_folders_of_this_user() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("lyn lock é {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = crate::temp::Temp::new("lyn lock é");
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert!(private_folder(&dir.join("a/b")) && mode(&dir.join("a/b")) == 0o700);
         std::fs::set_permissions(dir.join("a/b"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -135,6 +135,5 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!machine().is_empty() && !machine().contains('\0'));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

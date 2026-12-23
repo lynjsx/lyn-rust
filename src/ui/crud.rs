@@ -612,6 +612,8 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sqlite")]
+    use crate::temp::Temp;
 
     #[test]
     fn one_and_several() {
@@ -628,9 +630,8 @@ mod tests {
     }
 
     #[cfg(feature = "sqlite")]
-    fn project(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lyn crud é {} {}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn project(name: &str) -> Temp {
+        let dir = Temp::new(&format!("lyn crud é {name}"));
         fs::create_dir_all(dir.join("ui/pages")).unwrap();
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         dir
@@ -680,7 +681,6 @@ mod tests {
         let sql = c.files.iter().find(|f| f.ends_with("_create_selects.sql")).unwrap();
         assert!(sql.contains("/sql/"), "{sql}");
         Migrator::from_dir(dir.join("sql")).unwrap().migrate(&Connection::open_memory().unwrap()).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the app's migrations make is there, also before they ran, and nobody's file is written over.
@@ -703,7 +703,6 @@ mod tests {
         // Files that can't run say nothing about tables
         fs::write(to.join("000_broken.sql"), "CREATE TABLE").unwrap();
         assert!(generate(&dir, "cups", &["size:int".into()], &CrudOptions::default()).unwrap_err().contains("run it with lynrs migrate"));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A page that the project doesn't compile with isn't written.
@@ -725,6 +724,5 @@ mod tests {
         let e = generate(&dir, "cups", &[], &CrudOptions::default()).unwrap_err();
         assert!(e.contains("list_cups is also in ui/pages/cup.lynrs"), "{e}");
         assert!(!dir.join("ui/pages/cups.lynrs").exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

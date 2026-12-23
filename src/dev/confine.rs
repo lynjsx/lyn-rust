@@ -401,11 +401,12 @@ mod system {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
     use std::fs;
     use std::net::TcpListener;
     use std::process::Stdio;
 
-    /// What a program tries that isn't ours. Run by the test below, in the place of a demo.
+    /// What a program tries that isn't ours. Run by the tests below, in the place of a demo and of a compiler.
     #[test]
     fn inside() {
         let Ok(port) = std::env::var("LYN_TEST_INSIDE") else { return };
@@ -440,41 +441,42 @@ mod tests {
         say("reaches others", unsafe { kill(getppid(), 0) } == 0);
     }
 
+    /// What `inside` could do, in this folder.
+    fn could(mut cmd: Command, dir: &Path) -> Vec<String> {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let o = cmd.current_dir(dir).env_clear().env("LYN_TEST_INSIDE", server.local_addr().unwrap().port().to_string()).output().unwrap();
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(text.contains("reaches others="), "it tried everything: {o:?}");
+        text.lines().filter_map(|l| Some(l.split_once('=')?.0.rsplit("... ").next()?.to_string()).filter(|_| l.ends_with("=true"))).collect()
+    }
+
+    fn inside_alone() -> [&'static OsStr; 4] {
+        ["--exact", "dev::confine::tests::inside", "--nocapture", "--test-threads=1"].map(OsStr::new)
+    }
+
     #[test]
     fn what_a_demo_can_do() {
         if works().is_err() {
             return println!("nothing holds a program here: {:?}", works());
         }
-        let app = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn confine \"é\" {}", std::process::id()));
+        let app = Temp::new("lyn confine \"é\"");
         let dir = app.join("demo");
         fs::create_dir_all(&dir).unwrap();
         fs::write(app.join("secret.txt"), "x").unwrap();
         fs::write(dir.join("own.txt"), "tea").unwrap();
         std::os::unix::fs::symlink("../secret.txt", dir.join("link.txt")).unwrap();
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port().to_string();
-        let args = ["--exact", "dev::confine::tests::inside", "--nocapture", "--test-threads=1"].map(OsStr::new);
         let exe = std::env::current_exe().unwrap();
-        let ask = |mut cmd: Command| {
-            let o = cmd.current_dir(&dir).env_clear().env("LYN_TEST_INSIDE", &port).output().unwrap();
-            let text = String::from_utf8_lossy(&o.stdout).into_owned();
-            let can: Vec<String> = text.lines().filter_map(|l| Some(l.split_once('=')?.0.rsplit("... ").next()?.to_string()).filter(|_| l.ends_with("=true"))).collect();
-            assert!(text.contains("reaches others="), "it tried everything: {o:?}");
-            can
-        };
         // (writing is allowed here on purpose: who draws a page can't, whatever it is given)
         let held = Confine { read: vec![dir.clone()], write: vec![dir.clone()], draws: true };
-        assert_eq!(ask(held.command(&exe, &args).unwrap()), ["reads its own", "lists its own", "has a random number"]);
+        assert_eq!(could(held.command(&exe, &inside_alone()).unwrap(), &dir), ["reads its own", "lists its own", "has a random number"]);
         // The same program can do all of it when nothing holds it: what is above is the system's doing
         let mut free = Command::new(&exe);
-        free.args(args);
-        let can = ask(free);
+        free.args(inside_alone());
+        let can = could(free, &dir);
         for what in ["reads the app's", "reads the app's by a link", "reads the accounts", "writes", "empties", "connects", "listens", "starts a program", "reaches others"] {
             assert!(can.iter().any(|c| c == what), "{what}: {can:?}");
         }
         let _ = fs::remove_file("/tmp/lyn-confine-test");
-        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-        fs::remove_dir_all(&app).unwrap();
     }
 
     /// What builds a demo has its own folder and the tools', and no network.
@@ -483,7 +485,7 @@ mod tests {
         if works().is_err() {
             return;
         }
-        let app = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn build {}", std::process::id()));
+        let app = Temp::new("lyn build");
         let dir = app.join("demo");
         fs::create_dir_all(&dir).unwrap();
         fs::write(app.join("secret.txt"), "x").unwrap();
@@ -494,7 +496,18 @@ mod tests {
         assert!(!ok("cat ../secret.txt") && !ok("echo x > ../new.txt") && !ok("cp ../secret.txt here") && !ok("echo x >> ../secret.txt"));
         assert!(ok("test -f ../secret.txt"), "(it sees that it is there)");
         assert_eq!(fs::read_to_string(app.join("secret.txt")).unwrap(), "x");
-        fs::remove_dir_all(&app).unwrap();
+        // And whatever else it tries
+        let compiler = dir.join("compiler");
+        fs::copy(std::env::current_exe().unwrap(), &compiler).unwrap();
+        fs::write(dir.join("own.txt"), "tea").unwrap();
+        std::os::unix::fs::symlink("../secret.txt", dir.join("link.txt")).unwrap();
+        let can = could(held.command(&compiler, &inside_alone()).unwrap(), &dir);
+        for (what, may) in [
+            ("reads its own", true), ("writes", true), ("removes", true), ("starts a program", true), ("reads the app's", false), ("reads the app's by a link", false),
+            ("lists the app", false), ("writes elsewhere", false), ("connects", false), ("listens", false), ("listens to a file", false), ("asks for a name", false),
+        ] {
+            assert_eq!(can.iter().any(|c| c == what), may, "{what}: {can:?}");
+        }
     }
 
     #[cfg(target_os = "macos")]

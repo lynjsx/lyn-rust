@@ -90,7 +90,7 @@ impl Studio {
                 ("description", Json::Null),
                 ("expression", Json::from(t.expression.raw.as_str())),
                 ("timezone", Json::from("UTC")),
-                ("problem", Json::Null), // (one that can't be read isn't registered)
+                ("problem", text(t.expression.problem.as_deref())),
                 ("nextRun", t.expression.next_run(now_unix()).map_or(Json::Null, |n| Json::Int(n as i64))),
                 ("running", if crate::dev::lock::THERE { Json::Bool(run.running) } else { Json::Null }),
                 ("lastRun", last),

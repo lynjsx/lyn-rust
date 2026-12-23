@@ -16,7 +16,7 @@ pub struct CronTime {
     pub weekday: u32, // 0..=6 (0 = Sunday)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Default, Debug, Clone)]
 pub struct CronExpression {
     pub raw: String,
     minutes: BTreeSet<u32>,
@@ -24,6 +24,8 @@ pub struct CronExpression {
     days: BTreeSet<u32>,
     months: BTreeSet<u32>,
     weekdays: BTreeSet<u32>,
+    /// Why it can't be read. It matches no minute then
+    pub(crate) problem: Option<String>,
 }
 
 impl CronExpression {
@@ -42,6 +44,7 @@ impl CronExpression {
                 .into_iter()
                 .map(|w| if w == 7 { 0 } else { w })
                 .collect(),
+            problem: None,
         })
     }
 
@@ -259,31 +262,34 @@ impl Scheduler {
         no_overlap: bool,
         action: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) -> Result<(), String> {
-        let expression = CronExpression::parse(cron_expr)?;
-        self.tasks.lock().held().push(ScheduledTask {
-            name: name.into(),
-            expression,
-            no_overlap,
-            running: Arc::new(Mutex::new(false)),
-            action: Arc::new(action),
-        });
+        self.add(name.into(), CronExpression::parse(cron_expr)?, no_overlap, Arc::new(action));
         Ok(())
     }
 
+    fn add(&self, name: String, expression: CronExpression, no_overlap: bool, action: TaskFn) {
+        self.tasks.lock().held().push(ScheduledTask { name, expression, no_overlap, running: Default::default(), action });
+    }
+
+    /// These say nothing back, so a time that isn't one (`daily_at("report", 24, 0, ..)`) is kept with its task, which fails.
+    fn at(&self, name: &str, expr: String, action: TaskFn) {
+        let expression = CronExpression::parse(&expr).unwrap_or_else(|e| CronExpression { raw: expr, problem: Some(e), ..Default::default() });
+        self.add(name.into(), expression, true, action);
+    }
+
     pub fn every_minute(&self, name: &str, action: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
-        let _ = self.call(name, "* * * * *", true, action);
+        self.at(name, "* * * * *".into(), Arc::new(action));
     }
 
     pub fn hourly(&self, name: &str, action: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
-        let _ = self.call(name, "0 * * * *", true, action);
+        self.at(name, "0 * * * *".into(), Arc::new(action));
     }
 
     pub fn daily_at(&self, name: &str, hour: u32, minute: u32, action: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
-        let _ = self.call(name, &format!("{} {} * * *", minute, hour), true, action);
+        self.at(name, format!("{minute} {hour} * * *"), Arc::new(action));
     }
 
     pub fn weekdays(&self, name: &str, hour: u32, minute: u32, action: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
-        let _ = self.call(name, &format!("{} {} * * 1-5", minute, hour), true, action);
+        self.at(name, format!("{minute} {hour} * * 1-5"), Arc::new(action));
     }
 
     pub fn list(&self) -> Vec<(String, String, bool)> {
@@ -326,6 +332,11 @@ impl Scheduler {
                 s.run_ended(run, e.ms, e.result.as_ref().err().map(String::as_str), &keys);
             }
         };
+        if let (Some(why), Some(_)) = (&task.expression.problem, minute) {
+            let e = Ended { result: Err(format!("it didn't run: {why}")), ms: None };
+            ended(started(), &e);
+            return Some(e);
+        }
         let lease = match db.as_ref().filter(|_| task.no_overlap).map(|db| Lease::take(db, &lock_name(all, i), minute, owner)) {
             None => None,
             Some(Ok(None)) => return None, // another process has it
@@ -353,7 +364,7 @@ impl Scheduler {
         let all = self.tasks();
         let minute = format!("{:02}-{:02} {:02}:{:02}", now.month, now.day, now.hour, now.minute);
         let mut results = Vec::new();
-        for (i, task) in all.iter().enumerate().filter(|(_, t)| t.expression.matches(now)) {
+        for (i, task) in all.iter().enumerate().filter(|(_, t)| t.expression.problem.is_some() || t.expression.matches(now)) {
             let ended = match crate::crypto::random_hex(16) {
                 Ok(owner) => self.run(&all, i, Some(&minute), &owner),
                 Err(e) => Some(Ended { result: Err(e.to_string()), ms: None }),
@@ -451,6 +462,31 @@ mod tests {
         assert!((0..5).all(|i| s.run_now(i, "me").is_some()));
     }
 
+    /// Whoever writes 24 for midnight learns it from the scheduler, and the other tasks run.
+    #[test]
+    fn a_time_that_is_none() {
+        let s = Scheduler::new();
+        let ran = Arc::new(Mutex::new(0));
+        for hour in [24, 3] {
+            let n = ran.clone();
+            s.daily_at("report", hour, 0, move || {
+                *n.lock().unwrap() += 1;
+                Ok(())
+            });
+        }
+        s.weekdays("digest", 6, 60, || Ok(()));
+        assert!(s.call("bad", "0 24 * * *", true, || Ok(())).is_err_and(|e| e == "Cron value 24 out of bounds 0..=23"));
+        assert_eq!(s.list().iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["0 24 * * *", "0 3 * * *", "60 6 * * 1-5"]);
+        #[cfg(feature = "sqlite")]
+        s.use_database(&Connection::open_memory().unwrap());
+        let failed = |name: &str, why: &str| (name.to_string(), Err(format!("it didn't run: Cron value {why}")));
+        let (midnight, digest) = (failed("report", "24 out of bounds 0..=23"), failed("digest", "60 out of bounds 0..=59"));
+        assert_eq!(s.run_due(&CronTime { minute: 0, hour: 3, day: 1, month: 1, weekday: 1 }), [midnight.clone(), ("report".into(), Ok(())), digest.clone()]);
+        assert_eq!(s.run_due(&CronTime { minute: 0, hour: 0, day: 1, month: 1, weekday: 1 }), [midnight, digest]);
+        assert_eq!((*ran.lock().unwrap(), s.tasks()[0].expression.next_run(1_798_761_630)), (1, None));
+        assert!(s.run_now(0, "me").is_some_and(|e| e.result.is_ok()) && *ran.lock().unwrap() == 2, "Run now doesn't ask for the time");
+    }
+
     #[cfg(feature = "sqlite")]
     #[test]
     fn run_now_is_not_the_run_of_a_minute() {
@@ -501,8 +537,8 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn a_task_runs_in_one_process_at_a_time() {
-        let file = std::env::temp_dir().join(format!("lyn_locks_{}.db", crate::crypto::random_hex(8).unwrap()));
-        let path = file.to_string_lossy().into_owned();
+        let dir = crate::temp::Temp::new("lyn_locks");
+        let path = dir.join("app.db").to_string_lossy().into_owned();
         let count = Arc::new(Mutex::new(0));
         let (started, wait) = std::sync::mpsc::channel();
         let process = |hold: Option<std::sync::mpsc::Receiver<()>>| {
@@ -540,8 +576,5 @@ mod tests {
         assert_eq!((b.run_due(&at(3)).len(), b.run_due(&at(3)).len()), (1, 0));
         until(-90_000); // (the same minute of another year)
         assert_eq!(b.run_due(&at(3)).len(), 1);
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path, end));
-        }
     }
 }

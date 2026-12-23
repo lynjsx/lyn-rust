@@ -2,6 +2,9 @@
 
 #![cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
 
+#[path = "../src/temp.rs"]
+mod temp;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -245,8 +248,7 @@ fn h08_h09_headers_and_redirects() {
 
 #[test]
 fn h10_static_files_hardening() {
-    let tmp = std::env::temp_dir().join("lyn_h10_static_test");
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = temp::Temp::new("lyn_h10_static_test");
     fs::create_dir_all(tmp.join(".well-known")).unwrap();
     fs::write(tmp.join("app.css"), "body{}").unwrap();
     fs::write(tmp.join(".env"), "SECRET=1").unwrap();
@@ -261,7 +263,6 @@ fn h10_static_files_hardening() {
     t.get("/%2e%2e/.env").assert_status(404);
     t.get("/../Cargo.toml").assert_status(404);
 
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -441,11 +442,9 @@ fn h28_h29_h30_h31_mail_upload_storage_outbound() {
     assert_eq!(up.safe_extension(), "txt");
 
     // H-30: LocalDisk traversal + signed URL expiry
-    let tmp = std::env::temp_dir().join("lyn_h30_disk");
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = temp::Temp::new("lyn_h30_disk");
     let disk = LocalDisk::new(&tmp, Some(STRONG_SECRET.into())).unwrap();
     assert!(disk.put("../etc/passwd", b"x").is_err());
-    let _ = fs::remove_dir_all(&tmp);
 
     // H-31: OutboundClient doesn't go on without TLS where the address says https, and sends nothing in the clear
     let (port, heard) = plain_server("", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");

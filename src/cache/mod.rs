@@ -559,7 +559,8 @@ mod tests {
     #[test]
     fn one_interface_over_all_stores() {
         works(Cache::memory(10));
-        let dir = std::env::temp_dir().join(format!("lyn_cache_{}", random_hex(6).unwrap()));
+        let temp = crate::temp::Temp::new("lyn_cache");
+        let dir = temp.join("cache");
         works(Cache::file(&dir).unwrap());
         let files = FileCache::new(&dir).unwrap();
         files.put("../../x", "secret", Some(0)).unwrap();
@@ -570,7 +571,6 @@ mod tests {
             assert_eq!(fs::metadata(files.path("total")).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(files.prune(), 1);
-        fs::remove_dir_all(&dir).unwrap();
         #[cfg(feature = "sqlite")]
         works(Cache::database(&Connection::open_memory().unwrap()).unwrap());
         works(Cache::redis_named(RedisClient::new(redis()), "shop:[*]:").unwrap());

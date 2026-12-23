@@ -204,25 +204,33 @@ fn the_same_task_at_once() {
 fn a_restart_while_a_task_runs() {
     let app = App::new("restart");
     let s = app.serve(&DANGEROUS);
-    let waits = id_of(&s, "waits");
+    let both = ["waits", "waits too"];
+    let ids = both.map(|t| id_of(&s, t));
     std::thread::scope(|scope| {
-        let asked = scope.spawn(|| {
-            let body = Json::from_pairs([("id", Json::from(waits.as_str()))]).to_json_string();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.ask("POST", "/_lyn/studio/api/schedules/run", &["X-Lyn-Studio: 1", JSON], &body))).is_ok()
+        let asked = ids.each_ref().map(|id| {
+            let (s, body) = (&s, Json::from_pairs([("id", Json::from(id.as_str()))]).to_json_string());
+            scope.spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.ask("POST", "/_lyn/studio/api/schedules/run", &["X-Lyn-Studio: 1", JSON], &body))).is_ok())
         });
-        app.until("it begins", || app.times("began") == 1);
+        app.until("they begin", || app.times("began") == 1 && app.times("began too") == 1);
         // SAFETY: the process of this test's own server
         unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
         assert_eq!(unsafe { kill(s.id() as i32, 9) }, 0);
-        let _ = asked.join();
+        for a in asked {
+            let _ = a.join();
+        }
     });
     drop(s);
     let s = app.serve(&DANGEROUS);
-    assert_eq!((task(&s, "waits")["running"].as_bool(), run_now(&s, &waits).0), (Some(true), "skipped".into()));
+    for (name, id) in both.iter().zip(&ids) {
+        assert_eq!((task(&s, name)["running"].as_bool(), run_now(&s, id).0), (Some(true), "skipped".into()), "{name}");
+    }
     std::fs::write(app.dir.join("go"), "").unwrap();
-    app.until("it ends", || task(&s, "waits")["running"].as_bool() == Some(false));
-    assert_eq!((app.times("began"), app.times("waited"), task(&s, "waits")["lastRun"]["status"].as_str()), (1, 1, Some("ran")));
-    assert_eq!(run_now(&s, &waits), ran());
+    for (name, id) in both.iter().zip(&ids) {
+        app.until("it ends", || task(&s, name)["running"].as_bool() == Some(false));
+        let (began, waited) = (name.replace("waits", "began"), name.replace("waits", "waited"));
+        assert_eq!((app.times(&began), app.times(&waited), task(&s, name)["lastRun"]["status"].as_str()), (1, 1, Some("ran")), "{name}");
+        assert_eq!(run_now(&s, id), ran(), "{name}");
+    }
 }
 
 /// An app that starts slowly runs the task all the same, once.

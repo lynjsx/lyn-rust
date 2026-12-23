@@ -399,8 +399,8 @@ mod tests {
     /// In memory, and in files that several processes share.
     #[test]
     fn what_was_counted_can_be_asked_and_forgotten() {
-        let dir = std::env::temp_dir().join(format!("lyn_limits_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let temp = crate::temp::Temp::new("lyn_limits");
+        let dir = temp.join("limits");
         let files = RateLimiter::new().with_directory(&dir).unwrap();
         for (rl, other) in [(RateLimiter::new(), None), (files.clone(), Some(RateLimiter::new().with_directory(&dir).unwrap()))] {
             let other = other.unwrap_or_else(|| rl.clone());
@@ -418,7 +418,6 @@ mod tests {
             fs::write(f.path(), "junk").unwrap();
         }
         assert!(!files.is_counted("account ../é🫖\0") && files.check("account ../é🫖\0", 1, 60).allowed);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

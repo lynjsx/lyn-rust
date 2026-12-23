@@ -641,7 +641,8 @@ mod tests {
     /// Copies of a service share the folder: what one of them took, no other takes.
     #[test]
     fn a_token_counts_once_for_all_copies_on_a_computer() {
-        let dir = std::env::temp_dir().join(format!("lyn-seen-{}", random_hex(8).unwrap()));
+        let temp = crate::temp::Temp::new("lyn-seen");
+        let dir = temp.join("seen");
         let copies: Vec<ReplayCache> = (0..4).map(|_| ReplayCache::directory(&dir).unwrap()).collect();
         for n in 0..50 {
             let (jti, start) = (format!("token {n}"), std::sync::Barrier::new(copies.len()));
@@ -651,10 +652,7 @@ mod tests {
             });
             assert_eq!(taken, 1, "{jti}");
         }
-        for e in fs::read_dir(&dir).unwrap().flatten() {
-            fs::remove_file(e.path()).unwrap();
-        }
-        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         // Without the folder nothing can be noted, so nothing is taken
         assert!(!copies[0].check_and_record("another", now_unix() + 60));
     }

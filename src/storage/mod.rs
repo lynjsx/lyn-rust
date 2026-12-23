@@ -473,8 +473,8 @@ mod tests {
 
     #[test]
     fn local_disk_blocks_traversal_symlinks_and_signs_urls() {
-        let tmp = std::env::temp_dir().join(format!("lyn_storage_test_{}", now_unix()));
-        let _ = fs::remove_dir_all(&tmp);
+        let (temp, elsewhere) = (crate::temp::Temp::new("lyn_storage_test"), crate::temp::Temp::new("lyn_storage_outside"));
+        let tmp = temp.join("files");
         let secret = "0123456789abcdef0123456789abcdef".to_string();
         let disk = LocalDisk::new(&tmp, Some(secret)).unwrap();
 
@@ -491,14 +491,11 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let outside = std::env::temp_dir().join("lyn_outside_secret.txt");
-            let _ = fs::write(&outside, b"secret");
-            let link = tmp.join("evil_link.txt");
-            let _ = std::os::unix::fs::symlink(&outside, &link);
+            let outside = elsewhere.join("secret.txt");
+            fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, tmp.join("evil_link.txt")).unwrap();
             assert!(disk.get("evil_link.txt").is_err());
-            let _ = fs::remove_file(&outside);
         }
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

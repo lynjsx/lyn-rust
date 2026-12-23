@@ -242,8 +242,7 @@ mod tests {
 
     #[test]
     fn reads_the_standard_keys_and_the_old_ones() {
-        let dir = std::env::temp_dir().join(format!("lyn_config_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::temp::Temp::new("lyn_config");
         fs::create_dir_all(dir.join("database")).unwrap();
         let load = |text: &str| {
             fs::write(dir.join("lyn.json"), text).unwrap();
@@ -276,7 +275,6 @@ mod tests {
         fs::write(dir.join("database/app.sqlite"), "").unwrap();
         let c = load("{}");
         assert_eq!((c.database_file(&dir).as_str(), c.notices.len()), ("database/app.sqlite", 0));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

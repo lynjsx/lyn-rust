@@ -44,8 +44,8 @@ const CHANGES: &[(&str, &str, &str)] = &[
     ("activity.js", "['ID', 'Channel', 'Event', 'Payload', 'Time']", "['ID', 'Channel', 'Payload', 'Time']"),
     // Jobs say on a channel of their own how far they are
     ("activity.js", "['orders', 'job:17'], 'what can be sent to", "['orders', 'job:17', 'job.2', 'job.1'], 'what can be sent to"),
-    // Tasks run by UTC and have no descriptions, and one that can't be read is refused when the app starts
-    ("activity.js", "'clean-up', 'Old <files> go', '0 3 * * *', 'Asia/Tokyo', 'never', 'No space left', 'Invalid cron expression'", "'clean-up', '0 3 * * *', 'UTC', 'never', 'No space left'"),
+    // Tasks run by UTC and have no descriptions
+    ("activity.js", "'clean-up', 'Old <files> go', '0 3 * * *', 'Asia/Tokyo', 'never', 'No space left', 'Invalid cron expression'", "'clean-up', '0 3 * * *', 'UTC', 'never', 'No space left', 'Cron value 24 out of bounds 0..=23'"),
     ("activity.js", "0 3 * * *Asia/Tokyo", "0 3 * * *UTC"),
 ];
 

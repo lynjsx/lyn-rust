@@ -1,5 +1,8 @@
 //! `lynrs lsp` as an editor starts it: frames on stdin and stdout, rustc's errors after Lyn's, and LYN_LSP_RUSTC=0.
 
+#[path = "../src/temp.rs"]
+mod temp;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -74,7 +77,7 @@ fn session(dir: &Path, env: &[(&str, &str)], messages: &[String], before_exit: D
 
 #[test]
 fn the_language_server_on_its_pipes() {
-    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp stdio {}", std::process::id()));
+    let dir = temp::Temp::new("lyn lsp stdio");
     std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
     std::fs::write(dir.join("lyn.json"), "{}").unwrap();
     let page = "pub fn Index() -> Node {\n    let mut n = state(0);\n    let total = nosuchvar * 2;\n    return (<div><p>{total}</p><button onClick={|| n += 1}>add</button></div>);\n}\n";
@@ -107,5 +110,4 @@ fn the_language_server_on_its_pipes() {
     // On: rustc's error after Lyn's
     let (on, _) = session(&dir, &[], &[hello, open], Duration::from_secs(300));
     assert_eq!(sources(&on), ["rustc"], "{:?}", on);
-    std::fs::remove_dir_all(&dir).unwrap();
 }

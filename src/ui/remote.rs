@@ -521,6 +521,7 @@ fn raw_url(repo: &str, commit: &str, file: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
     use crate::http::outbound::OutboundResponse;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -572,9 +573,7 @@ mod tests {
 
     #[test]
     fn installs_one_and_says_so() {
-        let dir = std::env::temp_dir().join(format!("lyn_remote_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Temp::new("lyn_remote");
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         let r = github(&[
             ("/commits/main", 200, r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#),
@@ -601,15 +600,12 @@ mod tests {
         }
         fs::write(dir.join(LOCK_FILE), "not json").unwrap();
         assert!(r.install(&dir, "x/card.lynrs", "a/b", "main", None, true).unwrap_err().contains("not a Lyn UI lock file"));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Several at once: each is in the lock file afterwards. And one that is too large for any port.
     #[test]
     fn installs_at_the_same_time() {
-        let dir = std::env::temp_dir().join(format!("lyn_remote_at_once_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Temp::new("lyn_remote_at_once");
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         let r = RemoteRegistry::default().with_client(OutboundClient::with_mock(|r| {
             let name = r.url.rsplit('/').next().unwrap_or("").trim_end_matches(".lynrs").to_string();
@@ -626,7 +622,6 @@ mod tests {
         assert_eq!(lock["components"].as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), (0..8).map(|i| format!("ui/components/Card{i}.lynrs")).collect::<Vec<_>>());
         assert!(r.install(&dir, "x/Large.lynrs", "a/b", SHA, None, false).unwrap_err().contains("larger than 200000 bytes"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "nothing half written stays");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A folder has more than what is installed, and names that aren't for us.
@@ -655,9 +650,7 @@ mod tests {
 
     #[test]
     fn a_bundle_of_a_repository_and_odd_lock_files() {
-        let dir = std::env::temp_dir().join(format!("lyn_remote_bundle_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = Temp::new("lyn_remote_bundle");
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         let r = github(&[
             ("/x/Tea.lyn-ui.json", 200, r#"{"schema":"lyn-ui/v1","name":"Tea","source":"pub fn Tea() -> Node { return (<p>é🫖</p>); }"}"#),
@@ -678,16 +671,14 @@ mod tests {
         assert!(done.path.ends_with("ui/components/Tea.lynrs") && fs::read_to_string(dir.join(LOCK_FILE)).unwrap().contains("\"ui/components/Tea.lynrs\": {"));
         fs::write(dir.join(LOCK_FILE), r#"{"components":["x"]}"#).unwrap();
         assert!(install("x/Tea.lyn-ui.json", Some(SHA)).unwrap_err().contains("not a Lyn UI lock file"));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn keeps_a_list_for_a_while() {
-        let dir = std::env::temp_dir().join(format!("lyn_remote_cache_{}", std::process::id()));
+        let dir = Temp::new("lyn_remote_cache");
         let mut r = github(&[("/commits/main", 200, r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#)]);
         r.cache = Some(dir.clone());
         let cached = |refresh| r.list("a/b", "main", refresh).unwrap().get("cached").cloned();
         assert_eq!((cached(false), cached(false), cached(true)), (Some(Json::Bool(false)), Some(Json::Bool(true)), Some(Json::Bool(false))));
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

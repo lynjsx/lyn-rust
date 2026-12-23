@@ -428,6 +428,7 @@ fn create_new(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
 
     #[test]
     fn zindex_stacking_matches_runtime() {
@@ -439,9 +440,8 @@ mod tests {
         assert_eq!(z.release("modal"), 501);
     }
 
-    fn project(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lyn_ui_{}_{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn project(name: &str) -> Temp {
+        let dir = Temp::new(&format!("lyn_ui_{name}"));
         fs::create_dir_all(dir.join("ui/pages")).unwrap();
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         dir
@@ -484,7 +484,6 @@ mod tests {
         assert!(install().unwrap_err().starts_with("Tray needs Cup, which") && !UiKit::place(&other, "Tray").exists());
         fs::write(UiKit::place(&other, "Cup"), "pub fn Cup() -> Node { return (<p>c</p>); }").unwrap();
         install().unwrap();
-        fs::remove_dir_all(&other).unwrap();
         // One that 0.3 wrote
         let old = Json::from_pairs([("format", Json::from("lyn-ui-v1")), ("name", Json::from("Old")), ("source", Json::from("pub fn Old() -> Node { return (<p>Old</p>); }"))]);
         assert!(UiKit::install_text(&dir, &old.to_json_string(), false).unwrap().ends_with("ui/components/Old.lynrs"));
@@ -508,6 +507,5 @@ mod tests {
             assert!(UiKit::install_text(&dir, &b.to_json_string(), true).unwrap_err().contains("symbolic link"));
             assert!(!dir.join("elsewhere").exists());
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

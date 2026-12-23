@@ -43,19 +43,19 @@ async function open(before) {
 (async () => {
   // Nobody typed: what the server wrote is there before the scripts, after them, and after the next render
   let p = await open(($) => assert.deepEqual([$('plain').value, $('area').value, $('yes').value], [NOTE, NOTE, '1'], 'without a script'));
-  const shows = () => ['plain', 'area', 'yes', 'size'].map((id) => p.$(id).value);
-  assert.deepEqual(shows(), [NOTE, NOTE, '1', 'm']);
+  const shows = () => ['plain', 'area', 'yes', 'size', 'mixed'].map((id) => p.$(id).value);
+  assert.deepEqual(shows(), [NOTE, NOTE, '1', 'm', 'm']);
   p.S.n = 1;
   await p.settle();
-  assert.deepEqual(shows(), [NOTE, NOTE, '1', 'm']);
+  assert.deepEqual(shows(), [NOTE, NOTE, '1', 'm', 'm']);
   Object.assign(p.S, { note: '\nnew </textarea>', size: 'l', yes: false });
   await p.settle();
-  assert.deepEqual(shows(), ['\nnew </textarea>', '\nnew </textarea>', '', 'l']);
+  assert.deepEqual(shows(), ['\nnew </textarea>', '\nnew </textarea>', '', 'l', 'l']);
   if (dom !== 'jsdom') return; // (the small DOM is one page for each process)
 
   // Somebody typed before the scripts ran: that stays, and the state hears of it with the next key
-  p = await open(($) => { $('area').value = 'typed'; $('size').value = 's'; });
-  assert.deepEqual([p.$('area').value, p.S.note, p.$('size').value], ['typed', NOTE, 'm'], 'a select shows the state');
+  p = await open(($) => { $('area').value = 'typed'; $('mixed').value = 'typed'; $('size').value = 's'; });
+  assert.deepEqual([p.$('area').value, p.$('mixed').value, p.S.note, p.$('size').value], ['typed', 'typed', NOTE, 'm'], 'a select shows the state');
   p.fire(p.$('area'), 'input');
   await p.settle();
   assert.deepEqual([p.S.note, p.$('plain').value], ['typed', 'typed']);

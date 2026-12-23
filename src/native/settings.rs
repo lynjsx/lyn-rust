@@ -227,9 +227,7 @@ mod tests {
         }
         assert!(values(&"[".repeat(2000), &mut LynConfig::default()).unwrap().message.contains("isn't valid JSON"), "nested too deep");
         // What can't be read as text isn't a project without settings
-        let dir = std::env::temp_dir().join(format!("lyn_settings_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::Temp::new("lyn_settings");
         assert!(load(&dir).is_ok(), "there is none");
         fs::write(dir.join("lyn.json"), [b'{', 0xff, b'}']).unwrap();
         assert!(load_or_say(&dir).unwrap_err().contains("isn't UTF-8"));
@@ -238,7 +236,6 @@ mod tests {
         fs::remove_file(dir.join("lyn.json")).unwrap();
         fs::create_dir(dir.join("lyn.json")).unwrap();
         assert!(load(&dir).is_err());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// One wrong value is named, with its place. The others count, and its default stands in for it.

@@ -88,6 +88,7 @@ pub fn TypedArea() -> Node {
                     <textarea id="area" rows="3" value={note} onInput={|e| note = e.target.value}></textarea>
                     <textarea id="yes" value={yes}>old</textarea>
                     <select id="size" value={size} onChange={|e| size = e.target.value}><option value="s">Small</option><option value="m">Medium</option><option>l</option></select>
+                    <p>{n} of {size}: <input id="mixed" value={size}/></p>
                 </section>
             }}
         </form>

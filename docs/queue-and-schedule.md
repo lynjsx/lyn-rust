@@ -169,6 +169,9 @@ s.schedule.weekdays("report", 6, 30, move || {
 s.schedule.call("every ten minutes", "*/10 * * * *", true, || Ok(()))?;
 ```
 
+`call` gives an error for a time that it can't read: with `?`, as here, the app doesn't start and says why. A task of `daily_at` or `weekdays` with such a time (`daily_at("report", 24, 0, ..)`) is there and never runs: the scheduler
+and Studio say why each time.
+
 `lynrs schedule:list` shows them, and [Studio](studio.md#activity) when each runs next and how its last run went; it also runs one at once. Nothing runs them by itself. Have one of these do it:
 
 - `./app schedule:work`, or `lynrs schedule:work`, which goes on until it is stopped;
