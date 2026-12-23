@@ -57,6 +57,8 @@ struct RbacInner {
     lost: bool,
     /// Permissions that aren't in the database
     unsaved: BTreeSet<String>,
+    /// Those that this process defined. They are there also when another file takes the place of the database
+    defined: BTreeMap<String, PermissionObject>,
     next_role_id: i64,
     next_group_id: i64,
     objects: BTreeMap<String, PermissionObject>,
@@ -72,7 +74,7 @@ pub struct Permissions {
     changing: Arc<Mutex<()>>,
 }
 
-const LOST: &str = "Roles and permissions can't be read: the database can't be reached";
+pub(crate) const LOST: &str = "Roles and permissions can't be read: the database can't be reached";
 
 fn no_role(id: i64) -> String {
     format!("Role #{} not found.", id)
@@ -143,7 +145,7 @@ impl Permissions {
 
     /// Attaches SQLite persistence and creates the 7 `lyn_*` RBAC tables, loading any existing records.
     pub fn attach_db(&self, db: Connection) -> Result<(), String> {
-        db.exec(
+        db.prepare("roles", |db| db.exec(
             r#"
             CREATE TABLE IF NOT EXISTS lyn_permission_objects (
                 perm_key TEXT PRIMARY KEY,
@@ -185,7 +187,7 @@ impl Permissions {
                 PRIMARY KEY (user_id, role_id)
             );
             "#,
-        )?;
+        ))?;
 
         self.inner.write().held().db = Some(db.clone());
         self.reload_from_db(&db)
@@ -199,7 +201,7 @@ impl Permissions {
             (g.db.clone(), g.version.filter(|_| !g.lost))
         };
         if let Some(db) = db {
-            let read = db.access_version().and_then(|v| if Some(v) == version { Ok(()) } else { self.reload_from_db(&db) });
+            let read = db.access_version(version).and_then(|v| if Some(v) == version { Ok(()) } else { self.reload_from_db(&db) });
             if let Err(e) = read {
                 crate::sync::say_now_and_then(&format!("roles and permissions can't be read, so nobody has any: {}", crate::dev::mask::message(&e)));
                 self.inner.write().held().lost = true;
@@ -210,7 +212,7 @@ impl Permissions {
 
     fn reload_from_db(&self, db: &Connection) -> Result<(), String> {
         // (first, so that a change in between is found the next time; and nothing is held while the database is asked)
-        let version = Some(db.access_version()?);
+        let version = Some(db.access_version(None)?);
         let mut g = RbacInner { next_role_id: 1, next_group_id: 1, ..Default::default() };
         for r in db.query("SELECT perm_key, label, grp, description, source_file FROM lyn_permission_objects", &[])? {
             if let Some(SqlValue::Text(key)) = r.get("perm_key") {
@@ -298,8 +300,11 @@ impl Permissions {
         let mut here = self.inner.write().held();
         let old = std::mem::take(&mut *here);
         g.objects.extend(old.objects.into_iter().filter(|(k, _)| old.unsaved.contains(k)));
+        for (k, o) in &old.defined {
+            g.objects.entry(k.clone()).or_insert_with(|| o.clone());
+        }
         (g.next_role_id, g.next_group_id) = (g.next_role_id.max(old.next_role_id), g.next_group_id.max(old.next_group_id));
-        *here = RbacInner { db: old.db, version, unsaved: old.unsaved, ..g };
+        *here = RbacInner { db: old.db, version, unsaved: old.unsaved, defined: old.defined, ..g };
         Ok(())
     }
 
@@ -308,6 +313,48 @@ impl Permissions {
             eprintln!("[lyn] the permission {} isn't in the database: {}", key, crate::dev::mask::message(&e));
             let _ = self.put_object(None, key, label, group, description, source_file);
         }
+        let mut g = self.inner.write().held();
+        if let Some(o) = g.objects.get(key).cloned() {
+            g.defined.insert(key.into(), o);
+        }
+    }
+
+    /// Gives a user everything, with the role that has `*` or with a new one: also in another database that takes the place
+    /// of this one, where nobody has a role yet.
+    pub(crate) fn give_all(&self, user: &'static str) -> Result<(), String> {
+        const NAME: &str = "Administrator";
+        const ABOUT: &str = "Full access";
+        let Some(db) = self.state().db.clone() else {
+            let role = match self.role_with("*") {
+                Some(r) => r.id,
+                None => {
+                    let r = self.create_role(NAME, if self.role_by_slug("admin").is_none() { "admin" } else { "administrator" }, ABOUT)?;
+                    self.set_role_permissions(r.id, vec!["*".into()])?;
+                    r.id
+                }
+            };
+            return self.assign_role_to_user(user, role);
+        };
+        // (by itself, as whoever finds the other database may be changing a role just then)
+        db.prepare("administrator", move |db| {
+            db.transaction(true, |db| {
+                let role = match db.query_one("SELECT r.id FROM lyn_roles r JOIN lyn_role_permissions p ON p.role_id = r.id WHERE p.perm_key = '*' ORDER BY r.id", &[])? {
+                    Some(r) => r["id"].clone(),
+                    None => {
+                        let slug = if db.query("SELECT 1 FROM lyn_roles WHERE slug = 'admin'", &[])?.is_empty() { "admin" } else { "administrator" };
+                        let id = db.execute("INSERT INTO lyn_roles (name, slug, description) VALUES (?, ?, ?)", &[NAME.into(), slug.into(), ABOUT.into()])?.1;
+                        db.execute("INSERT OR IGNORE INTO lyn_role_permissions (role_id, perm_key) VALUES (?, '*')", &[id.into()])?;
+                        id.into()
+                    }
+                };
+                db.execute("INSERT OR IGNORE INTO lyn_user_roles (user_id, role_id) VALUES (?, ?)", &[user.into(), role]).map(drop)
+            })
+        })
+    }
+
+    /// Whether what is known now is what the database says: false while it can't be asked.
+    pub(crate) fn is_readable(&self) -> bool {
+        !self.fresh().lost
     }
 
     /// The same, or why the database doesn't have it.
@@ -898,6 +945,90 @@ mod tests {
         assert!(!q.check(Some("ann"), "z") && q.user_groups()[0].role_ids == [role] && q.known_users() == ["ann", "bo"]);
         let new = q.create_role("New", "", "").unwrap();
         assert!(new.id > role && !q.check(Some("dan"), "*"));
+    }
+
+    /// A role that was given in a transaction, or in a part of one, is nobody's when that is taken back: by the app, by an
+    /// error, or by SQLite.
+    #[test]
+    fn what_is_taken_back() {
+        let db = Connection::open_memory().unwrap();
+        let p = Permissions::new();
+        p.attach_db(db.clone()).unwrap();
+        let role = p.save_role(None, "Desk", "", "", Some(vec!["a.b".into()])).unwrap();
+        db.exec("CREATE TABLE t (n INTEGER UNIQUE); INSERT INTO t VALUES (1); CREATE TRIGGER no BEFORE INSERT ON t WHEN NEW.n = 7 BEGIN SELECT RAISE(ROLLBACK, 'no'); END").unwrap();
+        let give = |sql: &str| db.exec(sql);
+        const GIVE: &str = "INSERT INTO lyn_user_roles VALUES ('ann', 1)";
+        assert_eq!(role, 1);
+        let has = || p.check(Some("ann"), "a.b");
+        // A part of a transaction that goes on
+        db.transaction(true, |_| {
+            let inner: Result<(), String> = db.transaction(true, |_| {
+                give(GIVE)?;
+                assert!(has());
+                Err("no".into())
+            });
+            assert!(inner.is_err() && !has());
+            give(&format!("SAVEPOINT mine; {GIVE}"))?;
+            assert!(has());
+            give("ROLLBACK TO mine; RELEASE mine")
+        })
+        .unwrap();
+        assert!(!has());
+        // SQLite ends the whole transaction
+        for end in ["INSERT OR ROLLBACK INTO t VALUES (1)", "INSERT INTO t VALUES (7)"] {
+            let mut within = false;
+            let e: Result<(), String> = db.transaction(true, |_| {
+                give(GIVE)?;
+                within = has();
+                give(end)
+            });
+            assert!(e.is_err() && within && !has(), "{end}");
+            give(&format!("BEGIN; {GIVE}")).unwrap();
+            assert!(has());
+            assert!(give(end).is_err() && !has(), "{end}");
+        }
+        give(GIVE).unwrap();
+        assert!(has());
+    }
+
+    /// While another request has a transaction open, the pages of others go on with the roles that count until it ends.
+    #[test]
+    fn nobody_waits_for_a_transaction_to_know_their_roles() {
+        let dir = crate::temp::Temp::new("lyn roles meanwhile");
+        let file = dir.join("app.sqlite");
+        let db = Connection::open_sqlite(file.to_str().unwrap(), true).unwrap();
+        let p = Permissions::new();
+        p.attach_db(db.clone()).unwrap();
+        let role = p.save_role(None, "Desk", "", "", Some(vec!["a.b".into()])).unwrap();
+        p.assign_role_to_user("ann", role).unwrap();
+        assert!(p.check(Some("ann"), "a.b"));
+        let elsewhere = |f: &(dyn Fn() -> bool + Sync)| std::thread::scope(|s| s.spawn(f).join().unwrap());
+        db.transaction(true, |db| {
+            let start = std::time::Instant::now();
+            assert!(elsewhere(&|| p.check(Some("ann"), "a.b")));
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "it waited");
+            db.exec("DELETE FROM lyn_user_roles")?;
+            assert!(elsewhere(&|| p.check(Some("ann"), "a.b")), "it isn't so yet");
+            Ok(())
+        })
+        .unwrap();
+        // (nobody asked in between: what is known is from before that transaction)
+        db.transaction(true, |_| {
+            assert!(!elsewhere(&|| p.check(Some("ann"), "a.b")));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!p.check(Some("ann"), "a.b"));
+        // Another process gives it again
+        p.assign_role_to_user("bo", role).unwrap();
+        assert!(p.check(Some("bo"), "a.b"));
+        Connection::open_sqlite(file.to_str().unwrap(), true).unwrap().exec("DELETE FROM lyn_user_roles").unwrap();
+        db.transaction(true, |_| {
+            assert!(!elsewhere(&|| p.check(Some("bo"), "a.b")));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!p.check(Some("bo"), "a.b"));
     }
 
     /// What the app's own code can change of roles and groups, with a database and without.

@@ -207,7 +207,7 @@ impl Queue {
         Self::of(None)
     }
 
-    pub fn with_sqlite(db: Connection) -> Result<Self, String> {
+    fn tables(db: &Connection) -> Result<(), String> {
         db.exec(
             r#"
             CREATE TABLE IF NOT EXISTS _lyn_jobs (
@@ -234,7 +234,11 @@ impl Queue {
         db.transaction(true, |db| {
             let have = db.columns("_lyn_jobs")?;
             LATER.iter().filter(|(c, _)| !have.iter().any(|h| h["name"].as_str() == Some(c))).try_for_each(|(c, ty)| db.exec(&format!("ALTER TABLE _lyn_jobs ADD COLUMN {} {}", c, ty)))
-        })?;
+        })
+    }
+
+    pub fn with_sqlite(db: Connection) -> Result<Self, String> {
+        db.prepare("queue", Self::tables)?;
         Ok(Self::of(Some(db)))
     }
 

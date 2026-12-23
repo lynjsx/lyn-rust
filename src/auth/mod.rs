@@ -86,7 +86,7 @@ impl TokenRevocations {
 
     /// In the table `_lyn_revoked_tokens`.
     pub fn database(db: &Connection) -> Result<Self, String> {
-        db.exec("CREATE TABLE IF NOT EXISTS _lyn_revoked_tokens (id TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL)")?;
+        db.prepare("revoked tokens", |db| db.exec("CREATE TABLE IF NOT EXISTS _lyn_revoked_tokens (id TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL)"))?;
         Ok(Self { db: Some(db.clone()), ..Self::default() })
     }
 

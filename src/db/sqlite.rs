@@ -230,6 +230,7 @@ mod ffi {
     pub const SQLITE_INSERT: c_int = 18;
     pub const SQLITE_TRANSACTION: c_int = 22;
     pub const SQLITE_UPDATE: c_int = 23;
+    pub const SQLITE_SAVEPOINT: c_int = 32;
 
     unsafe extern "C" {
         pub fn sqlite3_stmt_readonly(stmt: *mut Sqlite3Stmt) -> c_int;
@@ -265,12 +266,21 @@ struct InnerDb {
     /// Changes with each write to the tables of roles and permissions, and with what could have undone one
     #[cfg(feature = "sqlite")]
     access: u64,
+    /// The same when the transaction that is open began: what others may know meanwhile
+    #[cfg(feature = "sqlite")]
+    access_before: u64,
+    /// What makes Lyn's own tables, and runs the app's migrations: again when another file is in the place of this one
+    prepares: Vec<(&'static str, Prepare)>,
 }
+
+type Prepare = Arc<dyn Fn(&Connection) -> Result<(), String> + Send + Sync>;
 
 /// The tables that a statement writes to, and whether it is a `ROLLBACK`.
 #[cfg(feature = "sqlite")]
 #[derive(Default)]
 struct Seen {
+    /// Something that was written is taken back, by a `ROLLBACK` or to a savepoint
+    undone: bool,
     tables: Vec<String>,
     rollback: bool,
 }
@@ -403,12 +413,13 @@ impl InnerDb {
             return Err(ENDED.to_string());
         }
         let total = || unsafe { ffi::sqlite3_total_changes(raw) };
-        let before = total();
+        let (before, was_open) = (total(), self.is_open());
         *self.seen.lock().held() = Seen::default();
         let end = run_locked(raw, sql, params, read_only, each);
         let seen = std::mem::take(&mut *self.seen.lock().held());
         // (`changes` is still that of an earlier statement after one that changes no rows)
-        if total() != before && seen.tables.iter().any(|t| t.starts_with("lyn_")) || seen.rollback {
+        let ended = was_open && unsafe { ffi::sqlite3_get_autocommit(raw) } != 0 && end.is_err();
+        if total() != before && seen.tables.iter().any(|t| t.starts_with("lyn_")) || seen.undone || ended {
             self.access += 1;
         }
         let wrote = end.is_ok() && total() != before;
@@ -424,22 +435,22 @@ impl InnerDb {
         Ok(end?.map(|end| Ran { end, changed: if wrote { unsafe { ffi::sqlite3_changes(raw) as usize } } else { 0 } }))
     }
 
-    /// Opens the file again when another one is in its place: one that was restored, or made anew.
+    /// Opens the file again when another one is in its place: one that was restored, or made anew. Says whether it did.
     #[cfg(feature = "sqlite")]
-    fn follow(&mut self) -> Result<(), String> {
+    fn follow(&mut self) -> Result<bool, String> {
         if self.file.path.is_empty() || self.is_open() {
-            return Ok(()); // (what began in the old file ends there)
+            return Ok(false); // (what began in the old file ends there)
         }
         let now = Opened::id_of(&self.file.path);
         if now.is_some() && now == self.file.id && !self.raw.is_null() {
             if self.file.beside.contains(&None) {
                 self.file.beside = self.file.beside().map(|b| b.1);
             }
-            return Ok(());
+            return Ok(false);
         }
         if self.file.id.is_none() && !self.raw.is_null() {
             (self.file.id, self.file.beside) = (now, self.file.beside().map(|b| b.1)); // (SQLite makes it with the first write)
-            return Ok(());
+            return Ok(false);
         }
         if now.is_none() {
             return Err(format!("The database file {} is gone", self.file.path));
@@ -455,8 +466,8 @@ impl InnerDb {
         self.raw = open_file(&self.file.path, self.file.wal, &self.seen)?;
         self.access += 1;
         (self.file.id, self.file.beside) = (now, self.file.beside().map(|b| b.1));
-        eprintln!("[lyn] {} is another file now, so it was opened again", self.file.path);
-        Ok(())
+        eprintln!("[lyn] {} is another file now, so it was opened again. Its tables are made again; what the app's setup saves in it comes with the next start", self.file.path);
+        Ok(true)
     }
 
     /// Runs all statements of a text, up to one that fails: how many ran, how many rows they changed, and what went wrong.
@@ -476,12 +487,13 @@ impl InnerDb {
 /// SQLite asks whether a statement may do what it is going to do. It always may: this only notes the tables.
 #[cfg(feature = "sqlite")]
 unsafe extern "C" fn note(seen: *mut std::ffi::c_void, what: std::ffi::c_int, name: *const std::ffi::c_char, _: *const std::ffi::c_char, _: *const std::ffi::c_char, _: *const std::ffi::c_char) -> std::ffi::c_int {
-    if !name.is_null() && matches!(what, ffi::SQLITE_DELETE | ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE | ffi::SQLITE_TRANSACTION) {
+    if !name.is_null() && matches!(what, ffi::SQLITE_DELETE | ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE | ffi::SQLITE_TRANSACTION | ffi::SQLITE_SAVEPOINT) {
         // SAFETY: `InnerDb` has this lock for as long as its connection is open, and SQLite's names end with a zero byte
         let (seen, name) = unsafe { (&*seen.cast::<Mutex<Seen>>(), CStr::from_ptr(name).to_string_lossy()) };
         let mut seen = seen.lock().held();
-        if what == ffi::SQLITE_TRANSACTION {
-            seen.rollback |= name == "ROLLBACK";
+        if matches!(what, ffi::SQLITE_TRANSACTION | ffi::SQLITE_SAVEPOINT) {
+            seen.undone |= name == "ROLLBACK";
+            seen.rollback |= what == ffi::SQLITE_TRANSACTION && name == "ROLLBACK";
         } else if !name.starts_with("sqlite_") {
             seen.tables.push(name.into_owned());
         }
@@ -561,6 +573,8 @@ impl Connection {
                 query_log: Vec::new(),
                 told: Told::default(),
                 access: 0,
+                access_before: 0,
+                prepares: Vec::new(),
             })),
             free: Arc::new(Condvar::new()),
             path: path.to_string(),
@@ -586,8 +600,35 @@ impl Connection {
             g = self.free.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         #[cfg(feature = "sqlite")]
-        g.follow()?;
+        if g.follow()? && !g.prepares.is_empty() {
+            // (others wait until it is as a start leaves it)
+            let prepares = g.prepares.clone();
+            g.tx_owner = Some(me);
+            drop(g);
+            for (_, f) in prepares {
+                if let Err(e) = f(self) {
+                    eprintln!("[lyn] {} isn't as the app needs it: {}", self.path, crate::dev::mask::message(&e));
+                }
+                self.inner.lock().held().tx_owner = Some(me); // (a transaction gives it back)
+            }
+            self.inner.lock().held().tx_owner = None;
+            self.free.notify_all();
+            return self.lock();
+        }
         Ok(g)
+    }
+
+    /// Does something to the database that every start does, such as making a table that isn't there. It is done again when
+    /// another file takes the place of this one while the app runs. `f` must not wait for whoever may be asking then. Of
+    /// several with one name, the last counts.
+    pub(crate) fn prepare(&self, name: &'static str, f: impl Fn(&Connection) -> Result<(), String> + Send + Sync + 'static) -> Result<(), String> {
+        f(self)?;
+        let mut g = self.inner.lock().held();
+        match g.prepares.iter_mut().find(|p| p.0 == name) {
+            Some(p) => p.1 = Arc::new(f),
+            None => g.prepares.push((name, Arc::new(f))),
+        }
+        Ok(())
     }
 
     /// Does something with the database, and then tells whoever is to hear of it.
@@ -747,9 +788,21 @@ impl Connection {
     }
 
     /// Another pair when the tables of roles and permissions may have changed: another connection, maybe of another process,
-    /// wrote something, or this one wrote there. (It isn't among the questions of the page.)
+    /// wrote something, or this one wrote there. (It isn't among the questions of the page.) `known`: the one before. While
+    /// another thread has a transaction open, nobody waits for its end to hear that it is still the one that counts.
     #[cfg(feature = "sqlite")]
-    pub(crate) fn access_version(&self) -> Result<(i64, u64), String> {
+    pub(crate) fn access_version(&self, known: Option<(i64, u64)>) -> Result<(i64, u64), String> {
+        {
+            let g = self.inner.lock().held();
+            let others = g.tx_depth > 0 && !g.raw.is_null() && g.tx_owner.is_some_and(|o| o != std::thread::current().id());
+            if let Some(known) = known.filter(|v| others && v.1 == g.access_before) {
+                let mut version = None;
+                run_locked(g.raw, c"PRAGMA data_version", &[], false, &mut |_, v| version = v.first().and_then(SqlValue::as_i64))?;
+                if version == Some(known.0) {
+                    return Ok(known);
+                }
+            }
+        }
         self.with(|g| {
             let mut version = 0;
             g.run(c"PRAGMA data_version", &[], false, &mut |_, v| version = v.first().and_then(SqlValue::as_i64).unwrap_or(0))?;
@@ -758,7 +811,7 @@ impl Connection {
     }
 
     #[cfg(not(feature = "sqlite"))]
-    pub(crate) fn access_version(&self) -> Result<(i64, u64), String> {
+    pub(crate) fn access_version(&self, _known: Option<(i64, u64)>) -> Result<(i64, u64), String> {
         Err("SQLite feature disabled".to_string())
     }
 
@@ -836,6 +889,10 @@ impl Connection {
             let d = g.tx_depth;
             g.tx_depth += 1;
             g.tx_owner = Some(std::thread::current().id());
+            #[cfg(feature = "sqlite")]
+            if d == 0 {
+                g.access_before = g.access;
+            }
             d
         };
         // (also when `f` panics: the transaction must not stay open for whoever comes next)
@@ -1292,6 +1349,59 @@ mod tests {
         // (its -wal is in use by another connection, and stays)
         new.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
         assert_eq!((count(&db), count(&new)), (Ok(2), Ok(2)));
+    }
+
+    /// What each start makes is there in another file too: Lyn's own tables, the migrations, and who may do everything.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_start_makes_is_made_again() {
+        use crate::auth::{AuthManager, Permissions};
+        use crate::cache::DatabaseCache;
+        let dir = crate::temp::Temp::new("lyn db made again");
+        let path = dir.join("app.sqlite");
+        let db = Connection::open_sqlite(path.to_str().unwrap(), true).unwrap();
+        let mut auth = AuthManager::with_database("0123456789abcdef0123456789abcdef", false, &db).unwrap();
+        auth.password_rounds = 10_000;
+        let perms = Permissions::new();
+        perms.attach_db(db.clone()).unwrap();
+        perms.define("teapots.fill", "Fill a teapot", "", "", "index.lynrs");
+        perms.give_all("console").unwrap();
+        let (queue, cache, live) = (crate::queue::Queue::with_sqlite(db.clone()).unwrap(), DatabaseCache::new(db.clone()).unwrap(), crate::live::LiveHub::new());
+        live.use_database(&db).unwrap();
+        for _ in 0..3 {
+            DatabaseCache::new(db.clone()).unwrap(); // (an app may make one for each request)
+        }
+        assert_eq!(db.inner.lock().held().prepares.len(), 8);
+        assert_eq!(db.columns("_lyn_jobs").unwrap().len(), 20);
+        let (seen, made) = (Arc::new(Mutex::new(0)), Permissions::new());
+        let s = seen.clone();
+        db.prepare("the app's", move |db| { *s.lock().held() += 1; db.transaction(true, |db| db.exec("CREATE TABLE IF NOT EXISTS teapots (id INTEGER)")) }).unwrap();
+        // A new file, and then one from before the queue had all its columns
+        for (turn, old) in ["CREATE TABLE t (n INTEGER)", "CREATE TABLE _lyn_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, payload TEXT NOT NULL, owner_id TEXT, unique_key TEXT, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, available_at INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0, progress_pct INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '', result TEXT, last_error TEXT)"].iter().enumerate() {
+            let next = dir.join("next.sqlite");
+            Connection::open_sqlite(next.to_str().unwrap(), false).unwrap().exec(old).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+            // (many ask at once, and none finds a table missing)
+            std::thread::scope(|s| {
+                for n in 0..4 {
+                    let (auth, queue, cache, live, perms, db) = (&auth, &queue, &cache, &live, &perms, &db);
+                    s.spawn(move || {
+                        assert!(perms.check(Some("console"), "anything"));
+                        auth.create_user_with_password(&(n + 1).to_string(), &format!("{n}@example.com"), "Ada", "coffee and tea", vec![]).unwrap();
+                        queue.dispatch("fill", Json::Null, Default::default()).unwrap();
+                        cache.put(&n.to_string(), "1", None).unwrap();
+                        live.publish("teapots", Json::Null);
+                        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM teapots", &[]), Ok(0));
+                    });
+                }
+            });
+            let count = |table: &str| db.scalar_int(&format!("SELECT COUNT(*) FROM {table}"), &[]);
+            assert_eq!(["users", "_lyn_jobs", "_lyn_cache", "_lyn_live", "_lyn_sessions", "_lyn_revoked_tokens"].map(|t| count(t).unwrap()), [4, 4, 4, 4, 0, 0]);
+            assert_eq!(*seen.lock().held(), turn + 2, "once for each file");
+            assert_eq!(perms.objects().iter().map(|o| o.label.clone()).collect::<Vec<_>>(), ["Fill a teapot"]);
+        }
+        made.attach_db(db.clone()).unwrap();
+        assert!(made.check(Some("console"), "anything") && !made.check(Some("1"), "anything"), "it is in the file");
     }
 
     /// A statement without an end is stopped, whether it only reads or not.

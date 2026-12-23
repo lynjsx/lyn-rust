@@ -536,6 +536,29 @@ fn accounts_that_cant_be_asked() {
     assert_eq!(with_cookie(&p, &cookie), 401);
 }
 
+/// While the tables of roles can't be read, Access Control says so instead of showing what was so before.
+#[cfg(feature = "sqlite")]
+#[test]
+fn roles_that_cant_be_read() {
+    let db = crate::db::Connection::open_memory().unwrap();
+    let perms = Permissions::new();
+    perms.attach_db(db.clone()).unwrap();
+    let role = perms.create_role("Buyers", "buyers", "").unwrap();
+    perms.assign_role_to_user("1", role.id).unwrap();
+    let p = AdminPanel::new(AdminOptions::default());
+    p.attach_permissions(perms);
+    let all = |p: &AdminPanel| [get(p, "rbac"), get(p, "rbac/inspect?userId=1"), post(p, "rbac/roles", r#"{"name":"Sellers"}"#)];
+    assert_eq!(all(&p).map(|r| r.0), [200; 3]);
+    // (a write to one of the tables, so that they are read again)
+    db.exec("ALTER TABLE lyn_user_roles RENAME TO away; UPDATE lyn_roles SET name = 'Shoppers'").unwrap();
+    for r in all(&p) {
+        assert_eq!((r.0, said(&r)), (503, "Roles and permissions can't be read: the database can't be reached"));
+    }
+    db.exec("ALTER TABLE away RENAME TO lyn_user_roles").unwrap();
+    let r = get(&p, "rbac");
+    assert_eq!((r.0, r.1["roles"].as_array().unwrap().len()), (200, 2));
+}
+
 /// The database fails while somebody signs out, or looks at who may do what: that is said, and not that it went well.
 #[cfg(feature = "sqlite")]
 #[test]

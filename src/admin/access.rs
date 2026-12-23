@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{only, refused, AdminPanel};
-use crate::auth::permissions::{category_of, humanize_key, perm_matches};
+use crate::auth::permissions::{category_of, humanize_key, perm_matches, LOST};
 use crate::auth::{Permissions, Role, UserGroup};
 use crate::dev::people::Person;
 use crate::http::{Request, Response};
@@ -101,6 +101,9 @@ impl AdminPanel {
             (false, "GET") | (true, "POST" | "DELETE") => {}
             (false, _) => return only("GET"),
             (true, _) => return only("POST, DELETE"),
+        }
+        if !perms.is_readable() {
+            return refused(503, LOST); // (what is known from before may be over)
         }
         match what {
             "rbac" => self.rbac_state(&perms),

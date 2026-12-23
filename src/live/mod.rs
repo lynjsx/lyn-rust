@@ -94,7 +94,7 @@ impl LiveHub {
     /// Keeps the events in the app's database, so that every process with this database tells of them: several servers, the
     /// queue's worker, services. An event that is published in a transaction counts when that is committed.
     pub fn use_database(&self, db: &Connection) -> Result<(), String> {
-        db.exec("CREATE TABLE IF NOT EXISTS _lyn_live (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload TEXT NOT NULL)")?;
+        db.prepare("live events", |db| db.exec("CREATE TABLE IF NOT EXISTS _lyn_live (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload TEXT NOT NULL)"))?;
         self.inner.write().held().db = Some(db.clone());
         Ok(())
     }

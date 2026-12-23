@@ -246,7 +246,11 @@ impl Setup<'_> {
     /// Runs the migrations that `lynrs migrate` would run.
     pub fn migrate(&self) -> Result<Vec<String>, String> {
         let db = self.db.as_ref().ok_or("open_db() comes before migrate()")?;
-        Migrator::from_dir(&self.migrations)?.migrate(db)
+        let ran = Migrator::from_dir(&self.migrations)?.migrate(db)?;
+        // (a backup that takes the place of the database may be from before some of them)
+        let dir = self.migrations.clone();
+        db.prepare("migrations", move |db| Migrator::from_dir(&dir)?.migrate(db).map(drop))?;
+        Ok(ran)
     }
     /// The app's job queue, in its database. Register its jobs on it; `lynrs queue:work` runs them.
     pub fn open_queue(&mut self) -> Result<Queue, String> {
@@ -795,16 +799,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     }
     if setup.user.is_none() {
         // Whoever the Console lets in is the one user, who may do everything. (After the setup: roles may be in its database)
-        let role = match perms.role_with("*") {
-            Some(r) => r.id,
-            None => {
-                let slug = if perms.role_by_slug("admin").is_none() { "admin" } else { "administrator" };
-                let r = perms.create_role("Administrator", slug, "Full access")?;
-                perms.set_role_permissions(r.id, vec!["*".into()])?;
-                r.id
-            }
-        };
-        perms.assign_role_to_user(ADMIN_USER, role)?;
+        perms.give_all(ADMIN_USER)?;
     }
     let (middlewares, everywhere) = (std::mem::take(&mut setup.middlewares), std::mem::take(&mut setup.everywhere));
     let named = (spec.pages.iter().map(|p| (p.name, p.file, &p.guard)))

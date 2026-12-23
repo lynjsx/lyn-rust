@@ -480,7 +480,7 @@ pub struct DatabaseCache {
 
 impl DatabaseCache {
     pub fn new(db: Connection) -> Result<Self, String> {
-        db.exec("CREATE TABLE IF NOT EXISTS _lyn_cache (k TEXT PRIMARY KEY, v TEXT NOT NULL, expires_at INTEGER);")?;
+        db.prepare("cache", |db| db.exec("CREATE TABLE IF NOT EXISTS _lyn_cache (k TEXT PRIMARY KEY, v TEXT NOT NULL, expires_at INTEGER);"))?;
         Ok(Self { db })
     }
 

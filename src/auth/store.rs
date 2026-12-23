@@ -117,11 +117,11 @@ pub struct DatabaseSessions {
 
 impl DatabaseSessions {
     pub fn new(db: &Connection) -> Result<Self, String> {
-        db.exec(
+        db.prepare("sessions", |db| db.exec(
             "CREATE TABLE IF NOT EXISTS _lyn_sessions (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL, expires_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS _lyn_sessions_user ON _lyn_sessions (user_id);
              CREATE INDEX IF NOT EXISTS _lyn_sessions_end ON _lyn_sessions (expires_at);",
-        )?;
+        ))?;
         Ok(Self { db: db.clone() })
     }
 
@@ -201,7 +201,7 @@ pub struct DatabaseUsers {
 impl DatabaseUsers {
     /// The table `users`, which is made when it isn't there.
     pub fn new(db: &Connection) -> Result<Self, String> {
-        db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE UNIQUE, name TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))")?;
+        db.prepare("users", |db| db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE UNIQUE, name TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))"))?;
         Self::table(db, "users")
     }
 
