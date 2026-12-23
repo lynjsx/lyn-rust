@@ -126,7 +126,8 @@ They run before the function, wherever a request can reach it:
 | A component | `#[permission]` only: it renders nothing, and its data isn't in the page | The same |
 
 An attribute where it would guard nothing is a compile error, `LYNRS011`: `#[auth]` on a component that isn't a page, or on a function that only your own
-server code calls. A guard is for calls from outside: when one of your Rust functions calls `publish_page`, nothing is asked.
+server code calls. So is everything about an attribute that isn't written right: a misspelt name (`#[atuh]`), an option it doesn't have (`#[auth(role = "admin")]`), an empty key, a second
+`#[auth]` on one function, `#![auth]`, or a comment such as `// lyn:auth` with a space. `lynrs check` names the line. A guard is for calls from outside: when one of your Rust functions calls `publish_page`, nothing is asked.
 
 **A function without an attribute is open to everyone.** Each server function that a handler calls is an address of its own, also when the only page that calls
 it is protected. Put the guard on the function.

@@ -402,6 +402,14 @@ impl<'a> Gen<'a> {
     // --- markup -------------------------------------------------------------------------------------------------------
 
     fn check(&mut self, el: &Element) {
+        /// What other frameworks call it: here it would be an attribute that nobody reads
+        const GUARDS: &[&str] = &["auth", "can", "ability", "requires", "require", "guard", "permit", "authorize"];
+        const EVENTS: &[&str] = &[
+            "onclick", "ondblclick", "ondoubleclick", "onchange", "oninput", "onbeforeinput", "onsubmit", "onreset", "oninvalid", "onselect", "onkeydown", "onkeyup", "onkeypress", "onfocus", "onblur", "onfocusin", "onfocusout",
+            "onmousedown", "onmouseup", "onmousemove", "onmouseenter", "onmouseleave", "onmouseover", "onmouseout", "oncontextmenu", "onwheel", "onscroll", "onpointerdown", "onpointerup", "onpointermove",
+            "onpointerenter", "onpointerleave", "onpointerover", "onpointerout", "onpointercancel", "ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel", "ondrag", "ondragstart", "ondragend", "ondragenter",
+            "ondragleave", "ondragover", "ondrop", "oncopy", "oncut", "onpaste", "onplay", "onpause", "onended", "onload", "onerror", "onabort", "ontoggle", "onclose", "oncancel",
+        ];
         for a in &el.attrs {
             let lower = a.name.to_ascii_lowercase();
             let at = a.span.start;
@@ -415,6 +423,10 @@ impl<'a> Gen<'a> {
                 self.err(at, "LYNRS002", "an element with html={...} can't have children too");
             } else if a.name == "permission" && !matches!(&a.value, AttrValue::Str(s) if !s.trim().is_empty()) {
                 self.err(at, "LYNRS004", "permission is a key in quotes: permission=\"tasks.edit\"");
+            } else if a.name != "permission" && (super::settings::distance("permission", &lower) <= 2 || !el.component && !el.tag.contains('-') && GUARDS.contains(&lower.as_str())) {
+                self.err(at, "LYNRS004", format!("{} hides nothing: what only some may see has permission=\"...\"", a.name));
+            } else if let Some(e) = EVENTS.iter().find(|e| a.is_event() && !el.component && !EVENTS.contains(&lower.as_str()) && !lower.starts_with(**e) && super::settings::distance(e, &lower) == 1) {
+                self.err(at, "LYNRS006", format!("there is no event {}: is it on{}{}?", a.name, e[2..3].to_ascii_uppercase(), &e[3..]));
             }
         }
     }
@@ -1686,6 +1698,25 @@ pub fn Index(items: Vec<Item>) -> Node {
         assert_eq!(group("ping", "ui/pages/a.lynrs", None, "#[auth(\"Admin.tools\")]"), Some(("General".into(), "Ping".into())));
         for (name, file, place) in [("list_all", "ui/pages/a.lynrs", None), ("list_all", "ui/administration/a.lynrs", None), ("badmin_x", "ui/pages/a.lynrs", None), ("x", "ui/pages/a.lynrs", Some(("GET", "/api/administrators")))] {
             assert_eq!(group(name, file, place, ""), None, "{name} {file}");
+        }
+    }
+
+    /// An attribute that looks like a guard and isn't one would show the element to everybody.
+    #[test]
+    fn attributes_of_elements_that_are_misspelt() {
+        let codes = |attr: &str| {
+            let app = translate(vec![("ui/components/a.lynrs".into(), format!("pub fn A() -> Node {{\n    return (\n        <main {attr}>x</main>\n    );\n}}\n"))], "ui/pages");
+            app.problems.iter().map(|p| (p.code.clone(), p.line, p.message.clone())).collect::<Vec<_>>()
+        };
+        for (attr, code) in [
+            ("permision=\"x\"", "LYNRS004"), ("Permission=\"x\"", "LYNRS004"), ("permissions=\"x\"", "LYNRS004"), ("requires=\"x\"", "LYNRS004"), ("can=\"x\"", "LYNRS004"),
+            ("onClik={|| {}}", "LYNRS006"), ("onKeydwn={|| {}}", "LYNRS006"),
+        ] {
+            let found = codes(attr);
+            assert!(found.len() == 1 && found[0].0 == code && found[0].1 == 3, "{attr}: {found:?}");
+        }
+        for attr in ["permission=\"x\"", "class=\"can\"", "data-permission=\"x\"", "role=\"main\"", "onClick={|| {}}", "onKeyDown={|| {}}", "onChanged={|| {}}", "onRated={|| {}}"] {
+            assert!(codes(attr).is_empty(), "{attr}: {:?}", codes(attr));
         }
     }
 

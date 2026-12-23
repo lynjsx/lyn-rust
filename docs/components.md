@@ -505,11 +505,11 @@ pub fn Toolbar() -> Node {
 | `LYNRS001` | Markup or Rust that can't be read: a tag that isn't closed |
 | `LYNRS002` | `html={...}` and children in one element |
 | `LYNRS003` | `state()`, `context()`, `live()` or `call()` in the wrong place, or written in another way |
-| `LYNRS004` | `permission={...}`: it takes a key in quotes |
+| `LYNRS004` | `permission={...}`: it takes a key in quotes. `permision="..."` and the like, which would hide nothing |
 | `LYNRS005` | `srcdoc` |
-| `LYNRS006` | `onclick`, or a handler that isn't a closure |
+| `LYNRS006` | `onclick`, a misspelt event such as `onClik`, or a handler that isn't a closure |
 | `LYNRS010` | One name or one URL twice, or a file in `ui/pages` with several components and no `#[route]` |
-| `LYNRS011` | A guard that would not run: [Auth](auth-and-middleware.md#protecting-functions-endpoints-and-pages) |
+| `LYNRS011` | A guard that would not run, or that isn't written right: [Auth](auth-and-middleware.md#protecting-functions-endpoints-and-pages) |
 | `LYNRS012` | The browser can't run this: [Rust in the Browser](browser-stdlib.md) |
 | `LYNRS013` | A component that doesn't exist, has the wrong attributes, or stands where the browser renders |
 | `LYNRS014` | Something that depends on state and can't be followed, or a condition the server can't decide |
