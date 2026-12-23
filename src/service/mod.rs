@@ -495,7 +495,7 @@ impl Split {
     pub fn admit(&self, req: &mut Request, rpc_path: &str) -> Result<(), &'static str> {
         let Some((me, auth)) = &self.me else { return Ok(()) };
         if req.method != "POST" || req.path != rpc_path {
-            return Err("This process answers signed calls only");
+            return Err(UNSIGNED_REFUSED);
         }
         let token = req.header(SERVICE_TOKEN_HEADER).unwrap_or("").to_string();
         match auth.verify(&token, me, &req.method, &req.path, &req.body) {
@@ -506,15 +506,23 @@ impl Split {
             }
             Err(e) => {
                 eprintln!("[lyn] service '{}' refused a call: {}", me, e);
-                Err("This process answers signed calls only")
+                Err(UNSIGNED_REFUSED)
             }
         }
     }
 }
 
-/// Whether who answers at `base` is the process of `service` with this key. It is asked for a function that there isn't,
-/// which only that process can say: to anybody else the signature is worth nothing.
+/// What a service answers whatever isn't a call signed for it
+const UNSIGNED_REFUSED: &str = "This process answers signed calls only";
+
+/// Whether who answers at `base` is the process of `service` with this key. It is asked, with a signed call, for a
+/// function that there isn't, and then without one. Only that process takes the first and refuses the second: another
+/// service, or a process of another key, refuses the first; any other Lyn app answers both alike.
 pub(crate) fn is_worker(base: &str, service: &str, key: &str) -> Result<bool, String> {
+    is_worker_with(&OutboundClient::new(), base, service, key)
+}
+
+fn is_worker_with(client: &OutboundClient, base: &str, service: &str, key: &str) -> Result<bool, String> {
     let body = br#"{"fn":"","args":[]}"#;
     let token = ServiceAuth::new(key)?.sign("gateway", service, "POST", "/_lyn/rpc", body, "127.0.0.1", None)?;
     let req = OutboundRequest::new("POST", format!("{}/_lyn/rpc", base))
@@ -522,8 +530,13 @@ pub(crate) fn is_worker(base: &str, service: &str, key: &str) -> Result<bool, St
         .header("X-Lyn-Rpc", "1")
         .header(SERVICE_TOKEN_HEADER, token)
         .body(body.to_vec());
-    let res = OutboundClient::new().send(&req)?;
-    Ok((res.status == 404 || res.status == 400) && Json::parse(&res.body_string()).is_ok_and(|j| j.get("ok") == Some(&Json::Bool(false))))
+    let res = client.send(&req)?;
+    if !((res.status == 404 || res.status == 400) && Json::parse(&res.body_string()).is_ok_and(|j| j.get("ok") == Some(&Json::Bool(false)))) {
+        return Ok(false);
+    }
+    // (a GET: a service refuses it before it looks at a token, so its log says nothing)
+    let res = client.send(&OutboundRequest::new("GET", format!("{}/_lyn/rpc", base)))?;
+    Ok(res.status == 401 && Json::parse(&res.body_string()).is_ok_and(|j| j.get("error").and_then(Json::as_str) == Some(UNSIGNED_REFUSED)))
 }
 
 #[derive(Debug, Clone)]
@@ -570,6 +583,59 @@ impl SplitPlan {
 mod tests {
     use super::*;
     use crate::http::outbound::OutboundResponse;
+
+    /// Only the process of the service with this key is taken for it: not another Lyn app that has come to listen on
+    /// its port, nor another service, nor a process of another key
+    #[test]
+    fn a_worker_is_the_service_of_this_key_only() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let ask = |answer: fn(&OutboundRequest) -> (u16, &'static str)| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let s = seen.clone();
+            let client = OutboundClient::with_mock(move |req| {
+                s.lock().unwrap().push(format!("{} {}", req.method, req.url));
+                let (status, body) = answer(req);
+                Ok(OutboundResponse { status, headers: vec![], body: body.as_bytes().to_vec() })
+            });
+            let r = is_worker_with(&client, "http://127.0.0.1:9", "reports", key);
+            let seen = seen.lock().unwrap().clone();
+            (r, seen)
+        };
+        // the service, that checks the token: signed, no such function; unsigned, refused
+        let (r, seen) = ask(|req| if req.method == "POST" && req.headers.iter().any(|(k, _)| k == SERVICE_TOKEN_HEADER) { (404, r#"{"ok":false,"error":"There is no function \"\""}"#) } else { (401, r#"{"ok":false,"error":"This process answers signed calls only"}"#) });
+        assert_eq!(r, Ok(true));
+        assert_eq!(seen, ["POST http://127.0.0.1:9/_lyn/rpc", "GET http://127.0.0.1:9/_lyn/rpc"]);
+        // (also 400 for the call)
+        assert_eq!(ask(|req| if req.method == "POST" { (400, r#"{"ok":false}"#) } else { (401, r#"{"ok":false,"error":"This process answers signed calls only"}"#) }).0, Ok(true));
+        // another Lyn app, that reads no token: no such function, signed or not; its GET is a page, or not found
+        assert_eq!(ask(|_| (404, r#"{"ok":false,"error":"There is no function \"\""}"#)).0, Ok(false));
+        assert_eq!(ask(|req| if req.method == "POST" { (404, r#"{"ok":false}"#) } else { (405, "") }).0, Ok(false));
+        assert_eq!(ask(|req| if req.method == "POST" { (404, r#"{"ok":false}"#) } else { (200, "<!doctype html>") }).0, Ok(false));
+        assert_eq!(ask(|req| if req.method == "POST" { (404, r#"{"ok":false}"#) } else { (401, r#"{"ok":false,"error":"Sign in"}"#) }).0, Ok(false));
+        assert_eq!(ask(|req| if req.method == "POST" { (404, r#"{"ok":false}"#) } else { (401, "not json") }).0, Ok(false));
+        // another service, or this one with another key: the signed call is refused, and nothing more is asked
+        let (r, seen) = ask(|_| (401, r#"{"ok":false,"error":"This process answers signed calls only"}"#));
+        assert_eq!((r, seen.len()), (Ok(false), 1));
+        // a function that answers, a server that isn't Lyn
+        assert_eq!(ask(|_| (200, r#"{"ok":true,"result":1}"#)).0, Ok(false));
+        assert_eq!(ask(|_| (404, "Not Found")).0, Ok(false));
+        assert_eq!(ask(|_| (500, r#"{"ok":false}"#)).0, Ok(false));
+        // nobody there yet
+        let client = OutboundClient::with_mock(|_| Err("Outbound connect failed: Connection refused".into()));
+        assert!(is_worker_with(&client, "http://127.0.0.1:9", "reports", key).is_err());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let client = OutboundClient::with_mock(move |_| {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(OutboundResponse { status: 404, headers: vec![], body: br#"{"ok":false}"#.to_vec() })
+            } else {
+                Err("Outbound connect failed: Connection refused".into())
+            }
+        });
+        assert!(is_worker_with(&client, "http://127.0.0.1:9", "reports", key).is_err());
+        // a key that can't sign
+        assert!(is_worker_with(&OutboundClient::with_mock(|_| unreachable!()), "http://127.0.0.1:9", "reports", "short").is_err());
+    }
 
     /// Copies of a service share the folder: what one of them took, no other takes.
     #[test]

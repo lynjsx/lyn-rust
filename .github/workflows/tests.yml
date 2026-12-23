@@ -91,9 +91,15 @@ jobs:
       - name: Install SQLite
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
 
-      # Fails below the minimum that the script has
+      # Fails below the minimum that the script has. (With the tests that cargo test leaves out: a release build)
       - name: The tests run enough of src/, also inside the apps that they start
-        run: node tests/coverage.mjs
+        run: node tests/coverage.mjs -- --include-ignored
+
+      - name: The lines of the language server's files that no test runs
+        if: always()
+        run: |
+          node tests/coverage.mjs --lines src/lsp/mod.rs
+          node tests/coverage.mjs --lines src/native/run.rs
 
   runtime:
     name: browser runtime (dist up to date)

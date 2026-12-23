@@ -4,6 +4,7 @@
 // Needs rustc's own tools (`rustup component add llvm-tools`). Unit tests (`#[cfg(test)] mod tests`, tests.rs) aren't counted as code.
 //
 //   --report        only the report of the last run
+//   -- --include-ignored  also the tests that are left out of `cargo test` (a release build)
 //   --lines <file>  the lines of a file that no test runs
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -12,8 +13,14 @@ import { join, relative, resolve } from 'node:path';
 // Percent of lines that must be run: a little under what was measured. `parts` are files or folders of src/.
 const MINIMUM = {
   all: 86.5,
-  // Studio, the Admin Console and the UI kit; the project's settings and layout
-  parts: { 'admin dev ui': 98.5, 'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 98.5 },
+  parts: {
+    // Studio, the Admin Console and the UI kit; the project's settings and layout
+    'admin dev ui': 98.5,
+    'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 98.5,
+    // The language server, and the checks and builds it runs
+    'lsp/mod.rs': 95,
+    'native/run.rs': 95,
+  },
 };
 
 const root = resolve(import.meta.dirname, '..');
