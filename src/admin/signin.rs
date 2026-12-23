@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use super::{only, refused, AdminPanel, ADMIN_ROLES};
 use crate::auth::AuthUser;
 use crate::crypto::{ct_eq, hex_encode, pbkdf2_hmac_sha256, random_hex, sha256_hex, verify_dummy_password, verify_password, DEFAULT_PBKDF2_ROUNDS};
-use crate::db::{Connection, SqlValue};
+use crate::db::{Connection, Row, SqlValue};
 use crate::dev::people::Person;
 use crate::dev::port;
 use crate::http::fields::Fields;
@@ -20,6 +20,7 @@ use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const ADMIN_SESSION_COOKIE: &str = "lyn_admin_session";
 pub const ADMIN_SESSION_TTL_SECS: u64 = 8 * 3600;
@@ -80,22 +81,23 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub fn use_database(&self, db: &Connection) {
-        *self.db.lock().unwrap() = Some(db.clone());
+        *self.db.lock().held() = Some(db.clone());
     }
 
     /// The database, once it has the table (made with the first session).
-    fn table(&self, make: bool) -> Option<Connection> {
-        let db = self.db.lock().unwrap().clone()?;
+    fn table(&self, make: bool) -> Result<Option<Connection>, String> {
+        let Some(db) = self.db.lock().held().clone() else { return Ok(None) };
         if make {
             let sql = format!("CREATE TABLE IF NOT EXISTS {} (id TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at INTEGER NOT NULL)", TABLE);
-            return db.exec(&sql).ok().map(|_| db);
+            return db.exec(&sql).map(|_| Some(db));
         }
-        db.list_tables().ok()?.iter().any(|t| t == TABLE).then_some(db)
+        Ok(db.list_tables()?.iter().any(|t| t == TABLE).then_some(db))
     }
 
     fn put(&self, token: &str, s: AdminSession) {
         let id = sha256_hex(token.as_bytes());
-        if let Some(db) = self.table(true) {
+        let say = |e: String| eprintln!("[lyn] the Console's session is in memory only: {}", crate::dev::mask::message(&e));
+        if let Some(db) = self.table(true).unwrap_or_else(|e| { say(e); None }) {
             let text = |k: &str, v: &str| (k.to_string(), Json::from(v));
             let mut pairs = vec![text("id", &s.id), text("name", &s.name), text("email", &s.email), text("role", &s.role), text("how", s.how.name()), text("mark", &s.mark)];
             pairs.extend(s.user.as_ref().map(|u| text("user", u)));
@@ -103,21 +105,25 @@ impl Sessions {
             let _ = db.execute(&format!("DELETE FROM {} WHERE expires_at <= ?", TABLE), &[SqlValue::Int(now_unix() as i64)]);
             match db.execute(&format!("INSERT INTO {} (id, data, expires_at) VALUES (?, ?, ?)", TABLE), &[id.as_str().into(), data.as_str().into(), SqlValue::Int(s.expires_at as i64)]) {
                 Ok(_) => return,
-                Err(e) => eprintln!("[lyn] the Console's session is in memory only: {}", e),
+                Err(e) => say(e),
             }
         }
-        let mut all = self.all.lock().unwrap();
+        let mut all = self.all.lock().held();
         all.retain(|_, s| now_unix() < s.expires_at);
         all.insert(id, s);
     }
 
-    fn get(&self, token: &str) -> Option<AdminSession> {
+    fn get(&self, token: &str) -> Result<Option<AdminSession>, String> {
         let id = sha256_hex(token.as_bytes());
-        if let Some(s) = self.all.lock().unwrap().get(&id) {
-            return Some(s.clone());
+        if let Some(s) = self.all.lock().held().get(&id) {
+            return Ok(Some(s.clone()));
         }
-        let rows = self.table(false)?.query(&format!("SELECT data, expires_at FROM {} WHERE id = ?", TABLE), &[id.as_str().into()]).ok()?;
-        let row = rows.first()?;
+        let Some(db) = self.table(false)? else { return Ok(None) };
+        let row = db.query_one(&format!("SELECT data, expires_at FROM {} WHERE id = ?", TABLE), &[id.as_str().into()])?;
+        Ok(row.and_then(|r| Self::read(&r)))
+    }
+
+    fn read(row: &Row) -> Option<AdminSession> {
         let data = Json::parse(row.get("data")?.to_json().as_str()?).ok()?;
         let text = |k: &str| data.get(k).and_then(Json::as_str).unwrap_or("").to_string();
         Some(AdminSession {
@@ -135,14 +141,15 @@ impl Sessions {
     /// As sessions were before they had marks.
     #[cfg(test)]
     pub fn forget_marks(&self) {
-        self.all.lock().unwrap().values_mut().for_each(|s| s.mark.clear());
+        self.all.lock().held().values_mut().for_each(|s| s.mark.clear());
     }
 
-    fn end(&self, token: &str) {
+    fn end(&self, token: &str) -> Result<(), String> {
         let id = sha256_hex(token.as_bytes());
-        self.all.lock().unwrap().remove(&id);
-        if let Some(db) = self.table(false) {
-            let _ = db.execute(&format!("DELETE FROM {} WHERE id = ?", TABLE), &[id.as_str().into()]);
+        self.all.lock().held().remove(&id);
+        match self.table(false)? {
+            Some(db) => db.execute(&format!("DELETE FROM {} WHERE id = ?", TABLE), &[id.as_str().into()]).map(drop),
+            None => Ok(()),
         }
     }
 }
@@ -166,36 +173,45 @@ fn account_mark(u: &AuthUser) -> String {
 impl AdminPanel {
     /// The session of a request, if it still counts.
     pub(super) fn session(&self, req: &Request) -> Option<AdminSession> {
-        let token = req.cookie(ADMIN_SESSION_COOKIE).filter(|t| !t.is_empty())?;
-        let s = self.sessions.get(token)?;
-        if now_unix() < s.expires_at && self.still_counts(&s, req) {
-            return Some(s);
-        }
-        self.sessions.end(token);
-        None
+        self.look_up_session(req).unwrap_or_default()
     }
 
-    fn still_counts(&self, s: &AdminSession, req: &Request) -> bool {
-        if !self.sign_in_counts() {
-            return false;
+    /// The same, or why nobody can say: then nobody is let in, and the session is still there when the database is back.
+    pub(super) fn look_up_session(&self, req: &Request) -> Result<Option<AdminSession>, String> {
+        let Some(token) = req.cookie(ADMIN_SESSION_COOKIE).filter(|t| !t.is_empty()) else { return Ok(None) };
+        let Some(s) = self.sessions.get(token)? else { return Ok(None) };
+        if now_unix() < s.expires_at && self.still_counts(&s, req)? {
+            return Ok(Some(s));
         }
-        match s.how {
+        self.sessions.end(token)?;
+        Ok(None)
+    }
+
+    fn still_counts(&self, s: &AdminSession, req: &Request) -> Result<bool, String> {
+        if !self.sign_in_counts() {
+            return Ok(false);
+        }
+        let people = self.people.read().held().clone();
+        Ok(match s.how {
             How::Password => self.has_password() && ct_eq(s.mark.as_bytes(), self.password_mark(s.mark.split(':').next().unwrap_or("")).as_bytes()),
             // (it has said itself that they may use the Console)
-            How::App => self.own.read().unwrap().login.is_some(),
+            How::App => self.own.read().held().login.is_some(),
             How::Account => {
-                let auth = self.people.read().unwrap().auth.clone();
-                let user = auth.zip(s.user.as_ref()).and_then(|(a, id)| a.find_user(id));
+                let user = people.auth.as_ref().zip(s.user.as_ref()).map_or(Ok(None), |(a, id)| a.look_up(id))?;
                 user.is_some_and(|u| ct_eq(s.mark.as_bytes(), account_mark(&u).as_bytes()) && self.may_sign_in(&u, req))
             }
             // (until the app asks for more than a click)
-            How::Picked => self.is_one_click(req) && s.user.as_ref().is_some_and(|id| ct_eq(s.mark.as_bytes(), self.picked_mark(id).as_bytes()) && self.administrators().iter().any(|p| p.id == *id)),
-        }
+            How::Picked => match &s.user {
+                Some(id) if self.is_one_click(req) => ct_eq(s.mark.as_bytes(), self.picked_mark(id)?.as_bytes()) && self.administrators()?.iter().any(|p| p.id == *id),
+                _ => false,
+            },
+        })
     }
 
-    fn picked_mark(&self, id: &str) -> String {
-        let auth = self.people.read().unwrap().auth.clone();
-        format!("{}{}", ONE_CLICK, auth.and_then(|a| a.find_user(id)).map(|u| account_mark(&u)).unwrap_or_default())
+    fn picked_mark(&self, id: &str) -> Result<String, String> {
+        let auth = self.people.read().held().auth.clone();
+        let user = auth.map_or(Ok(None), |a| a.look_up(id))?;
+        Ok(format!("{}{}", ONE_CLICK, user.map(|u| account_mark(&u)).unwrap_or_default()))
     }
 
     /// Tells one `LYN_ADMIN_PASSWORD` from another. With a salt and slow, as sessions can be in the database, and whoever
@@ -204,7 +220,7 @@ impl AdminPanel {
         static LAST: Mutex<Option<(String, String)>> = Mutex::new(None); // a request asks several times
         let (name, password) = (self.password_name(), self.opts.admin_password_hash.clone().or_else(|| self.opts.admin_password.clone()).unwrap_or_default());
         let of = sha256_hex(format!("{}|{}|{}", salt, name, password).as_bytes());
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST.lock().held();
         if let Some(l) = last.as_ref().filter(|l| l.0 == of) {
             return l.1.clone();
         }
@@ -216,7 +232,7 @@ impl AdminPanel {
 
     /// Who signs in with `LYN_ADMIN_PASSWORD`.
     fn password_name(&self) -> String {
-        self.own.read().unwrap().name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "admin".into())
+        self.own.read().held().name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "admin".into())
     }
 
     /// The app's user who signed in to the Console, when the app says who that is.
@@ -227,13 +243,13 @@ impl AdminPanel {
 
     /// Whether an account is an administrator's: by its role, or by the permission `*`.
     pub(super) fn is_administrator(&self, id: &str, roles: &str) -> bool {
-        roles.split(',').any(|r| ADMIN_ROLES.contains(&r.trim().to_ascii_lowercase().as_str())) || self.permissions.read().unwrap().effective_permissions(id).iter().any(|p| p == "*")
+        roles.split(',').any(|r| ADMIN_ROLES.contains(&r.trim().to_ascii_lowercase().as_str())) || self.permissions.read().held().effective_permissions(id).iter().any(|p| p == "*")
     }
 
     /// Up to 50 accounts whose role is an administrator's, for signing in with one click in development.
-    pub(super) fn administrators(&self) -> Vec<Person> {
-        let people = self.people.read().unwrap().clone();
-        people.accounts(50).into_iter().filter(|p| self.is_administrator(&p.id, &p.role)).collect()
+    pub(super) fn administrators(&self) -> Result<Vec<Person>, String> {
+        let people = self.people.read().held().clone();
+        Ok(people.list(1000)?.into_iter().filter(|p| self.is_administrator(&p.id, &p.role)).take(50).collect())
     }
 
     /// Having an account of the app isn't being an admin of it.
@@ -246,7 +262,7 @@ impl AdminPanel {
 
     /// Whether there is something to sign in to the Console with.
     pub(super) fn can_sign_in(&self) -> bool {
-        self.has_password() || self.own.read().unwrap().login.is_some() || self.has_accounts()
+        self.has_password() || self.own.read().held().login.is_some() || self.has_accounts()
     }
 
     pub(super) fn api_login(&self, req: &Request) -> Response {
@@ -282,7 +298,7 @@ impl AdminPanel {
             }
         }
 
-        let (own, people) = (self.own.read().unwrap().login.clone(), self.people.read().unwrap().clone());
+        let (own, people) = (self.own.read().held().login.clone(), self.people.read().held().clone());
         let mut found = None;
         if let Some(id) = own.as_ref().and_then(|f| f(&name, &password)) {
             let p = people.find(&id).unwrap_or_default();
@@ -301,7 +317,10 @@ impl AdminPanel {
         } else if own.is_some() {
             // (it has answered)
         } else if let Some(auth) = &people.auth {
-            if let Some(u) = auth.attempt(&name, &password) {
+            if let Some(u) = match auth.check_password(&name, &password) {
+                Ok(u) => u,
+                Err(e) => return self.failed(e),
+            } {
                 if !self.may_sign_in(&u, req) {
                     return refused(403, match self.ability() {
                         Some(a) => format!("Account does not have the required '{}' permission.", a),
@@ -337,9 +356,11 @@ impl AdminPanel {
             Ok(None) => return refused(422, "Specify an admin account id"),
             Err(e) => return e.into(),
         };
-        match self.administrators().into_iter().find(|p| p.id == id) {
-            Some(p) => self.begin(req, AdminSession { user: Some(p.id.clone()), mark: self.picked_mark(&p.id), id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, expires_at: 0 }),
-            None => refused(403, "Admin account not found or does not have an admin role"),
+        let found = self.administrators().and_then(|all| all.into_iter().find(|p| p.id == id).map(|p| Ok((self.picked_mark(&p.id)?, p))).transpose());
+        match found.map_err(|e| self.failed(e)) {
+            Err(r) => r,
+            Ok(Some((mark, p))) => self.begin(req, AdminSession { user: Some(p.id.clone()), mark, id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, expires_at: 0 }),
+            Ok(None) => refused(403, "Admin account not found or does not have an admin role"),
         }
     }
 
@@ -349,13 +370,13 @@ impl AdminPanel {
             return refused(500, "There are no random numbers");
         };
         if let Some(old) = req.cookie(ADMIN_SESSION_COOKIE) {
-            self.sessions.end(old);
+            let _ = self.sessions.end(old);
         }
         session.expires_at = now_unix() + ADMIN_SESSION_TTL_SECS;
         let mut res = Response::json(200, &Json::from_pairs([("ok", Json::Bool(true)), ("user", session.to_json())]));
         let _ = res.set_cookie(ADMIN_SESSION_COOKIE, &token, &self.cookie(req, ADMIN_SESSION_TTL_SECS as i64));
         // They are signed in to the app too: its own endpoints and server functions ask for that
-        let auth = self.people.read().unwrap().auth.clone();
+        let auth = self.people.read().held().auth.clone();
         if let Some((a, id)) = auth.zip(session.user.as_ref()).filter(|(a, id)| a.find_user(id).is_some()) {
             if let Err(e) = a.login(id, req.is_https, &mut res) {
                 eprintln!("[lyn] {} isn't signed in to the app: {}", id, e);
@@ -374,18 +395,20 @@ impl AdminPanel {
             return only("POST");
         }
         if let Some(token) = req.cookie(ADMIN_SESSION_COOKIE) {
-            self.sessions.end(token);
+            if let Err(e) = self.sessions.end(token) {
+                return self.failed(e); // (it would let them in again when the database is back)
+            }
         }
         let mut res = Response::json_raw(200, r#"{"ok":true}"#);
         let _ = res.set_cookie(ADMIN_SESSION_COOKIE, "", &self.cookie(req, 0));
-        if let Some(a) = self.people.read().unwrap().auth.as_ref() {
+        if let Some(a) = self.people.read().held().auth.as_ref() {
             a.logout(req, &mut res);
         }
         res
     }
 
     pub(super) fn login_page(&self, req: &Request) -> String {
-        let accounts = if self.is_one_click(req) { self.administrators().iter().map(Person::to_json).collect() } else { Vec::new() };
+        let accounts = if self.is_one_click(req) { self.administrators().unwrap_or_default().iter().map(Person::to_json).collect() } else { Vec::new() };
         let mut login = Json::from_pairs([("studioUrl", Json::from(self.studio_url())), ("devAccounts", Json::Array(accounts))]);
         if self.is_at_another_name(req) {
             login.insert("openAtLocalhost", Json::Bool(true));

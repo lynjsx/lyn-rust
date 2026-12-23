@@ -437,7 +437,46 @@ fn sessions_of_the_database() {
     // Without the table it keeps them itself
     db.exec("DROP TABLE _lyn_admin_sessions; CREATE TABLE _lyn_admin_sessions (id TEXT)").unwrap();
     let (status, cookie) = sign_in(&one, "admin", "open sesame");
-    assert_eq!((status, with_cookie(&one, &cookie), with_cookie(&two, &cookie)), (200, 200, 401));
+    assert_eq!((status, with_cookie(&one, &cookie), with_cookie(&two, &cookie)), (200, 200, 500), "the other can't tell");
+}
+
+/// A database that doesn't answer lets nobody in, says so, and signs nobody out.
+#[cfg(feature = "sqlite")]
+#[test]
+fn accounts_that_cant_be_asked() {
+    use crate::auth::AuthManager;
+    use crate::db::Connection;
+    let db = Connection::open_sqlite(":memory:", true).unwrap();
+    let mut auth = AuthManager::with_database("0123456789abcdef0123456789abcdef", false, &db).unwrap();
+    auth.password_rounds = 10_000;
+    for (name, role) in [("ada", "admin"), ("bob", "member")] {
+        auth.create_user_with_password(if name == "ada" { "1" } else { "2" }, &format!("{name}@example.com"), name, "coffee and tea", vec![role.into()]).unwrap();
+    }
+    let mut p = AdminPanel::new(AdminOptions::default());
+    p.use_database(&db);
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    let (status, cookie) = sign_in(&p, "ada@example.com", "coffee and tea");
+    assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
+    db.exec("ALTER TABLE users RENAME TO away").unwrap();
+    let ada = r#"{"email":"ada@example.com","password":"coffee and tea"}"#;
+    let r = post(&p, "login", ada);
+    assert!(r.0 == 500 && said(&r).contains("no such table"), "{} {}", r.0, said(&r));
+    assert_eq!((with_cookie(&p, &cookie), with_cookie(&p, "")), (500, 401));
+    assert_eq!(post(&p, "dev-login", r#"{"id":"1"}"#).0, 500);
+    p.opts.production = true;
+    let r = post(&p, "login", ada);
+    assert_eq!((r.0, said(&r)), (500, "Internal Server Error"));
+    p.opts.production = false;
+    db.exec("ALTER TABLE away RENAME TO users").unwrap();
+    assert_eq!(with_cookie(&p, &cookie), 200, "they are still signed in");
+    // An account that is gone, or no administrator's any more
+    db.exec("UPDATE users SET roles = '[\"member\"]' WHERE id = 1").unwrap();
+    assert_eq!(with_cookie(&p, &cookie), 401);
+    db.exec("UPDATE users SET roles = '[\"admin\"]' WHERE id = 1").unwrap();
+    assert_eq!(with_cookie(&p, &cookie), 401, "it has ended");
+    let (_, cookie) = sign_in(&p, "ada@example.com", "coffee and tea");
+    db.exec("DELETE FROM users WHERE id = 1").unwrap();
+    assert_eq!(with_cookie(&p, &cookie), 401);
 }
 
 // --- What it shows and runs --------------------------------------------------------------------------------------------

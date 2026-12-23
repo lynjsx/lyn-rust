@@ -19,6 +19,7 @@ use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::http::security::{percent_encode_segment, require_secret};
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const OAUTH_STATE_TYPE: &str = "lyn-oauth-state";
 pub const OAUTH_STATE_COOKIE: &str = "lyn_oauth_state";
@@ -220,7 +221,7 @@ impl OAuthClient {
         }
 
         // H-20: Single-use state replay protection
-        let mut used = self.used_states.lock().unwrap();
+        let mut used = self.used_states.lock().held();
         used.retain(|_, &mut e| e >= now);
         if used.contains_key(expected_state) {
             return Err("OAuth state already consumed (replay detected)".to_string());

@@ -9,6 +9,7 @@ use crate::crypto::{random_hex, sha256_hex};
 use crate::db::{Connection, Row, SqlValue};
 use crate::http::middleware::now_unix;
 use crate::json::Json;
+use crate::sync::Held;
 
 /// The app's users. One of your own is for users that are somewhere else.
 pub trait UserStore: Send + Sync {
@@ -43,16 +44,16 @@ pub struct MemoryUsers(RwLock<BTreeMap<String, AuthUser>>);
 
 impl UserStore for MemoryUsers {
     fn find(&self, id: &str) -> Result<Option<AuthUser>, String> {
-        Ok(self.0.read().unwrap().get(id).cloned())
+        Ok(self.0.read().held().get(id).cloned())
     }
     fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, String> {
-        Ok(self.0.read().unwrap().values().find(|u| u.email.eq_ignore_ascii_case(email)).cloned())
+        Ok(self.0.read().held().values().find(|u| u.email.eq_ignore_ascii_case(email)).cloned())
     }
     fn all(&self) -> Result<Vec<AuthUser>, String> {
-        Ok(self.0.read().unwrap().values().take(1000).cloned().collect())
+        Ok(self.0.read().held().values().take(1000).cloned().collect())
     }
     fn add(&self, mut user: AuthUser) -> Result<AuthUser, String> {
-        let mut all = self.0.write().unwrap();
+        let mut all = self.0.write().held();
         if all.values().any(|u| u.email.eq_ignore_ascii_case(&user.email)) {
             return Err(TAKEN.into());
         }
@@ -61,11 +62,11 @@ impl UserStore for MemoryUsers {
         Ok(user)
     }
     fn put(&self, user: AuthUser) -> Result<(), String> {
-        self.0.write().unwrap().insert(user.id.clone(), user);
+        self.0.write().held().insert(user.id.clone(), user);
         Ok(())
     }
     fn set_password_hash(&self, id: &str, hash: &str) -> Result<(), String> {
-        if let Some(u) = self.0.write().unwrap().get_mut(id) {
+        if let Some(u) = self.0.write().held().get_mut(id) {
             u.password_hash = hash.into();
         }
         Ok(())
@@ -77,22 +78,22 @@ pub struct MemorySessions(RwLock<BTreeMap<String, SessionData>>);
 
 impl SessionStore for MemorySessions {
     fn load(&self, id: &str) -> Result<Option<SessionData>, String> {
-        Ok(self.0.read().unwrap().get(id).filter(|s| s.expires_at > now_unix()).cloned())
+        Ok(self.0.read().held().get(id).filter(|s| s.expires_at > now_unix()).cloned())
     }
     fn save(&self, session: &SessionData) -> Result<(), String> {
-        let (mut all, now) = (self.0.write().unwrap(), now_unix());
+        let (mut all, now) = (self.0.write().held(), now_unix());
         all.retain(|_, s| s.expires_at > now);
         all.insert(session.id.clone(), session.clone());
         Ok(())
     }
     fn change(&self, id: &str, f: &mut dyn FnMut(&mut SessionData)) -> Result<bool, String> {
-        Ok(self.0.write().unwrap().get_mut(id).filter(|s| s.expires_at > now_unix()).map(f).is_some())
+        Ok(self.0.write().held().get_mut(id).filter(|s| s.expires_at > now_unix()).map(f).is_some())
     }
     fn remove(&self, id: &str) -> Result<Option<SessionData>, String> {
-        Ok(self.0.write().unwrap().remove(id))
+        Ok(self.0.write().held().remove(id))
     }
     fn remove_user(&self, user_id: &str, keep: Option<&str>) -> Result<(), String> {
-        self.0.write().unwrap().retain(|id, s| s.user_id.as_deref() != Some(user_id) || keep == Some(id));
+        self.0.write().held().retain(|id, s| s.user_id.as_deref() != Some(user_id) || keep == Some(id));
         Ok(())
     }
 }

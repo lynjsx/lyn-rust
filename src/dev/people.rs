@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use crate::admin::ConsoleUser;
-use crate::auth::{AuthManager, Permissions};
+use crate::auth::{AuthManager, AuthUser, Permissions};
 use crate::crypto::{base64url_decode, base64url_encode, ct_eq, hmac_sha256};
 use crate::db::{Connection, SqlValue};
 use crate::http::middleware::now_unix;
@@ -53,27 +53,40 @@ impl People {
         self.permissions.as_ref().map(|p| p.roles_for(id).into_iter().map(|r| r.slug).collect::<Vec<_>>().join(", ")).unwrap_or_default()
     }
 
-    /// Up to `limit` accounts.
+    /// Up to `limit` accounts; none when they can't be asked.
     pub fn accounts(&self, limit: usize) -> Vec<Person> {
-        if let Some(f) = &self.list {
-            return f().into_iter().take(limit).map(|u| Person { role: self.roles(&u.id, ""), id: u.id, name: u.name, email: u.email }).collect();
-        }
-        if let Some(a) = &self.auth {
-            return a.list_users().into_iter().take(limit).map(|u| Person { role: self.roles(&u.id, &u.roles.join(", ")), id: u.id, name: u.name, email: u.email }).collect();
-        }
-        self.db.as_ref().map(|db| self.of_table(db, None, limit)).unwrap_or_default()
+        self.list(limit).unwrap_or_default()
     }
 
     pub fn find(&self, id: &str) -> Option<Person> {
+        self.look_up(id).unwrap_or_default()
+    }
+
+    /// Up to `limit` accounts, or why they can't be asked.
+    pub(crate) fn list(&self, limit: usize) -> Result<Vec<Person>, String> {
+        if let Some(f) = &self.list {
+            return Ok(f().into_iter().take(limit).map(|u| Person { role: self.roles(&u.id, ""), id: u.id, name: u.name, email: u.email }).collect());
+        }
+        if let Some(a) = &self.auth {
+            return Ok(a.all_users()?.into_iter().take(limit).map(|u| self.of_account(u)).collect());
+        }
+        self.db.as_ref().map_or(Ok(Vec::new()), |db| self.of_table(db, None, limit))
+    }
+
+    pub(crate) fn look_up(&self, id: &str) -> Result<Option<Person>, String> {
         if self.list.is_none() {
             if let Some(a) = &self.auth {
-                return a.find_user(id).map(|u| Person { role: self.roles(&u.id, &u.roles.join(", ")), id: u.id, name: u.name, email: u.email });
+                return Ok(a.look_up(id)?.map(|u| self.of_account(u)));
             }
             if let Some(db) = &self.db {
-                return self.of_table(db, Some(id), 1).pop();
+                return Ok(self.of_table(db, Some(id), 1)?.pop());
             }
         }
-        self.accounts(usize::MAX).into_iter().find(|p| p.id == id)
+        Ok(self.list(usize::MAX)?.into_iter().find(|p| p.id == id))
+    }
+
+    fn of_account(&self, u: AuthUser) -> Person {
+        Person { role: self.roles(&u.id, &u.roles.join(", ")), id: u.id, name: u.name, email: u.email }
     }
 
     /// Whether anybody can say which accounts there are.
@@ -82,20 +95,22 @@ impl People {
     }
 
     /// The rows of a table `users`, with the columns of these that it has.
-    fn of_table(&self, db: &Connection, id: Option<&str>, limit: usize) -> Vec<Person> {
-        let columns = db.columns("users").unwrap_or_default();
+    fn of_table(&self, db: &Connection, id: Option<&str>, limit: usize) -> Result<Vec<Person>, String> {
+        if !db.list_tables()?.iter().any(|t| t == "users") {
+            return Ok(Vec::new());
+        }
+        let columns = db.columns("users")?;
         let has = |c: &&str| columns.iter().any(|x| x.get("name").and_then(Json::as_str) == Some(c));
         if !has(&"id") {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let cols: Vec<&str> = ["id", "name", "email", "role"].into_iter().filter(has).collect();
         let sql = format!("SELECT {} FROM users{} ORDER BY id LIMIT {}", cols.join(", "), if id.is_some() { " WHERE CAST(id AS TEXT) = ?" } else { "" }, limit.min(1000));
         let args: Vec<SqlValue> = id.map(SqlValue::from).into_iter().collect();
-        let rows = db.query(&sql, &args).unwrap_or_default();
-        rows.iter().map(|r| {
+        Ok(db.query(&sql, &args)?.iter().map(|r| {
             let text = |k: &str| r.get(k).map(|v| v.to_json().to_string_value()).unwrap_or_default();
             Person { id: text("id"), name: text("name"), email: text("email"), role: self.roles(&text("id"), &text("role")) }
-        }).collect()
+        }).collect())
     }
 }
 

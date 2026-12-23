@@ -14,10 +14,11 @@
 //! and `<meta name="lyn-permissions">` JSON snapshots for identical SSR + browser enforcement!
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::db::{Connection, SqlValue};
 use crate::json::Json;
+use crate::sync::Held;
 
 #[derive(Debug, Clone)]
 pub struct PermissionObject {
@@ -61,6 +62,46 @@ struct RbacInner {
 #[derive(Clone, Default)]
 pub struct Permissions {
     inner: Arc<RwLock<RbacInner>>,
+    /// One change at a time
+    changing: Arc<Mutex<()>>,
+}
+
+fn no_role(id: i64) -> String {
+    format!("Role #{} not found.", id)
+}
+
+fn no_group(id: i64) -> String {
+    format!("User group #{} not found.", id)
+}
+
+/// What is named twice is held once, as in the database.
+fn once<T: Ord + Clone>(mut all: Vec<T>) -> Vec<T> {
+    let mut seen = BTreeSet::new();
+    all.retain(|x| seen.insert(x.clone()));
+    all
+}
+
+/// The slug of a new role or group: the one that was given, or its name's. (A name without Latin letters has none.)
+fn new_slug(given: &str, name: &str, kind: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let own = if given.is_empty() { slugify(name) } else { given.to_string() };
+    if !own.is_empty() {
+        return own;
+    }
+    (1..).map(|n| format!("{}-{}", kind, n)).find(|s| !taken(s)).unwrap_or_default()
+}
+
+/// Refuses a role that another process deleted: whatever gets its number later would be given instead.
+fn there(db: &Connection, role_id: i64) -> Result<(), String> {
+    if db.query("SELECT 1 FROM lyn_roles WHERE id = ?", &[SqlValue::Int(role_id)])?.is_empty() { Err(no_role(role_id)) } else { Ok(()) }
+}
+
+fn give_to_group(db: &Connection, group_id: i64, role_id: i64) -> Result<(), String> {
+    there(db, role_id)?;
+    db.execute("INSERT OR IGNORE INTO lyn_group_roles (group_id, role_id) VALUES (?, ?)", &[SqlValue::Int(group_id), SqlValue::Int(role_id)]).map(drop)
+}
+
+fn add_member(db: &Connection, group_id: i64, user_id: &str) -> Result<(), String> {
+    db.execute("INSERT OR IGNORE INTO lyn_user_group_members (group_id, user_id) VALUES (?, ?)", &[SqlValue::Int(group_id), SqlValue::from(user_id)]).map(drop)
 }
 
 /// `orders.refund` as "Orders — Refund", when nothing says what a permission is called.
@@ -88,6 +129,7 @@ impl Permissions {
                 next_group_id: 1,
                 ..Default::default()
             })),
+            changing: Arc::default(),
         }
     }
 
@@ -137,14 +179,14 @@ impl Permissions {
             "#,
         )?;
 
-        let mut g = self.inner.write().unwrap();
+        let mut g = self.inner.write().held();
         g.db = Some(db.clone());
         drop(g);
         self.reload_from_db(&db)
     }
 
     fn reload_from_db(&self, db: &Connection) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
+        let mut g = self.inner.write().held();
         for r in db.query("SELECT perm_key, label, grp, description, source_file FROM lyn_permission_objects", &[])? {
             if let Some(SqlValue::Text(key)) = r.get("perm_key") {
                 g.objects.insert(
@@ -212,7 +254,8 @@ impl Permissions {
         }
         for r in db.query("SELECT group_id, role_id FROM lyn_group_roles", &[])? {
             if let (Some(SqlValue::Int(gid)), Some(SqlValue::Int(rid))) = (r.get("group_id"), r.get("role_id")) {
-                if let Some(grp) = g.groups.get_mut(gid) {
+                let there = g.roles.contains_key(rid); // (one that is gone gives nothing)
+                if let Some(grp) = g.groups.get_mut(gid).filter(|_| there) {
                     if !grp.role_ids.contains(rid) {
                         grp.role_ids.push(*rid);
                     }
@@ -222,349 +265,360 @@ impl Permissions {
         g.user_roles.clear();
         for r in db.query("SELECT user_id, role_id FROM lyn_user_roles", &[])? {
             if let (Some(SqlValue::Text(uid)), Some(SqlValue::Int(rid))) = (r.get("user_id"), r.get("role_id")) {
-                g.user_roles.entry(uid.clone()).or_default().insert(*rid);
+                if g.roles.contains_key(rid) {
+                    g.user_roles.entry(uid.clone()).or_default().insert(*rid);
+                }
             }
         }
         Ok(())
     }
 
     pub fn define(&self, key: &str, label: &str, group: &str, description: &str, source_file: &str) {
-        let mut g = self.inner.write().unwrap();
-        let lbl = if label.is_empty() { humanize_key(key) } else { label.to_string() };
-        let grp = if group.is_empty() { category_of(key) } else { group.to_string() };
-        if let Some(db) = &g.db {
-            let _ = db.execute(
-                "INSERT INTO lyn_permission_objects (perm_key, label, grp, description, source_file) VALUES (?, ?, ?, ?, ?) ON CONFLICT(perm_key) DO UPDATE SET label=excluded.label, grp=excluded.grp, description=excluded.description",
-                &[
-                    SqlValue::from(key),
-                    SqlValue::from(lbl.as_str()),
-                    SqlValue::from(grp.as_str()),
-                    SqlValue::from(description),
-                    SqlValue::from(source_file),
-                ],
-            );
+        if let Err(e) = self.save_object(key, label, group, description, source_file) {
+            eprintln!("[lyn] the permission {} isn't in the database: {}", key, crate::dev::mask::message(&e));
+            let _ = self.put_object(None, key, label, group, description, source_file);
         }
-        g.objects.insert(
-            key.to_string(),
-            PermissionObject {
-                key: key.to_string(),
-                label: lbl,
-                group: grp,
-                description: description.to_string(),
-                source_file: source_file.to_string(),
-            },
-        );
+    }
+
+    /// The same, or why the database doesn't have it.
+    pub(crate) fn save_object(&self, key: &str, label: &str, group: &str, description: &str, source_file: &str) -> Result<(), String> {
+        let _one = self.changing.lock().held();
+        let db = self.state().db.clone();
+        self.put_object(db, key, label, group, description, source_file)
+    }
+
+    fn put_object(&self, db: Option<Connection>, key: &str, label: &str, group: &str, description: &str, source_file: &str) -> Result<(), String> {
+        let o = PermissionObject {
+            key: key.into(),
+            label: if label.is_empty() { humanize_key(key) } else { label.into() },
+            group: if group.is_empty() { category_of(key) } else { group.into() },
+            description: description.into(),
+            source_file: source_file.into(),
+        };
+        if let Some(db) = db {
+            let values = [&o.key, &o.label, &o.group, &o.description, &o.source_file].map(|v| SqlValue::from(v.as_str()));
+            db.execute("INSERT INTO lyn_permission_objects (perm_key, label, grp, description, source_file) VALUES (?, ?, ?, ?, ?) ON CONFLICT(perm_key) DO UPDATE SET label=excluded.label, grp=excluded.grp, description=excluded.description", &values)?;
+        }
+        self.inner.write().held().objects.insert(key.into(), o);
+        Ok(())
     }
 
     /// Forgets a permission that was defined by `source`.
     pub fn undefine(&self, key: &str, source: &str) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        match g.objects.get(key) {
+        let _one = self.changing.lock().held();
+        match self.state().objects.get(key) {
             None => return Err(format!("There is no permission {:?}", key)),
             Some(o) if o.source_file != source => return Err(format!("{:?} comes from the app's code ({})", key, o.source_file)),
             Some(_) => {}
         }
-        if let Some(db) = &g.db {
-            db.execute("DELETE FROM lyn_permission_objects WHERE perm_key = ?", &[SqlValue::from(key)])?;
-        }
-        g.objects.remove(key);
-        Ok(())
+        self.change(|db| db.execute("DELETE FROM lyn_permission_objects WHERE perm_key = ?", &[SqlValue::from(key)]).map(drop), |g, _| drop(g.objects.remove(key)))
     }
 
     /// Whether roles and groups are kept in a database.
     pub fn is_persistent(&self) -> bool {
-        self.inner.read().unwrap().db.is_some()
+        self.inner.read().held().db.is_some()
     }
 
     pub fn role_by_slug(&self, slug: &str) -> Option<Role> {
-        self.inner.read().unwrap().roles.values().find(|r| r.slug == slug).cloned()
+        self.inner.read().held().roles.values().find(|r| r.slug == slug).cloned()
     }
 
     /// A role that has just this permission, such as `*`.
     pub fn role_with(&self, key: &str) -> Option<Role> {
-        self.inner.read().unwrap().roles.values().find(|r| r.permissions.iter().any(|p| p == key)).cloned()
+        self.inner.read().held().roles.values().find(|r| r.permissions.iter().any(|p| p == key)).cloned()
     }
 
     /// The roles a user has directly, not through a group.
     pub fn roles_of(&self, user_id: &str) -> Vec<i64> {
-        self.inner.read().unwrap().user_roles.get(user_id).map_or(Vec::new(), |r| r.iter().copied().collect())
+        self.inner.read().held().user_roles.get(user_id).map_or(Vec::new(), |r| r.iter().copied().collect())
     }
 
     /// The roles a user has, directly or through a group.
     pub fn roles_for(&self, user_id: &str) -> Vec<Role> {
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         let mut ids: BTreeSet<i64> = g.user_roles.get(user_id).cloned().unwrap_or_default();
         ids.extend(g.groups.values().filter(|x| x.members.iter().any(|m| m == user_id)).flat_map(|x| x.role_ids.iter().copied()));
         ids.iter().filter_map(|id| g.roles.get(id).cloned()).collect()
     }
 
     pub fn objects(&self) -> Vec<PermissionObject> {
-        self.inner.read().unwrap().objects.values().cloned().collect()
+        self.inner.read().held().objects.values().cloned().collect()
     }
 
     pub fn roles(&self) -> Vec<Role> {
-        self.inner.read().unwrap().roles.values().cloned().collect()
+        self.inner.read().held().roles.values().cloned().collect()
     }
 
     pub fn user_groups(&self) -> Vec<UserGroup> {
-        self.inner.read().unwrap().groups.values().cloned().collect()
+        self.inner.read().held().groups.values().cloned().collect()
     }
 
     /// Every user who has a role or is in a group.
     pub fn known_users(&self) -> Vec<String> {
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         let mut all: BTreeSet<String> = g.user_roles.iter().filter(|(_, r)| !r.is_empty()).map(|(u, _)| u.clone()).collect();
         all.extend(g.groups.values().flat_map(|g| g.members.iter().cloned()));
         all.into_iter().collect()
     }
 
+    /// The state now, for a change to be looked at before the database gets it.
+    fn state(&self) -> std::sync::RwLockReadGuard<'_, RbacInner> {
+        self.inner.read().held()
+    }
+
+    /// Makes a change in the database, all of it or nothing, and then here. Whoever only asks for a permission waits for
+    /// neither: `inner` is locked when the database is done.
+    fn change<T>(&self, store: impl FnOnce(&Connection) -> Result<T, String>, here: impl FnOnce(&mut RbacInner, Option<T>)) -> Result<(), String> {
+        let db = self.state().db.clone();
+        let made = db.map(|db| db.transaction(true, store)).transpose()?;
+        here(&mut self.inner.write().held(), made);
+        Ok(())
+    }
+
     pub fn create_role(&self, name: &str, slug: &str, description: &str) -> Result<Role, String> {
-        let mut g = self.inner.write().unwrap();
-        let clean_slug = if slug.is_empty() { slugify(name) } else { slug.to_string() };
-        if g.roles.values().any(|r| r.slug == clean_slug) {
-            return Err(format!("There is a role {:?} already", clean_slug));
-        }
-        let id = if let Some(db) = &g.db {
-            let (_, rowid) = db.execute(
-                "INSERT INTO lyn_roles (name, slug, description) VALUES (?, ?, ?)",
-                &[SqlValue::from(name), SqlValue::from(clean_slug.as_str()), SqlValue::from(description)],
-            )?;
-            rowid
-        } else {
-            let id = g.next_role_id;
-            g.next_role_id += 1;
-            id
-        };
-        let role = Role {
-            id,
-            name: name.to_string(),
-            slug: clean_slug,
-            description: description.to_string(),
-            permissions: Vec::new(),
-        };
-        g.roles.insert(id, role.clone());
-        Ok(role)
+        let id = self.save_role(None, name, slug, description, None)?;
+        self.role(id)
+    }
+
+    fn role(&self, id: i64) -> Result<Role, String> {
+        self.state().roles.get(&id).cloned().ok_or_else(|| no_role(id))
+    }
+
+    fn group(&self, id: i64) -> Result<UserGroup, String> {
+        self.state().groups.get(&id).cloned().ok_or_else(|| no_group(id))
     }
 
     /// Changes what is given of a role.
     pub fn update_role(&self, role_id: i64, name: Option<&str>, slug: Option<&str>, description: Option<&str>) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        let mut role = g.roles.get(&role_id).cloned().ok_or_else(|| format!("Role #{} not found", role_id))?;
-        if let Some(n) = name {
-            if n.trim().is_empty() {
-                return Err("A role needs a name".into());
+        let _one = self.changing.lock().held();
+        let old = self.role(role_id)?;
+        self.put_role(Some(role_id), name.unwrap_or(&old.name), slug.unwrap_or(""), description.unwrap_or(&old.description), None).map(drop)
+    }
+
+    /// Makes a role, or changes the one with this id, in one step with its permissions. (`None`: they stay.)
+    pub fn save_role(&self, id: Option<i64>, name: &str, slug: &str, description: &str, permissions: Option<Vec<String>>) -> Result<i64, String> {
+        let _one = self.changing.lock().held();
+        self.put_role(id, name, slug, description, permissions)
+    }
+
+    fn put_role(&self, id: Option<i64>, name: &str, slug: &str, description: &str, permissions: Option<Vec<String>>) -> Result<i64, String> {
+        let old = id.map(|id| self.role(id)).transpose()?;
+        if name.trim().is_empty() {
+            return Err("A role needs a name".into());
+        }
+        let (mut role, next) = {
+            let g = self.state();
+            let taken = |s: &str| g.roles.values().any(|r| Some(r.id) != id && r.slug == s);
+            let slug = match &old {
+                Some(r) if slug.is_empty() => r.slug.clone(),
+                _ => new_slug(slug, name, "role", &taken),
+            };
+            if taken(&slug) {
+                return Err(format!("There is a role {:?} already", slug));
             }
-            role.name = n.to_string();
-        }
-        if let Some(s) = slug.filter(|s| !s.is_empty()) {
-            role.slug = s.to_string();
-        }
-        if let Some(d) = description {
-            role.description = d.to_string();
-        }
-        if g.roles.values().any(|r| r.id != role_id && r.slug == role.slug) {
-            return Err(format!("There is a role {:?} already", role.slug));
-        }
-        if let Some(db) = &g.db {
-            db.execute(
-                "UPDATE lyn_roles SET name = ?, slug = ?, description = ? WHERE id = ?",
-                &[SqlValue::from(role.name.as_str()), SqlValue::from(role.slug.as_str()), SqlValue::from(role.description.as_str()), SqlValue::Int(role_id)],
-            )?;
-        }
-        g.roles.insert(role_id, role);
-        Ok(())
+            let permissions = permissions.map(once).or(old.map(|r| r.permissions)).unwrap_or_default();
+            (Role { id: id.unwrap_or(0), name: name.into(), slug, description: description.into(), permissions }, g.next_role_id)
+        };
+        role.id = id.unwrap_or(next);
+        let saved = role.clone();
+        self.change(
+            |db| {
+                let values = [SqlValue::from(role.name.as_str()), SqlValue::from(role.slug.as_str()), SqlValue::from(role.description.as_str())];
+                let id = match id {
+                    None => db.execute("INSERT INTO lyn_roles (name, slug, description) VALUES (?, ?, ?)", &values)?.1,
+                    // (another process may have deleted it)
+                    Some(id) => {
+                        let [name, slug, about] = values;
+                        let (n, _) = db.execute("UPDATE lyn_roles SET name = ?, slug = ?, description = ? WHERE id = ?", &[name, slug, about, SqlValue::Int(id)])?;
+                        if n == 0 { return Err(no_role(id)) } else { id }
+                    }
+                };
+                db.execute("DELETE FROM lyn_role_permissions WHERE role_id = ?", &[SqlValue::Int(id)])?;
+                for p in &role.permissions {
+                    db.execute("INSERT INTO lyn_role_permissions (role_id, perm_key) VALUES (?, ?)", &[SqlValue::Int(id), SqlValue::from(p.as_str())])?;
+                }
+                Ok(id)
+            },
+            |g, made| {
+                let id = made.unwrap_or(saved.id);
+                g.next_role_id = g.next_role_id.max(id + 1);
+                g.roles.insert(id, Role { id, ..saved });
+            },
+        )?;
+        Ok(id.unwrap_or_else(|| self.state().next_role_id - 1))
     }
 
     pub fn delete_role(&self, role_id: i64) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        if let Some(db) = &g.db {
-            db.execute("DELETE FROM lyn_role_permissions WHERE role_id = ?", &[SqlValue::Int(role_id)])?;
-            db.execute("DELETE FROM lyn_group_roles WHERE role_id = ?", &[SqlValue::Int(role_id)])?;
-            db.execute("DELETE FROM lyn_user_roles WHERE role_id = ?", &[SqlValue::Int(role_id)])?;
-            db.execute("DELETE FROM lyn_roles WHERE id = ?", &[SqlValue::Int(role_id)])?;
-        }
-        g.roles.remove(&role_id);
-        for grp in g.groups.values_mut() {
-            grp.role_ids.retain(|r| *r != role_id);
-        }
-        for set in g.user_roles.values_mut() {
-            set.remove(&role_id);
-        }
-        Ok(())
+        let _one = self.changing.lock().held();
+        self.change(
+            |db| {
+                for of in ["lyn_role_permissions WHERE role_id", "lyn_group_roles WHERE role_id", "lyn_user_roles WHERE role_id", "lyn_roles WHERE id"] {
+                    db.execute(&format!("DELETE FROM {} = ?", of), &[SqlValue::Int(role_id)])?;
+                }
+                Ok(())
+            },
+            |g, _| {
+                g.roles.remove(&role_id);
+                g.groups.values_mut().for_each(|x| x.role_ids.retain(|r| *r != role_id));
+                g.user_roles.values_mut().for_each(|x| { x.remove(&role_id); });
+            },
+        )
     }
 
-    pub fn set_role_permissions(&self, role_id: i64, mut perms: Vec<String>) -> Result<(), String> {
-        let mut seen = BTreeSet::new();
-        perms.retain(|p| seen.insert(p.clone())); // (one named twice is held once, as in the database)
-        let mut g = self.inner.write().unwrap();
-        if !g.roles.contains_key(&role_id) {
-            return Err(format!("Role #{} not found", role_id));
-        }
-        if let Some(db) = &g.db {
-            db.execute("DELETE FROM lyn_role_permissions WHERE role_id = ?", &[SqlValue::Int(role_id)])?;
-            for p in &perms {
-                db.execute(
-                    "INSERT OR IGNORE INTO lyn_role_permissions (role_id, perm_key) VALUES (?, ?)",
-                    &[SqlValue::Int(role_id), SqlValue::from(p.as_str())],
-                )?;
-            }
-        }
-        if let Some(role) = g.roles.get_mut(&role_id) {
-            role.permissions = perms;
-        }
-        Ok(())
+    pub fn set_role_permissions(&self, role_id: i64, perms: Vec<String>) -> Result<(), String> {
+        let _one = self.changing.lock().held();
+        let r = self.role(role_id)?;
+        self.put_role(Some(role_id), &r.name, "", &r.description, Some(perms)).map(drop)
     }
 
     pub fn create_user_group(&self, name: &str, slug: &str, description: &str) -> Result<UserGroup, String> {
-        let mut g = self.inner.write().unwrap();
-        let clean_slug = if slug.is_empty() { slugify(name) } else { slug.to_string() };
-        let id = if let Some(db) = &g.db {
-            let (_, rowid) = db.execute(
-                "INSERT INTO lyn_user_groups (name, slug, description) VALUES (?, ?, ?)",
-                &[SqlValue::from(name), SqlValue::from(clean_slug.as_str()), SqlValue::from(description)],
-            )?;
-            rowid
-        } else {
-            let id = g.next_group_id;
-            g.next_group_id += 1;
-            id
-        };
-        let grp = UserGroup {
-            id,
-            name: name.to_string(),
-            slug: clean_slug,
-            description: description.to_string(),
-            members: Vec::new(),
-            role_ids: Vec::new(),
-        };
-        g.groups.insert(id, grp.clone());
-        Ok(grp)
+        let id = self.save_user_group(None, name, slug, description, None, None)?;
+        self.group(id)
     }
 
     /// Changes what is given of a group.
     pub fn update_user_group(&self, group_id: i64, name: Option<&str>, description: Option<&str>) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        let mut grp = g.groups.get(&group_id).cloned().ok_or_else(|| format!("User group #{} not found", group_id))?;
-        if let Some(n) = name {
-            if n.trim().is_empty() {
-                return Err("A group needs a name".into());
+        let _one = self.changing.lock().held();
+        let old = self.group(group_id)?;
+        self.put_group(Some(group_id), name.unwrap_or(&old.name), "", description.unwrap_or(&old.description), None, None).map(drop)
+    }
+
+    /// Makes a group, or changes the one with this id, in one step with its roles and members. (`None`: they stay.) A role
+    /// that isn't there is refused, and nothing is changed then.
+    pub fn save_user_group(&self, id: Option<i64>, name: &str, slug: &str, description: &str, role_ids: Option<&[i64]>, members: Option<&[String]>) -> Result<i64, String> {
+        let _one = self.changing.lock().held();
+        self.put_group(id, name, slug, description, role_ids, members)
+    }
+
+    fn put_group(&self, id: Option<i64>, name: &str, slug: &str, description: &str, role_ids: Option<&[i64]>, members: Option<&[String]>) -> Result<i64, String> {
+        let old = id.map(|id| self.group(id)).transpose()?;
+        if name.trim().is_empty() {
+            return Err("A group needs a name".into());
+        }
+        let group = {
+            let g = self.state();
+            let taken = |s: &str| g.groups.values().any(|x| Some(x.id) != id && x.slug == s);
+            let slug = match &old {
+                Some(x) => x.slug.clone(), // (the address of a group stays)
+                None => new_slug(slug, name, "group", &taken),
+            };
+            if taken(&slug) {
+                return Err(format!("There is a user group {:?} already", slug));
             }
-            grp.name = n.to_string();
-        }
-        if let Some(d) = description {
-            grp.description = d.to_string();
-        }
-        if let Some(db) = &g.db {
-            db.execute("UPDATE lyn_user_groups SET name = ?, description = ? WHERE id = ?", &[SqlValue::from(grp.name.as_str()), SqlValue::from(grp.description.as_str()), SqlValue::Int(group_id)])?;
-        }
-        g.groups.insert(group_id, grp);
-        Ok(())
+            if let Some(no) = role_ids.unwrap_or(&[]).iter().find(|r| !g.roles.contains_key(r)) {
+                return Err(no_role(*no));
+            }
+            UserGroup {
+                id: id.unwrap_or(g.next_group_id),
+                name: name.into(),
+                slug,
+                description: description.into(),
+                role_ids: role_ids.map(|r| once(r.to_vec())).or(old.as_ref().map(|x| x.role_ids.clone())).unwrap_or_default(),
+                members: members.map(|m| once(m.to_vec())).or(old.map(|x| x.members)).unwrap_or_default(),
+            }
+        };
+        let saved = group.clone();
+        self.change(
+            |db| {
+                let (name, about) = (SqlValue::from(group.name.as_str()), SqlValue::from(group.description.as_str()));
+                let id = match id {
+                    None => db.execute("INSERT INTO lyn_user_groups (name, slug, description) VALUES (?, ?, ?)", &[name, SqlValue::from(group.slug.as_str()), about])?.1,
+                    Some(id) => {
+                        let (n, _) = db.execute("UPDATE lyn_user_groups SET name = ?, description = ? WHERE id = ?", &[name, about, SqlValue::Int(id)])?;
+                        if n == 0 { return Err(no_group(id)) } else { id }
+                    }
+                };
+                if role_ids.is_some() {
+                    db.execute("DELETE FROM lyn_group_roles WHERE group_id = ?", &[SqlValue::Int(id)])?;
+                    group.role_ids.iter().try_for_each(|r| give_to_group(db, id, *r))?;
+                }
+                if members.is_some() {
+                    db.execute("DELETE FROM lyn_user_group_members WHERE group_id = ?", &[SqlValue::Int(id)])?;
+                    group.members.iter().try_for_each(|u| add_member(db, id, u))?;
+                }
+                Ok(id)
+            },
+            |g, made| {
+                let id = made.unwrap_or(saved.id);
+                g.next_group_id = g.next_group_id.max(id + 1);
+                g.groups.insert(id, UserGroup { id, ..saved });
+            },
+        )?;
+        Ok(id.unwrap_or_else(|| self.state().next_group_id - 1))
     }
 
     /// The roles of a group, instead of those it has.
     pub fn set_group_roles(&self, group_id: i64, role_ids: &[i64]) -> Result<(), String> {
-        {
-            let mut g = self.inner.write().unwrap();
-            if let Some(no) = role_ids.iter().find(|r| !g.roles.contains_key(r)) {
-                return Err(format!("Role #{} not found", no));
-            }
-            if let Some(db) = &g.db {
-                db.execute("DELETE FROM lyn_group_roles WHERE group_id = ?", &[SqlValue::Int(group_id)])?;
-            }
-            g.groups.get_mut(&group_id).ok_or_else(|| format!("Group #{} not found", group_id))?.role_ids.clear();
-        }
-        role_ids.iter().try_for_each(|r| self.assign_role_to_group(group_id, *r))
+        let _one = self.changing.lock().held();
+        let g = self.group(group_id)?;
+        self.put_group(Some(group_id), &g.name, "", &g.description, Some(role_ids), None).map(drop)
     }
 
     /// The members of a group, instead of those it has.
     pub fn set_group_members(&self, group_id: i64, user_ids: &[String]) -> Result<(), String> {
-        let before = self.inner.read().unwrap().groups.get(&group_id).map(|g| g.members.clone()).ok_or_else(|| format!("User group #{} not found", group_id))?;
-        for u in before.iter().filter(|u| !user_ids.contains(u)) {
-            self.remove_user_from_group(group_id, u)?;
-        }
-        user_ids.iter().try_for_each(|u| self.add_user_to_group(group_id, u))
+        let _one = self.changing.lock().held();
+        let g = self.group(group_id)?;
+        self.put_group(Some(group_id), &g.name, "", &g.description, None, Some(user_ids)).map(drop)
     }
 
     pub fn delete_user_group(&self, group_id: i64) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        if let Some(db) = &g.db {
-            db.execute("DELETE FROM lyn_user_group_members WHERE group_id = ?", &[SqlValue::Int(group_id)])?;
-            db.execute("DELETE FROM lyn_group_roles WHERE group_id = ?", &[SqlValue::Int(group_id)])?;
-            db.execute("DELETE FROM lyn_user_groups WHERE id = ?", &[SqlValue::Int(group_id)])?;
-        }
-        g.groups.remove(&group_id);
-        Ok(())
+        let _one = self.changing.lock().held();
+        self.change(
+            |db| {
+                for of in ["lyn_user_group_members WHERE group_id", "lyn_group_roles WHERE group_id", "lyn_user_groups WHERE id"] {
+                    db.execute(&format!("DELETE FROM {} = ?", of), &[SqlValue::Int(group_id)])?;
+                }
+                Ok(())
+            },
+            |g, _| drop(g.groups.remove(&group_id)),
+        )
     }
 
     pub fn add_user_to_group(&self, group_id: i64, user_id: &str) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        let Some(grp) = g.groups.get_mut(&group_id) else {
-            return Err(format!("User group #{} not found", group_id));
-        };
-        if !grp.members.iter().any(|u| u == user_id) {
-            grp.members.push(user_id.to_string());
-        }
-        if let Some(db) = &g.db {
-            db.execute(
-                "INSERT OR IGNORE INTO lyn_user_group_members (group_id, user_id) VALUES (?, ?)",
-                &[SqlValue::Int(group_id), SqlValue::from(user_id)],
-            )?;
-        }
-        Ok(())
+        let _one = self.changing.lock().held();
+        self.group(group_id)?;
+        self.change(|db| add_member(db, group_id, user_id), |g, _| {
+            if let Some(x) = g.groups.get_mut(&group_id).filter(|x| !x.members.iter().any(|u| u == user_id)) {
+                x.members.push(user_id.into());
+            }
+        })
     }
 
     pub fn remove_user_from_group(&self, group_id: i64, user_id: &str) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        if let Some(grp) = g.groups.get_mut(&group_id) {
-            grp.members.retain(|u| u != user_id);
-        }
-        if let Some(db) = &g.db {
-            db.execute(
-                "DELETE FROM lyn_user_group_members WHERE group_id = ? AND user_id = ?",
-                &[SqlValue::Int(group_id), SqlValue::from(user_id)],
-            )?;
-        }
-        Ok(())
+        let _one = self.changing.lock().held();
+        self.change(|db| db.execute("DELETE FROM lyn_user_group_members WHERE group_id = ? AND user_id = ?", &[SqlValue::Int(group_id), SqlValue::from(user_id)]).map(drop), |g, _| {
+            if let Some(x) = g.groups.get_mut(&group_id) {
+                x.members.retain(|u| u != user_id);
+            }
+        })
     }
 
     pub fn assign_role_to_group(&self, group_id: i64, role_id: i64) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        if !g.roles.contains_key(&role_id) {
-            return Err(format!("Role #{} not found", role_id));
-        }
-        let Some(grp) = g.groups.get_mut(&group_id) else {
-            return Err(format!("Group #{} not found", group_id));
-        };
-        if !grp.role_ids.contains(&role_id) {
-            grp.role_ids.push(role_id);
-        }
-        if let Some(db) = &g.db {
-            db.execute(
-                "INSERT OR IGNORE INTO lyn_group_roles (group_id, role_id) VALUES (?, ?)",
-                &[SqlValue::Int(group_id), SqlValue::Int(role_id)],
-            )?;
-        }
-        Ok(())
+        let _one = self.changing.lock().held();
+        self.role(role_id)?;
+        self.group(group_id)?;
+        self.change(|db| give_to_group(db, group_id, role_id), |g, _| {
+            if let Some(x) = g.groups.get_mut(&group_id).filter(|x| !x.role_ids.contains(&role_id)) {
+                x.role_ids.push(role_id);
+            }
+        })
     }
 
     pub fn assign_role_to_user(&self, user_id: &str, role_id: i64) -> Result<(), String> {
-        let mut g = self.inner.write().unwrap();
-        if !g.roles.contains_key(&role_id) {
-            return Err(format!("Role #{} not found", role_id));
-        }
-        g.user_roles.entry(user_id.to_string()).or_default().insert(role_id);
-        if let Some(db) = &g.db {
-            db.execute(
-                "INSERT OR IGNORE INTO lyn_user_roles (user_id, role_id) VALUES (?, ?)",
-                &[SqlValue::from(user_id), SqlValue::Int(role_id)],
-            )?;
-        }
-        Ok(())
+        let _one = self.changing.lock().held();
+        self.role(role_id)?;
+        self.change(
+            |db| {
+                there(db, role_id)?;
+                db.execute("INSERT OR IGNORE INTO lyn_user_roles (user_id, role_id) VALUES (?, ?)", &[SqlValue::from(user_id), SqlValue::Int(role_id)]).map(drop)
+            },
+            |g, _| { g.user_roles.entry(user_id.into()).or_default().insert(role_id); },
+        )
     }
 
     /// Computes all effective granted permission keys for `user_id` (direct roles + group roles).
     pub fn effective_permissions(&self, user_id: &str) -> Vec<String> {
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         let mut role_ids = BTreeSet::new();
         if let Some(direct) = g.user_roles.get(user_id) {
             role_ids.extend(direct.iter().copied());
@@ -596,13 +650,13 @@ impl Permissions {
     }
 
     pub fn summary(&self) -> (usize, usize, usize) {
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         (g.roles.len(), g.objects.len(), g.groups.len())
     }
 
     /// Serializes the full RBAC state for the Admin Console `#rbac` API.
     pub fn snapshot_json(&self) -> Json {
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         let objs: Vec<Json> = g
             .objects
             .values()
@@ -755,5 +809,50 @@ mod tests {
         let perms2 = Permissions::new();
         perms2.attach_db(db).unwrap();
         assert!(perms2.check(Some("alice"), "tasks.create"));
+    }
+
+    /// Of a change that can't be made, nothing is made: neither in the database nor here.
+    #[test]
+    fn a_change_is_whole_or_not_at_all() {
+        let db = Connection::open_memory().unwrap();
+        let p = Permissions::new();
+        p.attach_db(db.clone()).unwrap();
+        let role = p.save_role(None, "Desk", "", "", Some(vec!["a.b".into()])).unwrap();
+        let group = p.save_user_group(None, "Front", "", "x", Some(&[role]), Some(&["ann".into(), "ann".into(), "bo".into()])).unwrap();
+        let all = || (p.snapshot_json().to_json_string(), { let q = Permissions::new(); q.attach_db(db.clone()).unwrap(); q.snapshot_json().to_json_string() });
+        let before = all();
+        assert_eq!(before.0, before.1, "the same in the database");
+        assert!(p.check(Some("ann"), "a.b"));
+        let no = |r: Result<i64, String>| r.unwrap_err();
+        assert_eq!(no(p.save_user_group(Some(group), "New name", "", "", Some(&[role, 9]), Some(&[]))), "Role #9 not found.");
+        assert_eq!(no(p.save_user_group(Some(7), "New name", "", "", None, None)), "User group #7 not found.");
+        assert_eq!(no(p.save_role(Some(9), "New name", "", "", None)), "Role #9 not found.");
+        assert_eq!(p.set_group_roles(group, &[9]).unwrap_err(), "Role #9 not found.");
+        assert_eq!(p.assign_role_to_user("ann", 9).unwrap_err(), "Role #9 not found.");
+        assert_eq!(p.add_user_to_group(9, "ann").unwrap_err(), "User group #9 not found.");
+        assert_eq!(no(p.save_user_group(None, "Front", "", "", None, None)), "There is a user group \"front\" already");
+        // Another process deleted the role: this one doesn't know yet, and still gives it to nobody
+        db.exec("DELETE FROM lyn_roles").unwrap();
+        for e in [p.set_group_roles(group, &[role]), p.assign_role_to_user("ann", role), p.assign_role_to_group(group, role), p.set_role_permissions(role, vec!["*".into()])] {
+            assert_eq!(e.unwrap_err(), format!("Role #{role} not found."));
+        }
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM lyn_user_roles", &[]).unwrap(), 0);
+        db.execute("INSERT INTO lyn_roles (id, name, slug) VALUES (?, 'Desk', 'desk')", &[role.into()]).unwrap();
+        // The database refuses the last of several steps
+        db.exec("CREATE TRIGGER full BEFORE INSERT ON lyn_user_group_members WHEN NEW.user_id = 'cy' BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        assert!(no(p.save_user_group(Some(group), "New name", "", "", Some(&[]), Some(&["bo".into(), "cy".into()]))).contains("full"));
+        db.exec("CREATE TRIGGER still BEFORE DELETE ON lyn_roles BEGIN SELECT RAISE(ABORT, 'still used'); END").unwrap();
+        assert!(p.delete_role(role).unwrap_err().contains("still used"));
+        assert_eq!(all(), before);
+        // Names without Latin letters
+        let slugs: Vec<String> = ["管理", "é", "R&D"].iter().map(|n| p.create_role(n, "", "").unwrap().slug).collect();
+        assert_eq!(slugs, ["role-1", "role-2", "r-d"]);
+        // What an earlier version left of a role that is gone gives nothing
+        db.exec("INSERT INTO lyn_group_roles VALUES (1, 77), (88, 1); INSERT INTO lyn_user_roles VALUES ('dan', 77); INSERT INTO lyn_role_permissions VALUES (77, '*')").unwrap();
+        let q = Permissions::new();
+        q.attach_db(db.clone()).unwrap();
+        assert!(!q.check(Some("ann"), "z") && q.user_groups()[0].role_ids == [role] && q.known_users() == ["ann", "bo"]);
+        let new = q.create_role("New", "", "").unwrap();
+        assert!(new.id > role && !q.check(Some("dan"), "*"));
     }
 }

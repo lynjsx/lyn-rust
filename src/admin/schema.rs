@@ -11,6 +11,7 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::rpc::RpcError;
 use crate::json::Json;
+use crate::sync::Held;
 
 /// What a function of the Console gives: a value, or the answer of an endpoint.
 pub enum AdminAnswer {
@@ -133,7 +134,7 @@ impl AdminPanel {
         if req.method != "GET" {
             return only("GET");
         }
-        let params = self.params.read().unwrap().clone();
+        let params = self.params.read().held().clone();
         // (without a rule about who may use the Console, everything is shown, and `invoke` says what somebody lacks)
         let some = self.has_guard() || self.ability().is_some();
         let mut items: Vec<(AdminItem, ItemMore, String)> = self.shown().into_iter().filter(|(i, _)| !some || self.may_use(req, i)).map(|(i, m)| { let id = full_id(&i, &m); (i, m, id) }).collect();
@@ -144,7 +145,7 @@ impl AdminPanel {
         }
         items.sort_by_cached_key(|(i, _, id)| (i.order, i.title.to_lowercase(), id.clone()));
 
-        let metas = self.groups.read().unwrap().clone();
+        let metas = self.groups.read().held().clone();
         let meta = |name: &str| metas.iter().find(|m| m.name.eq_ignore_ascii_case(name));
         let mut by_type: BTreeMap<&str, i64> = BTreeMap::new();
         // The name, the order, how many, and how many of each type
@@ -200,7 +201,7 @@ impl AdminPanel {
         });
         let groups = Json::Array(groups.collect());
         let session = self.session(req);
-        let (roles, _, user_groups) = self.permissions.read().unwrap().summary();
+        let (roles, _, user_groups) = self.permissions.read().held().summary();
         Response::json(200, &Json::from_pairs([
             ("ok", Json::Bool(true)),
             ("title", Json::from(self.opts.title.as_str())),
@@ -287,7 +288,7 @@ impl AdminPanel {
         if !self.may_use(req, item) {
             return refused(403, "Forbidden");
         }
-        for p in self.params.read().unwrap().get(&item.id).into_iter().flatten().filter(|p| p.sent_as() != p.name) {
+        for p in self.params.read().held().get(&item.id).into_iter().flatten().filter(|p| p.sent_as() != p.name) {
             if let (None, Some(v)) = (args.get(p.name), args.get(p.sent_as()).cloned()) {
                 args.insert(p.name, v);
             }
@@ -311,7 +312,7 @@ impl AdminPanel {
                 Response::json(if r.status >= 400 { r.status } else { 200 }, &out)
             }
             Err(e) => {
-                let shown = if e.user_facing || !self.opts.production { e.message } else { "Internal Server Error".into() };
+                let shown = if e.user_facing { e.message } else if !self.opts.production { crate::dev::mask::message(&e.message) } else { "Internal Server Error".into() };
                 let mut out = Json::from_pairs([("ok", Json::Bool(false)), ("status", Json::from(e.status as i64)), ("error", Json::from(shown)), took]);
                 match e.data {
                     // What is wrong with each field, as a list

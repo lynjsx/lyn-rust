@@ -36,6 +36,7 @@ use crate::http::response::{CookieOptions, Response};
 use crate::http::rpc::{add_cookie, RpcError};
 use crate::http::security::require_secret;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const AUTH_TOKEN_TYPE: &str = "lyn-auth";
 pub const SESSION_COOKIE_NAME: &str = "lyn_session";
@@ -117,7 +118,7 @@ impl TokenRevocations {
                 eprintln!("[lyn] a token wasn't revoked: {}", e);
             }
         }
-        let mut set = self.revoked.write().unwrap();
+        let mut set = self.revoked.write().held();
         set.insert(jti.to_string());
         if let Some(p) = &self.file_path {
             let content = set.iter().cloned().collect::<Vec<_>>().join("\n");
@@ -131,7 +132,7 @@ impl TokenRevocations {
     }
 
     pub fn is_revoked(&self, jti: &str) -> bool {
-        if self.revoked.read().unwrap().contains(jti) {
+        if self.revoked.read().held().contains(jti) {
             return true;
         }
         // (a token counts as revoked when the database can't say)
@@ -299,23 +300,36 @@ impl AuthManager {
         or_say(self.users.all())
     }
 
+    /// The same as `find_user`, and why the accounts can't be asked: for who must tell that from no account.
+    pub(crate) fn look_up(&self, id: &str) -> Result<Option<AuthUser>, String> {
+        self.users.find(id)
+    }
+
+    pub(crate) fn all_users(&self) -> Result<Vec<AuthUser>, String> {
+        self.users.all()
+    }
+
     pub fn define_gate(
         &self,
         ability: impl Into<String>,
         pred: impl Fn(&AuthUser, &str) -> bool + Send + Sync + 'static,
     ) {
-        self.gates.write().unwrap().insert(ability.into(), Arc::new(pred));
+        self.gates.write().held().insert(ability.into(), Arc::new(pred));
     }
 
     /// Authenticates by email/password with constant-time dummy hash for unknown users & automatic rehash (H-15).
     pub fn attempt(&self, email: &str, password: &str) -> Option<AuthUser> {
-        let candidate = or_say(self.users.find_by_email(email));
-        let Some(mut user) = candidate else {
+        or_say(self.check_password(email, password))
+    }
+
+    /// The same, and why the accounts can't be asked.
+    pub(crate) fn check_password(&self, email: &str, password: &str) -> Result<Option<AuthUser>, String> {
+        let Some(mut user) = self.users.find_by_email(email)? else {
             verify_dummy_password(password, self.password_rounds);
-            return None;
+            return Ok(None);
         };
         if !verify_password(password, &user.password_hash) {
-            return None;
+            return Ok(None);
         }
         // A new hash when this one has fewer rounds than `password_rounds` asks for (H-15)
         if password_needs_rehash(&user.password_hash, self.password_rounds) {
@@ -324,7 +338,7 @@ impl AuthManager {
                 user.password_hash = new_hash;
             }
         }
-        Some(user)
+        Ok(Some(user))
     }
 
     fn new_session(&self, user_id: &str) -> Result<SessionData, String> {
@@ -501,7 +515,7 @@ impl AuthManager {
     /// Fail-closed authorization check (H-13): denies guests, checks explicit gates, then Granular RBAC `Permissions`.
     pub fn can(&self, user: Option<&AuthUser>, ability: &str) -> bool {
         let Some(u) = user else { return false };
-        if let Some(gate) = self.gates.read().unwrap().get(ability).cloned() {
+        if let Some(gate) = self.gates.read().held().get(ability).cloned() {
             return gate(u, ability);
         }
         self.permissions.check(Some(&u.id), ability)

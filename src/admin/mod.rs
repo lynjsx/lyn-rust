@@ -32,6 +32,7 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, passed_on_by, DevRefusal};
 use crate::json::Json;
+use crate::sync::Held;
 
 pub type AdminInvokeFn = Arc<dyn Fn(&Request, &Json) -> Result<Json, String> + Send + Sync>;
 pub type AdminGuardFn = Arc<dyn Fn(&Request) -> bool + Send + Sync>;
@@ -219,48 +220,48 @@ impl AdminPanel {
     /// Who may use the Console: from then on only those `guard` answers `true` for, and whoever signs in with
     /// `LYN_ADMIN_PASSWORD` or `set_login`.
     pub fn set_guard(&self, guard: impl Fn(&Request) -> bool + Send + Sync + 'static) {
-        self.own.write().unwrap().guard = Some(Arc::new(guard));
+        self.own.write().held().guard = Some(Arc::new(guard));
     }
 
     /// Lets in the app's users who have this ability or permission (`set_asks` says who has).
     pub fn set_ability(&self, ability: impl Into<String>) {
-        self.own.write().unwrap().ability = Some(ability.into());
+        self.own.write().held().ability = Some(ability.into());
     }
 
     /// Who signs in to the Console, instead of one password for all.
     pub fn set_login(&self, login: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
-        self.own.write().unwrap().login = Some(Arc::new(login));
+        self.own.write().held().login = Some(Arc::new(login));
     }
 
     /// How the abilities of the Console and its items are asked.
     pub fn set_asks(&self, asks: impl Fn(&Request, &str) -> bool + Send + Sync + 'static) {
-        self.own.write().unwrap().asks = Some(Arc::new(asks));
+        self.own.write().held().asks = Some(Arc::new(asks));
     }
 
     /// Who of the app's users is asking.
     pub fn set_who(&self, who: impl Fn(&Request) -> Option<String> + Send + Sync + 'static) {
-        self.own.write().unwrap().who = Some(Arc::new(who));
+        self.own.write().held().who = Some(Arc::new(who));
     }
 
     /// The name that goes with `LYN_ADMIN_PASSWORD`; without it, `admin`.
     pub fn set_admin_name(&self, name: impl Into<String>) {
-        self.own.write().unwrap().name = Some(name.into());
+        self.own.write().held().name = Some(name.into());
     }
 
     /// Names other than localhost under which the Console answers in development, or the only ones it answers to when it is
     /// guarded (`LYN_ADMIN_HOSTS`).
     pub fn set_hosts(&self, hosts: Vec<String>) {
-        self.own.write().unwrap().hosts = hosts;
+        self.own.write().held().hosts = hosts;
     }
 
     /// The accounts that Access Control shows.
     pub fn set_users(&self, users: impl Fn() -> Vec<ConsoleUser> + Send + Sync + 'static) {
-        self.people.write().unwrap().list = Some(Arc::new(users));
+        self.people.write().held().list = Some(Arc::new(users));
     }
 
     /// Where the app has its accounts, for signing in and for Access Control.
     pub fn set_people(&self, mut people: People) {
-        let mut old = self.people.write().unwrap();
+        let mut old = self.people.write().held();
         people.auth = people.auth.or(old.auth.take()); // (what `attach_auth` gave)
         *old = people;
     }
@@ -272,7 +273,7 @@ impl AdminPanel {
     }
 
     pub fn own_ability(&self) -> Option<String> {
-        self.own.read().unwrap().ability.clone()
+        self.own.read().held().ability.clone()
     }
 
     fn ability(&self) -> Option<String> {
@@ -280,11 +281,11 @@ impl AdminPanel {
     }
 
     fn has(&self, req: &Request, ability: &str) -> bool {
-        let asks = self.own.read().unwrap().asks.clone();
+        let asks = self.own.read().held().asks.clone();
         if asks.is_some_and(|f| f(req, ability)) {
             return true;
         }
-        let auth = self.people.read().unwrap().auth.clone();
+        let auth = self.people.read().held().auth.clone();
         auth.is_some_and(|a| {
             let user = match &req.user_id {
                 Some(id) => a.find_user(id),
@@ -306,57 +307,57 @@ impl AdminPanel {
         if req.user_id.is_some() {
             return req.user_id.clone();
         }
-        let who = self.own.read().unwrap().who.clone();
+        let who = self.own.read().held().who.clone();
         match who {
             Some(f) => f(req),
-            None => self.people.read().unwrap().auth.as_ref()?.user(req).map(|u| u.id),
+            None => self.people.read().held().auth.as_ref()?.user(req).map(|u| u.id),
         }
     }
 
     pub fn attach_auth(&self, auth: AuthManager, perms: Permissions) {
-        self.people.write().unwrap().auth = Some(auth);
+        self.people.write().held().auth = Some(auth);
         self.attach_permissions(perms);
     }
 
     pub fn attach_permissions(&self, perms: Permissions) {
-        self.people.write().unwrap().permissions = Some(perms.clone());
-        *self.permissions.write().unwrap() = perms;
+        self.people.write().held().permissions = Some(perms.clone());
+        *self.permissions.write().held() = perms;
     }
 
     pub fn register_group(&self, g: AdminGroupMeta) {
-        self.groups.write().unwrap().push(g);
+        self.groups.write().held().push(g);
     }
 
     /// The names of the groups there are.
     pub fn groups(&self) -> std::collections::BTreeSet<String> {
-        self.groups.read().unwrap().iter().map(|g| g.name.clone()).collect()
+        self.groups.read().held().iter().map(|g| g.name.clone()).collect()
     }
 
     /// Adds something to the Console that isn't a function of a `.lynrs` file.
     pub fn register(&self, item: AdminItem) {
-        self.items.write().unwrap().push((item, ItemMore::default()));
+        self.items.write().held().push((item, ItemMore::default()));
     }
 
     /// The same, with what is known of a function of a `.lynrs` file.
     pub fn register_found(&self, item: AdminItem, more: ItemMore) {
-        self.items.write().unwrap().push((item, more));
+        self.items.write().held().push((item, more));
     }
 
     /// `false` leaves out what the Console finds by its address, name, folder or `#[auth]`: then only functions with
     /// `#[admin]` and what `register` adds are in it.
     pub fn auto_discover(&self, on: bool) {
-        self.own.write().unwrap().only_marked = !on;
+        self.own.write().held().only_marked = !on;
     }
 
     /// What is in the Console, before anybody's abilities are asked.
     fn shown(&self) -> Vec<(AdminItem, ItemMore)> {
-        let only_marked = self.own.read().unwrap().only_marked;
-        self.items.read().unwrap().iter().filter(|(_, m)| !only_marked || m.found != "convention").cloned().collect()
+        let only_marked = self.own.read().held().only_marked;
+        self.items.read().held().iter().filter(|(_, m)| !only_marked || m.found != "convention").cloned().collect()
     }
 
     /// What an item asks for in its form.
     pub fn set_params(&self, id: impl Into<String>, params: Vec<AdminParam>) {
-        self.params.write().unwrap().insert(id.into(), params);
+        self.params.write().held().insert(id.into(), params);
     }
 
     /// `LYN_ADMIN_PASSWORD` or its hash.
@@ -366,12 +367,12 @@ impl AdminPanel {
     }
 
     fn has_guard(&self) -> bool {
-        self.opts.guard.is_some() || self.own.read().unwrap().guard.is_some()
+        self.opts.guard.is_some() || self.own.read().held().guard.is_some()
     }
 
     /// Whether the app says who may use the Console.
     fn has_own_rule(&self) -> bool {
-        self.has_guard() || self.ability().is_some() || self.own.read().unwrap().login.is_some()
+        self.has_guard() || self.ability().is_some() || self.own.read().held().login.is_some()
     }
 
     /// Whether the app or its environment says who may use the Console.
@@ -381,7 +382,7 @@ impl AdminPanel {
 
     /// Whether the app has accounts with passwords.
     fn has_accounts(&self) -> bool {
-        self.people.read().unwrap().auth.is_some()
+        self.people.read().held().auth.is_some()
     }
 
     pub fn is_configured_for_production(&self) -> bool {
@@ -389,7 +390,7 @@ impl AdminPanel {
     }
 
     fn hosts(&self) -> Vec<String> {
-        self.opts.allowed_hosts.iter().cloned().chain(self.own.read().unwrap().hosts.clone()).map(|h| h.to_ascii_lowercase()).collect()
+        self.opts.allowed_hosts.iter().cloned().chain(self.own.read().held().hosts.clone()).map(|h| h.to_ascii_lowercase()).collect()
     }
 
     /// Whether only this computer is asked for: development, and nobody has said who may use the Console.
@@ -445,6 +446,10 @@ impl AdminPanel {
             };
         }
         let api = sub.strip_prefix("/api/");
+        // (a database that doesn't answer lets nobody in, and signs nobody out either)
+        if let Err(e) = self.look_up_session(req) {
+            return self.failed(e);
+        }
         if let Err(why) = self.access(req) {
             let forbidden = |reason: &str| {
                 if api.is_some() { refused(403, "Forbidden") } else { Response::html(403, port::forbidden_page(prefix, &self.opts.title, reason)) }
@@ -501,7 +506,7 @@ impl AdminPanel {
 
     /// Whether `req` is let in to the Console, and if not, why.
     fn access(&self, req: &Request) -> Result<(), Denied> {
-        let own = self.own.read().unwrap().clone();
+        let own = self.own.read().held().clone();
         // The app's rule about the request
         if self.opts.guard.iter().chain(&own.guard).any(|g| g(req)) {
             return Ok(());
@@ -528,7 +533,14 @@ impl AdminPanel {
 
     /// Whether signing in to the Console lets anybody in. Beside a guard alone, it doesn't: the guard decides.
     fn sign_in_counts(&self) -> bool {
-        !self.has_guard() || self.has_password() || self.ability().is_some() || self.own.read().unwrap().login.is_some()
+        !self.has_guard() || self.has_password() || self.ability().is_some() || self.own.read().held().login.is_some()
+    }
+
+    /// What went wrong here, which people elsewhere aren't told.
+    fn failed(&self, e: impl AsRef<str>) -> Response {
+        let why = crate::dev::mask::message(e.as_ref());
+        eprintln!("[lyn] Admin Console: {}", why);
+        refused(500, if self.opts.production { "Internal Server Error" } else { &why })
     }
 
     /// Who `req` is to the Admin Console, if it lets them in.
@@ -544,7 +556,7 @@ impl AdminPanel {
 
 /// An answer that something can't be done.
 fn refused(status: u16, why: impl Into<String>) -> Response {
-    Response::json(status, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(why.into()))]))
+    Response::json(status, &Json::from_pairs([("ok", Json::Bool(false)), ("error", Json::from(crate::dev::mask::message(&why.into())))]))
 }
 
 impl From<Wrong> for Response {
