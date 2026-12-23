@@ -123,13 +123,23 @@ struct QueueInner {
     memory: Mutex<Memory>,
     handlers: RwLock<BTreeMap<String, JobHandler>>,
     live: RwLock<Option<LiveHub>>,
+    /// How jobs went that the database couldn't be told yet
+    unsaved: Mutex<Vec<Note>>,
+}
+
+/// How a job went: its number, and what its row gets.
+#[derive(Clone, PartialEq)]
+struct Note {
+    job: i64,
+    values: Vec<SqlValue>,
 }
 
 /// How long a job is its worker's. The worker takes it again before that, for as long as the job runs.
 const LEASE_SECS: u64 = 60;
 const RENEW_EVERY: Duration = Duration::from_secs(20);
-/// How long the note about a finished job waits for a database that is away. The job is this worker's for longer than that
-const NOTE_WAITS: Duration = Duration::from_secs(30);
+/// How long a worker waits for a database that is away when a job ends, before it goes on and tries again later. The job is
+/// this worker's for longer than that
+const NOTE_WAITS: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
 
 #[derive(Clone)]
 pub struct Queue {
@@ -200,7 +210,7 @@ const STOPPED: &str = "It stopped without an answer, as the app did";
 
 impl Queue {
     fn of(db: Option<Connection>) -> Self {
-        Self { inner: Arc::new(QueueInner { db, memory: Mutex::new(Memory { next_id: 1, ..Default::default() }), handlers: Default::default(), live: Default::default() }) }
+        Self { inner: Arc::new(QueueInner { db, memory: Mutex::new(Memory { next_id: 1, ..Default::default() }), handlers: Default::default(), live: Default::default(), unsaved: Default::default() }) }
     }
 
     pub fn memory() -> Self {
@@ -328,6 +338,7 @@ impl Queue {
     pub fn work(&self, queue_name: &str, max_jobs: usize) -> usize {
         let mut processed = 0usize;
         while processed < max_jobs {
+            self.write_notes();
             let Some(job) = &self.claim_next(queue_name) else { break };
             let handler = self.inner.handlers.read().held().get(&job.name).cloned();
             let ctx = JobContext { job_id: job.id, queue: self.clone(), told: Mutex::default() };
@@ -377,15 +388,17 @@ impl Queue {
             (job.reserved_at, job.updated_at, job.reserved_by) = (now, now, Some(me()));
             return Some(job.clone());
         };
-        const DUE: &str = "WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'reserved' AND reserved_until <= ?)) ORDER BY priority DESC, id LIMIT 1";
+        // (what this worker did isn't done again, also when the database says no to the note about it)
+        let done = self.inner.unsaved.lock().held().iter().map(|n| n.job.to_string()).collect::<Vec<_>>().join(",");
+        let due_now = format!("WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'reserved' AND reserved_until <= ?)) AND id NOT IN ({done}) ORDER BY priority DESC, id LIMIT 1");
         let due = [SqlValue::from(queue_name), SqlValue::Int(now as i64), SqlValue::Int(now as i64)];
-        or_say(Self::select(db, DUE, &due)).first()?; // (looking is cheaper than a transaction)
+        or_say(Self::select(db, &due_now, &due)).first()?; // (looking is cheaper than a transaction)
         or_say(db.transaction(true, |db| {
             db.execute(
                 "UPDATE _lyn_jobs SET status = 'failed', last_error = ?, progress_msg = ?, updated_at = ? WHERE status = 'reserved' AND reserved_until <= ? AND attempts >= max_attempts",
                 &[STOPPED.into(), FAILED.into(), SqlValue::Int(now as i64), SqlValue::Int(now as i64)],
             )?;
-            let Some(mut job) = Self::select(db, DUE, &due)?.pop() else { return Ok(None) };
+            let Some(mut job) = Self::select(db, &due_now, &due)?.pop() else { return Ok(None) };
             job.status = "reserved".to_string();
             job.attempts += 1;
             job.reserved_until = now + LEASE_SECS;
@@ -442,24 +455,12 @@ impl Queue {
                     *m = JobRecord { progress_pct: if failed { m.progress_pct } else { 100 }, result: if failed { m.result.clone() } else { j.result }, payload: m.payload.clone(), updated_at: now_unix(), ..j };
                 }
             }
-            Some(db) => {
+            Some(_) => {
                 let done = j.status == "completed";
                 let result = j.result.as_ref().filter(|_| done).map(Json::to_json_string);
-                // (without this note the job would run again, though it did what it does: a database that is away for a
-                // moment is waited for)
-                let until = Instant::now() + NOTE_WAITS;
-                let patiently = |sql: &str, args: &[SqlValue]| loop {
-                    match db.execute(sql, args) {
-                        Err(e) if Instant::now() < until => {
-                            crate::sync::say_now_and_then(&format!("how job {} went can't be written down yet: {}", job.id, crate::dev::mask::message(&e)));
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                        r => break r,
-                    }
-                };
-                or_say(patiently(
-                    "UPDATE _lyn_jobs SET status = ?, available_at = ?, progress_pct = CASE WHEN ? THEN 100 ELSE progress_pct END, progress_msg = ?, result = COALESCE(?, result), last_error = ?, updated_at = ? WHERE id = ? AND status = 'reserved' AND attempts = ?",
-                    &[
+                self.inner.unsaved.lock().held().push(Note {
+                    job: job.id,
+                    values: vec![
                         j.status.as_str().into(),
                         SqlValue::Int(j.available_at as i64),
                         SqlValue::Int(done as i64),
@@ -470,10 +471,35 @@ impl Queue {
                         SqlValue::Int(job.id),
                         SqlValue::Int(job.attempts as i64),
                     ],
-                ));
+                });
+                let until = Instant::now() + NOTE_WAITS;
+                while !self.write_notes() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                return;
             }
         }
         self.tell(job.id);
+    }
+
+    /// Writes down how jobs went that the database couldn't be told before: without that they would run again, though they did
+    /// what they do. Not of one that somebody else has by now. Whether nothing is left.
+    pub(crate) fn write_notes(&self) -> bool {
+        let Some(db) = &self.inner.db else { return true };
+        // (each stays in the list until it is written: this process doesn't do such a job again meanwhile)
+        let notes = self.inner.unsaved.lock().held().clone();
+        for note in notes {
+            // (when it was away for long, others saw a job without an answer)
+            let sql = format!("UPDATE _lyn_jobs SET status = ?, available_at = ?, progress_pct = CASE WHEN ? THEN 100 ELSE progress_pct END, progress_msg = ?, result = COALESCE(?, result), last_error = ?, updated_at = ? WHERE id = ? AND attempts = ? AND (status = 'reserved' OR status = 'failed' AND last_error = '{STOPPED}')");
+            match db.execute(&sql, &note.values) {
+                Ok(_) => {
+                    self.inner.unsaved.lock().held().retain(|n| *n != note);
+                    self.tell(note.job);
+                }
+                Err(e) => crate::sync::say_now_and_then(&format!("how job {} went can't be written down yet: {}", note.job, crate::dev::mask::message(&e))),
+            }
+        }
+        self.inner.unsaved.lock().held().is_empty()
     }
 
     /// Tells the pages that follow the job.
@@ -813,6 +839,56 @@ mod tests {
         assert_eq!((q.work("default", 9), *times.lock().held()), (1, 1));
         let j = q.find(id).unwrap();
         assert_eq!((j.status.as_str(), j.result), ("completed", Some(Json::Int(7))));
+    }
+
+    /// It is away for longer than the worker waits: how the job went is written down when it is back, and it isn't done twice.
+    #[test]
+    fn a_database_that_is_away_for_long() {
+        let dir = crate::temp::Temp::new("lyn queue away");
+        let file = dir.join("app.sqlite");
+        let db = Connection::open_sqlite(file.to_str().unwrap(), true).unwrap();
+        let q = Queue::with_sqlite(db.clone()).unwrap();
+        let (away, times) = (db.clone(), Arc::new(Mutex::new(0)));
+        let n = times.clone();
+        q.register("pay", move |_, _| {
+            *n.lock().held() += 1;
+            away.exec("ALTER TABLE _lyn_jobs RENAME TO away")?;
+            Ok(Json::Int(7))
+        });
+        let pay = |times: u32| q.dispatch("pay", Json::Null, DispatchOptions { max_attempts: times, ..Default::default() }).unwrap();
+        let back = "ALTER TABLE away RENAME TO _lyn_jobs; UPDATE _lyn_jobs SET reserved_until = 0 WHERE status = 'reserved'";
+        // (its time as this worker's is over when the database is back)
+        let first = pay(3);
+        assert_eq!((q.work("default", 9), *times.lock().held(), q.write_notes()), (1, 1, false));
+        db.exec(back).unwrap();
+        assert_eq!((q.work("default", 9), *times.lock().held()), (0, 1), "it is done");
+        let job = |id| q.find(id).map(|j| (j.status, j.attempts, j.result, j.last_error)).unwrap();
+        assert_eq!(job(first), ("completed".into(), 1, Some(Json::Int(7)), None));
+        // Another worker found it without an answer, on its last attempt
+        let second = pay(1);
+        q.work("default", 9);
+        db.exec(back).unwrap();
+        let other = Queue::with_sqlite(Connection::open_sqlite(file.to_str().unwrap(), true).unwrap()).unwrap();
+        other.dispatch("else", Json::Null, Default::default()).unwrap();
+        other.work("default", 1);
+        assert_eq!(job(second).0, "failed");
+        assert!(q.write_notes());
+        assert_eq!(job(second), ("completed".into(), 1, Some(Json::Int(7)), None));
+        // Another worker has it: how it goes there counts. And a database that refuses the note only
+        let third = pay(3);
+        q.work("default", 1);
+        q.work("default", 1);
+        assert_eq!(*times.lock().held(), 3);
+        db.exec(back).unwrap();
+        db.exec("UPDATE _lyn_jobs SET attempts = 2, reserved_until = 9999999999 WHERE status = 'reserved'").unwrap();
+        assert!(q.write_notes());
+        assert_eq!((job(third).0.as_str(), job(third).1), ("reserved", 2));
+        db.exec("DELETE FROM _lyn_jobs; CREATE TRIGGER no BEFORE UPDATE OF status ON _lyn_jobs WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'no'); END").unwrap();
+        q.register("tea", |_, _| Ok(Json::Null));
+        let tea = q.dispatch("tea", Json::Null, Default::default()).unwrap();
+        assert_eq!(q.work("default", 9), 1);
+        db.exec("UPDATE _lyn_jobs SET reserved_until = 0").unwrap();
+        assert_eq!((q.work("default", 9), job(tea).1), (0, 1), "it isn't done again");
     }
 
     /// A payload that can't be read is no payload of `null`: the job fails, once, and those behind it are done.

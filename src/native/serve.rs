@@ -1222,7 +1222,12 @@ fn command(spec: &'static Spec, name: &str, args: &[String]) -> ExitCode {
         "queue:failed" => q.failed().iter().for_each(|j| println!("#{} {}: {}", j.id, j.name, j.last_error.as_deref().unwrap_or(""))),
         "queue:work" => {
             let max = value(args, "--max").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
-            println!("{} job(s) done", q.work(&value(args, "--queue").unwrap_or_else(|| "default".into()), max));
+            let done = q.work(&value(args, "--queue").unwrap_or_else(|| "default".into()), max);
+            // (a job that isn't known to be done would run again)
+            while !q.write_notes() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            println!("{} job(s) done", done);
         }
         "queue:retry" => println!("{} job(s) queued again", q.failed().iter().filter(|j| q.retry(j.id)).count()),
         _ => {
