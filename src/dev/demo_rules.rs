@@ -187,8 +187,9 @@ pub(super) fn check(code: &str) -> Result<(), String> {
                     }
                 }
             }
-            // (`lyn::rt` has the server that `main.rs` starts)
-            Name("rt") if get(i + 1) == Some(Sign(b':')) && parts(t.get(i + 3..).unwrap_or(&[])).iter().any(|p| matches!(p, Name("serve" | "self"))) => return not("lyn::rt::serve".into()),
+            // `lyn::rt` has the server that `main.rs` starts: neither that, nor all of it, nor another name for it
+            Name("rt") if get(i + 1) == Some(Sign(b':')) && parts(t.get(i + 3..).unwrap_or(&[])).iter().any(|p| matches!(p, Name("serve" | "self") | Sign(b'*'))) => return not("lyn::rt::serve".into()),
+            Name("use") if t[i..].iter().take_while(|x| **x != Sign(b';')).zip(&t[i + 1..]).any(|p| p == (&Name("rt"), &Name("as"))) => return not("`rt` by another name".into()),
             _ => {}
         }
     }
@@ -210,6 +211,7 @@ mod tests {
             "fn first<'a>(x: &'a str) -> char { let q = '\"'; let s = '\\''; let u = '\\u{41}'; q }  // include!(\"x\")",
             "mod inner { pub fn x() -> i64 { 1 } }  fn it() { let r#type = 1; let v = vec![r#type]; assert!(v[0] == 1); }",
             "fn t() -> lyn::Node { lyn::rt::el(\"p\", vec![], vec![lyn::rt::text(\"mod x; std::fs\")]) }",
+            "use std::fmt; fn half(rt: i64) -> f64 { let used = rt as f64; used / 2.0 }",
             "impl std::fmt::Display for Tea { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"é🫖\") } }",
         ] {
             assert_eq!(check(code), Ok(()), "{code}");
@@ -258,6 +260,9 @@ mod tests {
             ("fn f() { lyn::storage::Disk::local(\"/\"); }", "lyn::storage"),
             ("use lyn::rt::serve; fn f() { }", "lyn::rt::serve"),
             ("use lyn::rt::{text, serve};", "lyn::rt::serve"),
+            ("use lyn::rt::*;", "lyn::rt::serve"),
+            ("use lyn::rt::{text, *};", "lyn::rt::serve"),
+            ("use lyn::{Node, rt as r}; fn f() { r::serve::run(); }", "`rt` by another name"),
             ("const A: &str = r#\"text\"#; unsafe fn f() {}", "`unsafe`"),
             ("fn f<'a>(x: &'a str) { let c = '\\''; unsafe {} }", "`unsafe`"),
             ("/* /* */ */ unsafe fn f() {}", "`unsafe`"),
