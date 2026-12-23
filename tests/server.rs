@@ -251,7 +251,8 @@ fn studios_page_gets_what_it_reads() {
     let requests = get("profiler");
     let notes = requests["entries"].as_array().unwrap().iter().find(|r| r["path"].as_str() == Some("/api/notes")).unwrap();
     assert_eq!((notes["queryCount"].as_i64(), notes["queries"].as_array().unwrap().len()), (Some(1), 1));
-    assert_eq!(get("diagnostics").to_json_string(), r#"{"files":6,"problems":[]}"#);
+    let d = get("diagnostics");
+    assert_eq!((d["files"].as_i64(), d["checked"].as_array().unwrap().len(), d["problems"].to_json_string().as_str()), (Some(6), 6, "[]"));
     assert_eq!((send("GET", "queue/work", "").0, s.ask("POST", "/_lyn/studio/api/queue/work", &[JSON], "{}").0), (405, 403));
 }
 

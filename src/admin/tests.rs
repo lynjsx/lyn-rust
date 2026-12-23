@@ -206,10 +206,13 @@ fn accounts_that_are_gone_or_have_another_role() {
     p.attach_auth(auth.clone(), auth.permissions.clone());
     let (_, cookie) = sign_in(&p, "ada@example.com", "coffee and tea");
     assert_eq!(with_cookie(&p, &cookie), 200);
-    // An ability: who has it gets in, and who loses it is out at once
+    // An ability: who has it gets in, and who loses it is told so at once
     p.set_ability("console.open");
     p.set_asks({ let auth = auth.clone(); move |r, a| r.user_id.as_ref().is_some_and(|u| auth.permissions.check(Some(u), a)) });
-    assert_eq!(with_cookie(&p, &cookie), 401, "an administrator, without the ability that the app names");
+    let as_who = |cookie: &str| { let mut r = request("GET", "", ""); r.set_header("Cookie", cookie); (p.session_user(&r), p.identity(&r), p.handle_http(&r)) };
+    let (user, identity, page) = as_who(&cookie);
+    assert_eq!((with_cookie(&p, &cookie), user, identity, page.status), (403, None, None, 403), "an administrator, without the ability that the app names");
+    assert!(page.body_string().contains("Signed-in account lacks the required &#39;console.open&#39; permission."), "{}", page.body_string());
     let a = post(&p, "login", r#"{"email":"bob@example.com","password":"coffee and tea"}"#);
     assert_eq!((a.0, said(&a)), (403, "Account does not have the required 'console.open' permission."));
     let role = auth.permissions.create_role("Console", "", "").unwrap();
@@ -217,8 +220,11 @@ fn accounts_that_are_gone_or_have_another_role() {
     auth.permissions.assign_role_to_user("bob", role.id).unwrap();
     let (status, cookie) = sign_in(&p, "bob@example.com", "coffee and tea");
     assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
+    assert_eq!(as_who(&cookie).0.as_deref(), Some("bob"));
     auth.permissions.set_role_permissions(role.id, vec![]).unwrap();
-    assert_eq!(with_cookie(&p, &cookie), 401);
+    assert_eq!((with_cookie(&p, &cookie), as_who(&cookie).0), (403, None));
+    auth.permissions.set_role_permissions(role.id, vec!["console.open".into()]).unwrap();
+    assert_eq!(with_cookie(&p, &cookie), 200, "they are still signed in");
     // Somebody of the app without it is told, not asked to sign in
     let a = p.handle_http(&{ let mut r = request("GET", "", ""); r.user_id = Some("cleo".into()); r });
     assert!(a.status == 403 && a.body_string().contains("console.open"), "{}", a.status);

@@ -254,13 +254,17 @@ fn unescaped(name: &str) -> String {
     out
 }
 
-/// Addresses in one text with commas between them: a name with a comma of its own is quoted.
-fn listed(all: &[String]) -> String {
-    let one = |t: &String| match address(t) {
+/// An address for a mail service. They read a comma as the start of the next one, so a name with signs of its own is quoted:
+/// whoever types a name can't add somebody.
+fn single(t: &str) -> String {
+    match address(t) {
         Some((name, at)) if name.contains([',', ';', ':', '<', '>', '@', '(', ')', '[', ']', '\\', '"']) => format!("{} <{}>", quoted(&unescaped(name)), at),
-        _ => t.clone(),
-    };
-    all.iter().map(one).collect::<Vec<_>>().join(", ")
+        _ => t.to_string(),
+    }
+}
+
+fn listed(all: &[String]) -> String {
+    all.iter().map(|t| single(t)).collect::<Vec<_>>().join(", ")
 }
 
 /// Text for a header: letters outside ASCII in encoded words, which with the name of the header fit in a line.
@@ -415,14 +419,15 @@ impl Mailer {
 
     /// The body of the request to a mail service, and its type.
     fn api_body(provider: MailApiProvider, msg: &Message) -> Result<(String, Vec<u8>), String> {
-        let list = |l: &[String]| Json::Array(l.iter().map(|s| Json::from(s.as_str())).collect());
+        let list = |l: &[String]| Json::Array(l.iter().map(|s| Json::from(single(s))).collect());
         let mut all: Vec<(&str, Json)> = Vec::new();
         let text = |s: &String| Json::from(s.as_str());
         match provider {
             MailApiProvider::Resend => {
-                all.extend([("from", text(&msg.from)), ("to", list(&msg.to)), ("subject", text(&msg.subject))]);
+                all.extend([("from", Json::from(single(&msg.from))), ("to", list(&msg.to)), ("subject", text(&msg.subject))]);
                 all.extend([("cc", &msg.cc), ("bcc", &msg.bcc)].into_iter().filter(|l| !l.1.is_empty()).map(|(k, l)| (k, list(l))));
-                all.extend([("reply_to", &msg.reply_to), ("html", &msg.html), ("text", &msg.text)].into_iter().filter_map(|(k, v)| Some((k, text(v.as_ref()?)))));
+                all.extend(msg.reply_to.iter().map(|a| ("reply_to", Json::from(single(a)))));
+                all.extend([("html", &msg.html), ("text", &msg.text)].into_iter().filter_map(|(k, v)| Some((k, text(v.as_ref()?)))));
                 if !msg.attachments.is_empty() {
                     let files = msg.attachments.iter().map(|a| {
                         Json::from_pairs([("filename", text(&a.filename)), ("content", Json::from(base64_encode(&a.bytes))), ("content_type", text(&a.content_type))])
@@ -431,9 +436,10 @@ impl Mailer {
                 }
             }
             MailApiProvider::Postmark => {
-                all.extend([("From", text(&msg.from)), ("To", Json::from(listed(&msg.to))), ("Subject", text(&msg.subject))]);
+                all.extend([("From", Json::from(single(&msg.from))), ("To", Json::from(listed(&msg.to))), ("Subject", text(&msg.subject))]);
                 all.extend([("Cc", &msg.cc), ("Bcc", &msg.bcc)].into_iter().filter(|l| !l.1.is_empty()).map(|(k, l)| (k, Json::from(listed(l)))));
-                all.extend([("ReplyTo", &msg.reply_to), ("HtmlBody", &msg.html), ("TextBody", &msg.text)].into_iter().filter_map(|(k, v)| Some((k, text(v.as_ref()?)))));
+                all.extend(msg.reply_to.iter().map(|a| ("ReplyTo", Json::from(single(a)))));
+                all.extend([("HtmlBody", &msg.html), ("TextBody", &msg.text)].into_iter().filter_map(|(k, v)| Some((k, text(v.as_ref()?)))));
                 if !msg.attachments.is_empty() {
                     let files = msg.attachments.iter().map(|a| {
                         Json::from_pairs([("Name", text(&a.filename)), ("Content", Json::from(base64_encode(&a.bytes))), ("ContentType", text(&a.content_type))])
@@ -450,10 +456,10 @@ impl Mailer {
                     body.extend_from_slice(bytes);
                     body.extend_from_slice(b"\r\n");
                 };
-                for (name, values) in [("from", std::slice::from_ref(&msg.from)), ("to", &msg.to), ("cc", &msg.cc), ("bcc", &msg.bcc), ("subject", std::slice::from_ref(&msg.subject))] {
-                    values.iter().for_each(|v| part(name, String::new(), v.as_bytes()));
+                for (name, values) in [("from", std::slice::from_ref(&msg.from)), ("to", &msg.to), ("cc", &msg.cc), ("bcc", &msg.bcc), ("h:Reply-To", msg.reply_to.as_slice())] {
+                    values.iter().for_each(|v| part(name, String::new(), single(v).as_bytes()));
                 }
-                for (name, v) in [("h:Reply-To", &msg.reply_to), ("text", &msg.text), ("html", &msg.html)] {
+                for (name, v) in [("subject", Some(&msg.subject)), ("text", msg.text.as_ref()), ("html", msg.html.as_ref())] {
                     v.iter().for_each(|v| part(name, String::new(), v.as_bytes()));
                 }
                 for a in &msg.attachments {
@@ -744,6 +750,44 @@ mod tests {
         assert_eq!(format!("{got:?}"), format!("{m:?}"));
         let job = queue.find(id).unwrap();
         assert_eq!((job.status.as_str(), job.payload.to_json_string().as_str()), ("completed", "null"));
+    }
+
+    /// A name as somebody typed it, or with the quotes and backslashes of a mail's own: one address stays one.
+    #[test]
+    fn names_with_signs_of_their_own() {
+        for (given, header) in [
+            ("ann@lyn.test", "ann@lyn.test"),
+            ("Ann <ann@lyn.test>", "\"Ann\" <ann@lyn.test>"),
+            ("Lee, Ann <ann@lyn.test>", "\"Lee, Ann\" <ann@lyn.test>"),
+            (r#""Lee, Ann" <ann@lyn.test>"#, "\"Lee, Ann\" <ann@lyn.test>"),
+            (r#""Ann \"A\" Lee" <ann@lyn.test>"#, r#""Ann \"A\" Lee" <ann@lyn.test>"#),
+            (r#"Ann \\ Lee <ann@lyn.test>"#, r#""Ann \\ Lee" <ann@lyn.test>"#),
+        ] {
+            let m = Message::new("a@lyn.test", given, "Hi").text("x");
+            let mime = m.to_mime().unwrap();
+            assert!(mime.contains(&format!("\r\nTo: {header}\r\n")), "{given}: {mime}");
+        }
+        // In one text of all addresses a comma of a name would make two of it
+        let all: Vec<String> = ["ann@lyn.test", "Lee, Ann <ann@lyn.test>", r#""Bo; \"B\"" <bo@lyn.test>"#, "Zoë <zoe@lyn.test>", "Cy (home) <cy@lyn.test>"].map(String::from).into();
+        assert_eq!(listed(&all), r#"ann@lyn.test, "Lee, Ann" <ann@lyn.test>, "Bo; \"B\"" <bo@lyn.test>, Zoë <zoe@lyn.test>, "Cy (home)" <cy@lyn.test>"#);
+        assert_eq!((listed(&[]), unescaped("a\\"), unescaped("\\\\\\\"")), (String::new(), "a\\".into(), "\\\"".into()));
+        // The services read a comma as the start of the next address: a name that somebody typed adds nobody
+        let odd = |at: &str| format!("spy@evil.test, Ann <{at}@lyn.test>");
+        let mut m = Message::new(odd("a"), odd("b"), "Hi").text("words");
+        (m.cc, m.bcc, m.reply_to) = (vec![odd("c"), "Zoë <z@lyn.test>".into()], vec![odd("d")], Some(odd("e")));
+        for p in [MailApiProvider::Resend, MailApiProvider::Postmark, MailApiProvider::Mailgun] {
+            let body = String::from_utf8(Mailer::api_body(p, &m).unwrap().1).unwrap().replace(r#"\""#, r#"""#);
+            assert!(["a", "b", "c", "d", "e"].iter().all(|who| body.contains(&format!(r#""spy@evil.test, Ann" <{who}@lyn.test>"#))) && body.contains("Zoë <z@lyn.test>"), "{p:?}: {body}");
+            assert_eq!(body.matches("spy@evil.test").count(), 5, "{p:?}");
+        }
+        // What Studio shows of the head: not what it has already, and a folded line in one piece
+        let mut m = Message::new("a@lyn.test", "b@lyn.test", "x".repeat(200)).text("Subject: no header\r\nX: y");
+        m.reply_to = Some("c@lyn.test".into());
+        let head = own_headers(&m.to_mime().unwrap());
+        let names: Vec<&str> = head.iter().map(|h| h.0.as_str()).collect();
+        assert!(names.contains(&"Date") && names.contains(&"Message-ID") && names.contains(&"Content-Type"), "{names:?}");
+        assert!(!["From", "To", "Reply-To", "Subject", "X"].iter().any(|n| names.contains(n)) && head.iter().all(|h| !h.1.contains(['\r', '\n'])), "{head:?}");
+        assert_eq!(own_headers("A: b\r\n c\r\nTo: x\r\n\r\nE: f"), [("A".to_string(), "b c".to_string())]);
     }
 
     #[test]

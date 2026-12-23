@@ -82,6 +82,9 @@ pub fn Settings() -> Node {
 
 For a `<select multiple>`, put `selected={...}` on each option instead.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts. The state doesn't know it until an event reports it, and the next time that markup is drawn again it shows the state: give the field a
+handler that stores what it holds. A `<select>` shows the state from the start.
+
 ### Trusted HTML
 
 `html={...}` puts HTML in an element as it is. Only use it for HTML you made or sanitized yourself. The element can't have children as well

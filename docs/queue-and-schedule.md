@@ -169,7 +169,7 @@ s.schedule.weekdays("report", 6, 30, move || {
 s.schedule.call("every ten minutes", "*/10 * * * *", true, || Ok(()))?;
 ```
 
-`lynrs schedule:list` shows them. Nothing runs them by itself. Have one of these do it:
+`lynrs schedule:list` shows them, and [Studio](studio.md#activity) when each runs next and how its last run went; it also runs one at once. Nothing runs them by itself. Have one of these do it:
 
 - `./app schedule:work`, or `lynrs schedule:work`, which goes on until it is stopped;
 - a line for `cron`, which runs what is due: `* * * * * cd /srv/shop && ./app schedule:run`;
@@ -201,7 +201,7 @@ that; the others do it always. Without a database, choose one of the two: with b
 **Times are UTC.** When both a day and a weekday are given, both must fit, unlike in cron.
 
 What is due in a minute runs one task after another. While a long one runs, the next minutes pass unseen, so let a task dispatch a job rather than do the work. After a restart nothing is
-made up for.
+made up for. An `Err` or a panic is a failure of that task: the others run all the same.
 
 ## Events inside the app
 

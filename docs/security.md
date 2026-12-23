@@ -77,7 +77,13 @@ Passwords are kept as PBKDF2-HMAC-SHA256 with 600,000 rounds. `lyn::crypto` has 
 ## Development tools
 
 [Studio](studio.md) and `/_lyn/hmr` exist only outside production. They answer this computer only, refuse unknown host names (which stops DNS rebinding), proxies and requests from other sites, and are outside
-your middleware, so a CORS rule can't open them. The [admin console](admin.md) without a password is the same in development, and closed in production.
+your middleware, so a CORS rule can't open them. The [admin console](admin.md) without a password is the same in development, and closed in production. A request that comes through a tunnel or a proxy is a visitor elsewhere, unless every address in its headers
+is this computer's: any header whose name ends like an address header counts (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Fly-Client-IP`, ...), and one that can't be read does too. [What passes on no address](studio.md#who-can-open-it) can't be told
+from you.
+
+Studio keeps the last [mails](studio.md#what-is-kept-for-these-pages) in `.lyn-cache/studio`, for your user alone, and only while it is in use. Don't copy `.lyn-cache` to a server: `lynrs build` makes what goes there.
+
+A [demo](studio.md#components-of-others) of the Online Explorer is somebody else's code. The system keeps it from your files and from the network, or it doesn't run.
 
 ## Reporting a problem
 

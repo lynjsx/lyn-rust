@@ -512,7 +512,7 @@ impl AdminPanel {
             return Ok(());
         }
         // Who signed in to the Console (H-11)
-        if self.session(req).is_some() {
+        if self.let_in(req).is_some() {
             return Ok(());
         }
         // The app's own user, by an ability or a permission (H-13)
@@ -520,7 +520,7 @@ impl AdminPanel {
             if self.has(req, &ability) {
                 return Ok(());
             }
-            if self.app_user(req).is_some() {
+            if self.app_user(req).is_some() || self.session(req).is_some() {
                 return Err(Denied::Ability(ability));
             }
         }
@@ -549,7 +549,7 @@ impl AdminPanel {
             return None;
         }
         self.access(req).ok()?;
-        let session = self.session(req).map(|s| s.email).filter(|e| !e.is_empty());
+        let session = self.let_in(req).map(|s| s.email).filter(|e| !e.is_empty());
         Some(session.or_else(|| req.user_email.clone()).unwrap_or_else(|| if self.local_only() { "dev-local-admin" } else { "admin" }.to_string()))
     }
 }

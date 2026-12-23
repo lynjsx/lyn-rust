@@ -198,7 +198,8 @@ impl AdminPanel {
             How::App => self.own.read().held().login.is_some(),
             How::Account => {
                 let user = people.auth.as_ref().zip(s.user.as_ref()).map_or(Ok(None), |(a, id)| a.look_up(id))?;
-                user.is_some_and(|u| ct_eq(s.mark.as_bytes(), account_mark(&u).as_bytes()) && self.may_sign_in(&u, req))
+                // (without the ability that the app asks for, they are told that: see `let_in`)
+                user.is_some_and(|u| ct_eq(s.mark.as_bytes(), account_mark(&u).as_bytes()) && (self.ability().is_some() || self.may_sign_in(&u, req)))
             }
             // (until the app asks for more than a click)
             How::Picked => match &s.user {
@@ -235,10 +236,15 @@ impl AdminPanel {
         self.own.read().held().name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "admin".into())
     }
 
+    /// The session of a request, if it opens the Console: an account has the ability that the app asks for, now too.
+    pub(super) fn let_in(&self, req: &Request) -> Option<AdminSession> {
+        req.cookie(ADMIN_SESSION_COOKIE)?;
+        self.session(req).filter(|s| s.how != How::Account || self.ability().is_none_or(|a| s.user.as_ref().is_some_and(|id| self.has_as(req, id, &a))))
+    }
+
     /// The app's user who signed in to the Console, when the app says who that is.
     pub fn session_user(&self, req: &Request) -> Option<String> {
-        req.cookie(ADMIN_SESSION_COOKIE)?;
-        self.session(req)?.user
+        self.let_in(req)?.user
     }
 
     /// Whether an account is an administrator's: by its role, or by the permission `*`.

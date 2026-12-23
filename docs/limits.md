@@ -28,6 +28,7 @@ What version 0.4.0 doesn't do, or does differently than you may expect.
 | Form | 1000 parts, 100 files |
 | Requests at a time | 512 |
 | Live channels | 32 per request; the last 512 events are kept |
+| Studio | 50 mails, 50 events, the last 200 requests; none of it in production |
 | Rate limit counters | 10,000 |
 
 - Responses are sent whole: no streams, server-sent events or WebSockets. [Live updates](live.md) ask the server from time to time instead.
@@ -40,7 +41,7 @@ What version 0.4.0 doesn't do, or does differently than you may expect.
 
 ## Database
 
-- SQLite only. One connection, so queries run one after another.
+- SQLite only. One connection, so queries run one after another: a slow one, also one typed into [Studio](studio.md), makes every request wait that needs the database.
 - The builder has no subqueries. Migrations are SQL files.
 
 ## Users, jobs, mail

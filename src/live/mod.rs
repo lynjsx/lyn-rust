@@ -510,6 +510,60 @@ fn pattern_matches(pattern: &str, channel: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Redis is asked for the newest events, and what is in it is somebody else's too.
+    #[test]
+    fn what_redis_has() {
+        use crate::cache::redis::stand_in::{server, text};
+        use std::sync::Mutex;
+        let kept: Arc<Mutex<Vec<String>>> = Arc::default();
+        let all = kept.clone();
+        let address = server(move |args| {
+            let mut all = all.lock().unwrap();
+            match args[..] {
+                ["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, e, "512", to] => {
+                    assert!(to.starts_with("lyn:live:"));
+                    let n = all.len() + 1;
+                    all.push(format!("{{\"seq\":{},{}", n, &e[1..]));
+                    format!(":{n}\r\n")
+                }
+                ["ZREVRANGE", REDIS_EVENTS, "0", "511"] => format!("*{}\r\n{}", all.len(), all.iter().rev().map(|e| text(e)).collect::<String>()),
+                _ => format!("-ERR unknown command '{}'\r\n", args[0]),
+            }
+        });
+        let h = LiveHub::new();
+        h.channel("room:*", |_, _| true);
+        h.use_redis(RedisClient::new(address));
+        let odd = r#"x","payload":[1],"y":"é🫖"#; // (a name that looks like the text around it)
+        let payload = Json::parse(r#"{"b":1.0,"a":[null,"</script>"]}"#).unwrap();
+        assert_eq!((h.send(odd, payload.clone()), h.send("room:1", Json::Null)), ((1, None), (2, None)));
+        kept.lock().unwrap().extend(["not an event".to_string(), "{\"seq\":\"x\"}".into(), "[]".into()]);
+        let l = h.listing();
+        assert_eq!((l.transport, l.shared, l.error.as_deref()), ("redis", true, None));
+        assert_eq!(l.events.unwrap(), [(2, "room:1".into(), "null".into()), (1, odd.into(), payload.to_json_string())]);
+        assert_eq!(l.channels, ["room:*", "room:1", odd]);
+        // More than are shown: the newest fifty, and the channels of all
+        kept.lock().unwrap().clear();
+        for i in 0..60 {
+            h.publish(&format!("c{i}"), Json::Int(i));
+        }
+        let l = h.listing();
+        let events = l.events.unwrap();
+        assert_eq!((events.len(), &events[0], events[49].0, l.channels.len()), (50, &(60, "c59".into(), "59".into()), 11, 61));
+
+        // One that answers something else, that refuses, and that is gone: no event is made up
+        for (answer, says) in [(":1\r\n", "didn't answer with a list"), ("-NOAUTH Authentication required.\r\n", "NOAUTH")] {
+            h.use_redis(RedisClient::new(server(move |_| answer.into())));
+            let l = h.listing();
+            assert!(l.events.is_none() && l.error.as_ref().is_some_and(|e| e.contains(says)), "{:?}", l.error);
+            assert_eq!(l.channels, ["room:*"]);
+        }
+        let (n, why) = h.send("room:1", Json::Null);
+        assert!(n == 0 && why.unwrap().contains("NOAUTH"));
+        assert_eq!(h.publish("room:1", Json::Null), 0, "whoever publishes goes on");
+        h.use_redis(RedisClient::new("127.0.0.1:1"));
+        assert!(h.listing().error.is_some() && h.send("room:1", Json::Null).1.is_some());
+    }
+
     /// Two processes with one database, as their hubs: a page hears of what happens in either.
     #[cfg(feature = "sqlite")]
     #[test]

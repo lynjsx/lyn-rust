@@ -57,13 +57,13 @@ impl Confine {
 }
 
 /// From here on no file grows, no core is written, and ten seconds of a processor are all there is.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn limited(cmd: &mut Command) {
     // SAFETY: `setrlimit` may be called between fork and exec, and nothing else is
     unsafe { std::os::unix::process::CommandExt::pre_exec(cmd, limit) };
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn limit() -> std::io::Result<()> {
     #[repr(C)]
     struct Rlimit {
@@ -273,6 +273,8 @@ mod system {
     const ALLOW: u32 = 0x7fff_0000;
     /// The call fails with EPERM
     const REFUSE: u32 = 0x0005_0001;
+    /// It fails with EAGAIN, as where there are too many threads: what can do without one goes on
+    const FULL: u32 = 0x0005_000B;
     /// Where the process's own number goes, which isn't known before there is one
     const ITSELF: u32 = 0xffff_fff1;
 
@@ -288,6 +290,8 @@ mod system {
         pub const PRLIMIT: u32 = 302;
         pub const TGKILL: u32 = 234;
         pub const FCNTL: u32 = 72;
+        /// `clone` and `clone3`, which make a thread
+        pub const THREAD: &[u32] = &[56, 435];
         /// Of a compiler: `socket`, `ptrace`, `process_vm_readv` and `writev`, `io_uring_setup`
         pub const NEVER: &[u32] = &[41, 101, 310, 311, 425];
     }
@@ -302,6 +306,7 @@ mod system {
         pub const PRLIMIT: u32 = 261;
         pub const TGKILL: u32 = 131;
         pub const FCNTL: u32 = 25;
+        pub const THREAD: &[u32] = &[220, 435];
         pub const NEVER: &[u32] = &[198, 117, 270, 271, 425];
     }
 
@@ -320,6 +325,9 @@ mod system {
         }
         for n in calls::MAY {
             f.extend([r(EQUALS, *n, 0, 1), r(ANSWER, ALLOW, 0, 0)]);
+        }
+        for n in calls::THREAD {
+            f.extend([r(EQUALS, *n, 0, 1), r(ANSWER, FULL, 0, 0)]);
         }
         // Its own limits may be read, and nobody's set: the third argument is nothing
         f.extend([r(EQUALS, calls::PRLIMIT, 0, 6), r(LOAD, low(2), 0, 0), r(EQUALS, 0, 0, 3), r(LOAD, low(2) + 4, 0, 0), r(EQUALS, 0, 0, 1), r(ANSWER, ALLOW, 0, 0), r(ANSWER, REFUSE, 0, 0)]);

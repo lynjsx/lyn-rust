@@ -200,7 +200,7 @@ impl AdminPanel {
             ])
         });
         let groups = Json::Array(groups.collect());
-        let session = self.session(req);
+        let session = self.let_in(req);
         let (roles, _, user_groups) = self.permissions.read().held().summary();
         Response::json(200, &Json::from_pairs([
             ("ok", Json::Bool(true)),

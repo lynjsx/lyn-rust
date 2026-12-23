@@ -191,7 +191,7 @@ Things to know:
 
 ## Mail
 
-`Mailer::fake()` gives a mailer that sends nothing and the list of what it would have sent, as above.
+`Mailer::fake()` gives a mailer that sends nothing and the list of what it would have sent, as above. Nothing of a test is kept for [Studio](studio.md#what-is-kept-for-these-pages).
 
 ## Other services
 

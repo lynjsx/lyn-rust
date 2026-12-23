@@ -20,7 +20,7 @@ jobs:
   rust:
     name: rust ${{ matrix.rust }} / ${{ matrix.os }} / sqlite=${{ matrix.sqlite }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +41,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+
+      # (jsdom, for the tests of the pages)
+      - run: npm ci --ignore-scripts
 
       - name: Install Rust
         env:
@@ -82,6 +85,9 @@ jobs:
         with:
           node-version: 22
 
+      # (jsdom, for the tests of the pages)
+      - run: npm ci --ignore-scripts
+
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
@@ -101,6 +107,30 @@ jobs:
           node tests/coverage.mjs --lines src/lsp/mod.rs
           node tests/coverage.mjs --lines src/native/run.rs
 
+  linux-arm:
+    name: rust stable / linux arm (demos)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Install SQLite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      # Which of the system's calls a demo may make is a list of numbers, and each processor has its own
+      - name: A demo is held there too
+        run: |
+          cargo test --locked --lib -- dev::confine dev::demo
+          cargo test --locked --test parity -- a_demo_is_built
+
   runtime:
     name: browser runtime (dist up to date)
     runs-on: ubuntu-latest
@@ -115,7 +145,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       - run: npm audit --audit-level=high
 

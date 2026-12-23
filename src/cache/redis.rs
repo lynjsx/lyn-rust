@@ -287,6 +287,47 @@ fn read_reply(from: &mut impl BufRead, depth: usize) -> Result<RedisReply, Faile
     }
 }
 
+/// A server for tests that talks as Redis does, and answers what a function says.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    pub fn text(t: &str) -> String {
+        format!("${}\r\n{}\r\n", t.len(), t)
+    }
+
+    /// Its address.
+    pub fn server(answer: impl Fn(&[&str]) -> String + Send + Sync + 'static) -> String {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let answer = std::sync::Arc::new(answer);
+        std::thread::spawn(move || {
+            for line in server.incoming().flatten() {
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let (mut to, mut from) = (line.try_clone().unwrap(), BufReader::new(line));
+                    let number = |from: &mut BufReader<_>| {
+                        let mut l = String::new();
+                        from.read_line(&mut l).ok().filter(|n| *n > 1).map(|_| l[1..].trim().parse::<usize>().unwrap())
+                    };
+                    while let Some(n) = number(&mut from) {
+                        let args: Vec<String> = (0..n).map(|_| {
+                            let mut b = vec![0; number(&mut from).unwrap() + 2];
+                            from.read_exact(&mut b).unwrap();
+                            String::from_utf8(b[..b.len() - 2].to_vec()).unwrap()
+                        }).collect();
+                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if to.write_all(answer(&args).as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        address
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

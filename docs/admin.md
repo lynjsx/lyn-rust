@@ -213,7 +213,7 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
 With them, you can open the Console and [Studio](studio.md#who-can-open-it) through a proxy on your own computer, and others can't.
 
-A session lasts eight hours. It is in the app's database when `s.open_db()` opened one, and otherwise ends when the app restarts. It also ends when the password or the account's role changes. After ten attempts in a minute
+A session lasts eight hours. It is in the app's database when `s.open_db()` opened one, and otherwise ends when the app restarts. It also ends when the password or the account's role changes. Who no longer has the ability of `s.admin_ability(...)` is told `Access Denied`, and is let in again when they have it. After ten attempts in a minute
 from one address, or twenty in five minutes for one account from addresses that never signed in to it, the next get a 429.
 
 `LYN_ADMIN_HOSTS=admin.example.com` in `.env` names the hosts that the Console answers to, separated by commas. In development it answers to `localhost` and IP addresses, and to these, also with a password: another site could give its own name this computer's address.

@@ -338,7 +338,7 @@ mod app {
     impl Studio<'_> {
         #[track_caller]
         fn get(&self, what: &str) -> Json {
-            let (status, _, b) = self.0.ask("GET", &format!("/_lyn/studio/api/{what}"), &[], "");
+            let (status, _, b) = self.0.ask("GET", &format!("/_lyn/studio/api/{what}"), &["X-Lyn-Studio: 1"], "");
             assert_eq!(status, 200, "{what}: {b}");
             as_the_contract(what, status, &parsed(&b));
             parsed(&b)
@@ -358,7 +358,8 @@ mod app {
     }
 
     const STUDIO_FEATURES: &str = "overview.summary overview.env overview.cache routes.pages routes.endpoints routes.rpc routes.services routes.playground graph auth.impersonation auth.matrix \
-        auth.global auth.builtin db.tables db.sql db.migrations db.queue ui.catalog ui.remote ui.crud ui.export ui.install profiler diagnostics";
+        auth.global auth.builtin db.tables db.sql db.migrations db.queue ui.catalog ui.remote ui.crud ui.export ui.install activity.live activity.schedules activity.mail profiler \
+        diagnostics diagnostics.files";
 
     /// What is served is the file, with its placeholders filled in and nothing else changed.
     #[test]
@@ -401,7 +402,7 @@ mod app {
     fn studio_is_for_this_computer_and_its_own_page() {
         let s = start("guards", &[("LYN_STUDIO_HOSTS", "my-machine")]);
         let ask = |method: &str, path: &str, h: &[&str]| s.ask(method, &format!("/_lyn/studio{path}"), h, "{}").0;
-        for path in ["", "/api/overview", "/api/routes", "/api/db/tables", "/api/profiler", "/api/ui/remote"] {
+        for path in ["", "/api/overview", "/api/routes", "/api/db/tables", "/api/profiler", "/api/ui/remote", "/api/live", "/api/schedules", "/api/mail", "/api/mail/message?id=1"] {
             for h in ["Host: evil.example.com", "X-Forwarded-For: 203.0.113.9", "Sec-Fetch-Site: cross-site", "Origin: https://evil.example.com"] {
                 assert_eq!(ask("GET", path, &["X-Lyn-Studio: 1", h]), 403, "{path} {h}");
             }
@@ -409,7 +410,7 @@ mod app {
         assert_eq!((ask("GET", "/api/overview", &["Host: my-machine"]), ask("GET", "/api/overview", &["Host: app.localhost:3"])), (200, 200));
         for what in [
             "impersonation/start", "impersonation/stop", "env/reveal", "db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget", "cache/forget", "cache/flush",
-            "profiler/clear", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install",
+            "profiler/clear", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install", "live/send", "schedules/run", "mail/clear",
         ] {
             let path = format!("/api/{what}");
             let (status, head, _) = s.ask("GET", &format!("/_lyn/studio{path}"), &["X-Lyn-Studio: 1"], "");
@@ -418,7 +419,8 @@ mod app {
             assert_eq!(ask("POST", &path, &[JSON, "X-Lyn-Studio: 1", "Sec-Fetch-Site: same-site"]), 403, "{what}");
             assert_eq!(ask("POST", &path, &[JSON, "X-Lyn-Studio: 1", "Origin: http://127.0.0.1:1"]), 403, "{what}");
         }
-        for what in ["ui/remote", "ui/remote/preview"] {
+        // (what mails say, and other people's servers: only for Studio's own page)
+        for what in ["ui/remote", "ui/remote/preview", "live", "mail", "mail/message?id=1"] {
             assert_eq!(ask("GET", &format!("/api/{what}"), &[]), 403, "{what}");
         }
         // The page of a demo is only for Studio's own frame
@@ -426,7 +428,11 @@ mod app {
             assert_eq!(ask("GET", "/api/ui/remote/demo?file=a&demo=b", &["X-Lyn-Studio: 1", h]), 403, "{h}");
         }
         assert_eq!(ask("GET", "/api/nothing", &[]), 404);
-        assert_eq!(s.ask("GET", "/_lyn/studio/api/nothing", &[], "").2, r#"{"error":"Unknown studio endpoint"}"#);
+        // What this port doesn't have is an address that isn't there, however it is asked for
+        for (method, what) in [("GET", "nothing"), ("GET", "db/connections"), ("GET", "workflows"), ("GET", "traces"), ("GET", "traces/trace?id=1"), ("POST", "workflows/run"), ("POST", "traces/clear")] {
+            let (status, _, b) = s.ask(method, &format!("/_lyn/studio/api/{what}"), &["X-Lyn-Studio: 1", JSON], "{}");
+            assert_eq!((status, b.as_str()), (404, r#"{"error":"Unknown studio endpoint"}"#), "{method} {what}");
+        }
         assert_eq!(ask("GET", "/elsewhere", &[]), 404);
     }
 
@@ -567,7 +573,10 @@ mod app {
         assert_eq!(named(&m["routes"], "target", "/api/orders")["protected"].as_bool(), Some(false));
 
         let d = st.get("diagnostics");
-        assert_eq!(d.to_json_string(), r#"{"files":4,"problems":[]}"#);
+        assert_eq!((d["files"].as_i64(), list(&d["checked"]).len(), d["problems"].to_json_string().as_str()), (Some(4), 4, "[]"));
+        assert_eq!(d["checked"][0].to_json_string(), r#"{"file":"ui/admin/notes.lynrs","errors":0,"warnings":0}"#);
+        assert_eq!(st.get("schedules")["tasks"].to_json_string(), "[]", "an app without tasks");
+        assert_eq!((st.get("mail")["messages"].to_json_string().as_str(), st.get("live")["events"].to_json_string().as_str()), ("[]", "[]"));
     }
 
     #[test]
@@ -681,7 +690,7 @@ mod app {
             assert!(matches!(st.send("ui/export", &format!(r#"{{"file":"{file}"}}"#)).0, 400..=422), "{file}");
         }
         let there = st.send("ui/install", &lyn::Json::from_pairs([("bundle", Json::from(e["bundle"].to_json_string()))]).to_json_string());
-        assert!(there.0 >= 400 && there.1["error"].as_str().unwrap().contains("OrderRow is also in ui/components/order_row.lynrs"), "{}", there.1.to_json_string());
+        assert!((400..=422).contains(&there.0) && there.1["error"].as_str().unwrap().contains("OrderRow is also in ui/components/order_row.lynrs"), "{}", there.1.to_json_string());
         assert_eq!((st.send("ui/install", "{}").0, st.send("ui/add", "{}").0), (400, 400));
         // (another folder, as the other tests build this one)
         assert!(dir.join("ui/components/order_row.lynrs").is_file());
@@ -1140,7 +1149,7 @@ mod app {
         let (status, done) = ask("POST", "ui/remote/install", &format!(r#"{{"file":"x/Card.lynrs","branch":"{COMMIT}","commit":"{COMMIT}"}}"#));
         assert_eq!((status, done["path"].as_str()), (200, Some("ui/components/Card.lynrs")), "{}", done.to_json_string());
         let (status, no) = ask("POST", "ui/remote/install", r#"{"file":"x/Tray.lyn-ui.json"}"#);
-        assert_eq!((status, no["error"].as_str()), (500, Some("Tray needs Cup, which this project doesn't have: install that first")));
+        assert_eq!((status, no["error"].as_str()), (422, Some("Tray needs Cup, which this project doesn't have: install that first")));
         assert_eq!(ask("GET", "ui/remote/preview", "").0, 400);
         // What Studio writes itself, and a bundle that somebody gave
         for (what, body, path) in [
@@ -1152,7 +1161,7 @@ mod app {
         ] {
             let (status, j) = ask("POST", what, &body);
             if path.is_empty() {
-                assert_eq!((status, j["error"].as_str()), (500, Some("price: only string, text and date can be empty")));
+                assert_eq!((status, j["error"].as_str()), (422, Some("price: only string, text and date can be empty")));
             } else {
                 assert_eq!((status, j["path"].as_str()), (200, Some(path)), "{}", j.to_json_string());
                 assert!(dir.join(path).is_file());

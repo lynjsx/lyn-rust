@@ -838,6 +838,12 @@ fn shown(v: &SqlValue) -> Json {
     Json::from(format!("binary, {} bytes: 0x{}{}", grouped, hex, if b.len() > 32 { "..." } else { "" }))
 }
 
+/// How long a text is, for SQLite. A length that doesn't fit would be negative, which means "up to the next zero byte".
+#[cfg(feature = "sqlite")]
+fn length(bytes: usize) -> Result<std::ffi::c_int, String> {
+    bytes.try_into().map_err(|_| "This is longer than SQLite takes (2 GB)".to_string())
+}
+
 /// Runs the first statement of `sql`, and gives each row with the names of its columns, in the order of the statement.
 /// `read_only`: refuses one that SQLite says can change the database. Gives where the statement ends, or `None` when there
 /// is only space and comments.
@@ -851,7 +857,7 @@ fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only:
         ffi::sqlite3_prepare_v2(
             raw,
             sql.as_ptr() as *const c_char,
-            sql.len() as c_int,
+            length(sql.len())?,
             &mut stmt,
             &mut tail,
         )
@@ -890,14 +896,14 @@ fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only:
                     stmt,
                     p,
                     s.as_ptr() as *const c_char,
-                    s.len() as c_int,
+                    length(s.len())?,
                     ffi::SQLITE_TRANSIENT,
                 ),
                 SqlValue::Blob(b) => ffi::sqlite3_bind_blob(
                     stmt,
                     p,
                     b.as_ptr() as *const c_void,
-                    b.len() as c_int,
+                    length(b.len())?,
                     ffi::SQLITE_TRANSIENT,
                 ),
             }

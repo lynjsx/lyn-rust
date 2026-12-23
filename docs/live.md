@@ -142,6 +142,8 @@ s.live.use_redis(RedisClient::new(s.env.get_or("REDIS_URL", "redis://127.0.0.1:6
 
 Each event is also sent to the Redis channel `lyn:live:<name>`, for other programs. Without a database and Redis, events are in the memory of the process. When the database or Redis can't be reached, pages hear nothing until it is back; the output says why.
 
+While you develop, [Studio](studio.md#activity) shows the channels and the last events with what they carry, and publishes one to try a page with.
+
 ## Common mistakes
 
 | What you see | Cause |

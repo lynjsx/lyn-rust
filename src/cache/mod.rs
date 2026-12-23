@@ -1,7 +1,7 @@
 //! Caching layer: `Cache`, one interface with `remember`, over `MemoryCache` (TTL + tags + bounded eviction), `FileCache`,
 //! `DatabaseCache` (SQLite) and Redis (`RedisClient`, pure-Rust length-prefixed RESP2, immune to CRLF smuggling — H-08).
 
-mod redis;
+pub(crate) mod redis;
 
 pub use redis::{RedisClient, RedisReply};
 
@@ -578,56 +578,31 @@ mod tests {
 
     /// As much of a Redis server as a cache asks for: its address.
     fn redis() -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = server.local_addr().unwrap().to_string();
         type Kept = (&'static str, String, i64);
-        let all: Arc<Mutex<BTreeMap<String, Kept>>> = Arc::default();
-        std::thread::spawn(move || {
-            for line in server.incoming().flatten() {
-                let all = all.clone();
-                std::thread::spawn(move || {
-                    let (mut to, mut from) = (line.try_clone().unwrap(), BufReader::new(line));
-                    let number = |from: &mut BufReader<_>| {
-                        let mut l = String::new();
-                        from.read_line(&mut l).ok().filter(|n| *n > 1).map(|_| l[1..].trim().parse::<usize>().unwrap())
-                    };
-                    while let Some(n) = number(&mut from) {
-                        let args: Vec<String> = (0..n).map(|_| {
-                            let mut b = vec![0; number(&mut from).unwrap() + 2];
-                            from.read_exact(&mut b).unwrap();
-                            String::from_utf8(b[..b.len() - 2].to_vec()).unwrap()
-                        }).collect();
-                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                        let text = |t: &str| format!("${}\r\n{}\r\n", t.len(), t);
-                        let mut all = all.lock().unwrap();
-                        let reply = match args[..] {
-                            ["SET", k, v] => { all.insert(k.into(), ("string", v.into(), -1)); "+OK\r\n".into() }
-                            ["SET", k, v, "EX", ttl] => { all.insert(k.into(), ("string", v.into(), ttl.parse().unwrap())); "+OK\r\n".into() }
-                            ["RPUSH", k, v] => { all.insert(k.into(), ("list", v.into(), -1)); ":1\r\n".into() }
-                            ["GET", k] => all.get(k).map_or("$-1\r\n".into(), |v| text(&v.1)),
-                            ["DEL", k] => format!(":{}\r\n", all.remove(k).is_some() as u8),
-                            ["TYPE", k] => format!("+{}\r\n", all.get(k).map_or("none", |v| v.0)),
-                            ["TTL", k] => format!(":{}\r\n", all.get(k).map_or(-2, |v| v.2)),
-                            ["STRLEN", k] => format!(":{}\r\n", all.get(k).map_or(0, |v| v.1.len())),
-                            // (one key at a time, and the last one twice, as SCAN may do)
-                            ["SCAN", at, "MATCH", pattern, "COUNT", _] => {
-                                assert!(pattern.ends_with('*'));
-                                let at: usize = at.parse().unwrap();
-                                let key = all.keys().nth(at.min(all.len().max(1) - 1)).map_or("*0\r\n".into(), |k| format!("*1\r\n{}", text(k)));
-                                format!("*2\r\n{}{}", text(&if at >= all.len() { 0 } else { at + 1 }.to_string()), key)
-                            }
-                            ["BROKEN"] => "*1\r\n+x\r\n".into(),
-                            _ => format!("-ERR unknown command '{}'\r\n", args[0]),
-                        };
-                        if to.write_all(reply.as_bytes()).is_err() {
-                            return;
-                        }
-                    }
-                });
+        let all: Mutex<BTreeMap<String, Kept>> = Mutex::default();
+        super::redis::stand_in::server(move |args| {
+            let text = super::redis::stand_in::text;
+            let mut all = all.lock().unwrap();
+            match args[..] {
+                ["SET", k, v] => { all.insert(k.into(), ("string", v.into(), -1)); "+OK\r\n".into() }
+                ["SET", k, v, "EX", ttl] => { all.insert(k.into(), ("string", v.into(), ttl.parse().unwrap())); "+OK\r\n".into() }
+                ["RPUSH", k, v] => { all.insert(k.into(), ("list", v.into(), -1)); ":1\r\n".into() }
+                ["GET", k] => all.get(k).map_or("$-1\r\n".into(), |v| text(&v.1)),
+                ["DEL", k] => format!(":{}\r\n", all.remove(k).is_some() as u8),
+                ["TYPE", k] => format!("+{}\r\n", all.get(k).map_or("none", |v| v.0)),
+                ["TTL", k] => format!(":{}\r\n", all.get(k).map_or(-2, |v| v.2)),
+                ["STRLEN", k] => format!(":{}\r\n", all.get(k).map_or(0, |v| v.1.len())),
+                // (one key at a time, and the last one twice, as SCAN may do)
+                ["SCAN", at, "MATCH", pattern, "COUNT", _] => {
+                    assert!(pattern.ends_with('*'));
+                    let at: usize = at.parse().unwrap();
+                    let key = all.keys().nth(at.min(all.len().max(1) - 1)).map_or("*0\r\n".into(), |k| format!("*1\r\n{}", text(k)));
+                    format!("*2\r\n{}{}", text(&if at >= all.len() { 0 } else { at + 1 }.to_string()), key)
+                }
+                ["BROKEN"] => "*1\r\n+x\r\n".into(),
+                _ => format!("-ERR unknown command '{}'\r\n", args[0]),
             }
-        });
-        address
+        })
     }
 
     /// Studio lists and empties what is this cache's own, and nothing else that the app has in the same database.

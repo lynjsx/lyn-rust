@@ -48,7 +48,7 @@ preview.
 | Guide | About |
 | --- | --- |
 | [Hot Reloading](hot-reloading.md) | What `lynrs serve` picks up |
-| [Lyn Studio](studio.md) | Components, SQL, migrations, jobs, cache and requests while developing |
+| [Lyn Studio](studio.md) | Components, SQL, migrations, jobs, live events, scheduled tasks, mail, cache and requests while developing |
 | [Editors](editors.md) | The language server, the Lyn extension for VS Code, Neovim, Helix |
 | [Testing](testing.md) | Tests beside the code, `AppTester` |
 | [Building and Deploying](building-and-deploying.md) | One program, what to copy, production mode |

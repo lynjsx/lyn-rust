@@ -74,7 +74,7 @@ fn console_docs(root: &Path) -> String {
 /// The code in the texts of Studio and the Admin Console (`src/dev/port.rs`), each piece where it belongs in an app. A piece
 /// that isn't known here fails: say how to compile it, or that it is no code.
 fn console_texts() -> String {
-    const NO_CODE: [&str; 8] = [".env", "lynrs serve --split", "LYN_SPLIT_SERVICES", ".lynrs", "/api/admin/*", "\"database\": \"database/app.sqlite\"", "#[route]", "...\" }"];
+    const NO_CODE: [&str; 11] = [".env", "lynrs serve --split", "lynrs queue:work", "lynrs schedule:run", "lynrs schedule:work", "LYN_SPLIT_SERVICES", ".lynrs", "/api/admin/*", "\"database\": \"database/app.sqlite\"", "#[route]", "...\" }"];
     let plain = |t: &str| t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
     let mut pieces: Vec<String> = Vec::new();
     let mut whole = Vec::new();
@@ -94,7 +94,10 @@ fn console_texts() -> String {
     for m in lyn::dev::port::builtin_middlewares().as_array().unwrap() {
         pieces.extend(m["usage"].as_str().unwrap().split("  or  ").map(str::to_string));
     }
-    let (mut page, mut setup) = (String::new(), String::from("let payload = Json::Null;\nlet queue = s.open_queue()?;\nlet cache = lyn::cache::Cache::memory(9);\n"));
+    let (mut page, mut setup) = (String::new(), String::from(
+        "let (payload, json) = (Json::Null, Json::Null);\nlet queue = s.open_queue()?;\nlet cache = lyn::cache::Cache::memory(9);\nfn clean_up() -> Result<(), String> { Ok(()) }\n\
+        let mailer = lyn::mail::Mailer::log_to(\"mail.log\");\nlet message = lyn::mail::Message::new(\"a@x.test\", \"b@x.test\", \"Tea\");\n",
+    ));
     for (i, p) in pieces.iter().filter(|p| !NO_CODE.contains(&p.as_str())).enumerate() {
         match p.as_str() {
             "#[service(\"billing\")]" => page.push_str(&format!("{p}\npub fn billed(n: i64) -> i64 {{ n }}\n")),
@@ -102,12 +105,13 @@ fn console_texts() -> String {
             "#[admin]" | "#[admin(...)]" => page.push_str(&format!("{}\npub fn run{i}() -> i64 {{ 1 }}\n", p.replace("...", "group = \"Tea\""))),
             a if a.starts_with("#[") => page.push_str(&format!("{a}\n#[route(\"GET\", \"/api/p{i}\")]\npub fn p{i}() -> i64 {{ 1 }}\n")),
             "<div permission=\"key\">" => page.push_str(&format!("pub fn Shown{i}() -> Node {{ return ({p}</div>); }}\n")),
+            "publish(\"orders\")" => page.push_str(&format!("pub fn tell{i}() {{ {p}; }}\n")),
             "is_allowed(\"key\")" => page.push_str(&format!("pub fn Asked{i}() -> Node {{ return (<p>{{if {p} {{ \"yes\" }} else {{ \"no\" }}}}</p>); }}\n")),
             "s.admin.register(...)" => setup.push_str("s.admin.register(lyn::admin::AdminItem::new(\"tea\", \"action\", |_, _| Ok(Json::Null)));\n"),
             c if c.starts_with("cache.") => setup.push_str(&format!("let _: String = {}?;\n", c.replace("...", "Ok(\"x\".to_string())"))),
             c if c.starts_with("job.") => setup.push_str(&format!("queue.register(\"j{i}\", |job, _| {{ {c}; Ok(Json::Null) }});\n")),
             c if c.starts_with("let ") => setup.push_str(&format!("{c}\n")),
-            c if c.starts_with("s.") || c.starts_with("queue.") => setup.push_str(&format!("let _ = {};\n", c.trim_end_matches(';').replace("ConsoleUser { .. }", "ConsoleUser { id: \"1\".into(), ..Default::default() }"))),
+            c if c.starts_with("s.") || c.starts_with("queue.") || c.starts_with("mailer.") => setup.push_str(&format!("let _ = {};\n", c.trim_end_matches(';').replace("ConsoleUser { .. }", "ConsoleUser { id: \"1\".into(), ..Default::default() }"))),
             other => panic!("how is {other:?} compiled?"),
         }
     }

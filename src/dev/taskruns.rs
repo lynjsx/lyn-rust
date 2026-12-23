@@ -28,6 +28,8 @@ pub(crate) struct TaskRuns {
     pub program: Option<(PathBuf, PathBuf)>,
     /// How long an answer waits for the end of a task
     pub wait: Duration,
+    /// Where a run gets a folder of its own when the store has none
+    temp: PathBuf,
     /// The tasks that Run now of this process runs, by their keys
     busy: Arc<Mutex<BTreeSet<String>>>,
 }
@@ -41,12 +43,26 @@ impl Drop for Turn {
     }
 }
 
-/// What a run needs that ends after its answer, and is gone with it.
+/// The file for the answer, and the folder made for it when the store has none. They are gone with the run, also with one
+/// that doesn't start.
+struct Files {
+    file: PathBuf,
+    folder: Option<PathBuf>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+        if let Some(f) = &self.folder {
+            let _ = fs::remove_dir_all(f); // (its lock is in there too)
+        }
+    }
+}
+
+/// A run that may go on after its answer.
 struct Going {
     child: Child,
-    file: PathBuf,
-    /// A folder of its own, when the store has none
-    folder: Option<PathBuf>,
+    files: Files,
     _turn: Turn,
 }
 
@@ -56,16 +72,7 @@ impl Going {
     }
 
     fn answer(&self) -> Option<Json> {
-        Json::parse(&fs::read_to_string(&self.file).ok()?).ok().filter(|j| j.get("status").is_some())
-    }
-}
-
-impl Drop for Going {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.file);
-        if let Some(f) = &self.folder {
-            let _ = fs::remove_dir(f);
-        }
+        Json::parse(&fs::read_to_string(&self.files.file).ok()?).ok().filter(|j| j.get("status").is_some())
     }
 }
 
@@ -101,7 +108,7 @@ fn how(status: ExitStatus) -> String {
 
 impl TaskRuns {
     pub fn new(schedule: Scheduler, store: ActivityStore, program: Option<(PathBuf, PathBuf)>) -> Self {
-        Self { schedule, store, program, wait: Duration::from_secs(30), busy: Default::default() }
+        Self { schedule, store, program, wait: Duration::from_secs(30), temp: std::env::temp_dir(), busy: Default::default() }
     }
 
     /// Runs the task once, now. None: no task has this id.
@@ -144,24 +151,18 @@ impl TaskRuns {
         let (at, folder) = match self.store.runs_folder() {
             Some(d) => (d, None),
             None => {
-                let d = std::env::temp_dir().join(format!("lyn-run-{}", crate::crypto::random_hex(12)?));
+                let d = self.temp.join(format!("lyn-run-{}", crate::crypto::random_hex(12)?));
                 if !lock::private_folder(&d) {
                     return Err(std::io::Error::other("there is no folder for its answer"));
                 }
                 (d.clone(), Some(d))
             }
         };
-        let file = at.join(format!("{owner}.answer"));
-        lock::new_file(&file)?;
+        let files = Files { file: at.join(format!("{owner}.answer")), folder };
+        lock::new_file(&files.file)?;
         // (its output goes where the server's does: to its log)
-        let started = Command::new(program).args(["schedule:run", "--studio"]).arg(&file).current_dir(dir).stdin(Stdio::piped()).spawn();
-        let mut going = match started {
-            Ok(child) => Going { child, file, folder, _turn: turn },
-            Err(e) => {
-                let _ = fs::remove_file(&file);
-                return Err(e);
-            }
-        };
+        let child = Command::new(program).args(["schedule:run", "--studio"]).arg(&files.file).current_dir(dir).stdin(Stdio::piped()).spawn()?;
+        let mut going = Going { child, files, _turn: turn };
         if let Some(mut pipe) = going.child.stdin.take() {
             let lock = at.join(format!("{}.lock", going._turn.1));
             let what = Json::from_pairs([("id", Json::from(id)), ("owner", Json::from(owner.as_str())), ("lock", Json::from(lock.to_string_lossy().into_owned()))]);
@@ -345,15 +346,24 @@ mod tests {
         assert_eq!(short(r.run("0:t")).0, "running");
         assert_eq!(short(r.run("0:t")).0, "skipped");
         settled(&r);
-        // No program, and no folder for the files: another one is used
+        // No program, and no folder for the files: another one is used, which is gone after each run with all that is in it
         fs::remove_dir_all(dir.join("studio")).unwrap();
         fs::write(dir.join("studio"), "a file").unwrap();
-        r.program = program(r#"cat > /dev/null; printf '{"status":"ran"}' > "$3""#);
+        r.temp = dir.join("temp é");
+        r.program = program(r#"cat > /dev/null; printf 1 > "${3%/*}/its.lock"; printf '{"status":"ran"}' > "$3""#);
         r.wait = Duration::from_secs(20);
         assert_eq!(r.run("0:t").unwrap()["status"].as_str(), Some("ran"));
         r.program = Some((dir.join("nowhere"), dir.clone()));
         let (status, _, error) = short(r.run("0:t"));
         assert!(status == "failed" && error.as_ref().is_some_and(|e| e.starts_with("The app's program doesn't start: ")), "{status} {error:?}");
+        while !r.busy.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_dir(&r.temp).unwrap().count(), 0);
+        // Nor is there one
+        fs::remove_dir(&r.temp).unwrap();
+        fs::write(&r.temp, "a file").unwrap();
+        assert_eq!(short(r.run("0:t")), ("failed".into(), false, Some("The app's program doesn't start: there is no folder for its answer".into())));
         fs::remove_dir_all(&dir).unwrap();
     }
 

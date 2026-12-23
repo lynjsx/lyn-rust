@@ -149,6 +149,10 @@ Files are read whole for each request, without `ETag`, ranges or compression. Le
 
 A request gets a thread of its own, up to 512 at a time (the next ones get a 503). An app uses all processor cores.
 
+A panic in a page, a function, a job or a task is an error of that one thing, and the server goes on. A `Mutex` of yours that was locked meanwhile is *poisoned*: `lock().unwrap()` panics from then on, for everybody. For what many requests
+share, write `lock().unwrap_or_else(|e| e.into_inner())`. Running out of memory or of stack ends the whole program, and with `panic = "abort"` every panic does. `lynrs` doesn't set that, but `CARGO_PROFILE_RELEASE_PANIC` or `~/.cargo/config.toml` may. So
+let the service start the program again, as `Restart=always` does above.
+
 What is in memory is gone after a restart, and isn't shared with other processes: rate limits, `Cache::memory`, the events of [`live()`](live.md#several-processes) in an app without a database, and the sessions of an `AuthManager` without a
 [database](auth-and-middleware.md#sign-in). Run one process, or [split](microservices.md) it. For an update, replace
 the file and restart the service; there is no graceful shutdown, so requests that are running are cut off, and jobs run again
