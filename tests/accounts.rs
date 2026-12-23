@@ -272,11 +272,20 @@ fn a_split_app_says_what_is_missing() {
 #[test]
 fn a_taken_port_is_not_a_service() {
     let (dir, _) = common::program(APP);
-    let port = common::free_ports(1);
-    let _other = std::net::TcpListener::bind(("127.0.0.1", port + 1)).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs")).current_dir(dir).args(["serve", "--no-hot", "--split", "--port", &port.to_string()]).env("APP_SECRET", SECRET).output().unwrap();
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success() && said.contains(&format!("port {} is taken", port + 1)), "{said}");
+    // (another program can take the app's own port between the choice and the start: then with another one)
+    for _ in 0..5 {
+        let port = common::free_ports(1);
+        let Ok(_other) = std::net::TcpListener::bind(("127.0.0.1", port + 1)) else { continue };
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs")).current_dir(dir).args(["serve", "--no-hot", "--split", "--port", &port.to_string()]).env("APP_SECRET", SECRET).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "{said}");
+        if said.contains(&format!("port {port} is already in use")) {
+            continue;
+        }
+        assert!(said.contains(&format!("port {} is taken", port + 1)), "{said}");
+        return;
+    }
+    panic!("no free port in five tries");
 }
 
 /// `lynrs serve --split`: the app, and two processes for the service, all gone with `lynrs`.
