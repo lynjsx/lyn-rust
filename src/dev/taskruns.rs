@@ -407,7 +407,12 @@ mod tests {
         while !r.busy.lock().unwrap().is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(fs::read_dir(&r.temp).unwrap().count(), 0);
+        // (the folder of the first of the two goes when its process has ended, which is after its answer)
+        let until = Instant::now() + Duration::from_secs(20);
+        while fs::read_dir(&r.temp).unwrap().count() > 0 {
+            assert!(Instant::now() < until, "the folders are gone");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Nor is there one
         fs::remove_dir(&r.temp).unwrap();
         fs::write(&r.temp, "a file").unwrap();

@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -110,10 +110,16 @@ pub fn free_port() -> u16 {
 }
 
 /// A free port with `more` free ones after it. None of those that the system gives to whoever asks for any: on macOS it gives
-/// them one after the other, so another program that takes the next one too gets one that was just given to a test.
+/// them one after the other, so another program that takes the next one too gets one that was just given to a test. And none
+/// that another test of this program has: until its server listens the port looks free, and then the wrong app answers.
 pub fn free_ports(more: u16) -> u16 {
     let random = || 10_000 + (RandomState::new().build_hasher().finish() % 20_000) as u16;
-    (0..500).map(|_| random()).find(|p| (0..=more).all(|n| TcpListener::bind(("127.0.0.1", p + n)).is_ok())).expect("free ports in a row")
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let free = |p: &u16| (*p..=p + more).all(|p| !given.contains(&p) && TcpListener::bind(("127.0.0.1", p)).is_ok());
+    let first = (0..500).map(|_| random()).find(free).expect("free ports in a row");
+    given.extend(first..=first + more);
+    first
 }
 
 pub struct Server {
@@ -147,9 +153,6 @@ impl Server {
 
     fn start_as(app: &'static str, env: &[(&str, &str)], terminal: &dyn Fn() -> Stdio) -> Self {
         let (dir, exe) = program(app);
-        // (one at a time, so that two don't find the same port free)
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..5 {
             if let Some(s) = Self::try_start(dir, exe, env, terminal()) {
                 return s;
