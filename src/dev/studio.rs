@@ -79,6 +79,8 @@ pub struct Studio {
     pub(crate) activity: ActivityStore,
     /// The app's scheduled tasks
     pub(crate) runs: Option<TaskRuns>,
+    /// How long a statement of the SQL runner may take
+    pub(crate) patience: std::time::Duration,
     /// One demo at a time: each is a build
     building: Arc<Mutex<()>>,
     /// One change of the project's files or tables at a time, so that a second click finds what the first one did
@@ -140,7 +142,7 @@ impl Studio {
         mask::know(&env);
         Self {
             app, profiler, project_dir: dir, env, db: None, queue: None, live: None, functions: Vec::new(), production, cache: None, people: People::default(), permissions: None, remote, split: None,
-            everywhere: Vec::new(), found: Arc::default(), activity, runs: None, building: Arc::default(), changing: Arc::default(),
+            everywhere: Vec::new(), found: Arc::default(), activity, runs: None, patience: crate::db::sqlite::PATIENCE, building: Arc::default(), changing: Arc::default(),
         }
     }
 
@@ -630,10 +632,10 @@ impl Studio {
         }
         let start = Instant::now();
         if problem.is_none() {
-            let (rows, count) = aside(db).query_json(sql, &[], 200, true)?;
+            let (rows, count) = aside(db).query_json_within(sql, &[], 200, true, Some(self.patience))?;
             return ok([("type", Json::from("select")), ("rows", Json::Array(rows)), ("count", Json::from(count)), ("durationMs", millis(start))]);
         }
-        let affected = db.run_script(sql)?;
+        let affected = db.run_script(sql, self.patience)?;
         ok([("type", Json::from("statement")), ("affected", Json::from(affected)), ("durationMs", millis(start))])
     }
 

@@ -233,6 +233,7 @@ mod ffi {
 
     unsafe extern "C" {
         pub fn sqlite3_stmt_readonly(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_progress_handler(db: *mut Sqlite3, steps: c_int, ask: Option<unsafe extern "C" fn(*mut c_void) -> c_int>, data: *mut c_void);
         pub fn sqlite3_set_authorizer(db: *mut Sqlite3, ask: Option<Authorizer>, data: *mut c_void) -> c_int;
     }
 
@@ -245,7 +246,12 @@ struct InnerDb {
     /// What SQLite says that the statement does which it reads just now
     #[cfg(feature = "sqlite")]
     seen: Arc<Mutex<Seen>>,
+    /// Which file is open, as another one may take its place, and whether that was said
+    #[cfg(feature = "sqlite")]
+    file: Opened,
     tx_depth: usize,
+    /// Whether `transaction` has begun one: SQLite can end it by itself when something goes wrong
+    begun: bool,
     /// The thread whose transaction is open: nobody else's statements may run until it ends
     tx_owner: Option<std::thread::ThreadId>,
     /// The tables that were written to in the transaction that is open
@@ -256,6 +262,8 @@ struct InnerDb {
     write_hooks: Vec<WriteHook>,
     query_log: Vec<QueryLogEntry>,
     told: Told,
+    /// Changes with each write to the tables of roles and permissions, and with what could have undone one
+    access: u64,
 }
 
 /// The tables that a statement writes to, and whether it is a `ROLLBACK`.
@@ -290,11 +298,82 @@ struct Ran {
     changed: usize,
 }
 
+/// The file of a connection, by its number on the disk: one that is moved, deleted or restored from a backup isn't the
+/// file that is open any more, and what is written into that one is lost.
+#[cfg(feature = "sqlite")]
+#[derive(Default)]
+struct Opened {
+    path: String,
+    wal: bool,
+    id: Option<(u64, u64)>,
+    /// Its `-wal` and `-shm`, which must never be read as those of another file
+    beside: [Option<(u64, u64)>; 2],
+}
+
+#[cfg(feature = "sqlite")]
+impl Opened {
+    #[cfg(unix)]
+    fn id_of(path: &str) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    // (Windows doesn't let anybody replace a file that is open)
+    #[cfg(not(unix))]
+    fn id_of(_: &str) -> Option<(u64, u64)> {
+        None
+    }
+    fn beside(&self) -> [(String, Option<(u64, u64)>); 2] {
+        ["-wal", "-shm"].map(|end| {
+            let path = format!("{}{}", self.path, end);
+            let id = Self::id_of(&path);
+            (path, id)
+        })
+    }
+}
+
+/// Ends the statements of a connection when their time is up, for as long as this is there.
+#[cfg(feature = "sqlite")]
+struct Until {
+    raw: *mut ffi::Sqlite3,
+    end: Box<Instant>,
+    limit: Duration,
+}
+
+#[cfg(feature = "sqlite")]
+impl Until {
+    fn new(raw: *mut ffi::Sqlite3, limit: Duration) -> Self {
+        unsafe extern "C" fn over(end: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: `Until` has it, and takes this function away before it goes
+            (Instant::now() >= unsafe { *end.cast::<Instant>() }).into()
+        }
+        let end = Box::new(Instant::now() + limit);
+        unsafe { ffi::sqlite3_progress_handler(raw, 10_000, Some(over), std::ptr::from_ref::<Instant>(&end).cast_mut().cast()) };
+        Self { raw, end, limit }
+    }
+    fn why(&self, e: String) -> String {
+        if e == "interrupted" && Instant::now() >= *self.end { format!("It was stopped, as it took more than {} seconds", self.limit.as_secs_f32()) } else { e }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for Until {
+    fn drop(&mut self) {
+        unsafe { ffi::sqlite3_progress_handler(self.raw, 0, None, std::ptr::null_mut()) };
+    }
+}
+
+/// How long a statement may take that a person wrote in Studio: one without an end would hold a core, or the whole app.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What a statement gets after SQLite gave up its transaction, by an error that the app went past.
+#[cfg(feature = "sqlite")]
+const ENDED: &str = "SQLite ended this transaction after an error in it, so nothing of it is saved, and nothing more can be written in it";
+
 impl InnerDb {
     /// Whether a transaction is open, be it one that the app began with SQL of its own.
     fn is_open(&self) -> bool {
         #[cfg(feature = "sqlite")]
-        return self.tx_depth > 0 || unsafe { ffi::sqlite3_get_autocommit(self.raw) } == 0;
+        return self.tx_depth > 0 || !self.raw.is_null() && unsafe { ffi::sqlite3_get_autocommit(self.raw) } == 0;
         #[cfg(not(feature = "sqlite"))]
         false
     }
@@ -319,12 +398,18 @@ impl InnerDb {
     #[cfg(feature = "sqlite")]
     fn run(&mut self, sql: &CStr, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Option<Ran>, String> {
         let raw = self.raw;
+        if self.begun && unsafe { ffi::sqlite3_get_autocommit(raw) } != 0 {
+            return Err(ENDED.to_string());
+        }
         let total = || unsafe { ffi::sqlite3_total_changes(raw) };
         let before = total();
         *self.seen.lock().held() = Seen::default();
         let end = run_locked(raw, sql, params, read_only, each);
         let seen = std::mem::take(&mut *self.seen.lock().held());
         // (`changes` is still that of an earlier statement after one that changes no rows)
+        if total() != before && seen.tables.iter().any(|t| t.starts_with("lyn_")) || seen.rollback {
+            self.access += 1;
+        }
         let wrote = end.is_ok() && total() != before;
         for table in seen.tables.into_iter().filter(|_| wrote) {
             if !self.pending_write_tables.contains(&table) {
@@ -336,6 +421,41 @@ impl InnerDb {
             self.ended(end.is_ok() && !seen.rollback);
         }
         Ok(end?.map(|end| Ran { end, changed: if wrote { unsafe { ffi::sqlite3_changes(raw) as usize } } else { 0 } }))
+    }
+
+    /// Opens the file again when another one is in its place: one that was restored, or made anew.
+    #[cfg(feature = "sqlite")]
+    fn follow(&mut self) -> Result<(), String> {
+        if self.file.path.is_empty() || self.is_open() {
+            return Ok(()); // (what began in the old file ends there)
+        }
+        let now = Opened::id_of(&self.file.path);
+        if now.is_some() && now == self.file.id && !self.raw.is_null() {
+            if self.file.beside.contains(&None) {
+                self.file.beside = self.file.beside().map(|b| b.1);
+            }
+            return Ok(());
+        }
+        if self.file.id.is_none() && !self.raw.is_null() {
+            (self.file.id, self.file.beside) = (now, self.file.beside().map(|b| b.1)); // (SQLite makes it with the first write)
+            return Ok(());
+        }
+        if now.is_none() {
+            return Err(format!("The database file {} is gone", self.file.path));
+        }
+        // SAFETY: no statement is left of it: each is ended by the call that made it. (It is closed first: the locks of a
+        // process on a file end with the first of its connections that closes it)
+        unsafe { ffi::sqlite3_close(std::mem::replace(&mut self.raw, std::ptr::null_mut())) };
+        // What the old file left would be read as the new one's. A new -wal is somebody's who opened the new file before
+        let left = self.file.beside();
+        if left[0].1.is_some() && left[0].1 == self.file.beside[0] {
+            left.iter().for_each(|(path, _)| drop(std::fs::remove_file(path)));
+        }
+        self.raw = open_file(&self.file.path, self.file.wal, &self.seen)?;
+        self.access += 1;
+        (self.file.id, self.file.beside) = (now, self.file.beside().map(|b| b.1));
+        eprintln!("[lyn] {} is another file now, so it was opened again", self.file.path);
+        Ok(())
     }
 
     /// Runs all statements of a text, up to one that fails: how many ran, how many rows they changed, and what went wrong.
@@ -420,49 +540,30 @@ impl Connection {
 
     #[cfg(feature = "sqlite")]
     pub fn open_sqlite(path: &str, wal: bool) -> Result<Self, String> {
-        if path.contains('\0') {
-            return Err("Database path contains NUL byte".to_string());
-        }
-        let cpath = CString::new(path).map_err(|_| "Invalid DB path")?;
-        let mut raw: *mut ffi::Sqlite3 = std::ptr::null_mut();
-        let flags = ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_FULLMUTEX;
-        let rc = unsafe { ffi::sqlite3_open_v2(cpath.as_ptr(), &mut raw, flags, std::ptr::null()) };
-        if rc != ffi::SQLITE_OK || raw.is_null() {
-            let msg = if !raw.is_null() {
-                let s = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
-                    .to_string_lossy()
-                    .into_owned();
-                unsafe { ffi::sqlite3_close(raw) };
-                s
-            } else {
-                format!("sqlite3_open_v2 failed ({})", rc)
-            };
-            return Err(msg);
-        }
-
         let seen: Arc<Mutex<Seen>> = Arc::default();
-        unsafe { ffi::sqlite3_set_authorizer(raw, Some(note), Arc::as_ptr(&seen).cast_mut().cast()) };
-        let conn = Self {
+        let raw = open_file(path, wal, &seen)?;
+        // (by its whole path: the app may go to another folder)
+        let whole = if path.is_empty() || path == ":memory:" { String::new() } else { std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned()) };
+        let mut file = Opened { id: Opened::id_of(&whole), path: whole, wal, ..Default::default() };
+        file.beside = file.beside().map(|b| b.1);
+        Ok(Self {
             inner: Arc::new(Mutex::new(InnerDb {
                 raw,
                 seen,
+                file,
                 tx_depth: 0,
+                begun: false,
                 tx_owner: None,
                 pending_write_tables: Vec::new(),
                 after_commit: Vec::new(),
                 write_hooks: Vec::new(),
                 query_log: Vec::new(),
                 told: Told::default(),
+                access: 0,
             })),
             free: Arc::new(Condvar::new()),
             path: path.to_string(),
-        };
-
-        conn.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-        if wal && path != ":memory:" {
-            let _ = conn.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-        }
-        Ok(conn)
+        })
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -483,6 +584,8 @@ impl Connection {
             }
             g = self.free.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        #[cfg(feature = "sqlite")]
+        g.follow()?;
         Ok(g)
     }
 
@@ -560,8 +663,13 @@ impl Connection {
     /// The rows for a person to look at, as JSON objects with the columns in the order of the statement: the first `keep` of
     /// them, and how many rows there are. Bytes that are no text say so. With `read_only` the statement can't change the
     /// database, whatever it says.
-    #[cfg(feature = "sqlite")]
     pub fn query_json(&self, sql: &str, params: &[SqlValue], keep: usize, read_only: bool) -> Result<(Vec<Json>, usize), String> {
+        self.query_json_within(sql, params, keep, read_only, None)
+    }
+
+    /// The same, stopped after `limit`.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn query_json_within(&self, sql: &str, params: &[SqlValue], keep: usize, read_only: bool, limit: Option<Duration>) -> Result<(Vec<Json>, usize), String> {
         /// (also after a panic, the app can write again)
         struct QueryOnly(*mut ffi::Sqlite3);
         impl QueryOnly {
@@ -579,6 +687,7 @@ impl Connection {
             let (mut rows, mut count) = (Vec::new(), 0usize);
             {
                 let _off = read_only.then(|| QueryOnly(g.raw));
+                let until = limit.map(|l| Until::new(g.raw, l));
                 if read_only && !QueryOnly::set(g.raw, c"PRAGMA query_only = ON") {
                     return Err("The database can't be made read-only".to_string());
                 }
@@ -587,7 +696,8 @@ impl Connection {
                     if rows.len() < keep {
                         rows.push(Json::from_pairs(names.iter().map(String::as_str).zip(values.iter().map(shown))));
                     }
-                })?
+                })
+                .map_err(|e| until.as_ref().map_or(e.clone(), |u| u.why(e)))?
                 .ok_or(NO_STATEMENT)?;
             }
             record_log(g, sql, params, millis(start), count);
@@ -598,11 +708,14 @@ impl Connection {
     /// Runs the statements that a person wrote, one after another, and gives how many rows they changed. A transaction that
     /// they leave open is rolled back, which is an error: everything the app writes later would be in it.
     #[cfg(feature = "sqlite")]
-    pub(crate) fn run_script(&self, sql: &str) -> Result<usize, String> {
+    pub(crate) fn run_script(&self, sql: &str, limit: Duration) -> Result<usize, String> {
         let (text, start) = (as_sqlite_reads(sql)?, Instant::now());
         self.with(|g| {
             let was_open = g.is_open();
+            let until = Until::new(g.raw, limit);
             let (done, changed, problem) = g.run_all(&text);
+            let problem = problem.map(|e| until.why(e));
+            drop(until);
             let mut result = match problem {
                 Some(e) if done > 0 => Err(format!("Statement {}: {}", done + 1, e)),
                 Some(e) => Err(e),
@@ -623,12 +736,28 @@ impl Connection {
     }
 
     #[cfg(not(feature = "sqlite"))]
-    pub(crate) fn run_script(&self, _sql: &str) -> Result<usize, String> {
+    pub(crate) fn run_script(&self, _sql: &str, _limit: Duration) -> Result<usize, String> {
         Err("SQLite feature disabled".to_string())
     }
 
     #[cfg(not(feature = "sqlite"))]
-    pub fn query_json(&self, _sql: &str, _params: &[SqlValue], _keep: usize, _read_only: bool) -> Result<(Vec<Json>, usize), String> {
+    pub(crate) fn query_json_within(&self, _sql: &str, _params: &[SqlValue], _keep: usize, _read_only: bool, _limit: Option<Duration>) -> Result<(Vec<Json>, usize), String> {
+        Err("SQLite feature disabled".to_string())
+    }
+
+    /// Another pair when the tables of roles and permissions may have changed: another connection, maybe of another process,
+    /// wrote something, or this one wrote there. (It isn't among the questions of the page.)
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn access_version(&self) -> Result<(i64, u64), String> {
+        self.with(|g| {
+            let mut version = 0;
+            g.run(c"PRAGMA data_version", &[], false, &mut |_, v| version = v.first().and_then(SqlValue::as_i64).unwrap_or(0))?;
+            Ok((version, g.access))
+        })
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    pub(crate) fn access_version(&self) -> Result<(i64, u64), String> {
         Err("SQLite feature disabled".to_string())
     }
 
@@ -722,12 +851,23 @@ impl Connection {
             return Err(e);
         }
 
+        if depth == 0 {
+            self.inner.lock().held().begun = true;
+        }
         let val = f(self)?; // (an error rolls back)
         let commit_sql = if depth == 0 {
             "COMMIT".to_string()
         } else {
             format!("RELEASE SAVEPOINT lyn_sp_{}", depth)
         };
+        if depth == 0 {
+            let mut g = self.inner.lock().held();
+            #[cfg(feature = "sqlite")]
+            if unsafe { ffi::sqlite3_get_autocommit(g.raw) } != 0 {
+                return Err(ENDED.to_string());
+            }
+            g.begun = false; // (it is to end now)
+        }
         self.exec(&commit_sql)?;
         open.done = true;
         self.end_transaction(depth, true);
@@ -765,6 +905,7 @@ impl Connection {
     fn end_transaction(&self, depth: usize, committed: bool) {
         let mut g = self.inner.lock().held();
         g.tx_depth = depth;
+        g.begun &= depth > 0;
         if committed {
             // (from here on it goes with the transaction around it)
             g.after_commit.iter_mut().for_each(|a| a.0 = a.0.min(depth.max(1)));
@@ -815,6 +956,32 @@ impl Connection {
             })
             .collect())
     }
+}
+
+/// Opens a file for `InnerDb`, set up as every connection of Lyn is.
+#[cfg(feature = "sqlite")]
+fn open_file(path: &str, wal: bool, seen: &Arc<Mutex<Seen>>) -> Result<*mut ffi::Sqlite3, String> {
+    let cpath = CString::new(path).map_err(|_| "Database path contains NUL byte")?;
+    let mut raw: *mut ffi::Sqlite3 = std::ptr::null_mut();
+    let flags = ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_FULLMUTEX;
+    let mut rc = unsafe { ffi::sqlite3_open_v2(cpath.as_ptr(), &mut raw, flags, std::ptr::null()) };
+    if raw.is_null() {
+        return Err(format!("sqlite3_open_v2 failed ({})", rc));
+    }
+    let run = |sql: &CStr| unsafe { ffi::sqlite3_exec(raw, sql.as_ptr(), None, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if rc == ffi::SQLITE_OK {
+        rc = run(c"PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    }
+    if rc != ffi::SQLITE_OK {
+        let why = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }.to_string_lossy().into_owned();
+        unsafe { ffi::sqlite3_close(raw) };
+        return Err(why);
+    }
+    if wal && path != ":memory:" {
+        run(c"PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    }
+    unsafe { ffi::sqlite3_set_authorizer(raw, Some(note), Arc::as_ptr(seen).cast_mut().cast()) };
+    Ok(raw)
 }
 
 fn run_after(f: AfterCommit) {
@@ -1033,6 +1200,104 @@ mod tests {
         assert_eq!(who, ["second", "third"]);
     }
 
+    /// An error can end a transaction in SQLite itself: what the app writes after it is part of nothing, so it isn't saved.
+    #[test]
+    fn a_transaction_that_sqlite_ended() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (n INTEGER UNIQUE); CREATE TRIGGER no BEFORE INSERT ON t WHEN NEW.n < 0 BEGIN SELECT RAISE(ROLLBACK, 'below zero'); END").unwrap();
+        let count = || db.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap();
+        for bad in ["INSERT OR ROLLBACK INTO t VALUES (1)", "INSERT INTO t VALUES (-1)"] {
+            let mut after = Vec::new();
+            let r = db.transaction(true, |c| {
+                c.execute("INSERT INTO t VALUES (1)", &[])?;
+                assert!(c.execute(bad, &[]).is_err());
+                after.push(c.execute("INSERT INTO t VALUES (2)", &[]).map(drop));
+                after.push(c.query("SELECT 1", &[]).map(drop));
+                after.push(c.transaction(true, |c| c.execute("INSERT INTO t VALUES (3)", &[])).map(drop));
+                Ok(())
+            });
+            after.push(r);
+            assert!(after.iter().all(|r| r.as_ref().is_err_and(|e| e == ENDED)), "{bad}: {after:?}");
+            assert_eq!(count(), 0, "{bad}");
+        }
+        // Inside another one the same, for both
+        let r = db.transaction(true, |c| {
+            assert!(c.transaction(true, |c| c.execute("INSERT INTO t VALUES (-1)", &[])).is_err());
+            c.execute("INSERT INTO t VALUES (4)", &[])
+        });
+        assert_eq!((r.map(drop), count()), (Err(ENDED.to_string()), 0));
+        // An error that ends only its statement leaves the transaction, and the next one is all right
+        db.transaction(true, |c| {
+            c.execute("INSERT INTO t VALUES (1)", &[])?;
+            assert!(c.execute("INSERT INTO t VALUES (1)", &[]).is_err());
+            c.execute("INSERT INTO t VALUES (2)", &[])
+        })
+        .unwrap();
+        assert_eq!(count(), 2);
+    }
+
+    /// Another file in the place of the database is the database: nothing is written into the one that is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_replaced() {
+        let dir = crate::temp::Temp::new("lyn db replaced");
+        let path = dir.join("app.sqlite");
+        let file = path.to_str().unwrap();
+        let count = |db: &Connection| db.scalar_int("SELECT COUNT(*) FROM t", &[]);
+        let make = |path: &std::path::Path, rows: i64| {
+            let db = Connection::open_sqlite(path.to_str().unwrap(), true).unwrap();
+            db.exec("CREATE TABLE t (n INTEGER)").unwrap();
+            (0..rows).for_each(|n| drop(db.execute("INSERT INTO t VALUES (?)", &[n.into()]).unwrap()));
+            db
+        };
+        let db = make(&path, 3);
+        let heard = Arc::new(Mutex::new(0));
+        let h = heard.clone();
+        db.add_write_hook(Arc::new(move |_| *h.lock().held() += 1));
+        assert_eq!(count(&db), Ok(3));
+        // (closed, a backup is one file)
+        drop(make(&dir.join("backup.sqlite"), 7));
+        std::fs::rename(dir.join("backup.sqlite"), &path).unwrap();
+        assert!(std::path::Path::new(&format!("{file}-wal")).metadata().unwrap().len() > 0, "that of the old file is still there");
+        assert_eq!(count(&db), Ok(7));
+        db.execute("INSERT INTO t VALUES (8)", &[]).unwrap();
+        assert_eq!((count(&Connection::open_sqlite(file, true).unwrap()), *heard.lock().held()), (Ok(8), 1));
+        assert_eq!(db.scalar_string("PRAGMA integrity_check", &[]), Ok(Some("ok".into())));
+        // A transaction ends where it began, or not at all
+        let _ = db.transaction(true, |c| {
+            c.execute("INSERT INTO t VALUES (9)", &[])?;
+            std::fs::rename(&path, dir.join("moved.sqlite")).unwrap();
+            c.execute("INSERT INTO t VALUES (10)", &[])
+        });
+        // While there is none, an error; and the next one is found
+        for r in [count(&db).map(drop), db.transaction(true, |_| Ok(())), db.execute("INSERT INTO t VALUES (1)", &[]).map(drop)] {
+            assert_eq!(r, Err(format!("The database file {file} is gone")));
+        }
+        let new = make(&path, 1);
+        assert_eq!(count(&db), Ok(1));
+        // (its -wal is in use by another connection, and stays)
+        new.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+        assert_eq!((count(&db), count(&new)), (Ok(2), Ok(2)));
+    }
+
+    /// A statement without an end is stopped, whether it only reads or not.
+    #[test]
+    fn a_statement_without_an_end() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (n INTEGER)").unwrap();
+        const ENDLESS: &str = "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x) SELECT n FROM x WHERE n < 0";
+        let short = Duration::from_millis(200);
+        let start = Instant::now();
+        let read = db.query_json_within(ENDLESS, &[], 10, true, Some(short)).unwrap_err();
+        let wrote = db.run_script(&format!("INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2); INSERT INTO t {ENDLESS}"), short).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(read, "It was stopped, as it took more than 0.2 seconds");
+        assert!(wrote.contains("It was stopped, as it took more than 0.2 seconds") && wrote.starts_with("Statement 4: "), "{wrote}");
+        assert_eq!(db.scalar_int("SELECT SUM(n) FROM t", &[]), Ok(1), "and the app goes on");
+        std::thread::sleep(short);
+        assert_eq!(db.query_json("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x WHERE n < 100000) SELECT n FROM x", &[], 1, true).unwrap().1, 100_000, "nobody else has that limit");
+    }
+
     #[test]
     fn a_panic_rolls_its_transaction_back() {
         let db = Connection::open_memory().unwrap();
@@ -1114,26 +1379,26 @@ mod tests {
         db.add_write_hook(Arc::new(move |table| t.lock().held().push(table.to_string())));
         let count = || db.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap();
         // The number is that of the rows changed, also when the last statement changes none
-        assert_eq!(db.run_script("CREATE TABLE t (n INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);\n -- ü; more\n INSERT INTO t VALUES (3); /* é */ CREATE TABLE u (a); UPDATE t SET n = 9 WHERE n = 8;\n-- end"), Ok(3));
+        assert_eq!(db.run_script("CREATE TABLE t (n INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);\n -- ü; more\n INSERT INTO t VALUES (3); /* é */ CREATE TABLE u (a); UPDATE t SET n = 9 WHERE n = 8;\n-- end", PATIENCE), Ok(3));
         assert_eq!((count(), db.list_tables().unwrap()), (3, vec!["t".to_string(), "u".to_string()]));
-        assert_eq!((db.run_script("CREATE TABLE v (a)"), db.run_script("SELECT 1; SELECT 2")), (Ok(0), Ok(0)));
+        assert_eq!((db.run_script("CREATE TABLE v (a)", PATIENCE), db.run_script("SELECT 1; SELECT 2", PATIENCE)), (Ok(0), Ok(0)));
         assert_eq!(*told.lock().held(), ["t"], "once for all of the script");
 
         // It stops at the first that fails, and says which one
-        let e = db.run_script("INSERT INTO t VALUES (4); INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)").unwrap_err();
+        let e = db.run_script("INSERT INTO t VALUES (4); INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)", PATIENCE).unwrap_err();
         assert!(e.starts_with("Statement 2: ") && count() == 4, "{e}");
-        assert!(db.run_script("INSERT INTO nowhere VALUES (4)").unwrap_err().starts_with("no such table"));
+        assert!(db.run_script("INSERT INTO nowhere VALUES (4)", PATIENCE).unwrap_err().starts_with("no such table"));
         for empty in ["", " ;", "-- nothing", "/* x */"] {
-            assert_eq!(db.run_script(empty), Err(NO_STATEMENT.to_string()), "{empty:?}");
+            assert_eq!(db.run_script(empty, PATIENCE), Err(NO_STATEMENT.to_string()), "{empty:?}");
         }
         assert_eq!(db.query("-- nothing", &[]), Err(NO_STATEMENT.to_string()));
-        assert!(db.run_script("DELETE FROM t\0").unwrap_err().contains("NUL"));
+        assert!(db.run_script("DELETE FROM t\0", PATIENCE).unwrap_err().contains("NUL"));
 
         // A transaction ends with the script
-        assert_eq!((db.run_script("BEGIN; DELETE FROM t WHERE n = 1; COMMIT"), count()), (Ok(1), 3));
+        assert_eq!((db.run_script("BEGIN; DELETE FROM t WHERE n = 1; COMMIT", PATIENCE), count()), (Ok(1), 3));
         told.lock().held().clear();
         for open in ["BEGIN", "BEGIN; DELETE FROM t", "SAVEPOINT a; DELETE FROM t", "BEGIN; DELETE FROM t; DELETE FROM nowhere"] {
-            let e = db.run_script(open).unwrap_err();
+            let e = db.run_script(open, PATIENCE).unwrap_err();
             assert!(e.contains("rolled back"), "{open}: {e}");
             assert_eq!(count(), 3, "{open}");
             db.transaction(true, |c| c.execute("INSERT INTO u VALUES (1)", &[])).unwrap_or_else(|e| panic!("after {open}: {e}"));
@@ -1141,7 +1406,7 @@ mod tests {
         assert_eq!(*told.lock().held(), ["u"; 4], "nobody is told of what was rolled back");
         // (but one that the app itself had open is the app's)
         db.exec("BEGIN").unwrap();
-        assert_eq!(db.run_script("DELETE FROM t"), Ok(3));
+        assert_eq!(db.run_script("DELETE FROM t", PATIENCE), Ok(3));
         db.exec("ROLLBACK").unwrap();
         assert_eq!(count(), 3);
     }
@@ -1154,7 +1419,7 @@ mod tests {
         ("execute", |db, sql| db.execute(sql, &[]).is_ok()),
         ("query", |db, sql| db.query(sql, &[]).is_ok()),
         ("query_json", |db, sql| db.query_json(sql, &[], 10, false).is_ok()),
-        ("run_script", |db, sql| db.run_script(sql).is_ok()),
+        ("run_script", |db, sql| db.run_script(sql, PATIENCE).is_ok()),
     ];
 
     fn who_hears(db: &Connection) -> impl Fn() -> Vec<String> {
@@ -1258,7 +1523,7 @@ mod tests {
         let heard = who_hears(&db);
         db.exec("CREATE TABLE t (n); BEGIN; INSERT INTO t VALUES (1); COMMIT; BEGIN; DELETE FROM t; ROLLBACK").unwrap();
         assert_eq!((heard(), db.scalar_int("SELECT COUNT(*) FROM t", &[])), (vec!["t".to_string()], Ok(1)));
-        assert_eq!((db.run_script("BEGIN; DELETE FROM t; COMMIT"), heard()), (Ok(1), vec!["t".to_string()]));
+        assert_eq!((db.run_script("BEGIN; DELETE FROM t; COMMIT", PATIENCE), heard()), (Ok(1), vec!["t".to_string()]));
     }
 
     /// A hook that asks the database must not wait for the statement that it is told about.

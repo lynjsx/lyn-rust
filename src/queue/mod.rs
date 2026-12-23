@@ -166,7 +166,7 @@ fn optional(v: Option<&str>) -> SqlValue {
 /// What a database said no to; the queue goes on.
 fn or_say<T: Default>(r: Result<T, String>) -> T {
     r.unwrap_or_else(|e| {
-        eprintln!("[lyn] the job queue: {}", e);
+        crate::sync::say_now_and_then(&format!("the job queue: {}", crate::dev::mask::message(&e)));
         T::default()
     })
 }

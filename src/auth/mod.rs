@@ -22,7 +22,7 @@ pub use store::{DatabaseSessions, DatabaseUsers, MemorySessions, MemoryUsers, Se
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::crypto::{
@@ -73,6 +73,8 @@ pub type GateFn = Arc<dyn Fn(&AuthUser, &str) -> bool + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct TokenRevocations {
     revoked: Arc<RwLock<BTreeSet<String>>>,
+    /// The size and time of the file when it was read last: other processes add to it
+    seen: Arc<RwLock<Option<(u64, std::time::SystemTime)>>>,
     file_path: Option<PathBuf>,
     db: Option<Connection>,
 }
@@ -99,17 +101,24 @@ impl TokenRevocations {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
-        let mut set = BTreeSet::new();
-        if let Ok(raw) = fs::read_to_string(&p) {
-            for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                set.insert(line.to_string());
-            }
+        let new = Self { file_path: Some(p.clone()), ..Self::default() };
+        new.read_file(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        Ok(new)
+    }
+
+    /// Adds what is in the file by now. (What is known stays, also when somebody empties the file.)
+    fn read_file(&self, file: &Path) -> std::io::Result<()> {
+        let now = match fs::metadata(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            m => m.and_then(|m| Ok((m.len(), m.modified()?)))?,
+        };
+        if *self.seen.read().held() == Some(now) {
+            return Ok(());
         }
-        Ok(Self {
-            revoked: Arc::new(RwLock::new(set)),
-            file_path: Some(p),
-            db: None,
-        })
+        let text = fs::read(file)?;
+        self.revoked.write().held().extend(String::from_utf8_lossy(&text).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+        *self.seen.write().held() = Some(now);
+        Ok(())
     }
 
     pub fn revoke(&self, jti: &str) {
@@ -118,21 +127,24 @@ impl TokenRevocations {
                 eprintln!("[lyn] a token wasn't revoked: {}", e);
             }
         }
-        let mut set = self.revoked.write().held();
-        set.insert(jti.to_string());
+        self.revoked.write().held().insert(jti.to_string());
         if let Some(p) = &self.file_path {
-            let content = set.iter().cloned().collect::<Vec<_>>().join("\n");
-            let _ = fs::write(p, content);
+            // (added at the end: another process may have added others)
+            let mut how = fs::OpenOptions::new();
+            how.create(true).append(true);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+            std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+            if let Err(e) = how.open(p).and_then(|mut f| std::io::Write::write_all(&mut f, format!("\n{jti}\n").as_bytes())) {
+                eprintln!("[lyn] a revoked token isn't in {}: {}", p.display(), e);
             }
         }
     }
 
     pub fn is_revoked(&self, jti: &str) -> bool {
         if self.revoked.read().held().contains(jti) {
+            return true;
+        }
+        if self.file_path.as_ref().is_some_and(|p| self.read_file(p).is_err()) || self.revoked.read().held().contains(jti) {
             return true;
         }
         // (a token counts as revoked when the database can't say)
@@ -571,7 +583,7 @@ fn check_new_password(password: &str) -> Result<(), RpcError> {
 /// What a store said no to. Nobody is signed in by an error.
 fn or_say<T: Default>(r: Result<T, String>) -> T {
     r.unwrap_or_else(|e| {
-        eprintln!("[lyn] sign-in: {}", e);
+        crate::sync::say_now_and_then(&format!("sign-in: {}", crate::dev::mask::message(&e)));
         T::default()
     })
 }
@@ -770,9 +782,15 @@ mod tests {
         let mut req = Request::new("GET", "/");
         req.set_header("Authorization", format!("Bearer {token}"));
         assert_eq!(format!("{:?}", a.user(&req).unwrap()), "AuthUser(1, ann@lyn.test)");
+        let b = make();
+        assert!(b.user(&req).is_some());
         a.revocations.revoke(&jti);
-        a.revocations.revoke("another");
-        assert!(a.user(&req).is_none());
+        b.revocations.revoke("another");
+        assert!(a.user(&req).is_none() && b.user(&req).is_none(), "also in one that started before");
+        assert!(a.revocations.is_revoked("another"));
+        fs::write(&file, "").unwrap();
+        assert!(a.revocations.is_revoked(&jti));
+        a.revocations.revoke(&jti);
         assert_eq!(make().verify_token(&token).unwrap_err(), "Token has been revoked");
         #[cfg(unix)]
         {

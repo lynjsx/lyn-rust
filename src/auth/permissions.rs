@@ -51,6 +51,12 @@ pub struct UserGroup {
 #[derive(Default)]
 struct RbacInner {
     db: Option<Connection>,
+    /// What the database said when this was read from it (see `Connection::access_version`)
+    version: Option<(i64, u64)>,
+    /// The database can't be read: nobody has a permission, as it may have been taken away
+    lost: bool,
+    /// Permissions that aren't in the database
+    unsaved: BTreeSet<String>,
     next_role_id: i64,
     next_group_id: i64,
     objects: BTreeMap<String, PermissionObject>,
@@ -65,6 +71,8 @@ pub struct Permissions {
     /// One change at a time
     changing: Arc<Mutex<()>>,
 }
+
+const LOST: &str = "Roles and permissions can't be read: the database can't be reached";
 
 fn no_role(id: i64) -> String {
     format!("Role #{} not found.", id)
@@ -179,14 +187,31 @@ impl Permissions {
             "#,
         )?;
 
-        let mut g = self.inner.write().held();
-        g.db = Some(db.clone());
-        drop(g);
+        self.inner.write().held().db = Some(db.clone());
         self.reload_from_db(&db)
     }
 
+    /// What is known, with what another process changed since: a role that is taken away in the console of one server counts
+    /// at the next request of all of them. With the database down, `lost` says so.
+    fn fresh(&self) -> std::sync::RwLockReadGuard<'_, RbacInner> {
+        let (db, version) = {
+            let g = self.state();
+            (g.db.clone(), g.version.filter(|_| !g.lost))
+        };
+        if let Some(db) = db {
+            let read = db.access_version().and_then(|v| if Some(v) == version { Ok(()) } else { self.reload_from_db(&db) });
+            if let Err(e) = read {
+                crate::sync::say_now_and_then(&format!("roles and permissions can't be read, so nobody has any: {}", crate::dev::mask::message(&e)));
+                self.inner.write().held().lost = true;
+            }
+        }
+        self.state()
+    }
+
     fn reload_from_db(&self, db: &Connection) -> Result<(), String> {
-        let mut g = self.inner.write().held();
+        // (first, so that a change in between is found the next time; and nothing is held while the database is asked)
+        let version = Some(db.access_version()?);
+        let mut g = RbacInner { next_role_id: 1, next_group_id: 1, ..Default::default() };
         for r in db.query("SELECT perm_key, label, grp, description, source_file FROM lyn_permission_objects", &[])? {
             if let Some(SqlValue::Text(key)) = r.get("perm_key") {
                 g.objects.insert(
@@ -270,6 +295,11 @@ impl Permissions {
                 }
             }
         }
+        let mut here = self.inner.write().held();
+        let old = std::mem::take(&mut *here);
+        g.objects.extend(old.objects.into_iter().filter(|(k, _)| old.unsaved.contains(k)));
+        (g.next_role_id, g.next_group_id) = (g.next_role_id.max(old.next_role_id), g.next_group_id.max(old.next_group_id));
+        *here = RbacInner { db: old.db, version, unsaved: old.unsaved, ..g };
         Ok(())
     }
 
@@ -295,18 +325,21 @@ impl Permissions {
             description: description.into(),
             source_file: source_file.into(),
         };
+        let saved = db.is_some();
         if let Some(db) = db {
             let values = [&o.key, &o.label, &o.group, &o.description, &o.source_file].map(|v| SqlValue::from(v.as_str()));
             db.execute("INSERT INTO lyn_permission_objects (perm_key, label, grp, description, source_file) VALUES (?, ?, ?, ?, ?) ON CONFLICT(perm_key) DO UPDATE SET label=excluded.label, grp=excluded.grp, description=excluded.description", &values)?;
         }
-        self.inner.write().held().objects.insert(key.into(), o);
+        let mut g = self.inner.write().held();
+        if saved { g.unsaved.remove(key); } else { g.unsaved.insert(key.into()); }
+        g.objects.insert(key.into(), o);
         Ok(())
     }
 
     /// Forgets a permission that was defined by `source`.
     pub fn undefine(&self, key: &str, source: &str) -> Result<(), String> {
         let _one = self.changing.lock().held();
-        match self.state().objects.get(key) {
+        match self.fresh().objects.get(key) {
             None => return Err(format!("There is no permission {:?}", key)),
             Some(o) if o.source_file != source => return Err(format!("{:?} comes from the app's code ({})", key, o.source_file)),
             Some(_) => {}
@@ -320,42 +353,46 @@ impl Permissions {
     }
 
     pub fn role_by_slug(&self, slug: &str) -> Option<Role> {
-        self.inner.read().held().roles.values().find(|r| r.slug == slug).cloned()
+        self.fresh().roles.values().find(|r| r.slug == slug).cloned()
     }
 
     /// A role that has just this permission, such as `*`.
     pub fn role_with(&self, key: &str) -> Option<Role> {
-        self.inner.read().held().roles.values().find(|r| r.permissions.iter().any(|p| p == key)).cloned()
+        self.fresh().roles.values().find(|r| r.permissions.iter().any(|p| p == key)).cloned()
     }
 
     /// The roles a user has directly, not through a group.
     pub fn roles_of(&self, user_id: &str) -> Vec<i64> {
-        self.inner.read().held().user_roles.get(user_id).map_or(Vec::new(), |r| r.iter().copied().collect())
+        let g = self.fresh();
+        g.user_roles.get(user_id).filter(|_| !g.lost).map_or(Vec::new(), |r| r.iter().copied().collect())
     }
 
     /// The roles a user has, directly or through a group.
     pub fn roles_for(&self, user_id: &str) -> Vec<Role> {
-        let g = self.inner.read().held();
+        let g = self.fresh();
+        if g.lost {
+            return Vec::new();
+        }
         let mut ids: BTreeSet<i64> = g.user_roles.get(user_id).cloned().unwrap_or_default();
         ids.extend(g.groups.values().filter(|x| x.members.iter().any(|m| m == user_id)).flat_map(|x| x.role_ids.iter().copied()));
         ids.iter().filter_map(|id| g.roles.get(id).cloned()).collect()
     }
 
     pub fn objects(&self) -> Vec<PermissionObject> {
-        self.inner.read().held().objects.values().cloned().collect()
+        self.fresh().objects.values().cloned().collect()
     }
 
     pub fn roles(&self) -> Vec<Role> {
-        self.inner.read().held().roles.values().cloned().collect()
+        self.fresh().roles.values().cloned().collect()
     }
 
     pub fn user_groups(&self) -> Vec<UserGroup> {
-        self.inner.read().held().groups.values().cloned().collect()
+        self.fresh().groups.values().cloned().collect()
     }
 
     /// Every user who has a role or is in a group.
     pub fn known_users(&self) -> Vec<String> {
-        let g = self.inner.read().held();
+        let g = self.fresh();
         let mut all: BTreeSet<String> = g.user_roles.iter().filter(|(_, r)| !r.is_empty()).map(|(u, _)| u.clone()).collect();
         all.extend(g.groups.values().flat_map(|g| g.members.iter().cloned()));
         all.into_iter().collect()
@@ -381,11 +418,15 @@ impl Permissions {
     }
 
     fn role(&self, id: i64) -> Result<Role, String> {
-        self.state().roles.get(&id).cloned().ok_or_else(|| no_role(id))
+        let g = self.fresh();
+        if g.lost { return Err(LOST.into()) }
+        g.roles.get(&id).cloned().ok_or_else(|| no_role(id))
     }
 
     fn group(&self, id: i64) -> Result<UserGroup, String> {
-        self.state().groups.get(&id).cloned().ok_or_else(|| no_group(id))
+        let g = self.fresh();
+        if g.lost { return Err(LOST.into()) }
+        g.groups.get(&id).cloned().ok_or_else(|| no_group(id))
     }
 
     /// Changes what is given of a role.
@@ -618,7 +659,10 @@ impl Permissions {
 
     /// Computes all effective granted permission keys for `user_id` (direct roles + group roles).
     pub fn effective_permissions(&self, user_id: &str) -> Vec<String> {
-        let g = self.inner.read().held();
+        let g = self.fresh();
+        if g.lost {
+            return Vec::new();
+        }
         let mut role_ids = BTreeSet::new();
         if let Some(direct) = g.user_roles.get(user_id) {
             role_ids.extend(direct.iter().copied());
@@ -650,13 +694,13 @@ impl Permissions {
     }
 
     pub fn summary(&self) -> (usize, usize, usize) {
-        let g = self.inner.read().held();
+        let g = self.fresh();
         (g.roles.len(), g.objects.len(), g.groups.len())
     }
 
     /// Serializes the full RBAC state for the Admin Console `#rbac` API.
     pub fn snapshot_json(&self) -> Json {
-        let g = self.inner.read().held();
+        let g = self.fresh();
         let objs: Vec<Json> = g
             .objects
             .values()
@@ -932,5 +976,49 @@ mod tests {
         assert_eq!(p.objects().iter().map(|o| (o.key.as_str(), o.label.as_str(), o.group.as_str())).collect::<Vec<_>>(), [("stock.count", "Stock — Count", "Stock")]);
         assert!(p.save_object("stock.move", "", "", "", "").unwrap_err().contains("full"));
         assert_eq!(p.objects().len(), 1);
+    }
+
+    /// Two servers on one database: what one of them changes counts in the other at the next question.
+    #[test]
+    fn what_another_process_changes() {
+        let temp = crate::temp::Temp::new("lyn roles");
+        let open = || {
+            let (p, db) = (Permissions::new(), Connection::open_sqlite(temp.join("app.sqlite").to_str().unwrap(), true).unwrap());
+            p.attach_db(db.clone()).unwrap();
+            (p, db)
+        };
+        let ((a, db), (b, _)) = (open(), open());
+        a.define("desk.open", "", "", "", "index.lynrs");
+        let role = a.save_role(None, "Desk", "", "", Some(vec!["desk.*".into()])).unwrap();
+        a.assign_role_to_user("ann", role).unwrap();
+        let group = a.save_user_group(None, "Evening", "", "", Some(&[role]), Some(&["bo".into()])).unwrap();
+        assert!(b.check(Some("ann"), "desk.open") && b.check(Some("bo"), "desk.open"));
+        assert_eq!(b.snapshot_json().to_json_string(), a.snapshot_json().to_json_string());
+        b.save_role(Some(role), "Desk", "", "", Some(vec!["desk.close".into()])).unwrap();
+        assert!(!a.check(Some("ann"), "desk.open") && a.check(Some("ann"), "desk.close"));
+        b.delete_user_group(group).unwrap();
+        assert!(!a.check(Some("bo"), "desk.close") && a.user_groups().is_empty() && a.roles_for("bo").is_empty());
+        // Also what the app's own SQL changes, and not what it undoes
+        let undone: Result<(), String> = db.transaction(true, |db| {
+            db.exec("DELETE FROM lyn_user_roles")?;
+            assert!(!a.check(Some("ann"), "desk.close"));
+            Err("no".into())
+        });
+        assert!(undone.is_err() && a.check(Some("ann"), "desk.close"));
+        db.exec("DELETE FROM lyn_user_roles").unwrap();
+        assert!(!a.check(Some("ann"), "desk.close") && !b.check(Some("ann"), "desk.close"));
+        // (nothing is read again when only other tables change)
+        a.assign_role_to_user("ann", role).unwrap();
+        a.roles();
+        let before = a.state().version;
+        db.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)").unwrap();
+        a.roles();
+        assert_eq!(a.state().version, before);
+        // What can't be read gives nobody a right, and comes back by itself
+        db.exec("ALTER TABLE lyn_user_roles RENAME TO away").unwrap();
+        assert!(!b.check(Some("ann"), "desk.close") && b.effective_permissions("ann").is_empty() && b.roles_of("ann").is_empty());
+        assert_eq!(b.create_role("New", "", "").unwrap_err(), LOST);
+        db.exec("ALTER TABLE away RENAME TO lyn_user_roles").unwrap();
+        assert!(b.check(Some("ann"), "desk.close"));
     }
 }
