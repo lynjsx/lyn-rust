@@ -154,7 +154,7 @@ fn h04_h05_health_and_security_headers() {
     let res = t.get("/_lyn/health");
     res.assert_ok();
     let body = res.text();
-    assert!(!body.contains("0.4.1"));
+    assert!(!body.contains("0.4.2"));
     assert!(!body.to_ascii_lowercase().contains("rust"));
     res.assert_header("X-Content-Type-Options", "nosniff");
     res.assert_header("X-Frame-Options", "SAMEORIGIN");
