@@ -59,7 +59,7 @@ jobs:
 
       # Builds and runs apps with lynrs too, and their browser code with Node; tests/docs.rs compiles the code of the guides
       - name: Tests
-        run: cargo test --locked $FEATURES
+        run: cargo test --locked --no-fail-fast $FEATURES
 
       - name: Browser runtime with compiled components
         run: node tests/runtime_test.mjs

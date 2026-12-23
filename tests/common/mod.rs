@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use lyn::compiler::LynConfig;
 use lyn::native::run::Builder;
 
-/// The app as a program, built once: a copy of its folder, and the program.
+/// The app as a program, built once: a copy of its folder, and a copy of the program. (On macOS Cargo removes its own and
+/// copies it there anew each time that it runs, as `lynrs serve` does in this folder in some tests.)
 pub fn program(app: &'static str) -> &'static (PathBuf, PathBuf) {
     static APPS: Mutex<Option<HashMap<&'static str, &'static (PathBuf, PathBuf)>>> = Mutex::new(None);
     let mut apps = APPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -28,7 +29,10 @@ pub fn program(app: &'static str) -> &'static (PathBuf, PathBuf) {
     }
     copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join(app), &dir);
     let exe = Builder::new(&dir, false).and_then(|b| b.build(&LynConfig::load(&dir))).unwrap_or_else(|e| panic!("{app} doesn't build:\n{e}"));
-    let built = Box::leak(Box::new((dir, exe)));
+    let own = dir.with_extension("program");
+    let _ = std::fs::remove_file(&own);
+    std::fs::copy(exe, &own).unwrap();
+    let built = Box::leak(Box::new((dir, own)));
     apps.insert(app, built);
     built
 }
@@ -154,7 +158,8 @@ impl Server {
     /// Runs a command that serves on a port, and waits until it does.
     pub fn wait_for(cmd: &mut Command, port: u16) -> Option<Self> {
         let mut s = Server { port, child: cmd.spawn().unwrap() };
-        let until = Instant::now() + Duration::from_secs(120);
+        // (`lynrs serve` builds the app first, on GitHub's macOS beside other builds)
+        let until = Instant::now() + Duration::from_secs(400);
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(30));
             if !s.runs() {

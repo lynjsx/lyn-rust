@@ -21,8 +21,9 @@ pub fn parts() -> &'static Parts {
     PARTS.get().expect("setup() makes them")
 }
 
+/// (In one piece: tasks of two processes may write at the same time.)
 pub fn did(what: &str) -> Result<(), String> {
-    std::fs::File::options().create(true).append(true).open("effects.txt").and_then(|mut f| writeln!(f, "{what}")).map_err(|e| e.to_string())
+    std::fs::File::options().create(true).append(true).open("effects.txt").and_then(|mut f| f.write_all(format!("{what}\n").as_bytes())).map_err(|e| e.to_string())
 }
 
 /// (A minute at most, so that a run of the tests that was stopped leaves no program behind.)

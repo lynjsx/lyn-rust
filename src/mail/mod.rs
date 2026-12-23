@@ -521,7 +521,8 @@ impl Mailer {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
                 }
-                writeln!(f, "=== MAIL ===\n{}", mime).map_err(|e| e.to_string())
+                // (in one piece: another process may write one at the same time)
+                f.write_all(format!("=== MAIL ===\n{}\n", mime).as_bytes()).map_err(|e| e.to_string())
             }
             MailTransport::Smtp {
                 host,
@@ -788,6 +789,25 @@ mod tests {
         assert!(names.contains(&"Date") && names.contains(&"Message-ID") && names.contains(&"Content-Type"), "{names:?}");
         assert!(!["From", "To", "Reply-To", "Subject", "X"].iter().any(|n| names.contains(n)) && head.iter().all(|h| !h.1.contains(['\r', '\n'])), "{head:?}");
         assert_eq!(own_headers("A: b\r\n c\r\nTo: x\r\n\r\nE: f"), [("A".to_string(), "b c".to_string())]);
+    }
+
+    /// Mails that are sent at the same time, by threads or by processes, are one after the other in the log.
+    #[test]
+    fn mails_at_once_in_the_log() {
+        let dir = crate::temp::Temp::new("lyn_mail_log");
+        let log = Mailer::log_to(dir.join("mail.log"));
+        std::thread::scope(|s| {
+            for who in ["ann", "bo", "cy", "di"] {
+                let log = &log;
+                s.spawn(move || (0..50).for_each(|_| log.hand_over(&Message::new("shop@lyn.test", format!("{who}@lyn.test"), "Tea").text("Hello"), &mut Vec::new()).unwrap()));
+            }
+        });
+        let text = fs::read_to_string(dir.join("mail.log")).unwrap();
+        let mails: Vec<&str> = text.split("=== MAIL ===\n").collect();
+        assert_eq!((mails.len(), mails[0]), (201, ""));
+        for m in &mails[1..] {
+            assert!(m.starts_with("Date: ") && m.matches("\r\nTo: ").count() == 1 && m.ends_with("\r\nSGVsbG8=\r\n\n"), "{m:?}");
+        }
     }
 
     #[test]

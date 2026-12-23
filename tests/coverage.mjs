@@ -12,14 +12,14 @@ import { join, relative, resolve } from 'node:path';
 
 // Percent of lines that must be run: a little under what was measured. `parts` are files or folders of src/.
 const MINIMUM = {
-  all: 91,
+  all: 91.8,
   parts: {
     // Studio, the Admin Console and the UI kit; the project's settings and layout
-    'admin dev ui': 97.5,
-    'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 98.5,
+    'admin dev ui': 98.2,
+    'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 99,
     // The language server, and the checks and builds it runs
     'lsp/mod.rs': 95,
-    'native/run.rs': 95,
+    'native/run.rs': 96,
   },
 };
 
