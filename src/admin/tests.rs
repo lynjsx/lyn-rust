@@ -515,6 +515,45 @@ fn a_database_that_fails_meanwhile() {
     assert_eq!((ask("POST", "logout").0, ask("GET", "schema").0), (200, 401));
 }
 
+/// Whoever signed in from elsewhere works with the Console, and is told what is meant for them. What went wrong inside, only the
+/// developer at this computer reads, without its passwords.
+#[cfg(feature = "sqlite")]
+#[test]
+fn what_went_wrong_is_for_the_developer() {
+    use crate::db::Connection;
+    let db = Connection::open_memory().unwrap();
+    let auth = AuthManager::with_database("0123456789abcdef0123456789abcdef", false, &db).unwrap();
+    let p = AdminPanel::new(AdminOptions { admin_password: Some("open sesame".into()), ..Default::default() });
+    auth.permissions.attach_db(db.clone()).unwrap();
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    p.register(AdminItem::new("full", "action", |_, _| Err("It is full".into())));
+    p.register_found(AdminItem::new("breaks", "action", |_, _| Ok(Json::Null)), ItemMore { found: "attribute", call: Some(Arc::new(|_, _| Err(RpcError::internal("no answer from redis://app:S3cr/et@1@cache.test")))), ..Default::default() });
+    let role = auth.permissions.create_role("Clerk", "", "").unwrap();
+    let (_, cookie) = sign_in(&p, "admin", "open sesame");
+    db.exec("CREATE TRIGGER stuck BEFORE DELETE ON lyn_roles BEGIN SELECT RAISE(ABORT, 'the disk is full'); END; ALTER TABLE users RENAME TO away").unwrap();
+    for (peer, forwarded, developer) in [("127.0.0.1", "", true), ("127.0.0.1", "127.0.0.1", true), ("192.0.2.7", "", false), ("127.0.0.1", "192.0.2.7", false)] {
+        let ask = |method: &str, what: &str, body: &str| {
+            let mut r = request(method, &format!("/api/{what}"), body);
+            r.remote_addr = peer.into();
+            r.set_header("Cookie", cookie.as_str());
+            if !forwarded.is_empty() {
+                r.set_header("X-Forwarded-For", forwarded);
+            }
+            answer(&p, &r)
+        };
+        assert_eq!(said(&ask("POST", "invoke", r#"{"id":"full"}"#)), "It is full");
+        for (method, what, body, why) in [
+            ("POST", "invoke", r#"{"id":"admin_rpc:breaks"}"#.to_string(), "no answer from redis://••••••••@cache.test"),
+            ("GET", "rbac", String::new(), "no such table: users"),
+            ("GET", "rbac/inspect?userId=1", String::new(), "no such table: users"),
+            ("DELETE", "rbac/roles", format!(r#"{{"id":{}}}"#, role.id), "the disk is full"),
+        ] {
+            let r = ask(method, what, &body);
+            assert_eq!((r.0, said(&r)), (500, if developer { why } else { "Internal Server Error" }), "{method} {what} from {peer} {forwarded}");
+        }
+    }
+}
+
 // --- What it shows and runs --------------------------------------------------------------------------------------------
 
 #[test]

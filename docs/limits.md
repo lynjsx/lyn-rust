@@ -47,12 +47,12 @@ What version 0.4.0 doesn't do, or does differently than you may expect.
 ## Users, jobs, mail
 
 - Roles of `AuthManager` users in the database are those of [`s.permissions`](auth-and-middleware.md#permissions). Session data has to be JSON.
-- `#[rate_limit]` counts by address only, in memory.
+- `#[rate_limit]` counts by address only (IPv6 by the `/64` network), in memory.
 - Schedules are in UTC.
 
 ## Tools
 
-- The language server doesn't know Rust errors or the types of Rust: [Editors](editors.md).
+- The language server shows rustc's errors, but doesn't know the types of Rust: [Editors](editors.md).
 
 ## Crates
 

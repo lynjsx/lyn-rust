@@ -64,6 +64,11 @@ impl App {
     fn kept(&self) -> usize {
         std::fs::read_dir(self.studio().join("mail")).map_or(0, |d| d.count())
     }
+
+    /// The files of runs that go on, and of those that a server waits for.
+    fn runs(&self) -> Vec<String> {
+        std::fs::read_dir(self.studio().join("runs")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".lock")).collect()
+    }
 }
 
 #[track_caller]
@@ -172,8 +177,17 @@ fn a_task_may_do_anything() {
     drop(s);
     let s = app.serve(&DANGEROUS);
     assert_eq!((task(&s, "throws")["lastRun"]["error"].as_str(), task(&s, "works")["lastRun"]["status"].as_str()), (throws.1.as_deref(), Some("ran")));
-    let folder = std::fs::read_dir(app.studio().join("runs")).unwrap().flatten().filter(|e| !e.file_name().to_string_lossy().ends_with(".lock")).count();
-    assert_eq!(folder, 0, "no answer is left");
+    assert_eq!(app.runs(), [""; 0], "no answer is left");
+
+    // A time that can't be read: the app starts, and says why this task never runs
+    let odd = task(&s, "odd");
+    let why = "Cron expression 'every day' must have exactly 5 fields";
+    assert_eq!((odd["expression"].as_str(), odd["problem"].as_str(), odd["nextRun"].is_null(), app.times("odd")), (Some("every day"), Some(why), true, 0));
+    assert!(said.contains(&format!("odd: failed: it didn't run: {why}")), "{said}");
+    assert!(String::from_utf8_lossy(&app.run(&["schedule:list"], &[]).stdout).contains(&format!("odd (never runs: {why})")));
+    let again = app.run(&["--port", &s.port.to_string()], &[]); // (its port is taken, so it ends after its start)
+    let log = String::from_utf8_lossy(&again.stderr);
+    assert!(log.contains(&format!("the task odd never runs: {why}")) && log.contains("can't listen") && !log.contains("the task never never"), "{log}");
 }
 
 #[test]
@@ -194,6 +208,14 @@ fn the_same_task_at_once() {
         assert_eq!(app.times("began"), 1);
         std::fs::write(app.dir.join("go"), "").unwrap();
         assert_eq!(first.join().unwrap(), ran());
+        // Whoever sees that a run has ended can run it at once, also when another server started it
+        for _ in 0..10 {
+            let before = app.times("works");
+            let one = scope.spawn(|| run_now(&s, &works));
+            app.until("it runs", || app.times("works") > before);
+            app.until("it ends", || task(&other, "works")["running"].as_bool() == Some(false));
+            assert_eq!((run_now(&other, &works), one.join().unwrap()), (ran(), ran()));
+        }
     });
     assert_eq!((app.times("waited"), task(&s, "waits")["running"].as_bool(), task(&s, "waits")["lastRun"]["status"].as_str()), (1, Some(false), Some("ran")));
     assert_eq!((run_now(&s, &waits), app.times("waited")), (ran(), 2));
@@ -220,7 +242,10 @@ fn a_restart_while_a_task_runs() {
         }
     });
     drop(s);
+    let answers = || app.runs().iter().filter(|n| n.ends_with(".answer")).count();
+    assert_eq!((answers(), app.runs().len()), (2, 4), "what it waited for, and that both go on");
     let s = app.serve(&DANGEROUS);
+    assert_eq!((answers(), app.runs().len()), (0, 2), "a server that starts removes what the other one left");
     for (name, id) in both.iter().zip(&ids) {
         assert_eq!((task(&s, name)["running"].as_bool(), run_now(&s, id).0), (Some(true), "skipped".into()), "{name}");
     }
@@ -231,6 +256,7 @@ fn a_restart_while_a_task_runs() {
         assert_eq!((app.times(&began), app.times(&waited), task(&s, name)["lastRun"]["status"].as_str()), (1, 1, Some("ran")), "{name}");
         assert_eq!(run_now(&s, id), ran(), "{name}");
     }
+    app.until("no file is left", || app.runs().is_empty());
 }
 
 /// An app that starts slowly runs the task all the same, once.
@@ -394,6 +420,44 @@ fn events_of_every_process() {
     drop(s);
     let s = app.serve(&[]);
     assert_eq!(list(&get(&s, "live")["events"]).len(), 50);
+}
+
+/// What a page shows may be older than the newest event when it is ready: it asks from the number that was the newest before it
+/// read anything, and so do the layouts around it.
+#[test]
+fn what_happens_while_a_page_is_made() {
+    let app = App::new("while");
+    let s = app.serve(&[]);
+    let after = |n: i64| {
+        let (status, body) = s.get(&format!("/_lyn/live?channels=orders&since={n}"));
+        assert_eq!(status, 200, "{body}");
+        let j = Json::parse(&body).unwrap();
+        (j["cursor"].as_i64().unwrap(), list(&j["events"]).len())
+    };
+    let numbers = |page: &str| -> Vec<i64> { page.split("\"cursor\":").skip(1).map(|t| t[..t.find(|c: char| !c.is_ascii_digit()).unwrap()].parse().unwrap()).collect() };
+    // Before there was any event: all that will be kept
+    assert_eq!(numbers(&s.get("/").1), [0, 0]);
+    s.call("tell", r#"["orders", 3]"#);
+    let (before, n) = after(0);
+    assert!(before > 0 && n == 3);
+    let page = std::thread::scope(|t| {
+        let page = t.spawn(|| s.get("/slow").1);
+        app.until("the page reads", || app.times("began to read on") == 1);
+        assert_eq!(s.call("order", "[]").as_i64(), Some(1));
+        std::fs::write(app.dir.join("go"), "").unwrap();
+        page.join().unwrap()
+    });
+    // (the layout is made after the page)
+    let shows = |id: &str| page.split(&format!("<b id=\"{id}\"><!--pe:t:0-->")).nth(1).and_then(|t| t.split('<').next());
+    assert_eq!((shows("slow"), shows("all")), (Some("0"), Some("1")), "{page}");
+    assert_eq!(numbers(&page), [before, before]);
+    let (now, n) = after(before);
+    assert!(now > before && n == 1, "it hears of the order");
+    assert_eq!(numbers(&s.get("/").1), [now, now], "and one that begins now doesn't load again what it has");
+
+    if let Some(dir) = common::cases_of_pages("live-pages", &[]).filter(|_| common::has_jsdom()) {
+        assert_eq!(common::node(&dir, &["live.js", &format!("http://127.0.0.1:{}", s.port)], &[]), (true, "ok\n".into()));
+    }
 }
 
 /// Every read there is, and the database is as it was.

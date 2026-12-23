@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::auth::AuthManager;
-use super::{object, Comp, Given, Here, HERE};
+use super::{object, Comp, Given, Here, HERE, LIVE};
 pub use crate::admin::AdminParam;
 use crate::admin::{AdminAnswer, AdminItem, AdminOptions, AdminPanel, ItemMore, PermissionSource};
 use crate::auth::Permissions;
@@ -17,13 +17,16 @@ use crate::compiler::{AdminPanelType, LynConfig};
 use crate::config::Env;
 use crate::core::{escape_html, Node};
 use crate::db::{Connection, Migrator};
-use crate::dev::{render_error_page, Function, People, Person, Profiler, Studio};
-use crate::http::app::{note_error, note_impersonation};
-use crate::http::security::{host_names, is_dev_request_allowed, is_local_redirect, trusted_proxies};
+use crate::dev::{mask, plain_error_page, render_error_page, Function, People, Person, Profiler, Studio};
+use crate::http::app::note_impersonation;
+use crate::http::rpc::log_error;
+use crate::http::security::{counted_as, host_names, is_dev_request_allowed, is_local_redirect, trusted_proxies};
 use crate::http::middleware::MiddlewareFn;
 use crate::http::{serve_blocking, App, ArgSpec, ArgType, ListenOptions, RateLimiter, Request, Response, Route, RpcError, RpcSpec};
 use crate::json::Json;
 use crate::live::LiveHub;
+use crate::native::place::{self, Place, Source};
+use crate::native::rt::what_went_wrong_inside;
 use crate::native::settings::load_or_say;
 use crate::queue::Queue;
 use crate::service::Split;
@@ -133,6 +136,8 @@ pub struct Spec {
     /// The layouts around the page that isn't found
     pub outer: &'static [usize],
     pub setup: Option<fn(&mut Setup) -> Result<(), String>>,
+    /// The app's files, which errors name
+    pub sources: &'static [Source],
 }
 
 type UserFn = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
@@ -352,7 +357,7 @@ impl Shared {
         if let Some((max, secs, key)) = g.rate {
             // (a function can't have a space in its name)
             let of = if key.is_empty() { name.to_string() } else { format!("shared {}", key) };
-            let r = self.limits.check(&format!("{}:{}", of, req.visitor()), max, secs);
+            let r = self.limits.check(&format!("{}:{}", of, counted_as(req.visitor())), max, secs);
             if !r.allowed {
                 return Err(Refused { status: 429, message: "Too Many Requests", retry: r.retry_after });
             }
@@ -387,7 +392,7 @@ impl Shared {
                 None => return Some(Response::text(500, "Internal Server Error")),
             }
         }
-        Some(catch_unwind(AssertUnwindSafe(|| all.run(req, last))).unwrap_or_else(|e| failed(self.production, &format!("a middleware of {}", name), e)))
+        Some(catch_unwind(AssertUnwindSafe(|| all.run(req, last))).unwrap_or_else(|e| failed(req, self.production, &format!("a middleware of {}", name), e)))
     }
 
     /// The same for a function that gives a value instead of a response. A middleware that doesn't go on, or that turns the
@@ -471,19 +476,57 @@ fn refusal(res: &Response) -> RpcError {
     RpcError::new(status, said.filter(|s| !s.trim().is_empty() && s.len() <= 500).unwrap_or_else(|| if status == 401 { "Please sign in".into() } else { "Forbidden".into() }))
 }
 
-fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
-    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+/// What the log says of a panic that was caught: `Orders panicked: no such order (ui/pages/orders.lynrs:12)`.
+fn panicked(what: &str, e: &(dyn std::any::Any + Send)) -> (String, Option<Place>) {
+    let message = place::said(e);
+    let at = place::noted(&message);
+    log_error("", &format!("{} panicked: {}", what, place::told(&message, at.as_ref())));
+    (message, at)
 }
 
-fn failed(production: bool, what: &str, e: Box<dyn std::any::Any + Send>) -> Response {
-    let message = panic_text(&*e);
-    eprintln!("[lyn] {} panicked: {}", what, message);
-    note_error(&format!("{} panicked: {}", what, message));
-    render_error_page(production, &format!("{} panicked", what), &message, None, None)
+/// The page for a panic, which is in the log.
+fn failed(req: &Request, production: bool, what: &str, e: Box<dyn std::any::Any + Send>) -> Response {
+    let (message, at) = panicked(what, &*e);
+    error_page(req, production, &format!("{} panicked", what), &message, at)
 }
 
-fn begin(prefix: &'static str, req: &Request, grants: Vec<String>, slot: Option<Node>, given: Option<Rc<Given>>) {
-    HERE.with(|h| *h.borrow_mut() = Here { prefix, path: req.path.clone(), query: req.query.clone(), grants, slot, given, ..Default::default() });
+/// Tells the developer what went wrong and where, and everybody else that something did.
+fn error_page(req: &Request, production: bool, title: &str, message: &str, at: Option<Place>) -> Response {
+    if req.may_read_errors() { render_error_page(production, title, message, at.as_ref().map(|p| p.file.as_str()), at.as_ref().map(|p| p.line as usize)) } else { plain_error_page(production) }
+}
+
+/// An endpoint's answer, for the developer with what went wrong in it.
+fn with_why(req: &Request, mut r: Response, why: &str) -> Response {
+    if req.may_read_errors() {
+        let mut body = Json::parse(&String::from_utf8_lossy(&r.body)).unwrap_or_else(|_| Json::object());
+        body.insert("error", Json::from(mask::message(why)));
+        r.body = body.to_json_string().into_bytes();
+    }
+    r
+}
+
+/// A panic in a function that the browser or the Console calls.
+fn call_panicked(name: &str, e: &(dyn std::any::Any + Send)) -> RpcError {
+    let what = format!("{name}()");
+    let (message, at) = panicked(&what, e);
+    RpcError::internal(format!("{what} panicked: {}", place::told(&message, at.as_ref())))
+}
+
+/// What a page or a layout gives, or the answer instead. An error that isn't meant for the visitor is told to the developer.
+fn rendered(req: &mut Request, production: bool, name: &str, render: Render) -> Result<Node, Response> {
+    let made = catch_unwind(AssertUnwindSafe(|| render(req)));
+    let inside = what_went_wrong_inside();
+    let r = match made {
+        Ok(Ok(n)) => return Ok(n),
+        Ok(Err(r)) => r,
+        Err(e) => return Err(failed(req, production, name, e)),
+    };
+    let Some((message, at)) = inside.filter(|_| !production) else { return Err(r) };
+    Err(Response { status: r.status, ..error_page(req, production, &format!("{} failed", name), &message, at) })
+}
+
+fn begin(prefix: &'static str, req: &Request, grants: Vec<String>, slot: Option<Node>, given: Option<Rc<Given>>, live_from: Option<u64>) {
+    HERE.with(|h| *h.borrow_mut() = Here { prefix, path: req.path.clone(), query: req.query.clone(), grants, slot, given, live_from, ..Default::default() });
 }
 
 fn end() -> Here {
@@ -492,38 +535,37 @@ fn end() -> Here {
 
 fn page(sh: &Shared, req: &mut Request, render: Render, name: &str, status: u16, layouts: &[usize]) -> Response {
     if let Some(e) = sh.build_error() {
-        return build_failed(&e);
+        return build_failed(req, &e);
     }
     let user = sh.user(req);
     let grants = user.as_deref().map(|u| sh.perms.effective_permissions(u)).unwrap_or_default();
     let given = Given::of(req);
-    begin("i", req, grants.clone(), None, given.clone());
-    let body = catch_unwind(AssertUnwindSafe(|| render(req)));
+    begin("i", req, grants.clone(), None, given.clone(), None);
+    let body = rendered(req, sh.production, name, render);
     let here = end();
     let body = match body {
-        Ok(Ok(n)) => n,
-        Ok(Err(r)) if r.status == 404 && status != 404 => return not_found(sh, req),
-        Ok(Err(r)) => return r,
-        Err(e) => return failed(sh.production, name, e),
+        Ok(n) => n,
+        Err(r) if r.status == 404 && status != 404 => return not_found(sh, req),
+        Err(r) => return r,
     };
-    if let Some(r) = sent_away(sh, name, &here) {
+    if let Some(r) = sent_away(sh, req, name, &here) {
         return r;
     }
     let slot = |of: &str, child: Node| Node::Element { tag: "lyn-slot".into(), attrs: vec![crate::core::Attr::str("data-pe-slot", of)], children: vec![child] };
     // From the page outwards. Each layout is asked after what is in it, as it has that as its `children`
-    let (mut tree, mut inner) = (body, Vec::new());
+    let (mut tree, mut inner, mut live_from) = (body, Vec::new(), here.live_from);
     for (depth, i) in layouts.iter().enumerate().rev() {
         let l = &sh.spec.layouts[*i];
         const PREFIXES: [&str; 8] = ["l", "la", "lb", "lc", "ld", "le", "lf", "lg"];
-        begin(PREFIXES[depth.min(7)], req, grants.clone(), Some(slot(l.name, tree)), given.clone());
-        let made = catch_unwind(AssertUnwindSafe(|| (l.render)(req)));
+        begin(PREFIXES[depth.min(7)], req, grants.clone(), Some(slot(l.name, tree)), given.clone(), live_from);
+        let made = rendered(req, sh.production, l.name, l.render);
         let of = end();
+        live_from = of.live_from;
         tree = match made {
-            Ok(Ok(n)) => n,
-            Ok(Err(r)) => return r,
-            Err(e) => return failed(sh.production, l.name, e),
+            Ok(n) => n,
+            Err(r) => return r,
         };
-        if let Some(r) = sent_away(sh, l.name, &of) {
+        if let Some(r) = sent_away(sh, req, l.name, &of) {
             return r;
         }
         inner.push(of);
@@ -545,12 +587,12 @@ fn root_layout(spec: &Spec, i: usize) -> bool {
 }
 
 /// The answer, when `Page::redirect` said to go elsewhere.
-fn sent_away(sh: &Shared, name: &str, here: &Here) -> Option<Response> {
+fn sent_away(sh: &Shared, req: &Request, name: &str, here: &Here) -> Option<Response> {
     let to = here.redirect.as_ref()?;
     Some(if is_local_redirect(to) {
         Response::redirect(to, 302).unwrap_or_else(|e| Response::text(500, e))
     } else {
-        failed(sh.production, name, Box::new(format!("Page::redirect({:?}) leaves this site: give a path (/...)", to)))
+        failed(req, sh.production, name, Box::new(format!("Page::redirect({:?}) leaves this site: give a path (/...)", to)))
     })
 }
 
@@ -567,7 +609,7 @@ fn scripts_of(islands: &[&'static Comp], flags: &mut FeatureFlags, helpers: &mut
         flags.blocks |= c.features & 1 != 0;
         flags.context |= c.features & 2 != 0;
         flags.server |= c.features & 4 != 0;
-        flags.live |= c.features & 8 != 0;
+        flags.live |= c.features & LIVE != 0;
         flags.call |= c.features & 16 != 0;
         helpers.extend(c.helpers.iter().map(|h| h.to_string()));
         js.push_str(c.js);
@@ -650,14 +692,16 @@ fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, 
     r
 }
 
-fn build_failed(e: &str) -> Response {
-    let mut r = Response::html(
+/// What pages are while the code doesn't build. (`lynrs serve` has said it in the terminal.)
+fn build_failed(req: &Request, e: &str) -> Response {
+    let told = |e: &str| Response::html(
         500,
         format!(
             "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Lyn error</title>\n<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\">\n<style>body{{font-family:system-ui;margin:2rem;background:#0f172a;color:#e2e8f0}}pre{{background:#020617;padding:1rem;border-radius:8px;overflow:auto;white-space:pre-wrap}}</style></head>\n<body><h1>The app doesn't build</h1><pre>{}</pre>\n<script src=\"{}\"></script><script src=\"{}\"></script><script src=\"{}\"></script></body></html>",
             escape_html(e), script_url("lyn.js"), script_url("nav.js"), script_url("hmr.js")
         ),
     );
+    let mut r = if req.may_read_errors() { told(&mask::secrets(e)) } else { plain_error_page(false) };
     let _ = r.set_header("Cache-Control", "no-store");
     r
 }
@@ -665,7 +709,7 @@ fn build_failed(e: &str) -> Response {
 /// The app of `spec` for the project in `dir`.
 pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<(App, Tools), String> {
     let env = Env::load_file(dir.join(".env"));
-    crate::dev::mask::know(&env);
+    mask::know(&env);
     let production = env.is_production();
     if production {
         Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
@@ -895,11 +939,15 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
                 if of_console.is_some_and(|a| a.ability.is_some_and(|x| !s.has(req, x))) {
                     return refuse(Refused { status: 403, message: "Forbidden", retry: 0 }, None, false);
                 }
-                let call = |req: &mut Request| match catch_unwind(AssertUnwindSafe(|| (e.call)(req))) {
-                    Ok(Ok(r) | Err(r)) => r,
-                    Err(x) => {
-                        let _ = failed(s.production, e.name, x);
-                        Response::json_raw(500, r#"{"error":"Internal Server Error"}"#)
+                let call = |req: &mut Request| {
+                    let made = catch_unwind(AssertUnwindSafe(|| (e.call)(req)));
+                    match (made, what_went_wrong_inside()) {
+                        (Ok(Ok(r) | Err(r)), None) => r,
+                        (Ok(Ok(r) | Err(r)), Some((why, _))) => with_why(req, r, &why),
+                        (Err(x), _) => {
+                            let (message, at) = panicked(&format!("{}()", e.name), &*x);
+                            with_why(req, Response::json_raw(500, r#"{"error":"Internal Server Error"}"#), &format!("{}() panicked: {}", e.name, place::told(&message, at.as_ref())))
+                        }
                     }
                 };
                 s.around(&e.guard, e.name, req, &call).unwrap_or_else(|| call(req))
@@ -920,12 +968,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
                 if args.len() > r.params.len() {
                     return Err(RpcError::bad_request(format!("{}() takes {} values", r.name, r.params.len())));
                 }
-                catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| {
-                    let m = x.downcast_ref::<String>().cloned().or_else(|| x.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-                    eprintln!("[lyn] {}() panicked: {}", r.name, m);
-                    note_error(&format!("{}() panicked: {}", r.name, m));
-                    Err(RpcError::internal(format!("{}() panicked: {}", r.name, m)))
-                })
+                catch_unwind(AssertUnwindSafe(|| (r.call)(req, args))).unwrap_or_else(|x| Err(call_panicked(r.name, &*x)))
             };
             if s.inner {
                 // The process that signed the call has checked the rest
@@ -951,7 +994,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     }
     let s = sh.clone();
     app.set_not_found(Arc::new(move |req| match s.build_error() {
-        Some(e) => build_failed(&e),
+        Some(e) => build_failed(req, &e),
         None => not_found(&s, req),
     }));
     let l = live.clone();
@@ -988,12 +1031,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
 fn run_for_console(s: &Shared, a: &'static Admin, req: &Request, args: &Json) -> Result<AdminAnswer, RpcError> {
     // (in production the Console only says that it went wrong)
     fn safely<T>(name: &str, f: impl FnOnce() -> Result<T, RpcError>) -> Result<T, RpcError> {
-        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|e| {
-            let why = format!("{}() panicked: {}", name, panic_text(&*e));
-            eprintln!("[lyn] {}", why);
-            note_error(&why);
-            Err(RpcError::internal(why))
-        })
+        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|e| Err(call_panicked(name, &*e)))
     }
     let here = |name: &str, file: &str| a.name == name && a.file == file;
     // (an endpoint and a server function guard themselves; so does the page, when it calls them where they are)
@@ -1012,7 +1050,14 @@ fn run_for_console(s: &Shared, a: &'static Admin, req: &Request, args: &Json) ->
         }
         s.check(&e.guard, e.name, &r).map_err(|x| RpcError::new(x.status, x.message))?;
         let call = |r: &mut Request| (e.call)(r).unwrap_or_else(|r| r);
-        return safely(a.name, || Ok(AdminAnswer::Response(s.around(&e.guard, e.name, &mut r, &call).unwrap_or_else(|| call(&mut r)))));
+        return safely(a.name, || {
+            let made = s.around(&e.guard, e.name, &mut r, &call).unwrap_or_else(|| call(&mut r));
+            // (as with a function of the Console's own, which it says to the developer only)
+            match what_went_wrong_inside() {
+                Some((why, _)) => Err(RpcError { status: made.status, ..RpcError::internal(why) }),
+                None => Ok(AdminAnswer::Response(made)),
+            }
+        });
     }
     s.check(&a.guard, a.name, req).map_err(|r| RpcError::new(r.status, r.message))?;
     if let Some(r) = s.spec.rpcs.iter().find(|r| here(r.name, r.file)) {
@@ -1201,6 +1246,7 @@ fn render(spec: &'static Spec, path: &str) -> ExitCode {
 
 pub fn main(spec: &'static Spec) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    place::watch(spec.sources, &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     if let Some(c) = args.first().filter(|a| a.starts_with("queue:") || a.starts_with("schedule:")) {
         return command(spec, c, &args[1..]);
     }
@@ -1237,10 +1283,14 @@ pub fn main(spec: &'static Spec) -> ExitCode {
     if let Some(s) = &kept {
         s.renew();
         s.prune_mails();
+        crate::dev::taskruns::tidy(s, &std::env::temp_dir());
     }
     crate::dev::activity::keep_in(kept);
     let app = match build(spec, &dir, hot, value(&args, "--status").map(PathBuf::from), &value(&args, "--build").unwrap_or_default()) {
-        Ok((a, _)) => a,
+        Ok((a, tools)) => {
+            tools.schedule.never_run().iter().for_each(|w| eprintln!("[lyn] {w}"));
+            a
+        }
         Err(e) => {
             eprintln!("[lyn] the app doesn't start: {}", e);
             return ExitCode::FAILURE;
@@ -1261,4 +1311,200 @@ pub fn main(spec: &'static Spec) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::rt;
+    use crate::temp::Temp;
+
+    const OPEN: Guard = Guard { admin: false, auth: false, ability: None, redirect: None, permissions: &[], middleware: &[], rate: None };
+    /// With a password in it, which not even the developer is shown.
+    const WHY: &str = "no answer from redis://app:S3cr/et@1@cache.test in src/boot.rs";
+
+    fn fine() -> Result<Node, Response> {
+        Ok(Node::Text("fine".into()))
+    }
+
+    const fn at(path: &'static str, name: &'static str, render: Render) -> Page {
+        Page { method: "GET", path, name, file: "ui/pages/index.lynrs", render, guard: OPEN, layouts: &[] }
+    }
+
+    static SPEC: Spec = Spec {
+        pages: &[
+            at("/panics", "Panics", |_| panic!("{WHY}")),
+            at("/fails", "Fails", |_| rt::page_result(Err(RpcError::internal(WHY)))),
+            at("/closed", "Closed", |_| rt::page_result(Err(RpcError { user_facing: false, ..RpcError::new(503, WHY) }))),
+            at("/leaves", "Leaves", |_| {
+                rt::Page::redirect("https://other.example/?at=redis://app:S3cr/et@1@cache.test");
+                fine()
+            }),
+            Page { layouts: &[0], ..at("/inside", "Inside", |_| fine()) },
+            Page { layouts: &[1], ..at("/within", "Within", |_| fine()) },
+            Page { guard: Guard { middleware: &["breaks"], ..OPEN }, ..at("/behind", "Behind", |_| fine()) },
+            at("/gone", "Gone", |_| rt::page_result(Err(RpcError::new(410, "Gone since May")))),
+            at("/fine", "Fine", |_| fine()),
+            Page { guard: Guard { rate: Some((2, 60, "")), ..OPEN }, ..at("/limited", "Limited", |_| fine()) },
+        ],
+        endpoints: &[
+            Endpoint { method: "GET", path: "/api/breaks", name: "breaks", file: "ui/api/x.lynrs", call: |_| panic!("{WHY}"), guard: OPEN },
+            Endpoint { method: "GET", path: "/api/fails", name: "fails", file: "ui/api/x.lynrs", call: |_| rt::tried(Err::<Response, _>(RpcError::internal(WHY))), guard: OPEN },
+            Endpoint { method: "GET", path: "/api/refuses", name: "refuses", file: "ui/api/x.lynrs", call: |_| rt::tried(Err::<Response, _>(RpcError::with_data(409, "Taken", object(vec![("left", Json::from(2))])))), guard: OPEN },
+        ],
+        rpcs: &[
+            Rpc { name: "panics", file: "ui/pages/index.lynrs", params: &[], call: |_, _| panic!("{WHY}"), service: "", guard: OPEN },
+            Rpc { name: "fails", file: "ui/pages/index.lynrs", params: &[], call: |_, _| rt::reply_result(Err::<i64, _>(std::io::Error::other(WHY))), service: "", guard: OPEN },
+            Rpc { name: "refuses", file: "ui/pages/index.lynrs", params: &[], call: |_, _| rt::reply_result(Err::<i64, _>("Take another name")), service: "", guard: OPEN },
+        ],
+        admin: &[],
+        permissions: &[],
+        grants: &[],
+        channels: &[],
+        layouts: &[
+            Layout { name: "Outer", file: "ui/pages/layout.lynrs", render: |_| panic!("{WHY}") },
+            Layout { name: "Inner", file: "ui/pages/layout.lynrs", render: |_| rt::page_result(Err(RpcError::internal(WHY))) },
+        ],
+        not_found: Some(|_| panic!("{WHY}")),
+        outer: &[],
+        setup: Some(|s| {
+            s.middleware("breaks", |_, _| panic!("{WHY}"));
+            Ok(())
+        }),
+        sources: &[],
+    };
+
+    /// A visitor: the address that connects, and headers.
+    type Who = (&'static str, &'static [(&'static str, &'static str)]);
+
+    const HERE: &[Who] = &[
+        ("127.0.0.1", &[("Host", "localhost:8080")]),
+        ("::1", &[("Host", "localhost:8080"), ("X-Forwarded-For", "127.0.0.1"), ("Sec-Fetch-Site", "same-origin")]),
+        ("127.0.0.1", &[("Host", "my-app.test")]), // (in LYN_STUDIO_HOSTS)
+        // A sign-in that comes back from its provider
+        ("127.0.0.1", &[("Host", "localhost:8080"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate")]),
+    ];
+    const ELSEWHERE: &[Who] = &[
+        ("192.0.2.7", &[("Host", "localhost:8080")]),
+        ("127.0.0.1", &[("Host", "localhost:8080"), ("X-Forwarded-For", "192.0.2.7")]),
+        ("127.0.0.1", &[("Host", "localhost:8080"), ("Fly-Client-IP", "192.0.2.7")]),
+        ("127.0.0.1", &[("Host", "other.example")]), // (its name leads here)
+        ("127.0.0.1", &[("Host", "localhost:8080"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "no-cors")]),
+    ];
+
+    fn ask(app: &App, (peer, headers): Who, method: &str, path: &str, body: &str) -> Response {
+        let mut r = Request::new(method, path);
+        r.remote_addr = peer.into();
+        for (k, v) in headers {
+            r.set_header(k, *v);
+        }
+        if method == "POST" {
+            r.set_header("Content-Type", "application/json");
+            r.set_header("X-Lyn-Rpc", "1");
+            r.set_header("Authorization", "Bearer 0123456789abcdef"); // (so that it counts wherever it comes from)
+            r.body = body.into();
+        }
+        app.handle(&mut r)
+    }
+
+    /// Whoever has one IPv6 address has a whole network of them, and is one visitor.
+    #[test]
+    fn limits_count_visitors() {
+        let dir = Temp::new("lyn limits");
+        std::fs::write(dir.join("lyn.json"), "{}").unwrap();
+        std::fs::write(dir.join(".env"), "APP_ENV=development\n").unwrap();
+        let app = build(&SPEC, &dir, false, None, "").unwrap().0;
+        let from = |peers: &[&'static str]| -> Vec<u16> { peers.iter().map(|p| ask(&app, (*p, &[("Host", "localhost:8080")]), "GET", "/limited", "").status).collect() };
+        assert_eq!(from(&["192.0.2.1", "192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"]), [200, 200, 429, 200]);
+        assert_eq!(from(&["2001:db8::1", "2001:db8::2", "2001:db8::ffff:1", "2001:db8:0:1::1"]), [200, 200, 429, 200]);
+    }
+
+    /// The plain page of a development server says where to look, and nothing of what went wrong.
+    #[test]
+    fn what_went_wrong_is_for_the_developer() {
+        let dir = Temp::new("lyn errors é");
+        std::fs::write(dir.join("lyn.json"), "{}").unwrap();
+        let app_as = |env: &str| {
+            std::fs::write(dir.join(".env"), format!("APP_KEY=0123456789abcdef0123456789abcdef\nLYN_STUDIO_HOSTS=my-app.test\n{env}\n")).unwrap();
+            build(&SPEC, &dir, false, Some(dir.join("status.txt")), "").unwrap().0
+        };
+        let dev = app_as("APP_ENV=development");
+        let pages = [("/panics", 500, "Panics panicked"), ("/fails", 500, "Fails failed"), ("/closed", 503, "Closed failed"), ("/inside", 500, "Outer panicked"), ("/within", 500, "Inner failed"), ("/behind", 500, "a middleware of Behind panicked"), ("/nowhere", 500, "NotFound panicked")];
+        let plain = plain_error_page(false).body_string();
+        assert!(plain.contains("<h1>Something went wrong</h1>") && plain.contains("in the terminal of the development server, and in a browser on the developer's own computer"));
+        for who in HERE {
+            for (path, status, title) in pages {
+                let r = ask(&dev, *who, "GET", path, "");
+                let page = r.body_string();
+                assert_eq!(r.status, status, "{who:?} {path}");
+                // (a page that is open shows the title over itself)
+                assert!(page.contains(&format!("<title>{title}: no answer from redis://••••••••@cache.test in src/boot.rs</title>")), "{page}");
+                assert!(page.contains(&format!("<h1>{title}</h1>")) && page.contains("no answer from redis://••••••••@cache.test in src/boot.rs") && !page.contains("S3cr"), "{who:?} {path}: {page}");
+            }
+            let r = ask(&dev, *who, "GET", "/leaves", "").body_string();
+            assert!(r.contains("leaves this site: give a path (/...)") && !r.contains("S3cr"), "{r}");
+            for f in ["panics", "fails"] {
+                let r = ask(&dev, *who, "POST", "/_lyn/rpc", &format!(r#"{{"fn":"{f}"}}"#));
+                let why = "no answer from redis://••••••••@cache.test in src/boot.rs";
+                let says = if f == "panics" { format!("panics() panicked: {why}") } else { why.into() };
+                assert_eq!((r.status, r.body_string()), (500, format!(r#"{{"ok":false,"status":500,"error":"{says}"}}"#)), "{who:?}");
+            }
+            let all = ask(&dev, *who, "POST", "/_lyn/rpc", r#"{"batch":[{"fn":"fails"},{"fn":"refuses"}]}"#).body_string();
+            assert!(all.contains("redis://••••••••@cache.test") && all.contains("Take another name"), "{all}");
+            for (path, says) in [("/api/breaks", "breaks() panicked: "), ("/api/fails", "")] {
+                let r = ask(&dev, *who, "GET", path, "");
+                assert_eq!((r.status, r.body_string()), (500, format!(r#"{{"error":"{says}no answer from redis://••••••••@cache.test in src/boot.rs"}}"#)), "{who:?}");
+            }
+        }
+        for who in ELSEWHERE {
+            for (path, status, _) in pages.into_iter().chain([("/leaves", 500, "")]) {
+                let r = ask(&dev, *who, "GET", path, "");
+                assert_eq!((r.status, r.body_string()), (status, plain.clone()), "{who:?} {path}");
+            }
+            for path in ["/api/breaks", "/api/fails"] {
+                let r = ask(&dev, *who, "GET", path, "");
+                assert_eq!((r.status, r.body_string().as_str()), (500, r#"{"error":"Internal Server Error"}"#), "{who:?} {path}");
+            }
+            for call in [r#"{"fn":"panics"}"#, r#"{"fn":"fails"}"#] {
+                let r = ask(&dev, *who, "POST", "/_lyn/rpc", call);
+                assert_eq!((r.status, r.body_string().as_str()), (500, r#"{"ok":false,"status":500,"error":"Internal Server Error"}"#), "{who:?}");
+            }
+            let all = ask(&dev, *who, "POST", "/_lyn/rpc", r#"{"batch":[{"fn":"fails"},{"fn":"refuses"}]}"#).body_string();
+            assert_eq!(all, r#"{"ok":true,"results":[{"ok":false,"status":500,"error":"Internal Server Error"},{"ok":false,"status":422,"error":"Take another name"}]}"#);
+        }
+        // What the app says to its visitors is for all of them
+        for who in HERE.iter().chain(ELSEWHERE) {
+            let r = ask(&dev, *who, "GET", "/gone", "");
+            assert!(r.status == 410 && r.body_string().contains("Gone since May"), "{who:?}");
+            let r = ask(&dev, *who, "GET", "/api/refuses", "");
+            assert_eq!((r.status, r.body_string().as_str()), (409, r#"{"error":"Taken","data":{"left":2}}"#), "{who:?}");
+            assert_eq!(ask(&dev, *who, "GET", "/fine", "").status, 200);
+        }
+
+        // While the code doesn't build, its lines are for the developer too
+        std::fs::write(dir.join("status.txt"), "error\nui/pages/index.lynrs:11: error[E0425]: cannot find value `zero`\n11 |     let x = zero; // redis://app:S3cr/et@1@cache.test\n").unwrap();
+        for (path, status) in [("/fine", 500), ("/nowhere", 500)] {
+            for who in HERE {
+                let r = ask(&dev, *who, "GET", path, "");
+                let page = r.body_string();
+                assert!(r.status == status && page.contains("The app doesn't build") && page.contains("ui/pages/index.lynrs:11: error[E0425]: cannot find value `zero`\n11 |     let x = zero; // redis://••••••••@cache.test"), "{path} {}: {page}", r.status);
+            }
+            for who in ELSEWHERE {
+                let r = ask(&dev, *who, "GET", path, "");
+                assert_eq!((r.status, r.body_string(), r.header("Cache-Control")), (status, plain.clone(), Some("no-store")), "{who:?}");
+            }
+        }
+        std::fs::remove_file(dir.join("status.txt")).unwrap();
+
+        // Production tells nobody, and doesn't say where to look
+        let live = app_as("APP_ENV=production");
+        for who in HERE.iter().chain(ELSEWHERE) {
+            for (path, status, _) in pages {
+                let r = ask(&live, *who, "GET", path, "");
+                let page = r.body_string();
+                assert!(r.status == status && page.contains("Internal Server Error") && !["terminal", "panicked", "failed", "redis", "boot.rs"].iter().any(|w| page.contains(w)), "{who:?} {path}: {page}");
+            }
+            assert_eq!(ask(&live, *who, "POST", "/_lyn/rpc", r#"{"fn":"fails"}"#).body_string(), r#"{"ok":false,"status":500,"error":"Internal Server Error"}"#);
+        }
+    }
 }

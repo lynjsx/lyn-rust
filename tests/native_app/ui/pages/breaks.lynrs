@@ -1,0 +1,107 @@
+// Something fails here at another line for each `?at=`, and the error names it, whatever stands before it.
+use std::collections::BTreeMap;
+
+/// 0, or `n` where that one is to fail: no list here has so many.
+fn off(at: i64, n: usize) -> usize {
+    if at == n as i64 { n } else { 0 }
+}
+
+fn stock_of(at: i64, n: i64) -> Result<i64, String> {
+    if at == n { Err(format!("no stock of {n}")) } else { Ok(n) }
+}
+
+fn number(at: i64, n: i64) -> Result<i64, Box<dyn std::error::Error>> {
+    let text = if at == n { format!("no. {n}") } else { n.to_string() };
+    Ok(text.parse::<i64>()?)
+}
+
+pub fn Row(at: i64) -> Node {
+    let list = vec![1];
+    return (
+        <p
+            class="row"
+        >
+            {list[off(at, 21)]}
+        </p>
+    );
+}
+
+pub fn Count(at: i64) -> Node {
+    let list = vec![1];
+    let mut n = state(0);
+    let last = format!("{} {}", n, list[off(at, 15)]);
+    let sixteenth = off(at, 16);
+    return (
+        <p title={format!("{} {}", n, list[off(at, 17)])}>
+            <button
+                title="a button on
+                    several lines"
+                onClick={|| n += list[sixteenth]}
+            >
+                {last}
+            </button>
+            {if n > 0 {
+                <b>{list[off(at, 19)]}</b>
+            }}
+        </p>
+    );
+}
+
+pub fn Breaks(req: &Request) -> Result<Node, RpcError> {
+    let at: i64 = Page::query("at", 0);
+    let list = vec![1];
+    let first = list[off(at, 11)];
+    let prices: BTreeMap<&str, i64> = [("tea", 3)].into();
+    let price = prices[if off(at, 12) > 0 { "coffee" } else { "tea" }];
+    if at == 13 {
+        return Err(RpcError::internal("nothing is left of 13"));
+    }
+    let stock = stock_of(at, 14)?;
+    return Ok(
+        <main>
+            <h1
+                title="on
+                    several lines"
+            >
+                {first} {price} {stock}
+            </h1>
+            <Row at={at} />
+            <Count at={at} />
+            <p>
+                {list[ // the eighteenth
+                    off(at, 18)
+                ]}
+            </p>
+            <i>{crate::bootstrap::broken(at)}</i>
+            <Calls />
+        </main>
+    );
+}
+
+pub fn break_call(at: i64) -> Result<i64, RpcError> {
+    let list = vec![1];
+    let stock = stock_of(at, 32)?;
+    Ok(list[off(at, 31)] + stock)
+}
+
+pub fn break_number(at: i64) -> Result<i64, Box<dyn std::error::Error>> {
+    number(at, 33)
+}
+
+#[route("GET", "/api/breaks")]
+pub fn break_api(at: i64) -> Result<i64, RpcError> {
+    let list = vec![1];
+    let stock = stock_of(at, 42)?;
+    Ok(list[off(at, 41)] + stock)
+}
+
+pub fn Calls() -> Node {
+    let mut n = state(0);
+    return (
+        <button onClick={|| {
+            if let (Ok(a), Ok(b)) = (break_call(1), break_number(1)) {
+                n = a + b;
+            }
+        }}>{n}</button>
+    );
+}

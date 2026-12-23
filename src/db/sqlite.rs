@@ -3,6 +3,8 @@
 //! commit-deferred table write hooks (for `live()` auto-tracking), and SQL profiler query log.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "sqlite")]
+use std::ffi::{CStr, CString};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -181,7 +183,6 @@ mod ffi {
             arg: *mut c_void,
             errmsg: *mut *mut c_char,
         ) -> c_int;
-        pub fn sqlite3_free(ptr: *mut c_void);
         pub fn sqlite3_prepare_v2(
             db: *mut Sqlite3,
             z_sql: *const c_char,
@@ -222,8 +223,17 @@ mod ffi {
         pub fn sqlite3_last_insert_rowid(db: *mut Sqlite3) -> i64;
     }
 
+    /// What a statement is going to do, one call for each thing: `(user data, what, table, …)`
+    pub type Authorizer = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *const c_char, *const c_char, *const c_char) -> c_int;
+
+    pub const SQLITE_DELETE: c_int = 9;
+    pub const SQLITE_INSERT: c_int = 18;
+    pub const SQLITE_TRANSACTION: c_int = 22;
+    pub const SQLITE_UPDATE: c_int = 23;
+
     unsafe extern "C" {
         pub fn sqlite3_stmt_readonly(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_set_authorizer(db: *mut Sqlite3, ask: Option<Authorizer>, data: *mut c_void) -> c_int;
     }
 
     pub const SQLITE_TRANSIENT: isize = -1;
@@ -232,14 +242,130 @@ mod ffi {
 struct InnerDb {
     #[cfg(feature = "sqlite")]
     raw: *mut ffi::Sqlite3,
+    /// What SQLite says that the statement does which it reads just now
+    #[cfg(feature = "sqlite")]
+    seen: Arc<Mutex<Seen>>,
     tx_depth: usize,
     /// The thread whose transaction is open: nobody else's statements may run until it ends
     tx_owner: Option<std::thread::ThreadId>,
+    /// The tables that were written to in the transaction that is open
     pending_write_tables: Vec<String>,
-    /// What waits for the commit: how deep the transaction was that it came from, and what to do
+    /// What waits for its end: how deep the transaction was that it came from (0 when it doesn't matter how it ends), and
+    /// what to do
     after_commit: Vec<(usize, AfterCommit)>,
     write_hooks: Vec<WriteHook>,
     query_log: Vec<QueryLogEntry>,
+    told: Told,
+}
+
+/// The tables that a statement writes to, and whether it is a `ROLLBACK`.
+#[cfg(feature = "sqlite")]
+#[derive(Default)]
+struct Seen {
+    tables: Vec<String>,
+    rollback: bool,
+}
+
+/// Who is to hear of what happened. They are told when the database is free again, as they may ask it something themselves.
+#[derive(Default)]
+struct Told {
+    hooks: Vec<WriteHook>,
+    tables: Vec<String>,
+    after: Vec<AfterCommit>,
+}
+
+impl Told {
+    fn tell(self) {
+        for table in &self.tables {
+            self.hooks.iter().for_each(|h| h(table));
+        }
+        self.after.into_iter().for_each(run_after);
+    }
+}
+
+/// How far a statement went in its text, and how many rows it changed.
+#[cfg(feature = "sqlite")]
+struct Ran {
+    end: usize,
+    changed: usize,
+}
+
+impl InnerDb {
+    /// Whether a transaction is open, be it one that the app began with SQL of its own.
+    fn is_open(&self) -> bool {
+        #[cfg(feature = "sqlite")]
+        return self.tx_depth > 0 || unsafe { ffi::sqlite3_get_autocommit(self.raw) } == 0;
+        #[cfg(not(feature = "sqlite"))]
+        false
+    }
+
+    /// No transaction is open (any more). After a rollback, what waited for a commit never happens.
+    fn ended(&mut self, committed: bool) {
+        let tables = std::mem::take(&mut self.pending_write_tables);
+        if committed && !tables.is_empty() {
+            self.told.hooks = self.write_hooks.clone();
+            for table in tables {
+                if !self.told.tables.contains(&table) {
+                    self.told.tables.push(table);
+                }
+            }
+        }
+        let after = std::mem::take(&mut self.after_commit);
+        self.told.after.extend(after.into_iter().filter(|a| committed || a.0 == 0).map(|a| a.1));
+    }
+
+    /// Runs the first statement of a text (see `run_locked`). Others hear of the tables that it changed as soon as no
+    /// transaction is open.
+    #[cfg(feature = "sqlite")]
+    fn run(&mut self, sql: &CStr, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Option<Ran>, String> {
+        let raw = self.raw;
+        let total = || unsafe { ffi::sqlite3_total_changes(raw) };
+        let before = total();
+        *self.seen.lock().held() = Seen::default();
+        let end = run_locked(raw, sql, params, read_only, each);
+        let seen = std::mem::take(&mut *self.seen.lock().held());
+        // (`changes` is still that of an earlier statement after one that changes no rows)
+        let wrote = end.is_ok() && total() != before;
+        for table in seen.tables.into_iter().filter(|_| wrote) {
+            if !self.pending_write_tables.contains(&table) {
+                self.pending_write_tables.push(table);
+            }
+        }
+        if !self.is_open() {
+            // (an error can end a transaction too)
+            self.ended(end.is_ok() && !seen.rollback);
+        }
+        Ok(end?.map(|end| Ran { end, changed: if wrote { unsafe { ffi::sqlite3_changes(raw) as usize } } else { 0 } }))
+    }
+
+    /// Runs all statements of a text, up to one that fails: how many ran, how many rows they changed, and what went wrong.
+    #[cfg(feature = "sqlite")]
+    fn run_all(&mut self, sql: &CStr) -> (usize, usize, Option<String>) {
+        let (mut at, mut done, mut changed) = (0, 0, 0);
+        loop {
+            match self.run(&sql[at..], &[], false, &mut |_, _| {}) {
+                Ok(Some(ran)) => (at, done, changed) = (at + ran.end, done + 1, changed + ran.changed),
+                Ok(None) => return (done, changed, None),
+                Err(e) => return (done, changed, Some(e)),
+            }
+        }
+    }
+}
+
+/// SQLite asks whether a statement may do what it is going to do. It always may: this only notes the tables.
+#[cfg(feature = "sqlite")]
+unsafe extern "C" fn note(seen: *mut std::ffi::c_void, what: std::ffi::c_int, name: *const std::ffi::c_char, _: *const std::ffi::c_char, _: *const std::ffi::c_char, _: *const std::ffi::c_char) -> std::ffi::c_int {
+    if !name.is_null() && matches!(what, ffi::SQLITE_DELETE | ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE | ffi::SQLITE_TRANSACTION) {
+        // SAFETY: `InnerDb` has this lock for as long as its connection is open, and SQLite's names end with a zero byte
+        let (seen, name) = unsafe { (&*seen.cast::<Mutex<Seen>>(), CStr::from_ptr(name).to_string_lossy()) };
+        let mut seen = seen.lock().held();
+        if what == ffi::SQLITE_TRANSACTION {
+            seen.rollback |= name == "ROLLBACK";
+        } else if !name.starts_with("sqlite_") {
+            seen.tables.push(name.into_owned());
+        }
+    }
+    ffi::SQLITE_OK
 }
 
 // SAFETY: InnerDb is always accessed exclusively behind a Mutex.
@@ -294,7 +420,6 @@ impl Connection {
 
     #[cfg(feature = "sqlite")]
     pub fn open_sqlite(path: &str, wal: bool) -> Result<Self, String> {
-        use std::ffi::CString;
         if path.contains('\0') {
             return Err("Database path contains NUL byte".to_string());
         }
@@ -304,7 +429,7 @@ impl Connection {
         let rc = unsafe { ffi::sqlite3_open_v2(cpath.as_ptr(), &mut raw, flags, std::ptr::null()) };
         if rc != ffi::SQLITE_OK || raw.is_null() {
             let msg = if !raw.is_null() {
-                let s = unsafe { std::ffi::CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
+                let s = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }
                     .to_string_lossy()
                     .into_owned();
                 unsafe { ffi::sqlite3_close(raw) };
@@ -315,15 +440,19 @@ impl Connection {
             return Err(msg);
         }
 
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        unsafe { ffi::sqlite3_set_authorizer(raw, Some(note), Arc::as_ptr(&seen).cast_mut().cast()) };
         let conn = Self {
             inner: Arc::new(Mutex::new(InnerDb {
                 raw,
+                seen,
                 tx_depth: 0,
                 tx_owner: None,
                 pending_write_tables: Vec::new(),
                 after_commit: Vec::new(),
                 write_hooks: Vec::new(),
                 query_log: Vec::new(),
+                told: Told::default(),
             })),
             free: Arc::new(Condvar::new()),
             path: path.to_string(),
@@ -357,6 +486,17 @@ impl Connection {
         Ok(g)
     }
 
+    /// Does something with the database, and then tells whoever is to hear of it.
+    #[cfg(feature = "sqlite")]
+    fn with<R>(&self, f: impl FnOnce(&mut InnerDb) -> Result<R, String>) -> Result<R, String> {
+        let mut g = self.lock()?;
+        let r = f(&mut g);
+        let told = std::mem::take(&mut g.told);
+        drop(g);
+        told.tell();
+        r
+    }
+
     /// Another connection to the same file, for a long question: the app's own can answer nobody else meanwhile. None when
     /// only the app's sees what it sees: a database in memory, or one with others attached.
     pub(crate) fn aside(&self) -> Option<Self> {
@@ -387,31 +527,12 @@ impl Connection {
     /// Executes one or more SQL statements without parameters (DDL / migrations / scripts).
     #[cfg(feature = "sqlite")]
     pub fn exec(&self, sql: &str) -> Result<(), String> {
-        use std::ffi::CString;
-        if sql.contains('\0') {
-            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
-        }
-        let csql = CString::new(sql).map_err(|_| "Invalid SQL string")?;
-        let start = Instant::now();
-        let mut guard = self.lock()?;
-        let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
-        let rc = unsafe { ffi::sqlite3_exec(guard.raw, csql.as_ptr(), None, std::ptr::null_mut(), &mut errmsg) };
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, &[], elapsed, 0);
-        if rc != ffi::SQLITE_OK {
-            let msg = if !errmsg.is_null() {
-                let s = unsafe { std::ffi::CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
-                unsafe { ffi::sqlite3_free(errmsg as *mut std::ffi::c_void) };
-                s
-            } else {
-                format!("sqlite3_exec failed ({})", rc)
-            };
-            return Err(msg);
-        }
-        let told = written(&mut guard, sql);
-        drop(guard); // (what is told may ask the database itself)
-        tell(told);
-        Ok(())
+        let (text, start) = (as_sqlite_reads(sql)?, Instant::now());
+        self.with(|g| {
+            let (_, _, problem) = g.run_all(&text);
+            record_log(g, sql, &[], millis(start), 0);
+            problem.map_or(Ok(()), Err)
+        })
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -422,15 +543,13 @@ impl Connection {
     /// Runs a parameterized query returning rows (`Vec<Row>`). Rejects NUL bytes in SQL (H-22).
     #[cfg(feature = "sqlite")]
     pub fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, String> {
-        if sql.contains('\0') {
-            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
-        }
-        let start = Instant::now();
-        let mut guard = self.lock()?;
-        let rows = query_locked(guard.raw, sql, params)?;
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, params, elapsed, rows.len());
-        Ok(rows)
+        let (text, start) = (as_sqlite_reads(sql)?, Instant::now());
+        self.with(|g| {
+            let mut rows = Vec::new();
+            g.run(&text, params, false, &mut |names, values| rows.push(names.iter().cloned().zip(values).collect::<Row>()))?.ok_or(NO_STATEMENT)?;
+            record_log(g, sql, params, millis(start), rows.len());
+            Ok(rows)
+        })
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -455,74 +574,52 @@ impl Connection {
                 Self::set(self.0, c"PRAGMA query_only = OFF");
             }
         }
-        if sql.contains('\0') {
-            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
-        }
-        let start = Instant::now();
-        let mut guard = self.lock()?;
-        let (mut rows, mut count) = (Vec::new(), 0usize);
-        {
-            let _off = read_only.then(|| QueryOnly(guard.raw));
-            if read_only && !QueryOnly::set(guard.raw, c"PRAGMA query_only = ON") {
-                return Err("The database can't be made read-only".to_string());
-            }
-            run_locked(guard.raw, sql, params, read_only, &mut |names, values| {
-                count += 1;
-                if rows.len() < keep {
-                    rows.push(Json::from_pairs(names.iter().map(String::as_str).zip(values.iter().map(shown))));
+        let (text, start) = (as_sqlite_reads(sql)?, Instant::now());
+        self.with(|g| {
+            let (mut rows, mut count) = (Vec::new(), 0usize);
+            {
+                let _off = read_only.then(|| QueryOnly(g.raw));
+                if read_only && !QueryOnly::set(g.raw, c"PRAGMA query_only = ON") {
+                    return Err("The database can't be made read-only".to_string());
                 }
-            })?
-            .ok_or(NO_STATEMENT)?;
-        }
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, params, elapsed, count);
-        Ok((rows, count))
+                g.run(&text, params, read_only, &mut |names, values| {
+                    count += 1;
+                    if rows.len() < keep {
+                        rows.push(Json::from_pairs(names.iter().map(String::as_str).zip(values.iter().map(shown))));
+                    }
+                })?
+                .ok_or(NO_STATEMENT)?;
+            }
+            record_log(g, sql, params, millis(start), count);
+            Ok((rows, count))
+        })
     }
 
     /// Runs the statements that a person wrote, one after another, and gives how many rows they changed. A transaction that
     /// they leave open is rolled back, which is an error: everything the app writes later would be in it.
     #[cfg(feature = "sqlite")]
     pub(crate) fn run_script(&self, sql: &str) -> Result<usize, String> {
-        if sql.contains('\0') {
-            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
-        }
-        let start = Instant::now();
-        let mut guard = self.lock()?;
-        let raw = guard.raw;
-        let in_transaction = || unsafe { ffi::sqlite3_get_autocommit(raw) } == 0;
-        let was_open = in_transaction();
-        let (mut at, mut done, mut changed, mut told) = (0, 0, 0, Vec::new());
-        let mut result = loop {
-            let before = unsafe { ffi::sqlite3_total_changes(raw) };
-            match run_locked(raw, &sql[at..], &[], false, &mut |_, _| {}) {
-                Ok(Some(end)) => {
-                    // (`changes` is still that of an earlier statement after one that changes no rows)
-                    if unsafe { ffi::sqlite3_total_changes(raw) } != before {
-                        changed += unsafe { ffi::sqlite3_changes(raw) } as usize;
-                    }
-                    told.extend(written(&mut guard, sql[at..at + end].trim_start()));
-                    (at, done) = (at + end, done + 1);
-                }
-                Ok(None) if done == 0 => break Err(NO_STATEMENT.to_string()),
-                Ok(None) => break Ok(changed),
-                Err(e) if done == 0 => break Err(e),
-                Err(e) => break Err(format!("Statement {}: {}", done + 1, e)),
+        let (text, start) = (as_sqlite_reads(sql)?, Instant::now());
+        self.with(|g| {
+            let was_open = g.is_open();
+            let (done, changed, problem) = g.run_all(&text);
+            let mut result = match problem {
+                Some(e) if done > 0 => Err(format!("Statement {}: {}", done + 1, e)),
+                Some(e) => Err(e),
+                None if done == 0 => Err(NO_STATEMENT.to_string()),
+                None => Ok(changed),
+            };
+            if g.is_open() && !was_open {
+                // (when it fails too, what went wrong before is still what to say)
+                let _ = g.run(c"ROLLBACK", &[], false, &mut |_, _| {});
+                result = Err(match result {
+                    Ok(_) => "The transaction was still open at the end, so it was rolled back: write its COMMIT too".to_string(),
+                    Err(e) => format!("{e} (its transaction was rolled back)"),
+                });
             }
-        };
-        if in_transaction() && !was_open {
-            // (when it fails too, what went wrong before is still what to say)
-            let _ = query_locked(raw, "ROLLBACK", &[]);
-            told.clear();
-            result = Err(match result {
-                Ok(_) => "The transaction was still open at the end, so it was rolled back: write its COMMIT too".to_string(),
-                Err(e) => format!("{e} (its transaction was rolled back)"),
-            });
-        }
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, &[], elapsed, changed);
-        drop(guard);
-        told.into_iter().for_each(|t| tell(Some(t)));
-        result
+            record_log(g, sql, &[], millis(start), changed);
+            result
+        })
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -553,20 +650,13 @@ impl Connection {
     /// Runs a parameterized INSERT/UPDATE/DELETE returning `(changes, last_insert_rowid)`.
     #[cfg(feature = "sqlite")]
     pub fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<(usize, i64), String> {
-        if sql.contains('\0') {
-            return Err("SQL contains forbidden NUL byte (H-22)".to_string());
-        }
-        let start = Instant::now();
-        let mut guard = self.lock()?;
-        let _ = query_locked(guard.raw, sql, params)?;
-        let changes = unsafe { ffi::sqlite3_changes(guard.raw) } as usize;
-        let last_id = unsafe { ffi::sqlite3_last_insert_rowid(guard.raw) };
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        record_log(&mut guard, sql, params, elapsed, changes);
-        let told = written(&mut guard, sql);
-        drop(guard);
-        tell(told);
-        Ok((changes, last_id))
+        let (text, start) = (as_sqlite_reads(sql)?, Instant::now());
+        self.with(|g| {
+            let ran = g.run(&text, params, false, &mut |_, _| {})?.ok_or(NO_STATEMENT)?;
+            let last_id = unsafe { ffi::sqlite3_last_insert_rowid(g.raw) };
+            record_log(g, sql, params, millis(start), ran.changed);
+            Ok((ran.changed, last_id))
+        })
     }
 
     #[cfg(not(feature = "sqlite"))]
@@ -640,15 +730,7 @@ impl Connection {
         };
         self.exec(&commit_sql)?;
         open.done = true;
-        let (hooks, tables, after) = self.end_transaction(depth, true);
-        for t in &tables {
-            for h in &hooks {
-                h(t);
-            }
-        }
-        for f in after {
-            run_after(f);
-        }
+        self.end_transaction(depth, true);
         Ok(val)
     }
 
@@ -657,8 +739,8 @@ impl Connection {
     /// that asked. A panic in it is logged, as the data is saved already.
     pub fn after_commit(&self, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
         let mut g = self.lock()?;
-        if g.tx_depth > 0 {
-            let depth = g.tx_depth;
+        if g.is_open() {
+            let depth = g.tx_depth.max(1);
             g.after_commit.push((depth, Box::new(f)));
             return Ok(());
         }
@@ -667,27 +749,37 @@ impl Connection {
         Ok(())
     }
 
-    /// Leaves a transaction; after the outermost, other threads may go on. What to do when it was committed: the write hooks
-    /// with their tables, and what waited for it.
-    fn end_transaction(&self, depth: usize, committed: bool) -> (Vec<WriteHook>, Vec<String>, Vec<AfterCommit>) {
+    /// Does something once this thread has no transaction open here, however that ended: at once without one.
+    pub(crate) fn when_free(&self, f: impl FnOnce() + Send + 'static) {
+        let mut g = self.inner.lock().held();
+        // (another thread's: whatever `f` runs here waits for its end)
+        if g.is_open() && g.tx_owner.is_none_or(|o| o == std::thread::current().id()) {
+            g.after_commit.push((0, Box::new(f)));
+            return;
+        }
+        drop(g);
+        f();
+    }
+
+    /// Leaves a transaction. After the outermost, other threads may go on, and whoever waited for its end is told.
+    fn end_transaction(&self, depth: usize, committed: bool) {
         let mut g = self.inner.lock().held();
         g.tx_depth = depth;
         if committed {
             // (from here on it goes with the transaction around it)
-            g.after_commit.iter_mut().for_each(|a| a.0 = a.0.min(depth));
+            g.after_commit.iter_mut().for_each(|a| a.0 = a.0.min(depth.max(1)));
         } else {
             g.after_commit.retain(|a| a.0 <= depth);
         }
         if depth > 0 {
-            return Default::default();
+            return;
         }
-        let tables = std::mem::take(&mut g.pending_write_tables);
-        let hooks = if committed && !tables.is_empty() { g.write_hooks.clone() } else { Vec::new() };
-        let after = std::mem::take(&mut g.after_commit).into_iter().map(|a| a.1).collect();
+        g.ended(committed);
         g.tx_owner = None;
+        let told = std::mem::take(&mut g.told);
         drop(g);
         self.free.notify_all();
-        (hooks, tables, after)
+        told.tell();
     }
 
     /// The columns of a table: `name`, `type`, `nullable`, `default`, `pk`. None when there is no such table.
@@ -758,68 +850,15 @@ fn record_log(guard: &mut InnerDb, sql: &str, params: &[SqlValue], duration_ms: 
     guard.query_log.push(entry);
 }
 
-/// The hooks to run now for a statement that wrote to a table. In a transaction they wait for its end.
+/// A text as SQLite reads it: up to a zero byte. With one in the middle it would run half of it.
 #[cfg(feature = "sqlite")]
-fn written(guard: &mut InnerDb, sql: &str) -> Option<(Vec<WriteHook>, String)> {
-    let table = extract_mutated_table(sql)?;
-    if guard.tx_depth == 0 {
-        return Some((guard.write_hooks.clone(), table));
-    }
-    if !guard.pending_write_tables.contains(&table) {
-        guard.pending_write_tables.push(table);
-    }
-    None
+fn as_sqlite_reads(sql: &str) -> Result<CString, String> {
+    CString::new(sql).map_err(|_| "SQL contains forbidden NUL byte (H-22)".to_string())
 }
 
 #[cfg(feature = "sqlite")]
-fn tell(told: Option<(Vec<WriteHook>, String)>) {
-    if let Some((hooks, table)) = told {
-        hooks.iter().for_each(|h| h(&table));
-    }
-}
-
-#[cfg(feature = "sqlite")]
-fn extract_mutated_table(sql: &str) -> Option<String> {
-    let tokens: Vec<&str> = sql.split_whitespace().collect();
-    if tokens.len() < 2 {
-        return None;
-    }
-    let first = tokens[0].to_ascii_uppercase();
-    let candidate = match first.as_str() {
-        "INSERT" => {
-            let idx = tokens.iter().position(|t| t.eq_ignore_ascii_case("INTO"))?;
-            tokens.get(idx + 1)?
-        }
-        "UPDATE" => {
-            if tokens.get(1)?.eq_ignore_ascii_case("OR") {
-                tokens.get(3)?
-            } else {
-                tokens.get(1)?
-            }
-        }
-        "DELETE" => {
-            let idx = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM"))?;
-            tokens.get(idx + 1)?
-        }
-        _ => return None,
-    };
-    let clean = candidate
-        .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | '('))
-        .split('(')
-        .next()
-        .unwrap_or("");
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
-    }
-}
-
-#[cfg(feature = "sqlite")]
-fn query_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, String> {
-    let mut rows = Vec::new();
-    run_locked(raw, sql, params, false, &mut |names, values| rows.push(names.iter().cloned().zip(values).collect::<Row>()))?.ok_or(NO_STATEMENT)?;
-    Ok(rows)
+fn millis(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
 }
 
 #[cfg(feature = "sqlite")]
@@ -848,20 +887,13 @@ fn length(bytes: usize) -> Result<std::ffi::c_int, String> {
 /// `read_only`: refuses one that SQLite says can change the database. Gives where the statement ends, or `None` when there
 /// is only space and comments.
 #[cfg(feature = "sqlite")]
-fn run_locked(raw: *mut ffi::Sqlite3, sql: &str, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Option<usize>, String> {
-    use std::ffi::{c_char, c_int, c_void, CStr};
+fn run_locked(raw: *mut ffi::Sqlite3, sql: &CStr, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Option<usize>, String> {
+    use std::ffi::{c_char, c_int, c_void};
 
     let mut stmt: *mut ffi::Sqlite3Stmt = std::ptr::null_mut();
     let mut tail: *const c_char = std::ptr::null();
-    let rc = unsafe {
-        ffi::sqlite3_prepare_v2(
-            raw,
-            sql.as_ptr() as *const c_char,
-            length(sql.len())?,
-            &mut stmt,
-            &mut tail,
-        )
-    };
+    // (-1: up to its zero byte. With a length, SQLite would copy all that is left of a script for each of its statements)
+    let rc = unsafe { ffi::sqlite3_prepare_v2(raw, sql.as_ptr(), -1, &mut stmt, &mut tail) };
     if rc == ffi::SQLITE_OK && stmt.is_null() {
         return Ok(None);
     }
@@ -1085,7 +1117,7 @@ mod tests {
         assert_eq!(db.run_script("CREATE TABLE t (n INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);\n -- ü; more\n INSERT INTO t VALUES (3); /* é */ CREATE TABLE u (a); UPDATE t SET n = 9 WHERE n = 8;\n-- end"), Ok(3));
         assert_eq!((count(), db.list_tables().unwrap()), (3, vec!["t".to_string(), "u".to_string()]));
         assert_eq!((db.run_script("CREATE TABLE v (a)"), db.run_script("SELECT 1; SELECT 2")), (Ok(0), Ok(0)));
-        assert_eq!(*told.lock().held(), ["t", "t"]);
+        assert_eq!(*told.lock().held(), ["t"], "once for all of the script");
 
         // It stops at the first that fails, and says which one
         let e = db.run_script("INSERT INTO t VALUES (4); INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)").unwrap_err();
@@ -1104,7 +1136,7 @@ mod tests {
             let e = db.run_script(open).unwrap_err();
             assert!(e.contains("rolled back"), "{open}: {e}");
             assert_eq!(count(), 3, "{open}");
-            db.transaction(true, |c| c.execute("UPDATE u SET a = 1", &[])).unwrap_or_else(|e| panic!("after {open}: {e}"));
+            db.transaction(true, |c| c.execute("INSERT INTO u VALUES (1)", &[])).unwrap_or_else(|e| panic!("after {open}: {e}"));
         }
         assert_eq!(*told.lock().held(), ["u"; 4], "nobody is told of what was rolled back");
         // (but one that the app itself had open is the app's)
@@ -1112,6 +1144,121 @@ mod tests {
         assert_eq!(db.run_script("DELETE FROM t"), Ok(3));
         db.exec("ROLLBACK").unwrap();
         assert_eq!(count(), 3);
+    }
+
+    type Way = (&'static str, fn(&Connection, &str) -> bool);
+
+    /// Everything that runs a statement.
+    const WAYS: [Way; 5] = [
+        ("exec", |db, sql| db.exec(sql).is_ok()),
+        ("execute", |db, sql| db.execute(sql, &[]).is_ok()),
+        ("query", |db, sql| db.query(sql, &[]).is_ok()),
+        ("query_json", |db, sql| db.query_json(sql, &[], 10, false).is_ok()),
+        ("run_script", |db, sql| db.run_script(sql).is_ok()),
+    ];
+
+    fn who_hears(db: &Connection) -> impl Fn() -> Vec<String> {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        db.add_write_hook(Arc::new(move |table| t.lock().held().push(table.to_string())));
+        move || {
+            let mut all = std::mem::take(&mut *told.lock().held());
+            all.sort();
+            all
+        }
+    }
+
+    /// Whoever watches a table hears of each statement that changed a row of it, however it is written.
+    #[test]
+    fn which_tables_a_statement_changed() {
+        for (way, run) in WAYS {
+            let db = Connection::open_memory().unwrap();
+            db.exec(
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT);
+                 CREATE TABLE lines (id INTEGER PRIMARY KEY, of_order INTEGER REFERENCES orders ON DELETE CASCADE);
+                 CREATE TABLE \"a table\" (k TEXT PRIMARY KEY) WITHOUT ROWID;
+                 CREATE TABLE log (what TEXT);
+                 CREATE TRIGGER noted AFTER UPDATE ON orders BEGIN INSERT INTO log VALUES (new.item); END",
+            )
+            .unwrap();
+            let heard = who_hears(&db);
+            for (sql, works, tables) in [
+                ("INSERT INTO orders (id, item) VALUES (1, 'DELETE FROM lines')", true, &["orders"][..]),
+                ("insert into main.ORDERS (id) values (7), (8) returning id", true, &["orders"]),
+                // (the lines of the order that was there go with it)
+                ("REPLACE INTO \"orders\" (id, item) VALUES (7, 'b')", true, &["lines", "orders"]),
+                ("/* first */ -- INSERT\n INSERT INTO [lines] (of_order) VALUES (7);", true, &["lines"]),
+                ("WITH x AS (SELECT 'k' AS k) INSERT INTO `a table` SELECT k FROM x", true, &["a table"]),
+                ("DELETE FROM \"a table\";", true, &["a table"]),
+                ("UPDATE orders SET item = 'c' WHERE id = 7", true, &["log", "orders"]),
+                ("DELETE FROM orders WHERE id = 7", true, &["lines", "orders"]),
+                // Nothing changed
+                ("INSERT OR IGNORE INTO orders (id) VALUES (8)", true, &[]),
+                ("UPDATE orders SET item = 'd' WHERE id = 700", true, &[]),
+                ("SELECT * FROM orders", true, &[]),
+                ("CREATE TABLE more (a)", true, &[]),
+                ("DROP TABLE more", true, &[]),
+                ("INSERT INTO orders (id) VALUES (9), (9)", false, &[]),
+                ("INSERT INTO nowhere VALUES (1)", false, &[]),
+                ("DELETE FROM orders;", true, &["lines", "orders"]),
+            ] {
+                assert_eq!((run(&db, sql), heard()), (works, tables.iter().map(|t| t.to_string()).collect()), "{way}: {sql}");
+            }
+            assert_eq!(db.scalar_int("SELECT COUNT(*) FROM orders", &[]), Ok(0), "{way}");
+        }
+        // Of a text with many statements, what was done before one that fails
+        let db = Connection::open_memory().unwrap();
+        let heard = who_hears(&db);
+        db.exec("CREATE TABLE a (n UNIQUE); CREATE TABLE b (n); INSERT INTO a VALUES (1); INSERT INTO b VALUES (1); INSERT INTO a VALUES (2)").unwrap();
+        assert_eq!(heard(), ["a", "b"]);
+        assert!(db.exec("DELETE FROM b; INSERT INTO a VALUES (2)").unwrap_err().contains("UNIQUE"));
+        assert_eq!(heard(), ["b"]);
+        assert_eq!((db.exec(""), db.exec("-- nothing")), (Ok(()), Ok(())));
+    }
+
+    /// A transaction that the app began with SQL of its own counts too: nobody hears of a write before its end, nor of one
+    /// that was rolled back, and what waits for the commit goes the same way.
+    #[test]
+    fn a_transaction_begun_by_hand() {
+        // (a person's script ends its transactions itself)
+        for (way, run) in WAYS.into_iter().filter(|w| w.0 != "run_script") {
+            let db = Connection::open_memory().unwrap();
+            db.exec("CREATE TABLE t (n INTEGER PRIMARY KEY); INSERT INTO t VALUES (0)").unwrap();
+            let heard = who_hears(&db);
+            for (statements, kept) in [
+                ("BEGIN; INSERT INTO t VALUES (1); COMMIT", true),
+                ("BEGIN IMMEDIATE; INSERT INTO t VALUES (2); SELECT 1; END TRANSACTION", true),
+                ("SAVEPOINT a; INSERT INTO t VALUES (3); RELEASE a", true),
+                ("BEGIN; INSERT INTO t VALUES (4); ROLLBACK", false),
+                ("BEGIN; INSERT INTO t VALUES (4); /* COMMIT */ ROLLBACK TRANSACTION;", false),
+                ("BEGIN; INSERT INTO t VALUES (5); SAVEPOINT a; INSERT INTO t VALUES (6); ROLLBACK TO a; COMMIT", true),
+                // An error that leaves it open, and one that ends it
+                ("BEGIN; INSERT INTO t VALUES (7); INSERT INTO t VALUES (0); COMMIT", true),
+                ("BEGIN; INSERT INTO t VALUES (8); INSERT OR ROLLBACK INTO t VALUES (0)", false),
+            ] {
+                let later = Arc::new(Mutex::new(0));
+                let all: Vec<&str> = statements.split(';').collect();
+                for (i, sql) in all.iter().enumerate() {
+                    assert_eq!((heard(), *later.lock().held()), (vec![], 0), "{way}, before {sql} of {statements}");
+                    if run(&db, sql) && i == 1 {
+                        let later = later.clone();
+                        db.after_commit(move || *later.lock().held() += 1).unwrap();
+                    }
+                }
+                assert!(!db.is_left_open(), "{way}: {statements}");
+                let n = usize::from(kept);
+                assert_eq!((heard(), *later.lock().held()), (vec!["t".to_string(); n], n), "{way}: {statements}");
+                // (what was rolled back isn't told later either)
+                db.exec("SELECT 1").unwrap();
+                assert_eq!((heard(), *later.lock().held()), (vec![], n), "{way}: {statements}");
+            }
+        }
+        // The same in one text
+        let db = Connection::open_memory().unwrap();
+        let heard = who_hears(&db);
+        db.exec("CREATE TABLE t (n); BEGIN; INSERT INTO t VALUES (1); COMMIT; BEGIN; DELETE FROM t; ROLLBACK").unwrap();
+        assert_eq!((heard(), db.scalar_int("SELECT COUNT(*) FROM t", &[])), (vec!["t".to_string()], Ok(1)));
+        assert_eq!((db.run_script("BEGIN; DELETE FROM t; COMMIT"), heard()), (Ok(1), vec!["t".to_string()]));
     }
 
     /// A hook that asks the database must not wait for the statement that it is told about.

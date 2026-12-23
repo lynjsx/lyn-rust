@@ -252,7 +252,7 @@ Lines may start with `export`, values may be quoted, `#` starts a comment, and `
 
 | Variable | Used for |
 | --- | --- |
-| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes) |
+| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes). An empty one counts as not there |
 | `APP_KEY` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it. Its older name `APP_SECRET` works too |
 | `APP_NAME` | The same as `name` in `lyn.json`, which counts first |
 | `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too. It counts before `port` in `lyn.json` |

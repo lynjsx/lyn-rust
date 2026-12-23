@@ -77,7 +77,8 @@ impl Studio {
 
     pub(super) fn schedules(&self) -> Answer {
         let runs = self.runs.as_ref().ok_or_else(unknown)?;
-        let (tasks, known) = (runs.schedule.tasks(), runs.store.runs());
+        // (a run of this server is noted as ended before it can run again here: until then it shows as running)
+        let (busy, tasks, known) = (runs.busy(), runs.schedule.tasks(), runs.store.runs());
         let keys = crate::dev::activity::task_keys(tasks.iter().map(|t| t.name.as_str()));
         let list = tasks.iter().zip(&keys).enumerate().map(|(i, (t, key))| {
             let run = known.get(key).cloned().unwrap_or_default();
@@ -92,7 +93,7 @@ impl Studio {
                 ("timezone", Json::from("UTC")),
                 ("problem", text(t.expression.problem.as_deref())),
                 ("nextRun", t.expression.next_run(now_unix()).map_or(Json::Null, |n| Json::Int(n as i64))),
-                ("running", if crate::dev::lock::THERE { Json::Bool(run.running) } else { Json::Null }),
+                ("running", if crate::dev::lock::THERE { Json::Bool(run.running || busy.contains(key)) } else { Json::Null }),
                 ("lastRun", last),
             ])
         });

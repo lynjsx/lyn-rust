@@ -122,13 +122,13 @@ Several are separated by commas, and a range is written as `10.0.0.0/8`. In the 
 | | Development | Production |
 | --- | --- | --- |
 | Studio, `/_lyn/hmr` | On, for this computer | 404 |
-| Errors in a page | The message | `500 Internal Server Error` |
-| Errors in a server function that aren't for the visitor | The message | `Internal Server Error` |
+| Errors in a page | The message, the file and the line, for this computer | `500 Internal Server Error` |
+| Errors in a server function or an endpoint that aren't for the visitor | The same | `Internal Server Error` |
 | `APP_KEY` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
 | Admin console | Open on this computer | 403 until there is a [password](admin.md#signing-in) |
 | Session cookie of `AuthManager` | `Secure` when the request is HTTPS | Always `Secure`, so signing in over plain HTTP doesn't work. `SESSION_SECURE_COOKIE=false` changes that, for a trial on your own network |
 
-The message and the place of every panic are in the program's output in both, so `journalctl -u shop` shows them.
+The message and the place of every such error are in the program's output in both, so `journalctl -u shop` shows them.
 
 ## Static files
 

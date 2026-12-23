@@ -77,16 +77,13 @@ impl Env {
     /// Explicit production detection (H-02): checks `LYN_ENV` first, then `APP_ENV`, for `production` or `prod`.
     /// Note: setting `LYN_ENV=staging` overrides `APP_ENV=production`, matching Lyn PHP's `Env::isProduction()`.
     pub fn is_production(&self) -> bool {
-        if let Some(lyn_env) = self.get("LYN_ENV") {
-            let trimmed = lyn_env.trim();
-            if !trimmed.is_empty() {
-                return is_production_value(trimmed);
-            }
-        }
-        if let Some(app_env) = self.get("APP_ENV") {
-            return is_production_value(app_env.trim());
-        }
-        false
+        self.is_production_beside(|key| std::env::var(key).ok())
+    }
+
+    fn is_production_beside(&self, process: impl Fn(&str) -> Option<String>) -> bool {
+        // (an empty one says nothing: that of the process doesn't hide the one in the file)
+        let said = |key: &str| process(key).into_iter().chain(self.vars.get(key).cloned()).find(|v| !v.trim().is_empty());
+        said("LYN_ENV").or_else(|| said("APP_ENV")).is_some_and(|v| is_production_value(v.trim()))
     }
 
     /// Checks process environment only for production mode (H-02).
@@ -353,6 +350,27 @@ DB_URL="sqlite://${APP_NAME}.db"
         assert!(!is_production_value("staging"));
         assert!(Env::check_secret("short", true).is_err());
         assert!(Env::check_secret("0123456789abcdef0123456789abcdef", true).is_ok());
+        // Where the process and the file differ, an empty variable is none
+        for (process, file, production) in [
+            ("", "", false),
+            ("", "LYN_ENV=production", true),
+            ("LYN_ENV=", "LYN_ENV=production", true),
+            ("LYN_ENV=", "APP_ENV=production", true),
+            ("LYN_ENV= ", "LYN_ENV=\nAPP_ENV=Prod", true),
+            ("APP_ENV=", "APP_ENV=production", true),
+            ("LYN_ENV=staging", "LYN_ENV=production\nAPP_ENV=production", false),
+            ("APP_ENV=production", "LYN_ENV=staging", false),
+            ("APP_ENV=development", "APP_ENV=production", false),
+            ("APP_ENV=production", "APP_ENV=development", true),
+        ] {
+            let read = |text: &str| {
+                let mut e = Env::new();
+                e.parse_str(text);
+                e
+            };
+            let of_process = read(process);
+            assert_eq!(read(file).is_production_beside(|k| of_process.get_local(k).map(str::to_string)), production, "{process:?} beside {file:?}");
+        }
     }
 
     #[test]

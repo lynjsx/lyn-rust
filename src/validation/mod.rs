@@ -134,7 +134,7 @@ fn check_rule(
             if let Some(v) = val {
                 let ok = match v {
                     Json::Int(_) => true,
-                    Json::Str(s) => s.trim().parse::<i64>().is_ok(),
+                    Json::Str(s) => s.trim_matches(' ').parse::<i64>().is_ok(),
                     _ => false,
                 };
                 if !ok {
@@ -170,21 +170,13 @@ fn check_rule(
             }
         }
         "email" => {
-            if let Some(Json::Str(s)) = val {
-                let ok = s.contains('@')
-                    && !s.contains(char::is_whitespace)
-                    && s.split('@').nth(1).map(|d| d.contains('.')).unwrap_or(false);
-                if !ok {
-                    return Err(format!("The {} field must be a valid email address.", field));
-                }
-            } else if val.is_some() {
+            if val.is_some_and(|v| !v.as_str().is_some_and(is_email)) {
                 return Err(format!("The {} field must be a valid email address.", field));
             }
         }
         "url" => {
             if let Some(Json::Str(s)) = val {
-                let ok = s.starts_with("http://") || s.starts_with("https://");
-                if !ok {
+                if !is_url(s) {
                     return Err(format!("The {} field must be a valid http(s) URL.", field));
                 }
             } else if val.is_some() {
@@ -261,29 +253,24 @@ fn check_rule(
                 }
             }
         }
+        // (a list or an object isn't made of letters, whatever is in it)
         "alpha" => {
-            if let Some(Json::Str(s)) = val {
-                if !s.chars().all(|c| c.is_alphabetic()) {
-                    return Err(format!("The {} field must only contain letters.", field));
-                }
+            if val.is_some_and(|v| !v.as_str().is_some_and(|s| s.chars().all(char::is_alphabetic))) {
+                return Err(format!("The {} field must only contain letters.", field));
             }
         }
         "alpha_num" => {
-            if let Some(Json::Str(s)) = val {
-                if !s.chars().all(|c| c.is_alphanumeric()) {
-                    return Err(format!("The {} field must only contain letters and numbers.", field));
-                }
+            if val.is_some_and(|v| !v.as_str().is_some_and(|s| s.chars().all(char::is_alphanumeric))) {
+                return Err(format!("The {} field must only contain letters and numbers.", field));
             }
         }
         "uuid" => {
-            if let Some(Json::Str(s)) = val {
+            let is_uuid = |s: &str| {
                 let parts: Vec<&str> = s.split('-').collect();
-                let ok = parts.len() == 5
-                    && parts.iter().map(|p| p.len()).collect::<Vec<_>>() == vec![8, 4, 4, 4, 12]
-                    && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()));
-                if !ok {
-                    return Err(format!("The {} field must be a valid UUID.", field));
-                }
+                parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+            };
+            if val.is_some_and(|v| !v.as_str().is_some_and(is_uuid)) {
+                return Err(format!("The {} field must be a valid UUID.", field));
             }
         }
         "confirmed" => {
@@ -300,13 +287,27 @@ fn check_rule(
     Ok(())
 }
 
+/// A number: neither "NaN", which is under no maximum and above no minimum, nor one without an end.
 fn extract_number(v: &Json) -> Option<f64> {
     match v {
         Json::Int(i) => Some(*i as f64),
         Json::Float(f) => Some(*f),
-        Json::Str(s) => s.trim().parse::<f64>().ok(),
+        Json::Str(s) => s.trim_matches(' ').parse::<f64>().ok(),
         _ => None,
     }
+    .filter(|n| n.is_finite())
+}
+
+/// One email address. Letters of every alphabet will do, but nothing that begins another address, a name or a header.
+pub(crate) fn is_email(s: &str) -> bool {
+    s.len() <= 254
+        && !s.contains(|c: char| c.is_whitespace() || c.is_control() || "<>,;:\"()[]\\".contains(c))
+        && s.split_once('@').is_some_and(|(who, at)| !who.is_empty() && !at.contains('@') && at.contains('.') && at.split('.').all(|part| !part.is_empty()))
+}
+
+/// An address on the web, with a host in it.
+fn is_url(s: &str) -> bool {
+    s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")).is_some_and(|s| !s.is_empty() && !s.starts_with(['/', '?', '#', ':', '@'])) && !s.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
 fn measure_len(v: &Json) -> usize {
@@ -349,23 +350,23 @@ mod tests {
         let fits: &[(&str, &[&str], &[&str])] = &[
             ("required", &[r#""a""#, "0", "false", "[0]", "{}"], &["null", r#""""#, r#"" \n""#, "[]"]),
             ("string", &[r#""""#, r#""é""#], &["1", "null", "[]"]),
-            ("integer", &["7", "-1", r#"" 12 ""#], &["1.5", r#""1.5""#, r#""x""#, "true", "9223372036854775808"]),
-            ("numeric", &["7", "1.5", r#""1.5""#], &[r#""x""#, "true", "null", "[1]"]),
+            ("integer", &["7", "-1", r#"" 12 ""#], &["1.5", r#""1.5""#, r#""x""#, "true", "9223372036854775808", r#""12\t""#]),
+            ("numeric", &["7", "1.5", r#""1.5""#, r#""-2e3 ""#], &[r#""x""#, "true", "null", "[1]", r#""NaN""#, r#""inf""#, r#""-Infinity""#, r#""1e999""#]),
             ("boolean", &["true", "0", "1", r#""false""#, r#""1""#], &["2", r#""yes""#, "null", "[]"]),
             ("array", &["[]", "[1]"], &["{}", r#""a""#]),
-            ("email", &[r#""ann@example.com""#, r#""zoë@bücher.example""#], &[r#""ann""#, r#""ann@local""#, r#""a b@example.com""#, r#""ann@example.com\n""#, "7"]),
-            ("url", &[r#""https://lynjsx.com""#, r#""http://a""#], &[r#""javascript:alert(1)""#, r#""ftp://a""#, r#""""#, "7"]),
+            ("email", &[r#""ann@example.com""#, r#""zoë@bücher.example""#], &[r#""ann""#, r#""ann@local""#, r#""a b@example.com""#, "7", r#""@example.com""#, r#""ann@example..com""#, r#""ann@.com""#, r#""ann@example.""#, r#""ann@example.com,bob@example.com""#, r#""ann@example.com@example.net""#, r#""Ann <ann@example.com>""#, r#""ann\u0000@example.com""#, "null"]),
+            ("url", &[r#""https://lynjsx.com""#, r#""http://a""#, r#""https://bücher.example:8080/é?a=b%20c""#], &[r#""javascript:alert(1)""#, r#""ftp://a""#, r#""""#, "7", r#""https://""#, r#""https:///etc/passwd""#, r#""http://?x""#, r#""http://a b""#, r#""http://a\u0000""#, "null"]),
             ("min:2", &[r#""éé""#, "[1,2]", r#"{"a":1,"b":2}"#], &[r#""é""#, "[1]", "7"]),
             ("max:2", &[r#""éé""#, "[]", "7"], &[r#""abc""#, "[1,2,3]"]),
             ("integer|max:2", &["2", r#""2""#], &["3", r#""3""#, r#""x""#]),
             ("numeric|min:0.5", &["0.5"], &["0.4", "true"]),
             ("between:1, 3", &[r#""a""#, "[1,2,3]"], &[r#""""#, r#""abcd""#]),
-            ("numeric|between:1,3", &["1", "2.5", r#""3""#], &["0", "3.1", r#""x""#]),
+            ("numeric|between:1,3", &["1", "2.5", r#""3""#], &["0", "3.1", r#""x""#, r#""NaN""#]),
             ("in:red, green,1", &[r#""red""#, r#""green""#, "1"], &[r#""blue""#, r#""Red""#, r#""""#]),
             ("not_in:root,admin", &[r#""ann""#], &[r#""root""#, r#""admin""#]),
-            ("alpha", &[r#""Zoë""#], &[r#""a1""#, r#""a b""#]),
-            ("alpha_num", &[r#""Zoë1""#], &[r#""a-b""#]),
-            ("uuid", &[r#""123e4567-e89b-12d3-a456-426614174000""#], &[r#""123e4567e89b12d3a456426614174000""#, r#""123e4567-e89b-12d3-a456-42661417400g""#, r#""x""#]),
+            ("alpha", &[r#""Zoë""#], &[r#""a1""#, r#""a b""#, "7", r#"["a"]"#, r#"{"a":1}"#]),
+            ("alpha_num", &[r#""Zoë1""#], &[r#""a-b""#, "7", r#"["a"]"#]),
+            ("uuid", &[r#""123e4567-e89b-12d3-a456-426614174000""#], &[r#""123e4567e89b12d3a456426614174000""#, r#""123e4567-e89b-12d3-a456-42661417400g""#, r#""x""#, "7", "[]"]),
             ("min:x", &[], &["1"]), ("max", &[], &["1"]), ("between:1", &[], &["1"]), ("between:a,b", &[], &["1"]),
         ];
         let with = |rule: &str, value: &str| validate(&Json::parse(&format!(r#"{{"f":{value}}}"#)).unwrap(), &[("f", rule)]);
@@ -376,6 +377,13 @@ mod tests {
             for v in *wrong {
                 let e = with(rule, v).unwrap_err();
                 assert!(e.message.contains(" f ") || e.message.ends_with(" f"), "{rule} {v}: {}", e.message);
+            }
+        }
+        // A line break after what fits is a part of the value: it would go with it into a header, a log or the name of a file
+        for (rule, fits) in [("integer", "12"), ("numeric", "1.5"), ("boolean", "true"), ("in:red,green", "red"), ("email", "ann@example.com"), ("url", "https://lynjsx.com/a"), ("uuid", "123e4567-e89b-12d3-a456-426614174000"), ("alpha", "Zoë"), ("alpha_num", "Zoë1")] {
+            assert!(with(rule, &format!("\"{fits}\"")).is_ok(), "{rule}");
+            for end in ["\\n", "\\r\\n", "\\u2028", "\\u0000"] {
+                assert!(with(rule, &format!("\"{fits}{end}\"")).is_err(), "{rule}: {fits}{end}");
             }
         }
         // A field that isn't there: only `required` minds, and what may be left out stays out

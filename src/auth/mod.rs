@@ -210,8 +210,7 @@ impl AuthManager {
     /// What is wrong with them is an error for the visitor (422); what the database says is for the log.
     pub fn sign_up(&self, email: &str, name: &str, password: &str) -> Result<AuthUser, RpcError> {
         let email = email.trim();
-        let shape = email.split_once('@').is_some_and(|(a, d)| !a.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.') && !d.contains('@'));
-        if !shape || email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>,;\"".contains(c)) {
+        if !crate::validation::is_email(email) {
             return Err(RpcError::new(422, "That isn't an email address"));
         }
         check_new_password(password)?;
@@ -240,10 +239,10 @@ impl AuthManager {
     /// and the one the browser had ends. After ten tries in a minute for one account from one address, or fifty from one
     /// address, it is an error with the status 429.
     pub fn sign_in(&self, req: &Request, email: &str, password: &str) -> Result<AuthUser, RpcError> {
-        let from = req.visitor();
+        let from = crate::http::security::counted_as(req.visitor());
         let key = format!("{} {}", from, crate::crypto::sha256_hex(email.trim().to_lowercase().as_bytes()));
-        for (key, max) in [(from, 50), (key.as_str(), 10)] {
-            let r = self.attempts.check(key, max, 60);
+        for (key, max) in [(from, 50), (key, 10)] {
+            let r = self.attempts.check(&key, max, 60);
             if !r.allowed {
                 return Err(RpcError::new(429, format!("Too many tries. Please wait {} seconds", r.retry_after.max(1))));
             }
@@ -697,6 +696,13 @@ mod tests {
         for n in 0..12 {
             let e = a.sign_in(&req, "bob@lyn.test", "guess").unwrap_err();
             assert_eq!(e.status, if n < 10 { 401 } else { 429 });
+        }
+        // Whoever has one IPv6 address has all of its network
+        for n in 0..52 {
+            req.remote_addr = format!("2001:db8:1:{}::{n:x}", n / 51);
+            let (who, limit) = if n < 11 { ("bob@lyn.test".to_string(), 10) } else { (format!("{n}@lyn.test"), 50) };
+            let e = a.sign_in(&req, &who, "guess").unwrap_err();
+            assert_eq!(e.status, if n < limit || n == 51 { 401 } else { 429 }, "{n}");
         }
     }
 

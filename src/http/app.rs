@@ -21,7 +21,7 @@ use crate::http::request::{Request, MAX_UPLOAD_BYTES_DEFAULT};
 use crate::http::response::Response;
 use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
-use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, passed_on_by, path_within_root, sanitize_static_rel_path};
+use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, may_read_errors, passed_on_by, path_within_root, sanitize_static_rel_path};
 use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
@@ -312,6 +312,7 @@ impl App {
         req.contexts = self.contexts.clone();
         req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
         req.acting_as = self.acting_as(req);
+        req.reads_errors = !self.production && may_read_errors(req, &self.studio_hosts);
 
         if let Some(gate) = self.gate.as_ref().filter(|_| path != "/_lyn/health") {
             if let Err(res) = gate(req) {
@@ -474,7 +475,9 @@ impl App {
         // Custom NotFound page/handler or default 404
         if let Some(nf) = copy(&self.not_found_handler) {
             let mut r = nf(req);
-            r.status = 404;
+            if r.status < 500 {
+                r.status = 404; // (not the page of an error in it)
+            }
             return r;
         }
         Response::text(404, "Not Found")

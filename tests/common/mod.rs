@@ -64,7 +64,7 @@ pub fn app_in(app: &'static str, folder: &str, env: &str) -> (PathBuf, &'static 
     (dir, exe)
 }
 
-/// The cases of `tests/js`, which are lyn-php's files as they are (but for areas.js), in a folder of their own: `changes` says where this
+/// The cases of `tests/js`, which are lyn-php's files as they are (but for areas.js and live.js), in a folder of their own: `changes` says where this
 /// port's words are others, (file, what it says, what it says here). Each is somewhere in its file, or it was changed there.
 /// None: there is no Node here (GitHub's systems have it).
 pub fn cases_of_pages(folder: &str, changes: &[(&str, &str, &str)]) -> Option<PathBuf> {
@@ -137,22 +137,31 @@ impl Drop for Server {
 
 impl Server {
     pub fn start(app: &'static str, env: &[(&str, &str)]) -> Self {
+        Self::start_as(app, env, &Stdio::inherit)
+    }
+
+    /// The same, with what the app says in the terminal in a file.
+    pub fn start_logged(app: &'static str, env: &[(&str, &str)], log: &Path) -> Self {
+        Self::start_as(app, env, &|| std::fs::File::create(log).unwrap().into())
+    }
+
+    fn start_as(app: &'static str, env: &[(&str, &str)], terminal: &dyn Fn() -> Stdio) -> Self {
         let (dir, exe) = program(app);
         // (one at a time, so that two don't find the same port free)
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..5 {
-            if let Some(s) = Self::try_start(dir, exe, env) {
+            if let Some(s) = Self::try_start(dir, exe, env, terminal()) {
                 return s;
             }
         }
         panic!("the app didn't start");
     }
 
-    fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Option<Self> {
+    fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)], terminal: Stdio) -> Option<Self> {
         let port = free_port();
         let mut cmd = Command::new(exe);
-        cmd.current_dir(dir).args(["--port", &port.to_string(), "--supervised"]).stdin(Stdio::piped()).stdout(Stdio::null());
+        cmd.current_dir(dir).args(["--port", &port.to_string(), "--supervised"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(terminal);
         for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
             cmd.env_remove(k);
         }
@@ -161,7 +170,7 @@ impl Server {
 
     /// The app in a folder of its own.
     pub fn start_in(dir: &Path, exe: &Path, env: &[(&str, &str)]) -> Self {
-        (0..5).find_map(|_| Self::try_start(dir, exe, env)).expect("the app starts")
+        (0..5).find_map(|_| Self::try_start(dir, exe, env, Stdio::inherit())).expect("the app starts")
     }
 
     /// Runs a command that serves on a port, and waits until it does.

@@ -30,7 +30,7 @@ use crate::http::fields::Wrong;
 use crate::http::middleware::RateLimiter;
 use crate::http::request::Request;
 use crate::http::response::Response;
-use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, passed_on_by, DevRefusal};
+use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, may_read_errors, passed_on_by, DevRefusal};
 use crate::json::Json;
 use crate::sync::{copy, Held};
 
@@ -448,7 +448,7 @@ impl AdminPanel {
         let api = sub.strip_prefix("/api/");
         // (a database that doesn't answer lets nobody in, and signs nobody out either)
         if let Err(e) = self.look_up_session(req) {
-            return self.failed(e);
+            return self.failed(req, e);
         }
         if let Err(why) = self.access(req) {
             let forbidden = |reason: &str| {
@@ -536,11 +536,16 @@ impl AdminPanel {
         !self.has_guard() || self.has_password() || self.ability().is_some() || self.own.read().held().login.is_some()
     }
 
+    /// Whether what went wrong inside may be told to who asks: in development, the developer at this computer.
+    fn may_tell(&self, req: &Request) -> bool {
+        !self.opts.production && may_read_errors(req, &self.hosts())
+    }
+
     /// What went wrong here, which people elsewhere aren't told.
-    fn failed(&self, e: impl AsRef<str>) -> Response {
+    fn failed(&self, req: &Request, e: impl AsRef<str>) -> Response {
         let why = crate::dev::mask::message(e.as_ref());
         eprintln!("[lyn] Admin Console: {}", why);
-        refused(500, if self.opts.production { "Internal Server Error" } else { &why })
+        refused(500, if self.may_tell(req) { &why } else { "Internal Server Error" })
     }
 
     /// Who `req` is to the Admin Console, if it lets them in.

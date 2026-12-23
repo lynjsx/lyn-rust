@@ -14,6 +14,7 @@ use super::ty::{generic, strip_ref, Ty, Types};
 use crate::compiler::directives::{AdminDirective, FunctionDirectives};
 use crate::compiler::diagnostics::{loc_at, Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::infer_route_from_file;
+use crate::native::place::{line_in_file, Moved};
 
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -29,8 +30,8 @@ pub struct App {
     pub files: Vec<FileItems>,
     /// The Rust of each file
     pub rust: Vec<String>,
-    /// For each file, the line of the source each line after its end is about
-    pub extra_lines: Vec<Vec<usize>>,
+    /// Where each file's lines are in it
+    pub lines: Vec<Lines>,
     /// The browser code of each component: its name and the JavaScript
     pub scripts: Vec<(String, String)>,
     pub pages: Vec<Route>,
@@ -44,12 +45,28 @@ pub struct App {
     pub problems: Vec<Diagnostic>,
 }
 
+/// How the Rust of a file differs from it (see `Source`, which the program has).
+#[derive(Debug, Default)]
+pub struct Lines {
+    own: u32,
+    added: Vec<u32>,
+    moved: Vec<Moved>,
+}
+
+impl Lines {
+    /// The line of the file that a place in its Rust is about.
+    pub fn in_file(&self, line: u32, column: u32) -> usize {
+        line_in_file(self.own, &self.added, &self.moved, line, column) as usize
+    }
+}
+
 struct Out<'a> {
     src: &'a str,
     text: String,
     line: usize,
-    inserts: Vec<(usize, String)>,
+    inserts: Vec<(usize, String, Option<usize>)>,
     next: usize,
+    moved: Vec<Moved>,
 }
 
 impl<'a> Out<'a> {
@@ -68,11 +85,20 @@ impl<'a> Out<'a> {
 
     fn due(&mut self, pos: usize) {
         while self.next < self.inserts.len() && self.inserts[self.next].0 <= pos {
-            let t = self.inserts[self.next].1.clone();
+            let (_, t, of) = self.inserts[self.next].clone();
+            let from = self.column();
             self.text.push_str(&t);
+            if let Some(line) = of.map(|at| line_of(self.src, at)).filter(|l| *l != self.line) {
+                self.moved.push((self.line as u32, from, self.column(), line as u32));
+            }
             self.text.push(' ');
             self.next += 1;
         }
+    }
+
+    /// The column that comes next, as `rustc` counts them.
+    fn column(&self) -> u32 {
+        self.text.rsplit('\n').next().map_or(0, |l| l.chars().count()) as u32 + 1
     }
 
     /// The source as it is, with what is inserted in it.
@@ -1130,7 +1156,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     let mut texts: Vec<String> = Vec::new();
     let mut extras: Vec<Vec<(usize, String)>> = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        let mut out = Out { src: &f.source, text: String::new(), line: 1, inserts: vec![], next: 0 };
+        let mut out = Out { src: &f.source, text: String::new(), line: 1, inserts: vec![], next: 0, moved: vec![] };
         out.push(&imports(i, &files));
         // (a function of the file itself comes before one of another file with its name)
         let mut mine = None;
@@ -1196,12 +1222,12 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             }
             let send = plan.send.clone();
             let island = plan.island;
-            let mut inserts: Vec<(usize, String)> = Vec::new();
+            let mut inserts: Vec<(usize, String, Option<usize>)> = Vec::new();
             for (pos, list) in &plan.inserts {
-                inserts.extend(list.iter().map(|t| (*pos, t.clone())));
+                inserts.extend(list.iter().map(|(t, of)| (*pos, t.clone(), *of)));
             }
             let mut g = Gen { known, plan, sc: Scope::new(&known.types, func, &f.source), src: &f.source, problems: vec![], name: &func.name, depth: 0, last: false };
-            let mut o = Out { src: &f.source, text: std::mem::take(&mut out.text), line: out.line, inserts, next: 0 };
+            let mut o = Out { src: &f.source, text: std::mem::take(&mut out.text), line: out.line, inserts, next: 0, moved: std::mem::take(&mut out.moved) };
             g.function(func, &mut o);
             // Every place the browser's code writes to must be marked in what the server sends, or it would go stale
             if !(g.plan.texts.is_empty() && g.plan.blocks.is_empty() && g.plan.elements.is_empty() && o.next == o.inserts.len()) {
@@ -1209,6 +1235,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
             }
             out.text = o.text;
             out.line = o.line;
+            out.moved = o.moved;
             problems.extend(g.problems.into_iter().map(|p| (i, p)));
             if island {
                 let asks: BTreeSet<usize> = js.split("__p.c").skip(1).filter_map(|s| s.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()).collect();
@@ -1224,6 +1251,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
         }
         out.copy(at, f.source.len());
         texts.push(out.text);
+        app.lines.push(Lines { own: f.source.matches('\n').count() as u32 + 1, added: vec![], moved: out.moved });
         extras.push(extra);
     }
 
@@ -1418,14 +1446,12 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     }
     for (i, mut text) in texts.into_iter().enumerate() {
         text.push('\n');
-        let mut lines = Vec::new();
         for (line, t) in &extras[i] {
             text.push_str(&t.replace('\n', " "));
             text.push('\n');
-            lines.push(*line);
+            app.lines[i].added.push(*line as u32);
         }
         app.rust.push(text);
-        app.extra_lines.push(lines);
     }
     layouts.sort_by(|a, b| (a.dir.len(), &a.dir).cmp(&(b.dir.len(), &b.dir)));
     let around = |path: &str| -> Vec<usize> {
@@ -1440,7 +1466,7 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
     app.layouts = layouts.iter().map(|l| Route { method: String::new(), path: l.dir.clone(), name: l.name.clone(), file: l.file }).collect();
     spec.outer = around(&prefix);
     spec.layouts = layouts.iter().map(|l| format!("lyn::rt::serve::Layout {{ name: {:?}, file: {:?}, render: file{}::__page_{} }}", l.name, files[l.file].path, l.file, l.name)).collect();
-    app.main = spec.main(&files, &channels);
+    app.main = spec.main(&files, &app.lines, &channels);
     for (i, p) in problems {
         let at = loc_at(&files[i].source, p.at);
         app.problems.push(Diagnostic { file: files[i].path.clone(), line: at.line, col: at.col, severity: DiagnosticSeverity::Error, code: p.code.into(), message: p.message, hint: None });
@@ -1501,7 +1527,7 @@ struct Spec {
 }
 
 impl Spec {
-    fn main(&self, files: &[FileItems], channels: &BTreeSet<(String, String)>) -> String {
+    fn main(&self, files: &[FileItems], lines: &[Lines], channels: &BTreeSet<(String, String)>) -> String {
         let mut s = String::from("// Written by lynrs: the app's pages, endpoints and server functions, and the server that runs them.\n#![allow(warnings)]\n");
         for (i, f) in files.iter().enumerate() {
             s.push_str(&format!("mod file{}; // {}\n", i, f.path));
@@ -1516,7 +1542,9 @@ impl Spec {
         s.push_str(&format!("    permissions: &[{}],\n", self.permissions.join(", ")));
         s.push_str(&format!("    grants: &[{}],\n", self.grants.join(", ")));
         s.push_str(&format!("    channels: &{:?},\n", channels.iter().collect::<Vec<_>>()));
-        s.push_str(&format!("    layouts: &[{}],\n    outer: &{:?},\n    not_found: {},\n    setup: SETUP,\n}};\n", self.layouts.join(", "), self.outer, opt(&self.not_found)));
+        s.push_str(&format!("    layouts: &[{}],\n    outer: &{:?},\n    not_found: {},\n    setup: SETUP,\n", self.layouts.join(", "), self.outer, opt(&self.not_found)));
+        let sources: Vec<String> = files.iter().zip(lines).map(|(f, l)| format!("lyn::native::place::Source {{ path: {:?}, lines: {}, added: &{:?}, moved: &{:?} }}", f.path, l.own, l.added, l.moved)).collect();
+        s.push_str(&format!("    sources: &[{}],\n}};\n", sources.join(",\n        ")));
         s.push_str("fn main() -> std::process::ExitCode {\n    lyn::rt::serve::main(&SPEC)\n}\n");
         s
     }
@@ -1529,6 +1557,88 @@ mod tests {
 
     fn func(params: &str, name: &str) -> Func {
         scan("ui/admin/shop.lynrs", &format!("pub fn {name}({params}) -> i64 {{ 1 }}")).funcs.remove(0)
+    }
+
+    /// Errors name a line of the app's file. In every app of this repository each statement is on that line of its Rust, and what
+    /// is computed ahead of its markup is known to be of another.
+    #[test]
+    fn statements_stay_on_their_lines() {
+        let words = |t: &str| t.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect::<BTreeSet<_>>();
+        let is_text = |made: &str, line: &str| made.split(line).next().and_then(|b| b.rsplit_once("lyn::rt::text(\"")).is_some_and(|(_, b)| !b.contains("\")"));
+        let (mut stay, mut ahead) = (0, 0);
+        for dir in ["examples/coop", "examples/kanban", "examples/roster", "examples/site", "examples/taskboard", "tests/accounts_app", "tests/activity_app", "tests/native_app", "tests/pages_app", "tests/parity_app", "tests/server_app"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+            let config = crate::compiler::LynConfig::load(&dir);
+            let app = translate(crate::native::run::sources(&dir, &config), &crate::native::run::pages_dir(&config));
+            assert!(app.problems.is_empty() && !app.files.is_empty(), "{:?}", app.problems);
+            for ((f, rust), lines) in app.files.iter().zip(&app.rust).zip(&app.lines) {
+                let source: Vec<&str> = f.source.split('\n').map(str::trim).collect();
+                let made: Vec<&str> = rust.lines().take(source.len()).collect();
+                assert_eq!(rust.lines().count(), source.len() + lines.added.len(), "{}", f.path);
+                for (n, line) in source.iter().enumerate().filter(|(_, l)| l.len() > 8 && source.iter().filter(|o| o.contains(**l)).count() == 1) {
+                    let there: Vec<usize> = (0..made.len()).filter(|i| made[*i].contains(line) && !is_text(made[*i], line)).collect();
+                    // (markup, and what only a browser runs, is written otherwise)
+                    assert!(there.is_empty() || there == [n], "{}:{} is on {there:?}: {line}", f.path, n + 1);
+                    stay += there.len();
+                }
+                for (line, from, to, of) in &lines.moved {
+                    let text: String = made[*line as usize - 1].chars().skip(*from as usize - 1).take((to - from) as usize).collect();
+                    assert!(text.contains("__isl.") && text.ends_with([';', '}']) && words(&text).intersection(&words(source[*of as usize - 1])).next().is_some(), "{}:{of}: {text}", f.path);
+                    assert_eq!((lines.in_file(*line, *from), lines.in_file(*line, to - 1), lines.in_file(*line, *to)), (*of as usize, *of as usize, *line as usize));
+                    ahead += 1;
+                }
+            }
+        }
+        assert!(stay > 1500 && ahead > 50, "{stay} {ahead}");
+    }
+
+    /// What the server computes for the browser, though the page as it is at first doesn't show it: it may fail, and the page is
+    /// fine. What the component comes to anyway may not.
+    #[test]
+    fn what_a_page_may_do_without() {
+        let source = r#"
+#[derive(Clone)]
+pub struct Item { name: String, tags: Vec<String> }
+
+pub fn Index(items: Vec<Item>) -> Node {
+    let mut n = state(0);
+    let mut open: Vec<i64> = state(vec![]);
+    let label = if n > 0 { items[1].name.clone() } else { String::new() };
+    return (
+        <main title={format!("{} {}", n, items[2].name)}>
+            <button onClick={|| n = items[3]
+                .tags // of the fourth
+                .len() as i64}>{n}{label}</button>
+            {if n > 1 {
+                <b>{items[4]
+                    /* the
+                       fifth */
+                    .name.clone()}</b>
+            } else {
+                <i>{items[5].name.clone()}</i>
+            }}
+            {if n > 2 && items[6].tags.is_empty() { <u>none</u> }}
+            {match n { 3 => items[7].name.clone(), _ => String::new() }}
+            {open.iter().map(|o| <li>{o}{items[8].name.clone()}</li>).collect::<Vec<_>>()}
+            {if !items.is_empty() { <p class={if n > 0 { "on" } else { "off" }}>{format!("{}{}", items[9].name, n)}</p> }}
+            <p permission="items.edit">{if n > 1 { "more" } else { "few" }}</p>
+        </main>
+    );
+}
+"#;
+        let app = translate(vec![("ui/components/index.lynrs".into(), source.into())], "ui/pages");
+        assert!(app.problems.is_empty(), "{:?}", app.problems);
+        let (rust, lines) = (&app.rust[0], &app.lines[0]);
+        let line = |text: &str| 1 + source.lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}"));
+        for (n, how) in [(1, "try_value"), (2, "value"), (3, "try_value"), (4, "try_value"), (5, "try_value"), (6, "try_cond"), (7, "try_value"), (8, "try_value"), (9, "value")] {
+            let item = format!("items[{n}]");
+            // (it is there twice: the component comes to most of them where they are)
+            let (at, col) = rust.lines().enumerate().find_map(|(l, t)| Some((l, t[..t.find(&format!("&({item}")).or_else(|| t.find(&format!("|| ({item}")))?].chars().count()))).unwrap_or_else(|| panic!("{item}: {rust}"));
+            let before: String = rust.lines().nth(at).unwrap().chars().take(col).collect();
+            assert_eq!(before.rsplit("__isl.").next().unwrap().split('(').next(), Some(how), "{item}: {before}");
+            assert_eq!(lines.in_file(at as u32 + 1, col as u32 + 1), line(&item), "{item}: {before}");
+        }
+        assert!(rust.contains(r#"__isl.cond("#) && !rust.contains(r#"try_cond(0, || (lyn::rt::is_allowed"#), "{rust}");
     }
 
     /// What the Console makes of a function by its name, its address and its folder, when nothing else says it.

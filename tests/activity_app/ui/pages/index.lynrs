@@ -1,7 +1,21 @@
-use crate::bootstrap::{later, parts, send};
+use crate::bootstrap::{later, parts, send, wait};
 
 pub fn count() -> i64 {
     parts().db.scalar_int("SELECT COUNT(*) FROM orders", &[]).unwrap_or(-1)
+}
+
+/// One more, and those who follow hear of it.
+pub fn order() -> i64 {
+    let _ = parts().db.execute("INSERT INTO orders (title) VALUES ('tea')", &[]);
+    parts().live.publish("orders", Json::Null);
+    count()
+}
+
+/// What there was before it waited.
+pub fn count_slowly() -> i64 {
+    let n = count();
+    let _ = wait(" to read on");
+    n
 }
 
 pub fn mail(kind: String) -> String {
@@ -26,10 +40,17 @@ pub fn Home() -> Node {
     return (
         <main>
             <h1>Orders</h1>
-            <p>{n} {said}</p>
+            <p><b id="n">{n}</b> {said}</p>
             <button onClick={|| said = mail("plain")}>Mail</button>
             <button onClick={|| mail_later("plain")}>Later</button>
             <button onClick={|| tell("orders", 1)}>Tell</button>
+            <button onClick={|| order()}>Order</button>
         </main>
     );
+}
+
+#[route("GET", "/slow")]
+pub fn Slow() -> Node {
+    let n: i64 = live("orders", count_slowly());
+    return (<main><b id="slow">{n}</b></main>);
 }

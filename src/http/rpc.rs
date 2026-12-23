@@ -6,7 +6,7 @@
 //! - `RpcError` for user-facing messages; internal errors masked in production (H-02)
 //! - Transparent `#[service("name")]` forwarding via `Mesh`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -15,6 +15,7 @@ use crate::http::middleware::{verify_same_origin, RateLimiter};
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::json::Json;
+use crate::native::place;
 use crate::sync::{copy, Held};
 
 thread_local! {
@@ -60,6 +61,18 @@ pub(crate) fn attach_pending_cookies(resp: &mut Response, secure: bool) {
     });
 }
 
+thread_local! {
+    /// Whether what went wrong in the function that this thread calls is in the log
+    static LOGGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Says in the log what went wrong, which visitors aren't told: `what` before the message, which is what Studio shows.
+pub(crate) fn log_error(what: &str, message: &str) {
+    eprintln!("[lyn] {}{}", what, message);
+    crate::http::app::note_error(message);
+    LOGGED.with(|l| l.set(true));
+}
+
 pub const MAX_RPC_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_RPC_BATCH: usize = 100;
 
@@ -90,10 +103,14 @@ impl RpcError {
         }
     }
 
+    /// Something went wrong that isn't for the visitor. The log says it, with the line of the app that this was called on.
+    #[track_caller]
     pub fn internal(message: impl Into<String>) -> Self {
+        let message = message.into();
+        place::note(&message, std::panic::Location::caller());
         Self {
             status: 500,
-            message: message.into(),
+            message,
             data: None,
             user_facing: false,
         }
@@ -131,12 +148,14 @@ impl std::error::Error for RpcError {}
 /// What a database or a file says is for the log, not for the visitor: `db.query(...)?` in a function that returns
 /// `Result<_, RpcError>`. Say what the visitor may read with `RpcError::bad_request("...")`.
 impl From<String> for RpcError {
+    #[track_caller]
     fn from(message: String) -> Self {
         Self::internal(message)
     }
 }
 
 impl From<std::io::Error> for RpcError {
+    #[track_caller]
     fn from(e: std::io::Error) -> Self {
         Self::internal(e.to_string())
     }
@@ -364,7 +383,7 @@ impl ServerRegistry {
             }
             let mut results = Vec::with_capacity(calls.len());
             for call in calls {
-                match self.dispatch_single(req, call) {
+                match self.dispatch_and_log(req, call) {
                     Ok(val) => {
                         let mut item = Json::object();
                         item.insert("ok", Json::Bool(true));
@@ -372,7 +391,7 @@ impl ServerRegistry {
                         results.push(item);
                     }
                     Err(e) => {
-                        results.push(self.error_json(&e));
+                        results.push(self.error_json(req, &e));
                     }
                 }
             }
@@ -385,7 +404,7 @@ impl ServerRegistry {
         }
 
         // Single call: `{ "fn": "...", "args": [...] }`
-        match self.dispatch_single(req, &payload) {
+        match self.dispatch_and_log(req, &payload) {
             Ok(result) => {
                 let mut out = Json::object();
                 out.insert("ok", Json::Bool(true));
@@ -396,7 +415,7 @@ impl ServerRegistry {
             }
             Err(e) => {
                 PENDING_RPC_COOKIES.with(|c| c.borrow_mut().clear());
-                Response::json(e.status, &self.error_json(&e))
+                Response::json(e.status, &self.error_json(req, &e))
             }
         }
     }
@@ -406,6 +425,16 @@ impl ServerRegistry {
         call.insert("fn", Json::from(fn_name));
         call.insert("args", Json::Array(args.to_vec()));
         self.dispatch_single(req, &call)
+    }
+
+    /// What goes wrong inside is in the log once, whoever is told.
+    fn dispatch_and_log(&self, req: &Request, call: &Json) -> Result<Json, RpcError> {
+        LOGGED.with(|l| l.set(false));
+        self.dispatch_single(req, call).inspect_err(|e| {
+            if !e.user_facing && !LOGGED.with(Cell::get) {
+                log_error(&format!("{}() failed: ", call.get("fn").and_then(Json::as_str).unwrap_or("a server function")), &e.message);
+            }
+        })
     }
 
     fn dispatch_single(&self, req: &Request, call: &Json) -> Result<Json, RpcError> {
@@ -427,7 +456,7 @@ impl ServerRegistry {
         // Rate limit check keyed on trusted client IP (H-12, H-14)
         if let Some((max, decay)) = spec.rate_limit {
             let ip = if self.trusted_proxies.is_empty() { req.visitor() } else { req.client_ip(&self.trusted_proxies) };
-            let rl_key = format!("rpc:{}:{}", spec.name, ip);
+            let rl_key = format!("rpc:{}:{}", spec.name, crate::http::security::counted_as(ip));
             let res = self.limiter.check(&rl_key, max, decay);
             if !res.allowed {
                 return Err(RpcError::new(
@@ -462,12 +491,14 @@ impl ServerRegistry {
         (spec.handler)(req, &args)
     }
 
-    fn error_json(&self, err: &RpcError) -> Json {
+    fn error_json(&self, req: &Request, err: &RpcError) -> Json {
         let mut obj = Json::object();
         obj.insert("ok", Json::Bool(false));
         obj.insert("status", Json::Int(err.status as i64));
-        let msg = if err.user_facing || self.is_debug() {
+        let msg = if err.user_facing {
             err.message.clone()
+        } else if self.is_debug() && req.may_read_errors() {
+            crate::dev::mask::message(&err.message)
         } else {
             "Internal Server Error".to_string()
         };
@@ -688,7 +719,7 @@ mod tests {
             set_rpc_cookie("half", "1", None);
             Err("the password is hunter2".to_string().into())
         });
-        let (ok, breaks) = (r#"{"fn":"cookies"}"#, call(r#"{"fn":"breaks"}"#));
+        let (ok, mut breaks) = (r#"{"fn":"cookies"}"#, call(r#"{"fn":"breaks"}"#));
         let mut get = call(ok);
         get.method = "GET".into();
         let r = reg.handle(&get);
@@ -718,6 +749,8 @@ mod tests {
         let cookies: Vec<&str> = r.headers.iter().filter(|h| h.0 == "Set-Cookie").map(|h| h.1.as_str()).collect();
         assert_eq!(cookies, ["seen=1; Path=/; HttpOnly; SameSite=Lax", "old=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"]);
         reg.debug = true;
+        assert_eq!(said(&reg.handle(&breaks)), "Internal Server Error", "to somebody elsewhere");
+        breaks.reads_errors = true;
         assert_eq!(said(&reg.handle(&breaks)), "the password is hunter2");
         reg.production = true;
         assert_eq!(said(&reg.handle(&breaks)), "Internal Server Error");
@@ -745,6 +778,8 @@ mod tests {
         assert_eq!((ask("refund", None, "").0, ask("refund", Some("bob"), "").0, ask("refund", Some("ann"), "")), (401, 403, (200, "done".into())));
         assert_eq!([(); 3].map(|_| ask("ping", None, "192.0.2.1").0), [200, 200, 429]);
         assert_eq!(ask("ping", None, "192.0.2.2").0, 200, "every visitor has a count of their own");
+        assert_eq!(ask("ping", None, "::ffff:192.0.2.1").0, 429, "the same address, written as a system with IPv6 does");
+        assert_eq!(["2001:db8:1:2::1", "2001:db8:1:2:ffff::7", "2001:db8:1:2:3:4:5:6", "2001:db8:1:3::1"].map(|a| ask("ping", None, a).0), [200, 200, 429, 200], "one IPv6 visitor has a network of addresses");
         // A function of another service is called there, once somebody says how
         assert!(ask("bill", None, "").1 == "here" && !reg.has_service_forwarder());
         for (this, answer) in [("web", "bill at billing"), ("billing", "here")] {

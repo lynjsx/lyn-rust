@@ -63,6 +63,8 @@ pub struct LiveHub {
     inner: Arc<RwLock<LiveInner>>,
     /// How many events went to the database
     stored: Arc<AtomicU64>,
+    /// Until when no page asks for the newest number: whoever has it didn't answer
+    silent_until: Arc<AtomicU64>,
 }
 
 impl Default for LiveHub {
@@ -85,6 +87,7 @@ impl LiveHub {
                 transport: LiveTransport::Local,
             })),
             stored: Arc::default(),
+            silent_until: Arc::default(),
         }
     }
 
@@ -134,7 +137,7 @@ impl LiveHub {
             .push((pattern.into(), Arc::new(guard)));
     }
 
-    /// Automatically publishes a live invalidation event whenever `table` is mutated & committed in `db`.
+    /// Tells the channel of each write that changed a row of `table`, through this connection or a clone: once it is committed.
     pub fn watch(&self, db: &Connection, table: impl Into<String>, channel: impl Into<String>) {
         let tbl = table.into();
         let ch = channel.into();
@@ -145,9 +148,25 @@ impl LiveHub {
                 let mut payload = Json::object();
                 payload.insert("table", Json::from(mutated));
                 payload.insert("event", Json::from("changed"));
-                hub.publish(&ch, payload);
+                let (told, ch) = (hub.clone(), ch.clone());
+                hub.for_good(move || {
+                    told.publish(&ch, payload);
+                });
             }
         }));
+    }
+
+    /// Does something at once, or, when this thread has a transaction open in the database that has the events, after that: the
+    /// write was in another database, and stays also when that transaction is rolled back.
+    fn for_good(&self, f: impl FnOnce() + Send + 'static) {
+        let db = {
+            let g = self.inner.read().held();
+            g.db.clone().filter(|_| !matches!(g.transport, LiveTransport::Redis(_)))
+        };
+        match db {
+            Some(db) => db.when_free(f),
+            None => f(),
+        }
     }
 
     /// Says that something happened on a channel: the number of the event, or 0 if it could not be noted.
@@ -246,6 +265,37 @@ impl LiveHub {
         self.inner.read().held().channel_guards.iter().any(|(pat, _)| pattern_matches(pat, channel))
     }
 
+    /// The number of the newest event: what happens from now on has a higher one. (0 when none is kept.)
+    pub(crate) fn newest(&self) -> Result<u64, String> {
+        let (db, redis) = {
+            let g = self.inner.read().held();
+            match (&g.transport, &g.db) {
+                (LiveTransport::Redis(c), _) => (None, Some(c.clone())),
+                (_, Some(db)) => (Some(db.clone()), None),
+                _ => return Ok(g.last),
+            }
+        };
+        match (redis, db) {
+            (Some(c), _) => newest_number_in_redis(&c),
+            (_, db) => db.map_or(Ok(0), |db| newest_number_in_database(&db)),
+        }
+    }
+
+    /// The number that a page which is made now starts with. It is 0 when nobody can say one: the page gets every event that is
+    /// kept then, and loads its values once more. A Redis that doesn't answer isn't asked again by the next pages at once, which
+    /// would all wait for it.
+    pub(crate) fn newest_for_page(&self) -> u64 {
+        const QUIET: u64 = 5_000;
+        if clock() < self.silent_until.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.newest().unwrap_or_else(|e| {
+            self.silent_until.store(clock() + QUIET, Ordering::Relaxed);
+            eprintln!("[lyn] pages with live values ask for all events, as the number of the newest isn't known: {}", crate::dev::mask::message(&e));
+            0
+        })
+    }
+
     /// What happened after `cursor`.
     fn after(&self, cursor: u64) -> Result<News, String> {
         let (db, redis) = {
@@ -265,21 +315,20 @@ impl LiveHub {
         let since = i64::try_from(cursor).unwrap_or(i64::MAX);
         // (the newest first: an event that comes in between is then in the list, and not passed over)
         if let Some(c) = redis {
-            let newest = c.get(REDIS_SEQ)?.and_then(|n| n.parse().ok()).unwrap_or(0);
+            let newest = newest_number_in_redis(&c)?;
             let RedisReply::List(list) = c.call(&["ZRANGEBYSCORE", REDIS_EVENTS, &format!("({}", since), "+inf"])? else {
                 return Err("Redis: ZRANGEBYSCORE didn't answer with a list".into());
             };
             return Ok(news(newest, list.iter().filter_map(|e| if let RedisReply::Text(t) = e { event(t) } else { None }).collect()));
         }
         let Some(db) = db else { return Err("there is nowhere to look".into()) };
-        let number = |r: &crate::db::Row, k: &str| r.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as u64;
-        let newest = db.query("SELECT MAX(id) AS n FROM _lyn_live", &[])?.first().map_or(0, |r| number(r, "n"));
+        let newest = newest_number_in_database(&db)?;
         let events = db
             .query("SELECT id, channel, payload FROM _lyn_live WHERE id > ? ORDER BY id", &[since.into()])?
             .iter()
             .map(|r| {
                 let text = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("");
-                LiveEvent { seq: number(r, "id"), channel: text("channel").into(), payload: Json::parse(text("payload")).unwrap_or(Json::Null) }
+                LiveEvent { seq: r.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as u64, channel: text("channel").into(), payload: Json::parse(text("payload")).unwrap_or(Json::Null) }
             })
             .collect();
         Ok(news(newest, events))
@@ -423,6 +472,14 @@ pub(crate) struct Listing {
     pub events: Option<Kept>,
 }
 
+fn newest_number_in_database(db: &Connection) -> Result<u64, String> {
+    Ok(db.scalar_int("SELECT MAX(id) FROM _lyn_live", &[])? as u64)
+}
+
+fn newest_number_in_redis(c: &RedisClient) -> Result<u64, String> {
+    Ok(c.get(REDIS_SEQ)?.and_then(|n| n.parse().ok()).unwrap_or(0))
+}
+
 /// The newest events, and the channels of all that are kept.
 fn newest_in_database(db: &Connection) -> Result<(Kept, Vec<String>), String> {
     // (reading makes no table)
@@ -491,7 +548,10 @@ fn to_database(db: &Connection, channel: &str, payload: &Json, tidy: bool) -> Re
         &[(clock() as i64).into(), channel.into(), payload.to_json_string().into()],
     )?;
     if tidy {
-        db.execute("DELETE FROM _lyn_live WHERE id <= (SELECT id FROM _lyn_live ORDER BY id DESC LIMIT 1 OFFSET ?)", &[(MAX_HISTORY as i64).into()])?;
+        // (the event is there, whatever becomes of the old ones)
+        if let Err(e) = db.execute("DELETE FROM _lyn_live WHERE id <= (SELECT id FROM _lyn_live ORDER BY id DESC LIMIT 1 OFFSET ?)", &[(MAX_HISTORY as i64).into()]) {
+            eprintln!("[lyn] the old live events stay: {}", crate::dev::mask::message(&e));
+        }
     }
     Ok(id.first().and_then(|r| r.get("id")).and_then(|v| v.as_i64()).unwrap_or(0) as u64)
 }
@@ -605,6 +665,43 @@ mod tests {
         assert_eq!(h.publish("room:1", Json::Null), 0, "whoever publishes goes on");
         h.use_redis(RedisClient::new("127.0.0.1:1"));
         assert!(h.listing().error.is_some() && h.send("room:1", Json::Null).1.is_some());
+    }
+
+    /// A page is made also when Redis is down, and the next ones don't wait for it either.
+    #[test]
+    fn a_page_without_a_number() {
+        use crate::cache::redis::stand_in::{server, text};
+        let asked = Arc::new(AtomicU64::new(0));
+        let (n, says) = (asked.clone(), Arc::new(RwLock::new("-LOADING it isn't ready\r\n".to_string())));
+        let answer = says.clone();
+        let address = server(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+            answer.read().unwrap().clone()
+        });
+        let h = LiveHub::new();
+        h.use_redis(RedisClient::new(address));
+        assert_eq!([h.newest_for_page(), h.newest_for_page(), h.clone().newest_for_page()], [0, 0, 0]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        *says.write().unwrap() = text("1790000000123");
+        assert_eq!(h.newest_for_page(), 0, "not yet");
+        h.silent_until.store(clock() - 1, Ordering::Relaxed);
+        assert_eq!([h.newest_for_page(), h.newest_for_page()], [1790000000123; 2]);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
+    /// Old events that can't be removed are no reason to say that nobody hears of the new one.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn old_events_that_stay() {
+        let (h, db) = (LiveHub::new(), Connection::open_memory().unwrap());
+        h.use_database(&db).unwrap();
+        db.exec("CREATE TRIGGER stuck BEFORE DELETE ON _lyn_live BEGIN SELECT RAISE(ABORT, 'the disk is full'); END").unwrap();
+        let numbers: Vec<_> = (0..700).map(|_| h.send("orders", Json::Null)).collect();
+        assert!(numbers.iter().all(|(n, problem)| *n > 0 && problem.is_none()) && numbers.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM _lyn_live", &[]), Ok(700));
+        db.exec("DROP TRIGGER stuck").unwrap();
+        (0..64).for_each(|_| assert!(h.send("orders", Json::Null).1.is_none()));
+        assert!(db.scalar_int("SELECT COUNT(*) FROM _lyn_live", &[]).unwrap() <= MAX_HISTORY as i64 + 64);
     }
 
     /// Two processes with one database, as their hubs: a page hears of what happens in either.
@@ -823,6 +920,88 @@ mod tests {
             all.push((name, Box::new(open), Box::new(empty)));
         }
         (one, all)
+    }
+
+    /// An event is where the pages look for it, in whatever database the write was: once the write is there for good, and
+    /// never when it was rolled back.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_write_in_any_database_is_heard_of() {
+        let (_one, places) = places();
+        for (name, start, lose) in places {
+            for written_is_kept_here in [false, true] {
+                let db = Connection::open_memory().unwrap();
+                db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY)").unwrap();
+                let h = start();
+                if written_is_kept_here {
+                    if name != "memory" {
+                        continue;
+                    }
+                    h.use_database(&db).unwrap();
+                }
+                h.channel("*", |_, _| true);
+                h.watch(&db, "Orders", "a");
+                let events = h.inner.read().held().db.clone();
+                let name = if written_is_kept_here { "the same database" } else { name };
+                let write = "INSERT INTO orders DEFAULT VALUES";
+                let mut seen = h.publish("a", Json::Null);
+                let mut heard = |what: &str, n: usize| {
+                    let (now, all) = follows(&h, seen);
+                    assert_eq!(all, vec![r#"a {"table":"orders","event":"changed"}"#; n], "{name}: {what}");
+                    assert_eq!(now > seen, n > 0, "{name}: {what}");
+                    seen = now;
+                };
+                db.execute(write, &[]).unwrap();
+                heard("a write", 1);
+                for keep in [true, false] {
+                    let r: Result<(), String> = db.transaction(true, |db| {
+                        db.execute(write, &[])?;
+                        db.transaction(true, |db| db.execute(write, &[]))?;
+                        heard("a transaction that is still open", 0);
+                        if keep { Ok(()) } else { Err("no".into()) }
+                    });
+                    assert_eq!(r.is_ok(), keep);
+                    heard("the end of a transaction", usize::from(keep));
+                    db.exec("BEGIN").unwrap();
+                    db.query(&format!("{write} RETURNING id"), &[]).unwrap();
+                    heard("a transaction begun by hand that is still open", 0);
+                    db.exec(if keep { "COMMIT" } else { "ROLLBACK" }).unwrap();
+                    heard("the end of a transaction begun by hand", usize::from(keep));
+                }
+                // What the app says itself in one is an event too, and no error
+                db.exec("BEGIN").unwrap();
+                assert_eq!(h.send("b", Json::Null).1, None, "{name}");
+                db.exec("COMMIT").unwrap();
+                seen = follows(&h, seen).0;
+                // A transaction in the database with the events can't take back what happened in the other one
+                let Some(events) = events.filter(|_| !written_is_kept_here) else { continue };
+                let mut heard = |what: &str, n: usize| {
+                    let (now, all) = follows(&h, seen);
+                    assert_eq!(all.len(), n, "{name}: {what}: {all:?}");
+                    seen = now;
+                };
+                for keep in [true, false] {
+                    let _: Result<(), String> = events.transaction(true, |_| {
+                        db.execute(write, &[])?;
+                        if keep { Ok(()) } else { Err("no".into()) }
+                    });
+                    heard("a write to another database in a transaction of this one", 1);
+                    events.exec("BEGIN").unwrap();
+                    db.execute(write, &[]).unwrap();
+                    events.exec(if keep { "COMMIT" } else { "ROLLBACK" }).unwrap();
+                    heard("a write to another database in a transaction of this one begun by hand", 1);
+                }
+                let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    events.transaction(true, |_| -> Result<(), String> {
+                        db.execute(write, &[])?;
+                        panic!("in a transaction");
+                    })
+                }));
+                assert!(gone.is_err());
+                heard("a write to another database before a panic", 1);
+            }
+            lose();
+        }
     }
 
     fn follows(h: &LiveHub, since: u64) -> (u64, Vec<String>) {

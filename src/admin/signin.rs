@@ -19,6 +19,7 @@ use crate::http::fields::Fields;
 use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
+use crate::http::security::counted_as;
 use crate::json::Json;
 use crate::sync::{copy, Held};
 
@@ -154,15 +155,6 @@ impl Sessions {
     }
 }
 
-/// An address as attempts are counted: whoever has one IPv6 address has all of its network.
-fn address_key(ip: &str) -> String {
-    match ip.trim_matches(['[', ']']).parse::<std::net::IpAddr>().map(|a| a.to_canonical()) {
-        Ok(std::net::IpAddr::V6(a)) => a.segments()[..4].iter().map(|s| format!("{:x}:", s)).collect::<String>() + ":/64",
-        Ok(a) => a.to_string(),
-        Err(_) => ip.to_string(),
-    }
-}
-
 /// What the mark of a session that signed in with one click starts with.
 const ONE_CLICK: &str = "one click:";
 
@@ -280,7 +272,7 @@ impl AdminPanel {
             let _ = r.set_header("Retry-After", &secs.max(1).to_string());
             r
         };
-        let address = address_key(req.visitor());
+        let address = counted_as(req.visitor());
         let r = self.login_limiter.check(&format!("address {}", address), ADDRESS_ATTEMPTS.0, ADDRESS_ATTEMPTS.1);
         if !r.allowed {
             return wait(r.retry_after);
@@ -325,7 +317,7 @@ impl AdminPanel {
         } else if let Some(auth) = &people.auth {
             if let Some(u) = match auth.check_password(&name, &password) {
                 Ok(u) => u,
-                Err(e) => return self.failed(e),
+                Err(e) => return self.failed(req, e),
             } {
                 if !self.may_sign_in(&u, req) {
                     return refused(403, match self.ability() {
@@ -363,7 +355,7 @@ impl AdminPanel {
             Err(e) => return e.into(),
         };
         let found = self.administrators().and_then(|all| all.into_iter().find(|p| p.id == id).map(|p| Ok((self.picked_mark(&p.id)?, p))).transpose());
-        match found.map_err(|e| self.failed(e)) {
+        match found.map_err(|e| self.failed(req, e)) {
             Err(r) => r,
             Ok(Some((mark, p))) => self.begin(req, AdminSession { user: Some(p.id.clone()), mark, id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, expires_at: 0 }),
             Ok(None) => refused(403, "Admin account not found or does not have an admin role"),
@@ -396,7 +388,7 @@ impl AdminPanel {
         }
         if let Some(token) = req.cookie(ADMIN_SESSION_COOKIE) {
             if let Err(e) = self.sessions.end(token) {
-                return self.failed(e); // (it would let them in again when the database is back)
+                return self.failed(req, e); // (it would let them in again when the database is back)
             }
         }
         let mut res = Response::json_raw(200, r#"{"ok":true}"#);

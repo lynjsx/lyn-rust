@@ -175,9 +175,16 @@ pub struct Request {
     pub(crate) contexts: Option<std::sync::Arc<crate::http::app::Contexts>>,
     /// The account chosen in Studio's Account Impersonation (only in development, for a request of this computer)
     pub(crate) acting_as: Option<String>,
+    pub(crate) reads_errors: bool,
 }
 
 impl Request {
+    /// Whether what went wrong may be told to who asks: in development, the developer at this computer. Everybody else gets
+    /// what production gives, and the log has it. (`App` settles it before anything else sees the request.)
+    pub fn may_read_errors(&self) -> bool {
+        self.reads_errors
+    }
+
     /// The id of the account that a developer acts as in Lyn Studio: an app that looks after its sessions by itself asks this
     /// first, so that Account Impersonation works in it. `None` in production, and for a visitor from elsewhere.
     pub fn acting_as(&self) -> Option<&str> {
@@ -212,6 +219,7 @@ impl Request {
             user_roles: Vec::new(),
             contexts: None,
             acting_as: None,
+            reads_errors: false,
         }
     }
 

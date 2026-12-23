@@ -14,6 +14,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::codegen::{translate, App};
+use super::place::number_of;
 use super::settings;
 use crate::compiler::Diagnostic;
 use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
@@ -456,15 +457,14 @@ impl Builder {
         let code = m.get("code").and_then(|c| c.get("code")).and_then(Json::as_str).map_or(String::new(), |c| format!("[{}]", c));
         let place = |s: &Json| -> Option<(String, String)> {
             let file = s.get("file_name")?.as_str()?;
-            let line = s.get("line_start")?.as_i64()? as usize;
-            let n: Option<usize> = file.strip_prefix("src/file").and_then(|f| f.strip_suffix(".rs")).and_then(|f| f.parse().ok());
-            let Some(f) = n.and_then(|n| app.files.get(n).map(|f| (n, f))) else {
+            let number = |k: &str| s.get(k)?.as_i64()?.try_into().ok();
+            let line: u32 = number("line_start")?;
+            let Some((f, lines)) = number_of(file).and_then(|n| Some((app.files.get(n)?, app.lines.get(n)?))) else {
                 let rel = Path::new(file).strip_prefix(&self.dir).map_or(file.to_string(), |p| p.to_string_lossy().into_owned());
                 return Some((format!("{}:{}", rel, line), String::new()));
             };
-            let own = f.1.source.matches('\n').count() + 1;
-            let at = if line <= own { line } else { app.extra_lines[f.0].get(line - own - 1).copied().unwrap_or(own) };
-            Some((format!("{}:{}", f.1.path, at), f.1.source.lines().nth(at - 1).unwrap_or("").to_string()))
+            let at = lines.in_file(line, number("column_start").unwrap_or(1));
+            Some((format!("{}:{}", f.path, at), f.source.lines().nth(at - 1).unwrap_or("").to_string()))
         };
         let empty = Vec::new();
         let spans = m.get("spans").and_then(Json::as_array).map_or(empty.as_slice(), |s| s);
@@ -912,9 +912,9 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(15));
         // One that got away, into a group of its own, isn't waited for
         let start = Instant::now();
-        assert_eq!(ran("set -m; sleep 4 & echo done", 20_000, 100).unwrap().stdout, b"done\n");
-        assert_eq!(ran("set -m; sleep 4 & set +m; sleep 30", 200, 100).unwrap_err(), "it took more than 0.2 seconds");
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(ran("set -m; sleep 20 & echo done", 20_000, 100).unwrap().stdout, b"done\n");
+        assert_eq!(ran("set -m; sleep 20 & set +m; sleep 30", 200, 100).unwrap_err(), "it took more than 0.2 seconds");
+        assert!(start.elapsed() < Duration::from_secs(15));
         assert!(ran("echo 0123456789 >&2", 20_000, 5).unwrap_err().contains("more than 5 bytes"), "too much, and over already");
         let o = ran("i=0; while [ $i -lt 9000 ]; do echo 0123456789; i=$((i+1)); done; echo no >&2; exit 3", 20_000, 100_000).unwrap();
         assert_eq!((o.status.code(), o.stdout.len(), o.stderr.as_slice()), (Some(3), 99_000, &b"no\n"[..]));

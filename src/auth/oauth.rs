@@ -300,12 +300,7 @@ impl OAuthClient {
             return Err(format!("OAuth userinfo fetch failed (HTTP {})", user_res.status));
         }
         let raw = Json::parse(&user_res.body_string()).map_err(|_| "Invalid OAuth userinfo JSON")?;
-        let id = raw
-            .get("sub")
-            .or_else(|| raw.get("id"))
-            .map(Json::to_string_value)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "OAuth profile missing subject/id".to_string())?;
+        let id = id_of(&raw).ok_or_else(|| "OAuth profile missing subject/id".to_string())?;
 
         // H-20: Only accept email when explicitly verified by provider!
         let verified = raw
@@ -343,10 +338,46 @@ impl OAuthClient {
     }
 }
 
+/// The id of a profile: its `sub`, else its `id`. It is a text or a whole number, and nothing else: everybody whose profile
+/// says `{}` there, or a number with more digits than were read, would be the same user.
+fn id_of(profile: &Json) -> Option<String> {
+    match ["sub", "id"].iter().filter_map(|k| profile.get(k)).find(|v| !v.is_null())? {
+        Json::Int(n) => Some(n.to_string()),
+        v => v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::outbound::OutboundResponse;
+
+    #[test]
+    fn a_profile_without_an_id_is_nobody() {
+        let provider = OAuthProviderConfig::google("cid", "csec", "https://app.test/cb");
+        let user = |profile: &'static str| {
+            let mock = OutboundClient::with_mock(move |req| {
+                let body = if req.url.contains("token") { r#"{"access_token":"tok"}"# } else { profile };
+                Ok(OutboundResponse { status: 200, headers: vec![], body: body.as_bytes().to_vec() })
+            });
+            let oauth = OAuthClient::new("0123456789abcdef0123456789abcdef", true).unwrap().with_outbound(mock);
+            let (url, cookie) = oauth.begin_authorize(&provider).unwrap();
+            let mut req = Request::new("GET", "/cb");
+            req.set_header("Cookie", format!("{OAUTH_STATE_COOKIE}={cookie}"));
+            oauth.exchange_and_fetch_user(&provider, &req, "code", url.split("state=").nth(1).unwrap().split('&').next().unwrap()).map(|u| u.id)
+        };
+        for (profile, id) in [
+            (r#"{"sub":"u42"}"#, "u42"), (r#"{"id":9007199254740993}"#, "9007199254740993"), (r#"{"sub":null,"id":-7}"#, "-7"), (r#"{"sub":" é ","id":1}"#, " é "), (r#"{"id":0}"#, "0"),
+        ] {
+            assert_eq!(user(profile).as_deref(), Ok(id), "{profile}");
+        }
+        for profile in [
+            "{}", r#"{"id":null}"#, r#"{"sub":""}"#, r#"{"sub":" "}"#, r#"{"sub":[]}"#, r#"{"sub":{},"id":1}"#, r#"{"id":[1]}"#, r#"{"id":true}"#, r#"{"id":false}"#, r#"{"id":1.5}"#,
+            r#"{"id":18446744073709551615}"#, r#"{"id":1e3}"#, "[]", "null", "7",
+        ] {
+            assert_eq!(user(profile), Err("OAuth profile missing subject/id".into()), "{profile}");
+        }
+    }
 
     #[test]
     fn oauth_enforces_state_purpose_single_use_and_verified_email() {

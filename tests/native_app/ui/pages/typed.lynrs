@@ -80,6 +80,8 @@ pub fn TypedArea() -> Node {
     let mut note = state("\n Two <lines>\nof \"text\" & é🫖".to_string());
     let mut size = state("m".to_string());
     let mut yes = state(true);
+    let mut empty = state(String::new());
+    let mut none: Option<String> = state(None);
     return (
         <form>
             <textarea id="plain" value={note} onInput={|e| note = e.target.value}></textarea>
@@ -89,6 +91,7 @@ pub fn TypedArea() -> Node {
                     <textarea id="yes" value={yes}>old</textarea>
                     <select id="size" value={size} onChange={|e| size = e.target.value}><option value="s">Small</option><option value="m">Medium</option><option>l</option></select>
                     <p>{n} of {size}: <input id="mixed" value={size}/></p>
+                    <p id="line">{empty}{none}<b id="bold">b</b> {n} of {size}!{none}<input id="last" value={size}/></p>
                 </section>
             }}
         </form>

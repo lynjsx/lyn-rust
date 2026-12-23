@@ -104,10 +104,15 @@ impl Default for Cors {
 
 impl Cors {
     pub fn apply(&self, req: &Request, res: &mut Response) {
+        let everyone = self.allowed_origins.iter().any(|o| o == "*") && !self.allow_credentials;
+        if !everyone && self.allowed_origins.iter().all(|o| o == "*") {
+            return; // (nobody)
+        }
+        vary_by_origin(res);
         let Some(origin) = req.header("origin") else {
             return;
         };
-        let allow_origin = if self.allowed_origins.iter().any(|o| o == "*") && !self.allow_credentials {
+        let allow_origin = if everyone {
             Some("*".to_string())
         } else if self.allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
             Some(origin.to_string())
@@ -116,13 +121,22 @@ impl Cors {
         };
         if let Some(ao) = allow_origin {
             let _ = res.set_header("Access-Control-Allow-Origin", &ao);
-            let _ = res.set_header("Vary", "Origin");
             let _ = res.set_header("Access-Control-Allow-Methods", &self.allowed_methods.join(", "));
             let _ = res.set_header("Access-Control-Allow-Headers", &self.allowed_headers.join(", "));
             if self.allow_credentials {
                 let _ = res.set_header("Access-Control-Allow-Credentials", "true");
             }
         }
+    }
+}
+
+/// Says that the answer isn't the same for every site, beside what the app says that it depends on. Also when the request names
+/// no site: a cache would give its answer, which allows nobody, to the page of one that may read it.
+fn vary_by_origin(res: &mut Response) {
+    let mut on: Vec<String> = res.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("vary")).flat_map(|h| h.1.split(',')).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+    if !on.iter().any(|v| v == "*" || v.eq_ignore_ascii_case("origin")) {
+        on.push("Origin".into());
+        let _ = res.set_header("Vary", &on.join(", "));
     }
 }
 
@@ -465,15 +479,26 @@ mod tests {
             ["Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Vary"].map(|h| res.header(h).unwrap_or("").to_string())
         };
         let cors = |origins: &[&str], signed_in: bool| Cors { allowed_origins: origins.iter().map(|o| o.to_string()).collect(), allow_credentials: signed_in, ..Default::default() };
-        let (none, shop) = (["", "", ""], "https://shop.example");
-        assert_eq!(answer(&Cors::default(), Some(shop)), none);
-        assert_eq!(answer(&cors(&[shop], false), None), none);
+        let (none, no, shop) = (["", "", ""], ["", "", "Origin"], "https://shop.example");
+        assert_eq!([answer(&Cors::default(), Some(shop)), answer(&Cors::default(), None)], [none; 2]);
+        // (a cache must not give this answer, which allows nobody, to the shop's page)
+        assert_eq!([answer(&cors(&[shop], false), None), answer(&cors(&["*"], false), None)], [no; 2]);
         for other in ["https://shop.example.evil.example", "http://shop.example", "https://shop.example:444", "null", ""] {
-            assert_eq!(answer(&cors(&[shop], true), Some(other)), none, "{other}");
+            assert_eq!(answer(&cors(&[shop], true), Some(other)), no, "{other}");
         }
         assert_eq!(answer(&cors(&["https://a.example", shop], true), Some(shop)), [shop, "true", "Origin"]);
         assert_eq!(answer(&cors(&["*"], false), Some(shop)), ["*", "", "Origin"]);
         assert_eq!(answer(&cors(&["*"], true), Some(shop)), none, "every site, signed in as the visitor: never");
+        // What the app says that its answer depends on stays
+        for (said, all) in [(&["Accept-Language"][..], "Accept-Language, Origin"), (&["Accept, origin"], "Accept, origin"), (&["*"], "*"), (&["Cookie", "Accept , "], "Cookie, Accept, Origin"), (&[""], "Origin")] {
+            let mut res = Response::text(200, "ok");
+            for v in said {
+                res.append_header("Vary", v).unwrap();
+            }
+            cors(&[shop], false).apply(&Request::new("GET", "/"), &mut res);
+            let vary: Vec<&str> = res.headers.iter().filter(|h| h.0 == "Vary").map(|h| h.1.as_str()).collect();
+            assert_eq!(vary, [all], "{said:?}");
+        }
     }
 
     #[test]

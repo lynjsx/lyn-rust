@@ -7,6 +7,7 @@ pub mod emit;
 pub mod flow;
 pub mod scope;
 pub mod codegen;
+pub mod place;
 pub mod graph;
 pub mod rt;
 pub mod run;

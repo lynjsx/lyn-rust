@@ -244,6 +244,94 @@ fn the_admin_callback_keeps_ordinary_users_out() {
     }
 }
 
+/// An error names the line in the app's file: in a page before and after its components, in markup of several lines, in what is
+/// computed for the browser ahead of it, in the app's own Rust, and where the standard library is what panics. The error page
+/// shows that line, a function's answer names it, and so does the terminal.
+#[test]
+fn an_error_names_its_line() {
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-lines.txt");
+    let s = Server::start_logged(APP, &[], &log);
+    let source = |file: &str| std::fs::read_to_string(Path::new(APP).join(file)).unwrap();
+    let place = |file: &str, text: &str| format!("{file}:{}", 1 + source(file).lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{file} has no {text}")));
+    let (page, own) = ("ui/pages/breaks.lynrs", "setup.rs");
+    let outside = |n: i64| format!("index out of bounds: the len is 1 but the index is {n}");
+    let mut said = Vec::new();
+    for (n, file, at, what) in [
+        (11, page, "off(at, 11)", outside(11)), (12, page, "off(at, 12)", "no entry found for key".into()), (13, page, "nothing is left of 13", "nothing is left of 13".into()),
+        (14, page, "stock_of(at, 14)", "no stock of 14".into()), (15, page, "off(at, 15)", outside(15)), (17, page, "off(at, 17)", outside(17)), (18, page, "the eighteenth", outside(18)),
+        (21, page, "off(at, 21)", outside(21)), (20, own, "at == 20", outside(20)),
+    ] {
+        let place = place(file, at);
+        let (status, page) = s.get(&format!("/breaks?at={n}"));
+        let line = source(file).lines().nth(place.rsplit(':').next().unwrap().parse::<usize>().unwrap() - 1).unwrap().replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+        assert!(status == 500 && page.contains(&format!("<code>{place}</code>")) && page.lines().any(|l| l.trim_start_matches("<pre>").starts_with(">> ") && l.ends_with(&line)), "{n}, {place}: {page}");
+        let failed = if (13..=14).contains(&n) { format!("a page failed: {what}") } else { format!("Breaks panicked: {what}") };
+        said.push(format!("[lyn] {failed} ({place})"));
+        if !(13..=14).contains(&n) {
+            said.push(format!("panicked at {place}:"));
+        }
+    }
+    // The browser may never need these, so the page is fine
+    for (n, at) in [(16, "list[sixteenth]"), (19, "off(at, 19)")] {
+        assert_eq!(s.get(&format!("/breaks?at={n}")).0, 200, "{n}");
+        said.push(format!("[lyn] {}: this can't be computed for the browser, and the page as it is now doesn't need it: {}", place(page, at), outside(n)));
+    }
+    for (name, n, at, what, log) in [
+        ("break_call", 31, "off(at, 31)", format!("break_call() panicked: {}", outside(31)), ""), ("break_call", 32, "stock_of(at, 32)", "no stock of 32".into(), "a server function failed: "),
+        ("break_number", 33, "pub fn break_number", "invalid digit found in string".into(), "a server function failed: "),
+    ] {
+        let place = place(page, at);
+        assert_eq!(s.rpc(name, &format!("[{n}]"), &[]), (500, format!(r#"{{"ok":false,"status":500,"error":"{what} ({place})"}}"#)));
+        assert_eq!(s.rpc(name, &format!("[{n}]"), PROXIED), (500, r#"{"ok":false,"status":500,"error":"Internal Server Error"}"#.to_string()));
+        said.push(format!("[lyn] {log}{what} ({place})"));
+    }
+    for (n, at, what, log) in [(41, "off(at, 41)", format!("break_api() panicked: {}", outside(41)), ""), (42, "stock_of(at, 42)", "no stock of 42".into(), "an endpoint failed: ")] {
+        let (place, path) = (place(page, at), format!("/api/breaks?at={n}"));
+        assert_eq!(s.get(&path), (500, format!(r#"{{"error":"{what} ({place})"}}"#)));
+        assert_eq!(s.ask("GET", &path, PROXIED, "").2, r#"{"error":"Internal Server Error"}"#);
+        said.push(format!("[lyn] {log}{what} ({place})"));
+    }
+    assert_eq!((s.get("/breaks").0, s.rpc("break_call", "[1]", &[]).1, s.rpc("break_number", "[1]", &[]).1), (200, r#"{"ok":true,"result":33}"#.into(), r#"{"ok":true,"result":33}"#.into()));
+    drop(s);
+    let text = std::fs::read_to_string(&log).unwrap();
+    for line in said {
+        assert!(text.lines().any(|l| l.ends_with(&line)), "{line} in {text}");
+    }
+    assert!(!text.contains("src/file"), "{text}");
+
+    // The calls that led there name them too
+    let s = Server::start_logged(APP, &[("RUST_BACKTRACE", "1")], &log);
+    assert_eq!(s.get("/breaks?at=21").0, 500);
+    drop(s);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("at ui/")).collect();
+    let (row, used) = (place(page, "off(at, 21)"), place(page, "<Row at={at} />"));
+    assert!(text.contains("stack backtrace:") && !text.contains("src/file") && calls.starts_with(&[&row[3..], &used[3..]]), "{calls:?} in {text}");
+}
+
+/// What goes wrong is in the terminal, whoever asked. Only the developer, at this computer, reads it in the browser too.
+#[test]
+fn what_went_wrong_is_in_the_terminal() {
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-terminal.txt");
+    let why = "index out of bounds: the len is 3 but the index is 7";
+    for env in [&[][..], &[("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]] {
+        let s = Server::start_logged(APP, env, &log);
+        for (who, developer) in [(&[][..], env.is_empty()), (&["X-Forwarded-For: 192.0.2.7"], false), (PROXIED, false)] {
+            let (status, head, page) = s.ask("GET", "/panics", who, "");
+            assert_eq!(status, 500, "{head}");
+            assert_eq!(page.contains("index out of bounds: the len is 0 but the index is 0") && page.contains("Panics panicked"), developer, "{who:?} {env:?}: {page}");
+            assert!(developer || !["panicked", "index out", ".lynrs", ".rs"].iter().any(|w| page.contains(w)), "{who:?}: {page}");
+            let says = if developer { format!("boom() panicked: {why} (ui/actions/tasks.lynrs:48)") } else { "Internal Server Error".into() };
+            assert_eq!(s.rpc("boom", "[7]", who), (500, format!(r#"{{"ok":false,"status":500,"error":"{says}"}}"#)), "{who:?} {env:?}");
+        }
+        drop(s);
+        let said = std::fs::read_to_string(&log).unwrap();
+        for line in ["[lyn] Panics panicked: index out of bounds: the len is 0 but the index is 0 (ui/pages/item.lynrs:20)".to_string(), format!("[lyn] boom() panicked: {why} (ui/actions/tasks.lynrs:48)")] {
+            assert_eq!(said.lines().filter(|l| *l == line).count(), 3, "{line} in {said}");
+        }
+    }
+}
+
 /// What a visitor typed or chose in a page before its scripts ran stays, when the server wrote the input for the same value.
 #[test]
 fn what_was_typed_before_the_scripts_ran() {
@@ -365,6 +453,13 @@ fn check_full_has_the_errors_of_rustc() {
     assert_eq!((found["diagnostics"][0]["line"].as_i64(), found["diagnostics"][0]["code"].as_str()), (Some(2), Some("E0308")));
     page("3");
     assert_eq!(cli(&["check", d, "--full"]).0, 0);
+    // What the server computes ahead, for the browser, is in the Rust twice: the error is of its own line, and said once
+    let (before, value) = ("pub fn count() -> i64 { 3 }\n\npub fn Index() -> Node {\n    let mut n = state(0);\n    return (\n        <main>\n            <button onClick={|| n += 1}>{n}</button>\n", "            <p>{format!(\"{} {}\", n, count().length())}</p>\n");
+    std::fs::write(dir.join("ui/pages/index.lynrs"), format!("{before}{value}        </main>\n    );\n}}\n")).unwrap();
+    let (_, json) = cli(&["check", d, "--full", "--format=json"]);
+    let found = lyn::Json::parse(&json).unwrap();
+    let found: Vec<_> = found["diagnostics"].as_array().unwrap().iter().map(|d| (d["file"].as_str().unwrap(), d["line"].as_i64().unwrap(), d["code"].as_str().unwrap())).collect();
+    assert_eq!(found, [("ui/pages/index.lynrs", 8, "E0599")], "{json}");
 }
 
 /// Of a list of rows, the page has the fields that browser code reads.
@@ -383,10 +478,11 @@ fn a_page_has_only_the_fields_it_reads() {
 fn live_values() {
     let s = Server::start(APP, &[]);
     let page = s.get("/live").1;
-    assert!(page.contains(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10]}}"#), "{page}");
+    let from = page.split(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10],"cursor":"#).nth(1).and_then(|t| t.split('}').next()).unwrap_or_else(|| panic!("{page}"));
+    assert!(!s.get(&format!("/_lyn/live?channels=ticks&since={from}")).1.contains(r#""channel":"ticks""#), "{from}: nothing happened since the page was made");
     assert_eq!(s.rpc("tick", "[]", &[]).1, r#"{"ok":true,"result":1}"#);
     // (the events are in the database, with those of an earlier start)
-    let (status, body) = s.get("/_lyn/live?channels=ticks&since=0");
+    let (status, body) = s.get(&format!("/_lyn/live?channels=ticks&since={from}"));
     assert!(status == 200 && body.contains(r#""channel":"ticks""#), "{body}");
     let cursor = lyn::Json::parse(&body).unwrap()["cursor"].as_i64().unwrap();
     assert!(cursor >= 1 && !s.get(&format!("/_lyn/live?channels=ticks&since={cursor}")).1.contains(r#""channel":"ticks""#));

@@ -91,10 +91,13 @@ let db = lyn::db::Connection::open_memory()?; // the app's connection
 s.live.watch(&db, "messages", "messages");    // table, channel
 ```
 
-Every `INSERT`, `UPDATE` and `DELETE` through this connection, or a clone, then publishes; inside a transaction, when it is committed. Changes by other programs aren't seen, nor are statements that
-start otherwise, such as `WITH` or `REPLACE`.
+Every statement through this connection, or a clone, that changes a row of the table then publishes, however it is written (`REPLACE`, `WITH ... DELETE` and `INSERT ... RETURNING` too). Inside a
+transaction, also one begun with your own `BEGIN`, that is once it is committed, and never after a rollback. A statement that changes no row publishes nothing, and changes by other programs aren't seen.
 
-`publish("messages")` can be called from any Rust code in the app: server functions, endpoints, [jobs](queue-and-schedule.md), threads.
+`publish("messages")` can be called from any Rust code in the app: server functions, endpoints, [jobs](queue-and-schedule.md), threads. In a transaction it counts at once, unless the events are kept in that
+same database: `db.after_commit(|| ...)` around it [waits for the commit](database.md#transactions).
+
+A change while a page is being made isn't lost: the page asks for what came after it was begun. When Redis doesn't answer at that moment, the page is made all the same.
 
 ## Who may listen
 

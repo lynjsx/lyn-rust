@@ -27,7 +27,7 @@ pub fn did(what: &str) -> Result<(), String> {
 }
 
 /// (A minute at most, so that a run of the tests that was stopped leaves no program behind.)
-fn wait(which: &str) -> Result<(), String> {
+pub fn wait(which: &str) -> Result<(), String> {
     did(&format!("began{which}"))?;
     let end = Instant::now() + Duration::from_secs(60);
     while !std::path::Path::new("go").exists() {
@@ -97,6 +97,8 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
     t.every_minute("twin", || did("second twin"));
     t.every_minute("mails é \"now\"", || send("plain"));
     t.call("never", "0 0 31 2 *", true, || did("never"))?;
+    // (nobody can read this time: the app starts all the same)
+    t.call("odd", "every day", true, || did("odd"))?;
     Ok(())
 }
 

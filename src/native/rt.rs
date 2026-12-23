@@ -2,12 +2,14 @@
 //! `use` (`lyn::rt::prelude`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::Location;
 use std::rc::Rc;
 
 use crate::core::{Attr, AttrValue, Node};
 use crate::http::{Request, Response, RpcError};
 use crate::json::Json;
+use crate::native::place::{self, Place};
 
 #[path = "serve.rs"]
 pub mod serve;
@@ -586,17 +588,37 @@ struct Sent {
 pub struct Island {
     comp: &'static Comp,
     conds: RefCell<BTreeMap<usize, bool>>,
+    failed: RefCell<BTreeSet<usize>>,
     values: RefCell<BTreeMap<usize, Option<Json>>>,
     states: RefCell<Vec<(&'static str, Json)>>,
     lives: RefCell<BTreeMap<&'static str, Json>>,
     sent: RefCell<Sent>,
 }
 
+/// The bit of `Comp::features` for a component with a value of `live()`.
+pub(crate) const LIVE: u8 = 8;
+
+/// After which event the page wants to hear of its live values. It is the newest one before the first component that has any
+/// runs, for all of them: what happens while they are read comes after it, and is told.
+fn live_from() -> u64 {
+    let known = HERE.with(|h| h.borrow().live_from);
+    known.unwrap_or_else(|| {
+        let n = serve::hub().map_or(0, |hub| hub.newest_for_page());
+        HERE.with(|h| h.borrow_mut().live_from = Some(n));
+        n
+    })
+}
+
 impl Island {
+    /// (The first thing that a component does.)
     pub fn new(comp: &'static Comp) -> Self {
+        if comp.features & LIVE != 0 {
+            live_from();
+        }
         Self {
             comp,
             conds: RefCell::default(),
+            failed: RefCell::default(),
             values: RefCell::default(),
             states: RefCell::default(),
             lives: RefCell::default(),
@@ -612,8 +634,22 @@ impl Island {
         }
     }
 
+    /// A condition the component may never come to: what is behind one that panics is left out.
+    pub fn try_cond(&self, k: usize, f: impl FnOnce() -> bool) {
+        if !self.conds.borrow().contains_key(&k) {
+            let v = place::ahead(f);
+            if v.is_none() {
+                self.failed.borrow_mut().insert(k);
+            }
+            self.conds.borrow_mut().insert(k, v.unwrap_or(false));
+        }
+    }
+
     /// The answer to a condition where the component asks it.
     pub fn at(&self, k: usize, f: impl FnOnce() -> bool) -> bool {
+        if self.failed.borrow().contains(&k) {
+            return f(); // (the component does come to it, so this is where it panics)
+        }
         self.cond(k, f);
         self.conds.borrow()[&k]
     }
@@ -646,7 +682,7 @@ impl Island {
     /// A value the component may never come to: one that panics is left out, and the browser says so if it needs it.
     pub fn try_value(&self, k: usize, f: impl FnOnce() -> Json) {
         if !self.values.borrow().contains_key(&k) {
-            let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+            let v = place::ahead(f);
             self.values.borrow_mut().insert(k, v);
         }
     }
@@ -656,7 +692,7 @@ impl Island {
     }
 
     pub fn live(&self, name: &'static str, channel: &str, f: &str, args: Vec<Json>) {
-        let v = object(vec![("channel", Json::from(channel)), ("rpc", Json::from(f)), ("args", Json::Array(args))]);
+        let v = object(vec![("channel", Json::from(channel)), ("rpc", Json::from(f)), ("args", Json::Array(args)), ("cursor", Json::Int(live_from() as i64))]);
         self.lives.borrow_mut().insert(name, v);
     }
 
@@ -734,6 +770,7 @@ pub(crate) struct Here {
     pub grants: Vec<String>,
     pub slot: Option<Node>,
     pub given: Option<Rc<Given>>,
+    pub live_from: Option<u64>,
 }
 
 /// The contexts that the app's setup gives, for one request: each is asked once, so all components show the same.
@@ -1073,8 +1110,24 @@ pub fn upload(req: &Request, name: &str) -> Result<crate::http::request::Uploade
 pub fn reply<T: ToJson>(v: T) -> Result<Json, RpcError> {
     Ok(v.to_json())
 }
+#[track_caller]
 pub fn reply_result<T: ToJson, E: Failure>(v: Result<T, E>) -> Result<Json, RpcError> {
-    v.map(|v| v.to_json()).map_err(Failure::into_rpc)
+    let here = Location::caller();
+    v.map(|v| v.to_json()).map_err(|e| logged(e, "a server function", here).0)
+}
+
+/// The error for whoever asked. One that isn't meant for them goes into the log, with where it was made: the place of the
+/// `RpcError`, or else (another type doesn't say) the function that gave it. That is `here`, a line of the Rust around it.
+fn logged<E: Failure>(e: E, what: &str, here: &'static Location<'static>) -> (RpcError, Option<Place>) {
+    let mut e = e.into_rpc();
+    if e.user_facing {
+        return (e, None);
+    }
+    let at = place::noted(&e.message).or_else(|| Place::at(here));
+    let told = place::told(&e.message, at.as_ref());
+    crate::http::rpc::log_error(&format!("{what} failed: "), &told);
+    e.message = told;
+    (e, at)
 }
 
 /// The error of a function the browser calls. A text is for the visitor; any other error is logged, and the visitor gets
@@ -1088,10 +1141,6 @@ pub trait Failure {
 }
 impl Failure for RpcError {
     fn into_rpc(self) -> RpcError {
-        if !self.user_facing {
-            eprintln!("[lyn] a server function failed: {}", self.message);
-            crate::http::app::note_error(&self.message);
-        }
         self
     }
 }
@@ -1109,8 +1158,6 @@ macro_rules! hidden {
     ($($t:ty),*) => {$(
         impl Failure for $t {
             fn into_rpc(self) -> RpcError {
-                eprintln!("[lyn] a server function failed: {}", self);
-                crate::http::app::note_error(&self.to_string());
                 RpcError::internal(self.to_string())
             }
         }
@@ -1118,9 +1165,12 @@ macro_rules! hidden {
 }
 hidden!(Box<dyn std::error::Error>, Box<dyn std::error::Error + Send + Sync>, std::io::Error, std::num::ParseIntError, std::num::ParseFloatError, std::fmt::Error);
 
+#[track_caller]
 pub fn tried<T, E: Failure>(v: Result<T, E>) -> Result<T, Response> {
+    let here = Location::caller();
     v.map_err(|e| {
-        let e = e.into_rpc();
+        let (e, _) = logged(e, "an endpoint", here);
+        INSIDE.with(|i| *i.borrow_mut() = (!e.user_facing).then(|| (e.message.clone(), None)));
         let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
         let mut body = object(vec![("error", Json::from(shown))]);
         if let Some(d) = e.data {
@@ -1129,9 +1179,21 @@ pub fn tried<T, E: Failure>(v: Result<T, E>) -> Result<T, Response> {
         Response::json(e.status, &body)
     })
 }
+thread_local! {
+    /// What went wrong in the page, layout or endpoint that this thread has just called, and where, when its visitor isn't told
+    static INSIDE: RefCell<Option<(String, Option<Place>)>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn what_went_wrong_inside() -> Option<(String, Option<Place>)> {
+    INSIDE.with(|i| i.borrow_mut().take())
+}
+
+#[track_caller]
 pub fn page_result<E: Failure>(v: Result<Node, E>) -> Result<Node, Response> {
+    let here = Location::caller();
     v.map_err(|e| {
-        let e = e.into_rpc();
+        let (e, at) = logged(e, "a page", here);
+        INSIDE.with(|i| *i.borrow_mut() = (!e.user_facing).then(|| (e.message.clone(), at)));
         let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
         Response::html(e.status, format!("<!doctype html><title>Error</title><h1>{}</h1>", crate::core::escape_html(&shown)))
     })

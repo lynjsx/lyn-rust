@@ -1039,13 +1039,15 @@ fn tasks_and_mails_of_an_app() {
     let tasks = crate::schedule::Scheduler::new();
     tasks.daily_at("clean-up", 3, 0, || Ok(()));
     tasks.call("never", "0 0 31 2 *", false, || Err("no answer from redis://app:S3cr/et@1@host".into())).unwrap();
-    assert!(tasks.call("not a cron", "every day", false, || Ok(())).is_err());
     tasks.daily_at("midnight", 24, 0, || Ok(()));
+    tasks.call("not a cron", "every day", false, || Ok(())).unwrap();
     s.use_schedule(&tasks);
     let l = get(&s, "schedules").1;
-    assert_eq!((l["scope"].as_str(), l["tasks"].as_array().unwrap().len()), (Some("shared"), 3));
-    let t = &l["tasks"][2];
-    assert_eq!((t["expression"].as_str(), t["problem"].as_str(), t["nextRun"].is_null()), (Some("0 24 * * *"), Some("Cron value 24 out of bounds 0..=23"), true));
+    assert_eq!((l["scope"].as_str(), l["tasks"].as_array().unwrap().len()), (Some("shared"), 4));
+    for (i, when, why) in [(2, "0 24 * * *", "Cron value 24 out of bounds 0..=23"), (3, "every day", "Cron expression 'every day' must have exactly 5 fields")] {
+        let t = &l["tasks"][i];
+        assert_eq!((t["expression"].as_str(), t["problem"].as_str(), t["nextRun"].is_null()), (Some(when), Some(why), true));
+    }
     let t = &l["tasks"][0];
     assert_eq!((t["id"].as_str(), t["name"].as_str(), t["expression"].as_str(), t["timezone"].as_str(), t["running"].as_bool()), (Some("0:clean-up"), Some("clean-up"), Some("0 3 * * *"), Some("UTC"), Some(false)));
     let next = t["nextRun"].as_i64().unwrap();

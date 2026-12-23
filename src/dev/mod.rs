@@ -16,6 +16,7 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::security::is_dev_request_allowed;
 use crate::json::Json;
+use crate::native::place;
 use crate::sync::Held;
 
 pub(crate) mod confine;
@@ -128,8 +129,19 @@ fn collect_mtimes(dir: &Path, out: &mut String) {
     }
 }
 
-/// Dev Error Page mapping runtime/compile errors back to `.lynrs` source lines.
-/// Returns a generic 500 body when `production == true` (H-02).
+/// What an error's page is for whom nothing is told. In development it says where the details are.
+pub(crate) fn plain_error_page(production: bool) -> Response {
+    Response::html(500, if production {
+        "<!doctype html><html><head><title>Internal Server Error</title></head><body><h1>500 Internal Server Error</h1></body></html>"
+    } else {
+        // (the title and the line breaks: a page that is open shows this text over itself, see errorText() in hmr.js)
+        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Lyn error</title></head>\n<body>\n<h1>Something went wrong</h1>\n<p>The details are in the terminal of the development server, and in a browser on the developer's own computer.</p>\n</body>\n</html>\n"
+    })
+}
+
+/// Dev Error Page mapping runtime/compile errors back to `.lynrs` source lines, without passwords and keys.
+/// Returns a generic 500 body when `production == true` (H-02). In development it is for the developer alone:
+/// `render_error_page(!req.may_read_errors(), ...)`.
 pub fn render_error_page(
     production: bool,
     title: &str,
@@ -138,14 +150,10 @@ pub fn render_error_page(
     line: Option<usize>,
 ) -> Response {
     if production {
-        return Response::html(
-            500,
-            "<!doctype html><html><head><title>Internal Server Error</title></head><body><h1>500 Internal Server Error</h1></body></html>",
-        );
+        return plain_error_page(true);
     }
     let snippet = match (file, line) {
-        (Some(f), Some(ln)) => fs::read_to_string(f)
-            .ok()
+        (Some(f), Some(ln)) => place::text_of(f)
             .map(|src| {
                 let start = ln.saturating_sub(4);
                 let mut buf = String::new();
@@ -160,13 +168,15 @@ pub fn render_error_page(
         _ => String::new(),
     };
     let html = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title} — Lyn-Rust</title>
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}: {msg}{at}</title>
 <style>body{{font-family:ui-sans-serif,system-ui;background:#0f172a;color:#e2e8f0;padding:32px;margin:0}}
 .card{{max-width:880px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px}}
 h1{{margin:0 0 8px;color:#f87171;font-size:22px}}pre{{background:#020617;padding:16px;border-radius:8px;overflow:auto;font-size:13px;line-height:1.5}}</style></head>
 <body><div class="card"><h1>{title}</h1><p>{msg}</p>{loc}<pre>{snip}</pre></div></body></html>"#,
-        title = escape_html(title),
-        msg = escape_html(message),
+        title = escape_html(&mask::message(title)),
+        msg = escape_html(&mask::message(message)),
+        // (a page that is open shows the title over itself)
+        at = file.map(|f| format!("\n\n{}:{}", escape_html(f), line.unwrap_or(1))).unwrap_or_default(),
         loc = file
             .map(|f| format!("<p><code>{}:{}</code></p>", escape_html(f), line.unwrap_or(1)))
             .unwrap_or_default(),

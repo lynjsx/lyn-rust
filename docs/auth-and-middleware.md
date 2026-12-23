@@ -114,7 +114,7 @@ Give a server function with a guard a `Result`, as `publish_page` has: only then
 | `#[auth("reports")]` | `s.ability(...)`, whether this user has the ability |
 | `#[auth(redirect = "/login")]` | As `#[auth]`; a page then sends visitors who aren't signed in there. With an ability: `#[auth("reports", redirect = "/login")]` |
 | `#[permission("pages.publish")]` | That a role of the user has the permission. Several: all of them. `"a\|b"`: one of them |
-| `#[rate_limit(max = 10, decay = 60)]` | At most 10 requests in 60 seconds from one address |
+| `#[rate_limit(max = 10, decay = 60)]` | At most 10 requests in 60 seconds from one [address](#rate-limits) |
 
 They run before the function, wherever a request can reach it:
 
@@ -270,6 +270,7 @@ visitor's permissions are in the page's source.
 
 `#[rate_limit(max = 10, decay = 60)]` counts requests for this function by the visitor's address, before anything else is asked. Too many give a 429, `Too Many Requests`, with
 `Retry-After`. Functions with the same `key = "search"` count together. Counters are in memory.
+One connection usually has a whole network of IPv6 addresses, so those with the same first half (a `/64`) count as one.
 
 Behind a proxy, name it in [`LYN_TRUSTED_PROXIES`](building-and-deploying.md#https-and-the-proxy), or all visitors count as one.
 

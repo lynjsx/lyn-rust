@@ -356,7 +356,7 @@ fn stamp_of(name: &str) -> Option<&str> {
     (is(&at[..16], u8::is_ascii_digit) && at.as_bytes()[16] == b'-' && is(&at[17..], u8::is_ascii_hexdigit)).then_some(at)
 }
 
-fn age(file: &Path) -> Option<Duration> {
+pub(super) fn age(file: &Path) -> Option<Duration> {
     fs::metadata(file).ok()?.modified().ok()?.elapsed().ok()
 }
 
@@ -364,8 +364,8 @@ fn ends(file: &Path, end: &str) -> bool {
     file.file_name().is_some_and(|n| n.to_string_lossy().ends_with(end))
 }
 
-/// The files of a folder, oldest first.
-fn files(dir: &Path, end: &str) -> Vec<PathBuf> {
+/// What is in a folder, by name: the oldest first.
+pub(super) fn files(dir: &Path, end: &str) -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ends(p, end)).collect();
     all.sort();
     all
@@ -513,8 +513,8 @@ mod tests {
         assert!(of.running && of.last.as_ref().is_some_and(|l| l.error.as_deref() == Some("The task failed") && l.duration_ms.is_none()));
 
         // A process that is gone: its file is there and nobody has it
-        let file = other.file.clone();
-        drop(other);
+        let Run { file, lock, .. } = other;
+        lock::give_back(lock);
         assert!(file.exists());
         let of = s.runs()[&keys[1]].clone();
         assert!(!of.running && of.last.as_ref().is_some_and(|l| l.error.as_deref() == Some(DIED) && l.status == "failed"));

@@ -14,6 +14,7 @@ mod ffi {
     pub const SHARED: i32 = 1;
     pub const ALONE: i32 = 2;
     pub const AT_ONCE: i32 = 4;
+    pub const NOT_ANY_MORE: i32 = 8;
 }
 
 /// Whether this system has them here. Without, nothing can tell whether another process still runs a task.
@@ -49,6 +50,13 @@ pub(crate) fn alone(file: &File) -> bool {
     return { let _ = file; true };
 }
 
+/// Gives a lock back, at once: when the file is only closed, a program that another thread is starting has it until it begins.
+pub(crate) fn give_back(file: File) {
+    #[cfg(unix)]
+    lock(&file, ffi::NOT_ANY_MORE);
+    drop(file);
+}
+
 /// Whether nobody has the lock of a file for itself alone. (Whoever asks has it with others until the file is closed.)
 pub(crate) fn is_free(file: &File) -> bool {
     #[cfg(unix)]
@@ -77,19 +85,29 @@ fn private(options: &mut OpenOptions) -> &mut OpenOptions {
 pub(crate) fn private_folder(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = std::fs::DirBuilder::new().mode(0o700).create(path);
-        // (not through a link, which somebody else could have put there)
-        let Ok(is) = std::fs::symlink_metadata(path) else { return false };
-        // SAFETY: it takes nothing and can't fail
-        if !is.is_dir() || is.uid() != unsafe { ffi::geteuid() } {
-            return false;
-        }
-        is.mode() & 0o077 == 0 || std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).is_ok()
+        let Some(is) = own_folder(path) else { return false };
+        is.permissions().mode() & 0o077 == 0 || std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).is_ok()
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(path).is_ok()
+}
+
+/// A folder of this user, and no link to one, which somebody else could have put there.
+#[cfg(unix)]
+fn own_folder(path: &Path) -> Option<std::fs::Metadata> {
+    // SAFETY: it takes nothing and can't fail
+    std::fs::symlink_metadata(path).ok().filter(|is| is.is_dir() && std::os::unix::fs::MetadataExt::uid(is) == unsafe { ffi::geteuid() })
+}
+
+/// Whether this is a folder that this user made.
+pub(crate) fn is_own_folder(path: &Path) -> bool {
+    #[cfg(unix)]
+    return own_folder(path).is_some();
+    #[cfg(not(unix))]
+    return std::fs::symlink_metadata(path).is_ok_and(|is| is.is_dir());
 }
 
 /// The name of this computer.
@@ -134,6 +152,11 @@ mod tests {
         assert!((0..200).any(|_| alone(&two) || { std::thread::sleep(std::time::Duration::from_millis(10)); false }), "given back, though the program goes on");
         child.kill().unwrap();
         child.wait().unwrap();
+        // Nor does a copy of the file keep a lock that is given back
+        let copy = two.try_clone().unwrap();
+        give_back(two);
+        assert!(is_free(&File::open(&path).unwrap()));
+        drop(copy);
         assert!(!machine().is_empty() && !machine().contains('\0'));
     }
 }

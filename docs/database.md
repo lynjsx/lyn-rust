@@ -216,7 +216,8 @@ assert_eq!(moved, 200);
 An `Err` or a panic rolls back. `true` takes the write lock at the start: use it when you read first and write after. A transaction inside another one is a
 savepoint.
 
-What others should hear of only when it is saved goes in `after_commit`. It never happens after a rollback:
+What others should hear of only when it is saved goes in `after_commit`. It never happens after a rollback. A transaction that you begin with `db.exec("BEGIN")` counts too, but it stays open
+after an error or a `return` in between, so prefer `transaction`:
 
 ```rust
 // in setup()

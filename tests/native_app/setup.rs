@@ -11,6 +11,12 @@ pub fn db() -> &'static Connection {
     DB.get().expect("setup() opens it")
 }
 
+/// Something of the app's own Rust that fails, for `?at=20`.
+pub fn broken(at: i64) -> i64 {
+    let list = vec![1];
+    list[if at == 20 { 20 } else { 0 }]
+}
+
 pub fn setup(s: &mut Setup) -> Result<(), String> {
     s.user(|req| req.cookie("who").map(str::to_string));
     s.permissions.define("notes.read", "Read notes", "Notes", "", "setup.rs");

@@ -23,7 +23,9 @@ ui/pages/index.lynrs:11: error[E0425]: cannot find value `zero` in this scope
 Save the fix: the page updates by itself.
 ```
 
-A page that you open meanwhile shows the errors too. The terminal has the same text.
+A page that you open meanwhile shows the errors too. The terminal has the same text. Only a browser on this computer gets it: others read that something went wrong.
+
+A page that compiles and then fails shows its message, file and line in the same way: [Errors in a page](pages.md#errors-in-a-page).
 
 ## What starts over
 

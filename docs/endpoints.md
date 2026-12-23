@@ -187,7 +187,7 @@ A handler that calls a server function sees only the text of an error, so the fi
 | `string`, `integer`, `numeric`, `boolean`, `array` | The type. Numbers and booleans can be text: `"5"` is an `integer` |
 | `min:3`, `max:80`, `between:1,10` | The number, with `integer` or `numeric` beside it; otherwise the number of characters or items |
 | `in:small,large`, `not_in:root,admin` | One of these, or none of them |
-| `email`, `url`, `uuid`, `alpha`, `alpha_num` | The form. `url` is `http` or `https` |
+| `email`, `url`, `uuid`, `alpha`, `alpha_num` | The form. `email` is one address without a name, and `url` is `http` or `https` with a host |
 | `confirmed` | The same as the field `password_confirmation`, for `password` |
 
 Rules are separated by `|`. A rule that doesn't exist is an error for every value: `Unknown validation rule 'emial' on field 'email'`. A missing field without

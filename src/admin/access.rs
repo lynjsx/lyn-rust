@@ -103,7 +103,7 @@ impl AdminPanel {
             (true, _) => return only("POST, DELETE"),
         }
         match what {
-            "rbac" => self.rbac_state(&perms),
+            "rbac" => self.rbac_state(&perms, req),
             "rbac/inspect" => self.inspect(&perms, req),
             _ => self.change_access(what, req, &perms, &limits).unwrap_or_else(|e| e),
         }
@@ -120,7 +120,7 @@ impl AdminPanel {
             if delete && key.is_empty() {
                 return Err(refused(400, "Permission key is required"));
             }
-            return self.change_permission(perms, limits, new, &key);
+            return self.change_permission(req, perms, limits, new, &key);
         }
         let id = match body.row("id")? {
             None if !asked("id").trim().is_empty() => row_id(asked("id"), "id")?,
@@ -131,7 +131,7 @@ impl AdminPanel {
             return Err(refused(400, if roles { "Role id is required" } else { "User group id is required" }));
         }
         let id = id.unwrap_or(0);
-        if roles { self.change_role(perms, limits, id, new) } else { self.change_group(perms, limits, id, new) }
+        if roles { self.change_role(req, perms, limits, id, new) } else { self.change_group(req, perms, limits, id, new) }
     }
 
     /// Who uses the Console: the app's user, or whom somebody signed in to it as.
@@ -159,18 +159,18 @@ impl AdminPanel {
     }
 
     /// Why nothing was changed: something isn't there or is taken (422), or the database failed.
-    fn not_made(&self, e: String) -> Response {
-        if e.ends_with(" not found.") || e.ends_with(" already") || e.ends_with(" needs a name") { refused(422, e) } else { self.failed(e) }
+    fn not_made(&self, req: &Request, e: String) -> Response {
+        if e.ends_with(" not found.") || e.ends_with(" already") || e.ends_with(" needs a name") { refused(422, e) } else { self.failed(req, e) }
     }
 
-    fn change_permission(&self, perms: &Permissions, limits: &Option<Vec<String>>, body: Option<&Fields>, key: &str) -> Result<Response, Response> {
+    fn change_permission(&self, req: &Request, perms: &Permissions, limits: &Option<Vec<String>>, body: Option<&Fields>, key: &str) -> Result<Response, Response> {
         let key = key.to_ascii_lowercase();
         // (to remove one takes it away from every role that has it)
         grantable(limits, std::slice::from_ref(&key))?;
         let Some(body) = body else {
             let there = perms.objects().iter().any(|o| o.key == key && o.source_file == CUSTOM);
             if there {
-                perms.undefine(&key, CUSTOM).map_err(|e| self.not_made(e))?;
+                perms.undefine(&key, CUSTOM).map_err(|e| self.not_made(req, e))?;
             }
             return Ok(ok("deleted", Json::Bool(there)));
         };
@@ -181,18 +181,18 @@ impl AdminPanel {
         if perms.objects().iter().any(|o| o.key == key && o.source_file != CUSTOM) {
             return Err(refused(422, format!("'{}' is a permission of the app's code already", key)));
         }
-        perms.save_object(&key, &body.text("label")?, &body.text("category")?, &body.text("description")?, CUSTOM).map_err(|e| self.not_made(e))?;
+        perms.save_object(&key, &body.text("label")?, &body.text("category")?, &body.text("description")?, CUSTOM).map_err(|e| self.not_made(req, e))?;
         let saved = self.permission_objects().into_iter().find(|p| p.get("key").and_then(Json::as_str) == Some(key.as_str()));
         Ok(ok("permission", saved.unwrap_or(Json::Null)))
     }
 
-    fn change_role(&self, perms: &Permissions, limits: &Option<Vec<String>>, id: i64, body: Option<&Fields>) -> Result<Response, Response> {
+    fn change_role(&self, req: &Request, perms: &Permissions, limits: &Option<Vec<String>>, id: i64, body: Option<&Fields>) -> Result<Response, Response> {
         let old = perms.roles().into_iter().find(|r| r.id == id);
         let had = old.as_ref().map(|r| r.permissions.clone()).unwrap_or_default();
         let Some(body) = body else {
             grantable(limits, &had)?;
             if old.is_some() {
-                perms.delete_role(id).map_err(|e| self.not_made(e))?;
+                perms.delete_role(id).map_err(|e| self.not_made(req, e))?;
             }
             return Ok(ok("deleted", Json::Bool(old.is_some())));
         };
@@ -202,19 +202,19 @@ impl AdminPanel {
         if name.is_empty() {
             return Err(refused(422, "A role needs a name"));
         }
-        let id = perms.save_role((id > 0).then_some(id), &name, &slug, &about, Some(gives)).map_err(|e| self.not_made(e))?;
+        let id = perms.save_role((id > 0).then_some(id), &name, &slug, &about, Some(gives)).map_err(|e| self.not_made(req, e))?;
         let groups = perms.user_groups();
         Ok(ok("role", perms.roles().iter().find(|r| r.id == id).map_or(Json::Null, |r| role_json(r, &groups))))
     }
 
-    fn change_group(&self, perms: &Permissions, limits: &Option<Vec<String>>, id: i64, body: Option<&Fields>) -> Result<Response, Response> {
+    fn change_group(&self, req: &Request, perms: &Permissions, limits: &Option<Vec<String>>, id: i64, body: Option<&Fields>) -> Result<Response, Response> {
         let of = |ids: &[i64]| -> Vec<String> { perms.roles().iter().filter(|r| ids.contains(&r.id)).flat_map(|r| r.permissions.clone()).collect() };
         let old = perms.user_groups().into_iter().find(|g| g.id == id);
         let had = old.as_ref().map(|g| of(&g.role_ids)).unwrap_or_default();
         let Some(body) = body else {
             grantable(limits, &had)?;
             if old.is_some() {
-                perms.delete_user_group(id).map_err(|e| self.not_made(e))?;
+                perms.delete_user_group(id).map_err(|e| self.not_made(req, e))?;
             }
             return Ok(ok("deleted", Json::Bool(old.is_some())));
         };
@@ -224,7 +224,7 @@ impl AdminPanel {
         if name.is_empty() {
             return Err(refused(422, "A group needs a name"));
         }
-        let id = perms.save_user_group((id > 0).then_some(id), &name, &slug, &about, Some(&roles), Some(&members)).map_err(|e| self.not_made(e))?;
+        let id = perms.save_user_group((id > 0).then_some(id), &name, &slug, &about, Some(&roles), Some(&members)).map_err(|e| self.not_made(req, e))?;
         let all = perms.roles();
         Ok(ok("group", perms.user_groups().iter().find(|g| g.id == id).map_or(Json::Null, |g| group_json(g, &all))))
     }
@@ -271,11 +271,11 @@ impl AdminPanel {
         objects.into_iter().map(|o| o.2).collect()
     }
 
-    fn rbac_state(&self, perms: &Permissions) -> Response {
+    fn rbac_state(&self, perms: &Permissions, req: &Request) -> Response {
         let (roles, groups) = (sorted(perms.roles(), |r| r.name.clone()), sorted(perms.user_groups(), |g| g.name.clone()));
         let users = match self.users(perms) {
             Ok(u) => u,
-            Err(e) => return self.failed(e),
+            Err(e) => return self.failed(req, e),
         };
         let users = users.into_iter().map(|u| {
             let name = [&u.name, &u.email, &u.id].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_default();
@@ -301,7 +301,7 @@ impl AdminPanel {
         let direct = perms.roles_of(id);
         let people = self.people.read().held().clone();
         let person = match people.look_up(id) {
-            Err(e) => return self.failed(e),
+            Err(e) => return self.failed(req, e),
             Ok(Some(p)) => p,
             // (somebody the app doesn't list, who was given something)
             Ok(None) if !groups.is_empty() || !direct.is_empty() => Person { id: id.into(), ..Default::default() },

@@ -81,6 +81,8 @@ your middleware, so a CORS rule can't open them. The [admin console](admin.md) w
 is this computer's: any header whose name ends like an address header counts (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Fly-Client-IP`, ...), and one that can't be read does too. [What passes on no address](studio.md#who-can-open-it) can't be told
 from you.
 
+The message of an error, with its file and line, is for the same browsers only, with the passwords and keys of `.env` and of addresses such as `redis://user:secret@host` hidden. Everybody else reads that something went wrong.
+
 Studio keeps the last [mails](studio.md#what-is-kept-for-these-pages) in `.lyn-cache/studio`, for your user alone, and only while it is in use. Don't copy `.lyn-cache` to a server: `lynrs build` makes what goes there.
 
 A [demo](studio.md#components-of-others) of the Online Explorer is somebody else's code. The system keeps it from your files and from the network, or it doesn't run.

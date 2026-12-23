@@ -1,17 +1,18 @@
 //! Run now, on Studio's Schedules page. A task may call `exit`, crash, or panic in a build with `panic = "abort"`, and none
 //! of that may end the server: it runs in a process of its own, `schedule:run` of the app's own program. What to run goes
 //! to it through a pipe, which keeps it until it is read, however long the app takes to start; it writes its answer into a
-//! file that Studio made. In a program written by hand, which has no such command, it runs in a thread of the server.
+//! file that the server made and has locked for as long as it waits, so that a server that starts can tell which of these
+//! files are left of one that died. In a program written by hand, which has no such command, it runs in a thread of the server.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::activity::{ActivityStore, hundredths, reason, task_keys};
+use super::activity::{ActivityStore, age, files, hundredths, reason, task_keys};
 use super::lock;
 use crate::json::Json;
 use crate::schedule::{Ended, Scheduler};
@@ -43,11 +44,24 @@ impl Drop for Turn {
     }
 }
 
-/// The file for the answer, and the folder made for it when the store has none. They are gone with the run, also with one
-/// that doesn't start.
+/// The file for the answer with this server's lock, and the folder made for it when the store has none. They are gone with
+/// the run, also with one that doesn't start.
 struct Files {
     file: PathBuf,
     folder: Option<PathBuf>,
+    _mine: Option<File>,
+}
+
+impl Files {
+    fn new(file: PathBuf, folder: Option<PathBuf>) -> std::io::Result<Self> {
+        let mut files = Self { file, folder, _mine: None };
+        let mut f = lock::new_file(&files.file)?;
+        lock::wait(&f);
+        // (JSON may begin with a space. An empty file is one that is about to be locked)
+        f.write_all(b" ")?;
+        files._mine = Some(f);
+        Ok(files)
+    }
 }
 
 impl Drop for Files {
@@ -59,11 +73,43 @@ impl Drop for Files {
     }
 }
 
+/// Removes what servers left that died while they waited for a run: the files that nobody has locked any more. `temp` is
+/// where a run gets a folder of its own when the store can't have one.
+pub(crate) fn tidy(store: &ActivityStore, temp: &Path) {
+    if let Some(folder) = store.runs_folder() {
+        for f in files(&folder, ".answer").iter().filter(|f| is_left(f)) {
+            let _ = fs::remove_file(f);
+        }
+        return;
+    }
+    let is_ours = |f: &Path| f.file_name().and_then(|n| n.to_str()?.strip_prefix(FOLDER)).is_some_and(|n| n.len() == 24 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+    for folder in files(temp, "").iter().filter(|f| is_ours(f) && lock::is_own_folder(f)) {
+        let its = files(folder, ".answer");
+        if its.iter().all(|f| is_left(f)) && (!its.is_empty() || is_older(folder, 60)) {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
+const FOLDER: &str = "lyn-run-";
+
+fn is_older(file: &Path, seconds: u64) -> bool {
+    age(file).is_some_and(|a| a > Duration::from_secs(seconds))
+}
+
+/// Whether the server that made this file is gone. Where there are no locks nobody can tell, so it has a day.
+fn is_left(file: &Path) -> bool {
+    if !lock::THERE {
+        return is_older(file, 86_400);
+    }
+    File::open(file).is_ok_and(|f| lock::is_free(&f) && (f.metadata().is_ok_and(|m| m.len() > 0) || is_older(file, 60)))
+}
+
 /// A run that may go on after its answer.
 struct Going {
     child: Child,
     files: Files,
-    _turn: Turn,
+    turn: Option<Turn>,
 }
 
 impl Going {
@@ -133,12 +179,18 @@ impl TaskRuns {
         task_keys(self.schedule.tasks().iter().map(|t| t.name.as_str()))
     }
 
+    /// The keys of the tasks that Run now of this process runs.
+    pub fn busy(&self) -> BTreeSet<String> {
+        self.busy.lock().held().clone()
+    }
+
     fn in_a_thread(&self, i: usize, owner: String, turn: Turn) -> Json {
         let (tx, rx) = std::sync::mpsc::channel();
         let schedule = self.schedule.clone();
         std::thread::spawn(move || {
-            let _turn = turn;
-            let _ = tx.send(of(schedule.run_now(i, &owner)));
+            let a = of(schedule.run_now(i, &owner, None));
+            drop(turn); // (first, so that whoever has the answer can run it again)
+            let _ = tx.send(a);
         });
         match rx.recv_timeout(self.wait) {
             Ok(a) => a,
@@ -151,20 +203,19 @@ impl TaskRuns {
         let (at, folder) = match self.store.runs_folder() {
             Some(d) => (d, None),
             None => {
-                let d = self.temp.join(format!("lyn-run-{}", crate::crypto::random_hex(12)?));
+                let d = self.temp.join(format!("{FOLDER}{}", crate::crypto::random_hex(12)?));
                 if !lock::private_folder(&d) {
                     return Err(std::io::Error::other("there is no folder for its answer"));
                 }
                 (d.clone(), Some(d))
             }
         };
-        let files = Files { file: at.join(format!("{owner}.answer")), folder };
-        lock::new_file(&files.file)?;
+        let files = Files::new(at.join(format!("{owner}.answer")), folder)?;
+        let lock = at.join(format!("{}.lock", turn.1));
         // (its output goes where the server's does: to its log)
         let child = Command::new(program).args(["schedule:run", "--studio"]).arg(&files.file).current_dir(dir).stdin(Stdio::piped()).spawn()?;
-        let mut going = Going { child, files, _turn: turn };
+        let mut going = Going { child, files, turn: Some(turn) };
         if let Some(mut pipe) = going.child.stdin.take() {
-            let lock = at.join(format!("{}.lock", going._turn.1));
             let what = Json::from_pairs([("id", Json::from(id)), ("owner", Json::from(owner.as_str())), ("lock", Json::from(lock.to_string_lossy().into_owned()))]);
             let _ = pipe.write_all(what.to_json_string().as_bytes()); // (when it is gone already, the end below says why)
         }
@@ -173,11 +224,8 @@ impl TaskRuns {
             // (asked first: an answer that is written just before the end is still seen)
             let over = going.is_over();
             if let Some(a) = going.answer() {
-                // (that was the last thing it did: the task can run again at once)
-                let soon = Instant::now() + Duration::from_secs(1);
-                while going.is_over().is_none() && Instant::now() < soon {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                // (that was the last thing it did, and its locks are given back: the task can run again at once)
+                going.turn = None;
                 self.wait_on(going, i, owner);
                 return Ok(a);
             }
@@ -216,15 +264,8 @@ fn position(schedule: &Scheduler, id: &str) -> Option<usize> {
 
 /// The other end: `schedule:run --studio <file>`. `schedule` is the app's, or why it doesn't start.
 pub(crate) fn run_for_studio(schedule: Result<Scheduler, String>, file: &Path) -> bool {
-    let done = |a: Json| {
-        // (only as long as somebody waits for it, and not half of it)
-        let new = file.with_extension("new");
-        let written = file.exists() && lock::new_file(&new).and_then(|mut f| f.write_all(a.to_json_string().as_bytes())).and_then(|_| fs::rename(&new, file)).is_ok();
-        if !written {
-            let _ = fs::remove_file(&new);
-        }
-        written
-    };
+    // (into the file that is there: when it is gone, nobody waits for an answer. Half of one isn't JSON yet)
+    let done = |a: Json| File::options().append(true).open(file).and_then(|mut f| f.write_all(a.to_json_string().as_bytes())).is_ok();
     let schedule = match schedule {
         Ok(s) => s,
         Err(e) => return done(failed(&format!("The app doesn't start: {e}"))),
@@ -239,7 +280,7 @@ pub(crate) fn run_for_studio(schedule: Result<Scheduler, String>, file: &Path) -
     if !lock::alone(&lock) {
         return done(of(None));
     }
-    done(of(schedule.run_now(i, &given("owner"))))
+    done(of(schedule.run_now(i, &given("owner"), Some(lock))))
 }
 
 #[cfg(all(test, unix))]
@@ -276,7 +317,9 @@ mod tests {
         for id in ["", "0", "waits", "1:waits", "00:waits", "+0:waits", "9:waits", "-1:waits", "0:waits ", "99999999999999999999:waits"] {
             assert!(r.run(id).is_none(), "{id}");
         }
-        assert_eq!(short(r.run("1:a:b é")), ("ran".into(), true, None));
+        for _ in 0..200 {
+            assert_eq!(short(r.run("1:a:b é")), ("ran".into(), true, None), "at once after the one before");
+        }
         assert_eq!(short(r.run("2:throws")), ("failed".into(), false, Some("it panicked: with redis://••••••••@host".into())));
         assert_eq!(short(r.run("2:throws")).0, "failed", "it isn't taken for running");
         assert_eq!(short(r.run("3:silent")), ("failed".into(), false, Some("The task failed".into())));
@@ -339,8 +382,13 @@ mod tests {
             assert_eq!(short(r.run("0:t")), ("failed".into(), false, Some(error.into())), "{text}");
             settled(&r);
         }
-        // One that goes on after the wait. What it started may go on longer
-        r.program = program("cat > /dev/null; sleep 1; sleep 30 >/dev/null 2>&1 &");
+        // One that has answered and takes its time to end: its task is free
+        r.program = program(r#"printf '{"ok":true,"status":"ran"}' > "$3"; sleep 2"#);
+        let start = Instant::now();
+        assert_eq!((short(r.run("0:t")).0, short(r.run("0:t")).0, r.busy()), ("ran".into(), "ran".into(), BTreeSet::new()));
+        assert!(start.elapsed() < Duration::from_millis(1900) || left() == 0);
+        settled(&r);
+        // One that goes on after the wait
         r.wait = Duration::from_millis(50);
         r.program = program("sleep 0.5");
         assert_eq!(short(r.run("0:t")).0, "running");
@@ -371,8 +419,53 @@ mod tests {
         let dir = Temp::new("lyn answers");
         let file = dir.join("a.answer");
         assert!(!run_for_studio(Err("x".into()), &file) && !file.exists(), "nobody waits for it");
-        fs::write(&file, "").unwrap();
+        let files = Files::new(file.clone(), None).unwrap();
         assert!(run_for_studio(Err("no database at redis://a:b@h".into()), &file));
-        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"ok":false,"status":"failed","durationMs":null,"error":"The app doesn't start: no database at redis://••••••••@h"}"#);
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#" {"ok":false,"status":"failed","durationMs":null,"error":"The app doesn't start: no database at redis://••••••••@h"}"#);
+        drop(files);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn what_a_server_left_that_died() {
+        let dir = Temp::new("lyn left é");
+        let (store, temp) = (ActivityStore::new(dir.join("cache")), dir.join("temp é"));
+        let names = |d: &Path| files(d, "").iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let old = |f: &Path| File::open(f).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(61)).unwrap();
+        let runs = store.runs_folder().unwrap();
+        let waits = Files::new(runs.join("a.answer"), None).unwrap();
+        for (name, text, is_old) in [("b.answer", " ", false), ("c.answer", r#" {"status":"ran"}"#, true), ("d.answer", "", true), ("e.answer", "", false), ("f.lock", "", true), ("g.run", "1", true)] {
+            fs::write(runs.join(name), text).unwrap();
+            if is_old {
+                old(&runs.join(name));
+            }
+        }
+        old(&runs.join("a.answer"));
+        tidy(&store, &temp);
+        assert_eq!(names(&runs), ["a.answer", "e.answer", "f.lock", "g.run"], "what somebody waits for, or is about to lock");
+        drop(waits);
+
+        // The folders that runs made themselves
+        fs::remove_dir_all(dir.join("cache/studio")).unwrap();
+        fs::write(dir.join("cache/studio"), "a file").unwrap();
+        let folder = |n: &str| {
+            let d = temp.join(format!("{FOLDER}{}", n.repeat(24 / n.len())));
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let waits = Files::new(folder("a").join("x.answer"), Some(folder("a"))).unwrap();
+        fs::write(folder("b").join("x.answer"), " ").unwrap();
+        fs::write(folder("b").join("x.lock"), "").unwrap();
+        old(&folder("c")); // (empty, and long so)
+        folder("d");
+        folder("go"); // not one of these names
+        fs::create_dir(temp.join("lyn-run-abc")).unwrap();
+        fs::write(temp.join(format!("{FOLDER}{}", "e".repeat(24))), "a file").unwrap();
+        std::os::unix::fs::symlink(&runs, temp.join(format!("{FOLDER}{}", "f".repeat(24)))).unwrap();
+        tidy(&store, &temp);
+        let one = |n: &str| format!("{FOLDER}{}", n.repeat(24 / n.len()));
+        assert_eq!(names(&temp), [one("a"), "lyn-run-abc".into(), one("d"), one("e"), one("f"), one("go")]);
+        drop(waits);
+        assert!(!folder("d").join("x").exists() && names(&temp).len() == 5);
     }
 }

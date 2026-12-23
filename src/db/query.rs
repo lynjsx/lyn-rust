@@ -1005,13 +1005,13 @@ impl Migrator {
                 if c.scalar_int("SELECT COUNT(*) FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(m.name.as_str())])? > 0 {
                     return Ok(false);
                 }
-                c.exec(&m.up_sql).map_err(|e| format!("{}: {}", m.name, e))?;
+                c.exec(&m.up_sql)?;
                 c.execute(
                     "INSERT INTO _lyn_migrations (name, batch) VALUES (?, ?)",
                     &[SqlValue::from(m.name.as_str()), SqlValue::Int(next_batch)],
                 )?;
                 Ok(true)
-            })?;
+            }).map_err(|e| format!("{}: {}", m.name, e))?;
             if new {
                 ran.push(m.name.clone());
             }
@@ -1043,9 +1043,9 @@ impl Migrator {
                         if c.execute("DELETE FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(name.as_str())])?.0 == 0 {
                             return Ok(false);
                         }
-                        c.exec(&m.down_sql).map_err(|e| format!("{}: {}", m.name, e))?;
+                        c.exec(&m.down_sql)?;
                         Ok(true)
-                    })?;
+                    }).map_err(|e| format!("{}: {}", m.name, e))?;
                     if undone {
                         rolled.push(name.clone());
                     }
@@ -1321,6 +1321,32 @@ impl ModelRepo {
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
+
+    /// Whatever goes wrong in a migration, the message says in which one: also when only the end of its transaction finds it.
+    #[test]
+    fn a_migration_that_fails_is_named() {
+        let db = Connection::open_memory().unwrap();
+        let with = |up: &str, down: &str| {
+            let mut m = Migrator::new();
+            m.add("001_teas", "CREATE TABLE teas (id INTEGER PRIMARY KEY); CREATE TABLE cups (tea INTEGER REFERENCES teas(id) DEFERRABLE INITIALLY DEFERRED);", "DROP TABLE cups; DROP TABLE teas;");
+            m.add("002_cups", up, down);
+            m
+        };
+        let first = with("", "");
+        assert_eq!(first.migrate(&db).unwrap(), ["001_teas", "002_cups"]);
+        db.exec("DELETE FROM _lyn_migrations WHERE name = '002_cups'").unwrap();
+        for (up, why) in [("INSERT INTO cups VALUES (7)", "002_cups: FOREIGN KEY constraint failed"), ("CREAT TABLE x (id)", "002_cups: near \"CREAT\": syntax error"), ("DROP TABLE _lyn_migrations", "002_cups: no such table")] {
+            let e = with(up, "").migrate(&db).unwrap_err();
+            assert!(e.starts_with(why), "{up}: {e}");
+        }
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM cups", &[]).unwrap(), 0, "nothing of it stays");
+        assert_eq!(with("SELECT 1", "").migrate(&db).unwrap(), ["002_cups"]);
+        for (down, why) in [("INSERT INTO cups VALUES (7)", "002_cups: FOREIGN KEY constraint failed"), ("DROP TABLE x", "002_cups: no such table: x"), ("", "002_cups: it says nothing after")] {
+            let e = with("", down).rollback(&db).unwrap_err();
+            assert!(e.starts_with(why), "{down}: {e}");
+        }
+        assert_eq!(first.states(&db).unwrap().iter().filter(|m| m.batch.is_some()).count(), 2);
+    }
 
     #[test]
     fn query_builder_rejects_bad_idents_and_ops() {

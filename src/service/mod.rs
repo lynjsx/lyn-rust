@@ -401,14 +401,14 @@ impl Mesh {
                     return Err(RpcError::new(res.status, err_msg));
                 }
                 Ok(res) if res.status >= 400 && res.status < 500 => {
-                    let said = Json::parse(&res.body_string()).ok();
-                    let msg = said
-                        .as_ref()
-                        .and_then(|j| j.get("error").and_then(Json::as_str).map(ToString::to_string))
-                        .unwrap_or_else(|| format!("Service error (HTTP {})", res.status));
-                    let mut err = RpcError::new(res.status, msg);
-                    err.data = said.and_then(|j| j.get("data").cloned());
-                    return Err(err);
+                    let said = Json::parse(&res.body_string()).unwrap_or(Json::Null);
+                    if let Some(msg) = said.get("error").and_then(Json::as_str) {
+                        let mut err = RpcError::new(res.status, msg);
+                        err.data = said.get("data").cloned();
+                        return Err(err);
+                    }
+                    // (not the service: a proxy before it, or another program at its address. The visitor did nothing wrong)
+                    last_err = format!("{} returned HTTP {}, and not as a service of this app does", base, res.status);
                 }
                 // (503 without an answer of the function: the server had no room for the request)
                 Ok(res) => {
@@ -705,6 +705,23 @@ mod tests {
                 let r = m.forward_rpc("billing", "charge", &[], &req);
                 let again = safe || !arrived;
                 assert_eq!((*calls.lock().unwrap(), r.is_ok()), (1 + again as i32, again), "{status} {safe} {arrived}");
+            }
+        }
+
+        // What the function says to its caller is passed on. A page of a proxy says nothing of the call: the other copy gets it,
+        // and when there is none, that is no fault of the visitor
+        for (answer, says) in [(r#"{"ok":false,"status":404,"error":"No such order","data":{"id":7}}"#, Some("No such order")), ("<h1>404 Not Found</h1>", None), ("", None), ("\"no\"", None), (r#"{"message":"Forbidden"}"#, None), (r#"{"error":{"code":7}}"#, None)] {
+            for copies in ["http://127.0.0.1:8081", "http://127.0.0.1:8081,http://127.0.0.1:8082"] {
+                let mut m = Mesh::new("gateway", secret).unwrap().with_outbound(OutboundClient::with_mock(move |req| {
+                    let (status, body) = if req.url.contains("8081") { (404, answer) } else { (200, r#"{"ok":true,"result":1}"#) };
+                    Ok(OutboundResponse { status, headers: vec![], body: body.as_bytes().to_vec() })
+                }));
+                m.load_split_env(&format!("billing={copies}"));
+                match (m.forward_rpc("billing", "charge", &[], &req), says) {
+                    (Err(e), Some(says)) => assert_eq!((e.status, e.message.as_str(), e.data.map(|d| d["id"].as_i64())), (404, says, Some(Some(7)))),
+                    (Err(e), None) => assert!(e.status == 502 && !copies.contains("8082") && e.message.ends_with("doesn't answer right now. Please try again"), "{answer}: {e:?}"),
+                    (Ok(n), says) => assert!(says.is_none() && copies.contains("8082") && n == Json::Int(1), "{answer}"),
+                }
             }
         }
 

@@ -42,15 +42,25 @@ async function open(before) {
 
 (async () => {
   // Nobody typed: what the server wrote is there before the scripts, after them, and after the next render
-  let p = await open(($) => assert.deepEqual([$('plain').value, $('area').value, $('yes').value], [NOTE, NOTE, '1'], 'without a script'));
+  let served;
+  let p = await open(($) => {
+    assert.deepEqual([$('plain').value, $('area').value, $('yes').value], [NOTE, NOTE, '1'], 'without a script');
+    served = ['bold', 'last'].map($);
+    $('last').value = 'typed';
+  });
   const shows = () => ['plain', 'area', 'yes', 'size', 'mixed'].map((id) => p.$(id).value);
+  // Texts and values next to each other are one text in the server's markup: what stands after them is still the server's
+  const line = () => [p.$('line').textContent, p.$('last').value, p.$('bold') === served[0] && p.$('last') === served[1]];
   assert.deepEqual(shows(), [NOTE, NOTE, '1', 'm', 'm']);
+  assert.deepEqual(line(), ['b 0 of m!', 'typed', true]);
   p.S.n = 1;
   await p.settle();
   assert.deepEqual(shows(), [NOTE, NOTE, '1', 'm', 'm']);
-  Object.assign(p.S, { note: '\nnew </textarea>', size: 'l', yes: false });
+  assert.deepEqual(line(), ['b 1 of m!', 'm', true], 'each text changes on its own');
+  Object.assign(p.S, { note: '\nnew </textarea>', size: 'l', yes: false, empty: '+', none: '-' });
   await p.settle();
   assert.deepEqual(shows(), ['\nnew </textarea>', '\nnew </textarea>', '', 'l', 'l']);
+  assert.deepEqual(line().slice(0, 2), ['+-b 1 of l!-', 'l'], 'a text where there was none');
   if (dom !== 'jsdom') return; // (the small DOM is one page for each process)
 
   // Somebody typed before the scripts ran: that stays, and the state hears of it with the next key

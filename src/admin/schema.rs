@@ -312,7 +312,7 @@ impl AdminPanel {
                 Response::json(if r.status >= 400 { r.status } else { 200 }, &out)
             }
             Err(e) => {
-                let shown = if e.user_facing { e.message } else if !self.opts.production { crate::dev::mask::message(&e.message) } else { "Internal Server Error".into() };
+                let shown = if e.user_facing { e.message } else if self.may_tell(req) { crate::dev::mask::message(&e.message) } else { "Internal Server Error".into() };
                 let mut out = Json::from_pairs([("ok", Json::Bool(false)), ("status", Json::from(e.status as i64)), ("error", Json::from(shown)), took]);
                 match e.data {
                     // What is wrong with each field, as a list

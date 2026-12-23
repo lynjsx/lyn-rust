@@ -222,6 +222,17 @@ pub fn is_dev_request_allowed_as(req: &Request, names: &[String]) -> bool {
     dev_request_refusal_as(req, names).is_none()
 }
 
+/// Whether a development server may tell this visitor what went wrong: the message of an error, the app's code, its paths.
+/// Only the developer, at this computer, by the rule that Studio has. A link on another site, or a sign-in that comes back
+/// from its provider, opens in the developer's own browser too, and that site can't read the page.
+pub fn may_read_errors(req: &Request, names: &[String]) -> bool {
+    match dev_request_refusal_as(req, names) {
+        None => true,
+        Some(DevRefusal::CrossSite) => req.header("origin").is_none() && req.header("sec-fetch-mode").is_some_and(|m| m.trim().eq_ignore_ascii_case("navigate")),
+        Some(_) => false,
+    }
+}
+
 /// The names of a list such as `LYN_STUDIO_HOSTS=my-app.test,app.lan`, without their ports.
 pub fn host_names(list: &str) -> Vec<String> {
     list.split(',').map(|h| host_without_port(h.trim()).to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
@@ -297,6 +308,15 @@ fn address(s: &str) -> Option<IpAddr> {
     let s = s.trim();
     let a: IpAddr = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(s).parse().ok()?;
     Some(a.to_canonical()) // (::ffff:10.0.0.1 is 10.0.0.1)
+}
+
+/// An address as limits count it: whoever has one IPv6 address has all of its network, which is 2^64 of them.
+pub(crate) fn counted_as(ip: &str) -> String {
+    match address(ip) {
+        Some(IpAddr::V6(a)) => a.segments()[..4].iter().map(|s| format!("{:x}:", s)).collect::<String>() + ":/64",
+        Some(a) => a.to_string(),
+        None => ip.to_string(),
+    }
 }
 
 /// Whether `ip` is in a range like `10.0.0.0/8` or `fd00::/8`.
@@ -428,6 +448,22 @@ pub fn percent_encode_segment(seg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_is_counted_as_one() {
+        for (all, one) in [
+            (&["192.0.2.7", "::ffff:192.0.2.7", " 192.0.2.7 "][..], "192.0.2.7"),
+            (&["2001:db8:0:7::1", "2001:DB8:0:7:ffff:ffff:ffff:ffff", "[2001:db8:0:7::2]"], "2001:db8:0:7::/64"),
+            (&["2001:db8:0:8::1"], "2001:db8:0:8::/64"),
+            (&["::1"], "0:0:0:0::/64"),
+            (&[""], ""),
+            (&["unknown"], "unknown"),
+        ] {
+            for a in all {
+                assert_eq!(counted_as(a), one, "{a}");
+            }
+        }
+    }
 
     #[test]
     fn validates_hosts_redirects_proxies_and_static_paths() {
