@@ -745,7 +745,7 @@ mod tests {
              CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, \"group\" TEXT, amount INT, \"type\" TEXT); CREATE TABLE Categorys (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE \"order-items\" (id INTEGER PRIMARY KEY, a);
              CREATE TABLE keys (id INTEGER PRIMARY KEY DESC, a); CREATE TABLE lands (Code CHAR(2) PRIMARY KEY, name TEXT NOT NULL, id INT, new_id TEXT) WITHOUT ROWID; CREATE TABLE pairs (a INT, b INT, c, PRIMARY KEY (a, b));
              CREATE TABLE blobs (id BLOB PRIMARY KEY, a); CREATE TABLE odd (\"i d\" INTEGER PRIMARY KEY, a); CREATE TABLE both (id TEXT PRIMARY KEY, new_id TEXT NOT NULL);
-             CREATE TABLE \"größen\" (id INTEGER PRIMARY KEY, a); CREATE TABLE loose (a, b); CREATE TABLE texts (id TEXT PRIMARY KEY, a); CREATE TABLE alone (id INTEGER PRIMARY KEY); CREATE TABLE words (id INTEGER PRIMARY KEY, \"type\" TEXT NOT NULL)",
+             CREATE TABLE \"größen\" (id INTEGER PRIMARY KEY, a); CREATE TABLE loose (a, b); CREATE TABLE texts (id TEXT PRIMARY KEY, a); CREATE TABLE alone (id INTEGER PRIMARY KEY); CREATE TABLE posts (id BIGINT PRIMARY KEY, likes BIGINT, seen INT NOT NULL); CREATE TABLE words (id INTEGER PRIMARY KEY, \"type\" TEXT NOT NULL)",
         )
         .unwrap();
         drop(db);
@@ -763,6 +763,9 @@ mod tests {
         assert!(items.contains(r#"FROM \"order-items\" ORDER BY id DESC"#) && items.contains("pub fn save_order_item(id: i64, a: &str)") && !items.contains("MAX("), "{items}");
         assert!(land.contains("SELECT Code AS id, name FROM lands WHERE Code <> '' ORDER BY Code LIMIT") && land.contains("<th>Code</th>") && land.contains("save_land(id: &str, new_id: &str, name: &str)"), "{land}");
         assert!(key.contains("VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM keys), NULLIF(?, ''))") && key.contains("WHERE id <> 0"), "{key}");
+        // (a table of large numbers, though there are none yet)
+        let posts = fs::read_to_string(made("post").unwrap().page).unwrap();
+        assert!(posts.contains("pub id: String") && posts.contains("pub likes: String") && posts.contains("pub seen: i64") && posts.contains("SELECT CAST(id AS TEXT) AS id, COALESCE(CAST(likes AS TEXT), '') AS likes, seen FROM posts WHERE id <> 0 ORDER BY posts.id DESC"), "{posts}");
         for (resource, why) in [
             ("größen", "may have only letters"), ("loose", "needs a primary key that is one column"), ("pairs", "needs a primary key that is one column"), ("blobs", "a whole number or a text"), ("odd", "needs a primary key"), ("alone", "has no column for a page"), ("both", "both.new_id needs a value"), ("words", "words.type needs a value, and can't be a name in Rust"),
         ] {

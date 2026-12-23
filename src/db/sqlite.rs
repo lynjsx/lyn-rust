@@ -255,6 +255,8 @@ struct InnerDb {
     begun: bool,
     /// The thread whose transaction is open: nobody else's statements may run until it ends
     tx_owner: Option<std::thread::ThreadId>,
+    /// The thread that makes another file as a start leaves it: the connection stays its own between its transactions too.
+    preparing: Option<std::thread::ThreadId>,
     /// The tables that were written to in the transaction that is open
     pending_write_tables: Vec<String>,
     /// What waits for its end: how deep the transaction was that it came from (0 when it doesn't matter how it ends), and
@@ -567,6 +569,7 @@ impl Connection {
                 tx_depth: 0,
                 begun: false,
                 tx_owner: None,
+                preparing: None,
                 pending_write_tables: Vec::new(),
                 after_commit: Vec::new(),
                 write_hooks: Vec::new(),
@@ -603,15 +606,16 @@ impl Connection {
         if g.follow()? && !g.prepares.is_empty() {
             // (others wait until it is as a start leaves it)
             let prepares = g.prepares.clone();
-            g.tx_owner = Some(me);
+            (g.tx_owner, g.preparing) = (Some(me), Some(me));
             drop(g);
             for (_, f) in prepares {
                 if let Err(e) = f(self) {
                     eprintln!("[lyn] {} isn't as the app needs it: {}", self.path, crate::dev::mask::message(&e));
                 }
-                self.inner.lock().held().tx_owner = Some(me); // (a transaction gives it back)
             }
-            self.inner.lock().held().tx_owner = None;
+            let mut g = self.inner.lock().held();
+            (g.tx_owner, g.preparing) = (None, None);
+            drop(g);
             self.free.notify_all();
             return self.lock();
         }
@@ -974,7 +978,7 @@ impl Connection {
             return;
         }
         g.ended(committed);
-        g.tx_owner = None;
+        g.tx_owner = g.preparing;
         let told = std::mem::take(&mut g.told);
         drop(g);
         self.free.notify_all();
@@ -1375,7 +1379,16 @@ mod tests {
         assert_eq!(db.columns("_lyn_jobs").unwrap().len(), 20);
         let (seen, made) = (Arc::new(Mutex::new(0)), Permissions::new());
         let s = seen.clone();
-        db.prepare("the app's", move |db| { *s.lock().held() += 1; std::thread::sleep(Duration::from_millis(300)); db.transaction(true, |db| db.exec("CREATE TABLE IF NOT EXISTS teapots (id INTEGER)")) }).unwrap();
+        let (running, asked) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::atomic::Ordering::SeqCst);
+        let r = running.clone();
+        db.prepare("the app's", move |db| {
+            *s.lock().held() += 1;
+            db.transaction(true, |_| Ok(()))?; // (its end doesn't let others in)
+            r.store(true, asked);
+            std::thread::sleep(Duration::from_millis(300));
+            db.transaction(true, |db| db.exec("CREATE TABLE IF NOT EXISTS teapots (id INTEGER)"))
+        })
+        .unwrap();
         // (one that fails is said, and keeps nobody from the database)
         let first = Mutex::new(true);
         db.prepare("another", move |_| if std::mem::take(&mut *first.lock().held()) { Ok(()) } else { Err("no".into()) }).unwrap();
@@ -1385,7 +1398,14 @@ mod tests {
             Connection::open_sqlite(next.to_str().unwrap(), false).unwrap().exec(old).unwrap();
             std::fs::rename(&next, &path).unwrap();
             // (many ask at once, and none finds a table missing)
+            running.store(false, asked);
             std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !running.load(asked) {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(db.scalar_int("SELECT COUNT(*) FROM teapots", &[]), Ok(0), "asked while it is made");
+                });
                 for n in 0..4 {
                     let (auth, queue, cache, live, perms, db) = (&auth, &queue, &cache, &live, &perms, &db);
                     s.spawn(move || {

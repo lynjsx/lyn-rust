@@ -157,8 +157,10 @@ fn what_commands_write() {
     }
     let (fine, said) = lynrs(&dir, &["make:migration", "Orders"]);
     assert!(fine && said.contains("_orders.sql"), "{said}");
-    let (fine, said) = lynrs(&dir, &["migrate"]);
-    assert!(fine && said.contains("_orders"), "{said}");
+    if cfg!(feature = "sqlite") {
+        let (fine, said) = lynrs(&dir, &["migrate"]);
+        assert!(fine && said.contains("_orders"), "{said}");
+    }
     assert!(!lynrs(&dir, &["make:migration", "or-ders"]).0);
 
     // The UI kit: added, exported and taken into another project
