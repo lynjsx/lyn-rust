@@ -6,8 +6,8 @@
 //! - Graceful stop handle (`ServerHandle`) for clean E2E tests and production shutdown.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -342,17 +342,23 @@ mod tests {
         app.get("/panics", |_| panic!("of this request alone"));
         app.post("/ok", |r| Response::text(200, r.body.len().to_string()));
         let server = spawn(Arc::new(app), ListenOptions { port: 0, max_connections: 2, ..Default::default() }).unwrap();
-        let ok = || (0..100).any(|_| {
-            let r = asked(server.addr, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            r.starts_with("HTTP/1.1 200") || { thread::sleep(Duration::from_millis(20)); false }
-        });
+        // A client may have its answer before the server has given the place back: then 503 for a moment, never for long
+        let asked = |head: &str| {
+            for _ in 0..250 {
+                let r = asked(server.addr, head);
+                if !r.starts_with("HTTP/1.1 503") { return r; }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the places weren't given back")
+        };
+        let ok = || asked("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 200");
         for _ in 0..4 {
             assert!(ok());
-            let r = asked(server.addr, "GET /panics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let r = asked("GET /panics HTTP/1.1\r\nHost: localhost\r\n\r\n");
             assert!(r.starts_with("HTTP/1.1 500") && !r.contains("alone"), "{r}");
         }
         // Sizes of chunks: more than there is room for, more than a number can say, none, and a line without an end
-        let chunked = |body: &str| asked(server.addr, &format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{body}"));
+        let chunked = |body: &str| asked(&format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{body}"));
         for (body, status) in [("1\r\na\r\nffffffffffffffff\r\n", 413), ("fffffffffffffffff\r\n", 400), ("-1\r\n", 400), ("+1\r\na\r\n0\r\n\r\n", 400), (&"0".repeat(5000), 400)] {
             for _ in 0..3 {
                 assert!(ok());
@@ -361,8 +367,13 @@ mod tests {
             }
         }
         for (length, status) in [("3", 200), ("+3", 400), ("-3", 400), ("0x3", 400), ("3.0", 400), ("", 400), ("99999999999999999999", 400), ("18446744073709551615", 413)] {
-            let r = asked(server.addr, &format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\nabc"));
+            let r = asked(&format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\nabc"));
             assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{length}: {r}");
+        }
+        // A request line and a header longer than the head may be, and one that just fits
+        for (head, status) in [(format!("GET /ok?{} HTTP/1.1\r\n", "a".repeat(70_000)), 431), (format!("GET /ok HTTP/1.1\r\nX-A: {}\r\n", "a".repeat(70_000)), 431), (format!("GET /ok HTTP/1.1\r\nX-A: {}\r\n", "a".repeat(65_000)), 200)] {
+            let r = asked(&format!("{head}Host: localhost\r\n\r\n"));
+            assert!(r.is_empty() || r.starts_with(&format!("HTTP/1.1 {status}")), "{}", &r[..r.len().min(200)]);
         }
         assert!(ok() && chunked("2 ;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").ends_with("\r\n\r\n3"));
     }
