@@ -230,7 +230,7 @@ impl Setup<'_> {
     /// The app's SQLite database: the file that `"database"` in lyn.json names (`database/app.sqlite` without it), or
     /// `DB_PATH` in the environment. Studio shows it.
     pub fn open_db(&mut self) -> Result<Connection, String> {
-        let db = open_database(&database_path(self.dir, self.env))?;
+        let db = open_database(&database_path(self.dir, self.env)?)?;
         self.db = Some(db.clone());
         Ok(db)
     }
@@ -276,12 +276,22 @@ impl Setup<'_> {
 }
 
 /// Where the app's database is, from the project's folder: `DB_PATH`, or else what lyn.json says.
-pub fn database_path(dir: &Path, env: &Env) -> PathBuf {
-    dir.join(env.get("DB_PATH").filter(|p| !p.is_empty()).unwrap_or_else(|| LynConfig::load(dir).database_file(dir)))
+pub fn database_path(dir: &Path, env: &Env) -> Result<PathBuf, String> {
+    let file = match env.get("DB_PATH").filter(|p| !p.is_empty()) {
+        Some(p) => LynConfig::sqlite_file(&p).map_err(|e| format!("DB_PATH: {}", e))?,
+        None => LynConfig::load(dir).database_file(dir),
+    };
+    Ok(if file == IN_MEMORY { file.into() } else { dir.join(file) })
 }
+
+/// A database that is gone when the app ends, in place of a file.
+const IN_MEMORY: &str = ":memory:";
 
 /// Opens it, and makes its folder when that isn't there.
 pub(crate) fn open_database(path: &Path) -> Result<Connection, String> {
+    if path == Path::new(IN_MEMORY) {
+        return Connection::open_memory();
+    }
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {}", folder.display(), e))?;
     }
@@ -708,7 +718,7 @@ fn build_failed(req: &Request, e: &str) -> Response {
 
 /// The app of `spec` for the project in `dir`.
 pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<(App, Tools), String> {
-    let env = Env::load_file(dir.join(".env"));
+    let env = Env::load_file(dir.join(".env")).readable()?;
     mask::know(&env);
     let production = env.is_production();
     if production {

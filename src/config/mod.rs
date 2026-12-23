@@ -12,6 +12,8 @@ pub const MIN_SECRET_LEN: usize = 32;
 #[derive(Debug, Clone, Default)]
 pub struct Env {
     vars: BTreeMap<String, String>,
+    /// Why the file couldn't be read, when there is one
+    unreadable: Option<String>,
 }
 
 impl Env {
@@ -19,29 +21,46 @@ impl Env {
         Self::default()
     }
 
-    /// Loads `.env` from `path` (if it exists). Does not overwrite already-loaded entries unless `override_existing` is true.
+    /// Loads `.env` from `path`, if there is one. One that is there and can't be read counts as production, as nobody
+    /// knows what it says: [`Env::readable`] gives the reason, and an app doesn't start with it.
     pub fn load_file(path: impl AsRef<Path>) -> Self {
         let mut env = Self::new();
-        if let Ok(content) = fs::read_to_string(path) {
-            env.parse_str(&content);
+        let path = path.as_ref();
+        let text = match fs::read(path) {
+            Ok(bytes) => text_of(&bytes),
+            // (a link to nowhere is there, and says nothing)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && fs::symlink_metadata(path).is_err() => return env,
+            Err(e) => Err(e.to_string()),
+        };
+        match text {
+            Ok(text) => env.parse_str(&text),
+            Err(why) => env.unreadable = Some(format!("{}: can't be read: {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(), why)),
         }
         env
     }
 
+    /// The settings, or why their file couldn't be read.
+    pub fn readable(self) -> Result<Self, String> {
+        match self.unreadable {
+            Some(why) => Err(why),
+            None => Ok(self),
+        }
+    }
+
     pub fn parse_str(&mut self, content: &str) {
-        for raw_line in content.lines() {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+        for raw_line in content.split(['\n', '\r']) {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+            let line = line.strip_prefix("export").filter(|l| l.starts_with([' ', '\t'])).map(str::trim).unwrap_or(line);
             let Some(eq) = line.find('=') else { continue };
             let key = line[..eq].trim();
             if key.is_empty() {
                 continue;
             }
-            let raw_val = line[eq + 1..].trim();
-            let val = parse_env_value(raw_val, &self.vars);
+            let val = parse_env_value(&line[eq + 1..], &self.vars);
             self.vars.insert(key.to_string(), val);
         }
     }
@@ -74,16 +93,32 @@ impl Env {
         }
     }
 
-    /// Explicit production detection (H-02): checks `LYN_ENV` first, then `APP_ENV`, for `production` or `prod`.
-    /// Note: setting `LYN_ENV=staging` overrides `APP_ENV=production`, matching Lyn PHP's `Env::isProduction()`.
+    /// Explicit production detection (H-02): what `LYN_ENV` says, or else `APP_ENV`. `development`, `dev`, `local`, `test`
+    /// and `testing` are development, and every other name is production, as is a `.env` that can't be read. Nothing at
+    /// all is development.
     pub fn is_production(&self) -> bool {
-        self.is_production_beside(|key| std::env::var(key).ok())
+        self.is_production_beside(of_process)
     }
 
     fn is_production_beside(&self, process: impl Fn(&str) -> Option<String>) -> bool {
+        self.unreadable.is_some() || self.mode(process).is_some_and(|(_, v)| is_production_value(&v))
+    }
+
+    /// The variable that says where the app runs, with its value.
+    fn mode(&self, process: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
         // (an empty one says nothing: that of the process doesn't hide the one in the file)
-        let said = |key: &str| process(key).into_iter().chain(self.vars.get(key).cloned()).find(|v| !v.trim().is_empty());
-        said("LYN_ENV").or_else(|| said("APP_ENV")).is_some_and(|v| is_production_value(v.trim()))
+        let said = |key: &'static str| process(key).into_iter().chain(self.vars.get(key).cloned()).find(|v| !v.trim().is_empty()).map(|v| (key, v));
+        said("LYN_ENV").or_else(|| said("APP_ENV"))
+    }
+
+    /// What to say when the file can't be read, or the name of the environment isn't one that Lyn knows.
+    pub(crate) fn notice(&self) -> Option<String> {
+        if self.unreadable.is_some() {
+            return self.unreadable.clone();
+        }
+        let (key, v) = self.mode(of_process)?;
+        let v = v.trim();
+        (is_production_value(v) && !is_one_of(v, PRODUCTION)).then(|| format!("{key}={v:?} is no environment that Lyn knows, so it counts as production. Development is: {}", DEVELOPMENT.join(", ")))
     }
 
     /// Checks process environment only for production mode (H-02).
@@ -174,14 +209,52 @@ pub fn mask_middle(value: &str) -> String {
     format!("{start}••••••••{end}")
 }
 
-pub fn is_production_value(v: &str) -> bool {
-    let lower = v.trim().to_ascii_lowercase();
-    lower == "production" || lower == "prod"
+const PRODUCTION: &[&str] = &["production", "prod"];
+const DEVELOPMENT: &[&str] = &["development", "dev", "local", "test", "testing"];
+
+fn is_one_of(v: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| v.trim().eq_ignore_ascii_case(n))
 }
 
-fn parse_env_value(raw: &str, existing: &BTreeMap<String, String>) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        let inner = &raw[1..raw.len() - 1];
+/// Whether an environment of this name is production: also one that Lyn doesn't know.
+pub fn is_production_value(v: &str) -> bool {
+    !v.trim().is_empty() && !is_one_of(v, DEVELOPMENT)
+}
+
+/// A variable of the process. (One that isn't UTF-8 is set too: it must not look like none.)
+fn of_process(key: &str) -> Option<String> {
+    std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// The text of a file, whatever wrote it: UTF-8, UTF-16 with its mark, or lines in Latin-1.
+fn text_of(bytes: &[u8]) -> Result<String, String> {
+    let wide = |of: fn([u8; 2]) -> u16| String::from_utf16(&bytes[2..].chunks(2).map(|b| of([b[0], *b.get(1).unwrap_or(&0)])).collect::<Vec<_>>());
+    let text = match bytes {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes).map_err(|e| e.to_string())?,
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes).map_err(|e| e.to_string())?,
+        // (a line that isn't UTF-8 is read as Latin-1 whole: nothing in it is lost)
+        _ => bytes.split_inclusive(|b| *b == b'\n').map(|l| std::str::from_utf8(l).map_or_else(|_| l.iter().map(|b| *b as char).collect(), str::to_string)).collect(),
+    };
+    if text.contains('\0') { Err("it isn't text".into()) } else { Ok(text) }
+}
+
+/// What is between the quote at the start of `raw` and the one that closes it.
+fn quoted(raw: &str, quote: char) -> Option<&str> {
+    let inner = raw.strip_prefix(quote)?;
+    let mut escaped = false;
+    let end = inner.char_indices().find(|(_, c)| {
+        let ends = *c == quote && !escaped;
+        escaped = *c == '\\' && !escaped && quote == '"';
+        ends
+    });
+    // (a folder of Windows may end with a \)
+    end.map(|(i, _)| &inner[..i]).or_else(|| inner.strip_suffix(quote))
+}
+
+/// The value after the `=`, which may have a comment behind it.
+fn parse_env_value(rest: &str, existing: &BTreeMap<String, String>) -> String {
+    let raw = rest.trim();
+    if let Some(inner) = quoted(raw, '"') {
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
@@ -196,23 +269,19 @@ fn parse_env_value(raw: &str, existing: &BTreeMap<String, String>) -> String {
                         out.push('\\');
                         out.push(other);
                     }
-                    None => {}
+                    None => out.push('\\'),
                 }
             } else {
                 out.push(c);
             }
         }
         expand_vars(&out, existing)
-    } else if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        raw[1..raw.len() - 1].to_string()
+    } else if let Some(inner) = quoted(raw, '\'') {
+        inner.to_string()
     } else {
-        // Strip inline comments preceded by whitespace
-        let stripped = if let Some(idx) = raw.find(" #") {
-            raw[..idx].trim_end()
-        } else {
-            raw
-        };
-        expand_vars(stripped, existing)
+        // A # begins a comment after white space; in `#fff` it is part of the value
+        let comment = rest.match_indices('#').map(|(i, _)| i).find(|i| rest[..*i].ends_with(char::is_whitespace));
+        expand_vars(rest[..comment.unwrap_or(rest.len())].trim(), existing)
     }
 }
 
@@ -347,7 +416,8 @@ DB_URL="sqlite://${APP_NAME}.db"
     fn production_and_secret_checks() {
         assert!(is_production_value("production"));
         assert!(is_production_value("PROD"));
-        assert!(!is_production_value("staging"));
+        assert!(["", " ", "development", " Dev ", "local", "TEST", "testing"].iter().all(|v| !is_production_value(v)));
+        assert!(["staging", "\"production", "prodution", "live"].iter().all(|v| is_production_value(v)), "a name that isn't known");
         assert!(Env::check_secret("short", true).is_err());
         assert!(Env::check_secret("0123456789abcdef0123456789abcdef", true).is_ok());
         // Where the process and the file differ, an empty variable is none
@@ -358,8 +428,9 @@ DB_URL="sqlite://${APP_NAME}.db"
             ("LYN_ENV=", "APP_ENV=production", true),
             ("LYN_ENV= ", "LYN_ENV=\nAPP_ENV=Prod", true),
             ("APP_ENV=", "APP_ENV=production", true),
-            ("LYN_ENV=staging", "LYN_ENV=production\nAPP_ENV=production", false),
-            ("APP_ENV=production", "LYN_ENV=staging", false),
+            ("LYN_ENV=local", "LYN_ENV=production\nAPP_ENV=production", false),
+            ("APP_ENV=production", "LYN_ENV=dev", false),
+            ("APP_ENV=development", "LYN_ENV=staging", true),
             ("APP_ENV=development", "APP_ENV=production", false),
             ("APP_ENV=production", "APP_ENV=development", true),
         ] {
@@ -370,6 +441,90 @@ DB_URL="sqlite://${APP_NAME}.db"
             };
             let of_process = read(process);
             assert_eq!(read(file).is_production_beside(|k| of_process.get_local(k).map(str::to_string)), production, "{process:?} beside {file:?}");
+        }
+    }
+
+    /// However a file writes it, what it says about production counts, and no value is cut or changed.
+    #[test]
+    fn values_with_comments_and_quotes() {
+        let of = |text: &str| {
+            let mut e = Env::new();
+            e.parse_str(text);
+            e.get_local("A").map(str::to_string)
+        };
+        for (line, value) in [
+            ("A=\"production\" # live", "production"),
+            ("A='production' # live", "production"),
+            ("A=\"production\"# x", "production"),
+            ("A=production\t# live", "production"),
+            ("\u{feff}A=production", "production"),
+            ("export\tA=production", "production"),
+            ("# one\rA=production\r# two", "production"),
+            ("A=\"a # b\" # c", "a # b"),
+            ("A='a # b' # c", "a # b"),
+            ("A=\"\" # none", ""),
+            ("A= # none", ""),
+            ("A=", ""),
+            ("A=#fff", "#fff"),
+            ("A=a#b", "a#b"),
+            ("A=a\u{a0}# b", "a"),
+            ("A=\"a \\\"b\\\" # c\" # d", "a \"b\" # c"),
+            ("A='it\\' # c", "it\\"),
+            ("A=\"C:\\dir\\\"", "C:\\dir\\"),
+            ("A=\"open", "\"open"),
+            ("A=\"", "\""),
+            ("A='", "'"),
+            ("A=\"é\"", "é"),
+        ] {
+            assert_eq!(of(line).as_deref(), Some(value), "{line:?}");
+        }
+        assert_eq!(of("exported=1\nB=2"), None);
+    }
+
+    /// A file that is there and says nothing isn't "development": the reason is told, and it counts as production.
+    #[test]
+    fn a_file_that_cant_be_read() {
+        let dir = crate::temp::Temp::new("lyn env");
+        let file = dir.join(".env");
+        assert!(!Env::load_file(&file).is_production() && Env::load_file(&file).readable().is_ok(), "none at all");
+        let wide = |mark: [u8; 2], of: fn(u16) -> [u8; 2]| mark.into_iter().chain("A=é\r\nAPP_ENV=production\r\n".encode_utf16().flat_map(of)).collect::<Vec<u8>>();
+        for (bytes, a) in [
+            (b"A=Caf\xe9\nAPP_ENV=production\n".to_vec(), "Café"),
+            (b"APP_ENV=production # caf\xe9\nA=caf\xe9".to_vec(), "café"),
+            (wide([0xff, 0xfe], u16::to_le_bytes), "é"),
+            (wide([0xfe, 0xff], u16::to_be_bytes), "é"),
+        ] {
+            fs::write(&file, &bytes).unwrap();
+            let e = Env::load_file(&file).readable().unwrap();
+            assert_eq!((e.get_local("A"), e.get_local("APP_ENV")), (Some(a), Some("production")), "{bytes:?}");
+        }
+        let closed = |says: &str| {
+            let e = Env::load_file(&file);
+            assert!(e.is_production(), "{says}");
+            assert_eq!(e.notice(), e.clone().readable().err());
+            assert!(e.clone().readable().unwrap_err().starts_with(".env: can't be read: "), "{e:?}");
+        };
+        fs::write(&file, "A=1\nAPP_ENV=dev".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+        closed("UTF-16 without its mark");
+        fs::write(&file, [0xff, 0xfe, 0x00, 0xd8]).unwrap();
+        closed("half a character");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        closed("a folder");
+        fs::remove_dir(&file).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("nowhere"), &file).unwrap();
+            closed("a link to nowhere");
+        }
+    }
+
+    #[test]
+    fn a_name_that_isnt_known_is_said() {
+        let mut e = Env::new();
+        for (value, said) in [("staging", true), ("\"production", true), ("Production", false), ("prod", false), ("testing", false), ("", false)] {
+            e.set("LYN_ENV", value);
+            assert_eq!(e.notice().is_some_and(|w| w.contains(&format!("LYN_ENV={value:?}")) && w.contains("production")), said, "{value}");
         }
     }
 

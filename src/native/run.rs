@@ -693,8 +693,10 @@ impl SplitRun {
 /// Builds the app and runs it. In development it is built again when a file changes, unless `hot` is off; while a change
 /// doesn't build, the app that runs shows what is wrong on its pages.
 pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8, String> {
-    let env = Env::load_file(dir.join(".env"));
+    let env = Env::load_file(dir.join(".env")).readable()?;
     let production = env.is_production();
+    // (first what makes it production, when that is a surprise)
+    settings::say_notices(&LynConfig::load(dir), &env);
     if production {
         Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
     }
@@ -815,7 +817,7 @@ pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
 
 /// `lynrs queue:work` and the like: the app does them, as its jobs and tasks are its own code.
 pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, String> {
-    let env = Env::load_file(dir.join(".env"));
+    let env = Env::load_file(dir.join(".env")).readable()?;
     let builder = Builder::new(dir, env.is_production())?;
     let config = settings::load_or_say(&builder.dir)?;
     settings::say_notices(&config, &env);
@@ -843,7 +845,7 @@ pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, S
 pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String> {
     let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
     let config = settings::load_or_say(&dir)?;
-    let env = Env::load_file(dir.join(".env"));
+    let env = Env::load_file(dir.join(".env")).readable()?;
     settings::say_notices(&config, &env);
     let folder = dir.join(&config.migrations);
     let m = Migrator::from_dir(&folder)?;
@@ -851,7 +853,7 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
         let _ = writeln!(out, "There are no .sql files in {} (lynrs make:migration writes one)", folder.display());
         return Ok(0);
     }
-    let path = super::rt::serve::database_path(&dir, &env);
+    let path = super::rt::serve::database_path(&dir, &env)?;
     if what == "migrate:status" && !path.is_file() {
         let _ = writeln!(out, "{} doesn't exist yet: nothing has run", path.display());
         return Ok(0);

@@ -180,8 +180,10 @@ fn h02_h03_production_and_secrets() {
     let mut env = Env::new();
     env.set("APP_ENV", "production");
     assert!(env.is_production());
-    env.set("LYN_ENV", "staging");
+    env.set("LYN_ENV", "development");
     assert!(!env.is_production()); // LYN_ENV overrides APP_ENV
+    env.set("LYN_ENV", "staging");
+    assert!(env.is_production(), "a name that isn't known is never development");
     env.set("LYN_ENV", "prod");
     assert!(env.is_production());
 

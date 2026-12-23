@@ -249,15 +249,16 @@ println!("{} {currency} {beta}", secret.is_some());
 ```
 
 `.env` isn't copied into the process, so `std::env::var` doesn't see what is in it. Read what you need in `setup()` and keep it in a static.
-Lines may start with `export`, values may be quoted, `#` starts a comment, and `${NAME}` and `${NAME:-default}` are replaced.
+Lines may start with `export`, values may be quoted, `#` after a space or a closing quote starts a comment, and `${NAME}` and `${NAME:-default}` are replaced.
+An app doesn't start with a `.env` that is there and can't be read (`.env: can't be read: Permission denied`): it could say that this is production.
 
 | Variable | Used for |
 | --- | --- |
-| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes). An empty one counts as not there |
+| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes); `development`, `dev`, `local`, `test` and `testing` are development. Any other name, such as `staging`, counts as production, and the terminal says so. Without one, or with an empty one, it is development |
 | `APP_KEY` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it. Its older name `APP_SECRET` works too |
 | `APP_NAME` | The same as `name` in `lyn.json`, which counts first |
 | `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too. It counts before `port` in `lyn.json` |
-| `DB_PATH` | The file of the app's [database](database.md), for `s.open_db()` and `lynrs migrate`. Without it, `database` in `lyn.json` |
+| `DB_PATH` | The file of the app's [database](database.md), for `s.open_db()` and `lynrs migrate`. `sqlite:` or `file:` may be in front of it; the address of another kind of database is refused. Without it, `database` in `lyn.json` |
 | `LYN_CA_FILE` | A file with certificates (PEM) of your own authority, trusted besides the system's for [connections to other servers](endpoints.md#calling-other-services) |
 | `SESSION_SECURE_COOKIE` | `false` lets [signing in](auth-and-middleware.md#sign-in) work over plain HTTP in production, for a trial |
 | `LYN_SERVICE`, `LYN_SPLIT_SERVICES`, `INTERNAL_SERVICE_KEY` | [Microservices](microservices.md#on-a-server) |

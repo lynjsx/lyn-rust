@@ -89,7 +89,7 @@ impl Field {
 
 /// The databases that say which tables there are: the app's, and one in memory with what its migrations make (`true`).
 fn databases(dir: &Path, lyn: &LynConfig) -> Result<Vec<(bool, Connection)>, String> {
-    let path = crate::native::rt::serve::database_path(dir, &Env::load_file(dir.join(".env")));
+    let path = crate::native::rt::serve::database_path(dir, &Env::load_file(dir.join(".env")).readable()?)?;
     let mut all = Vec::new();
     if path.is_file() {
         all.push((false, Connection::open_sqlite(&path.to_string_lossy(), true)?));

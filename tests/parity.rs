@@ -255,6 +255,36 @@ fn an_app_that_cant_be_run_or_built() {
         let (code, says) = said(&["serve", "--port", "1"]);
         assert!(code == 1 && says.contains("APP_KEY"), "{env}: {says}");
     }
+    // However the file says it, and with a name that nobody knows, which is told
+    for env in ["APP_ENV=\"production\" # live\n", "APP_ENV=production\t# live\n", "\u{feff}APP_ENV=production\n"] {
+        std::fs::write(dir.join(".env"), env).unwrap();
+        let (code, says) = said(&["serve", "--port", "1"]);
+        assert!(code == 1 && says.contains("APP_KEY") && !says.contains("no environment"), "{env}: {says}");
+    }
+    std::fs::write(dir.join(".env"), "APP_ENV=staging\n").unwrap();
+    let (code, says) = said(&["serve", "--port", "1"]);
+    assert!(code == 1 && says.contains("APP_KEY: "), "{says}");
+    assert_eq!(says.matches("APP_ENV=\"staging\" is no environment that Lyn knows, so it counts as production").count(), 1, "{says}");
+    // A file that can't be read stops all that needs it
+    std::fs::remove_file(dir.join(".env")).unwrap();
+    std::fs::create_dir(dir.join(".env")).unwrap();
+    std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
+    std::fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node {\n    return (<p>hi</p>);\n}\n").unwrap();
+    for args in [&["serve", "--port", "1"][..], &["migrate"], &["queue:work"], &["check"]] {
+        let (code, says) = said(args);
+        assert!(code == 1 && says.contains(".env: can't be read: "), "{args:?}: {says}");
+    }
+    std::fs::remove_dir(dir.join(".env")).unwrap();
+    // Nor is the address of another kind of database the name of a new file
+    std::fs::create_dir_all(dir.join("database/migrations")).unwrap();
+    std::fs::write(dir.join("database/migrations/001_a.sql"), "CREATE TABLE a (id INTEGER);").unwrap();
+    std::fs::write(dir.join(".env"), "DB_PATH=postgres://app:S3cr/et@1@db.test/shop\n").unwrap();
+    let (code, says) = said(&["migrate"]);
+    assert!(code == 1 && says.contains("DB_PATH: Lyn Rust works with SQLite, not with postgres") && !says.contains("S3cr"), "{says}");
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with("postgres")));
+    std::fs::write(dir.join(".env"), "DB_PATH=sqlite:data/shop.sqlite\n").unwrap();
+    let (code, says) = said(&["migrate"]);
+    assert!(code == 0 && dir.join("data/shop.sqlite").is_file(), "{says}");
 }
 
 /// Files of a Windows editor: the same app, and the same places in what is said about it.

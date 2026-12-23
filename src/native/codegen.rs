@@ -1141,6 +1141,9 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
         for SyntaxError { at, message } in &f.errors {
             problems.push((i, Problem { at: *at, code: "LYNRS001", message: message.clone() }));
         }
+        for SyntaxError { at, message } in &f.misread {
+            problems.push((i, Problem { at: *at, code: "LYNRS011", message: message.clone() }));
+        }
     }
     let known = known_of(&app.files, &mut problems);
     let files = std::mem::take(&mut app.files);

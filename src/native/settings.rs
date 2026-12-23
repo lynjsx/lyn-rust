@@ -59,7 +59,7 @@ pub fn say_notices(config: &LynConfig, env: &Env) {
     let old_key = env.get("APP_SECRET").is_some_and(|v| !v.is_empty()) && env.get("APP_KEY").is_none_or(|v| v.is_empty());
     let more = old_key.then(|| "APP_SECRET is now APP_KEY in .env (both work)".to_string());
     let wrong = config.problems.iter().map(|d| format!("{}:{}:{}: {} (the default is used)", d.file, d.line, d.col, d.message));
-    let now: Vec<String> = wrong.chain(config.notices.iter().cloned()).chain(more).collect();
+    let now: Vec<String> = wrong.chain(config.notices.iter().cloned()).chain(more).chain(env.notice()).collect();
     let mut said = SAID.lock().held();
     for n in new_lines(&mut said, now) {
         eprintln!("[lyn] {}", n);
@@ -111,7 +111,8 @@ fn values(text: &str, config: &mut LynConfig) -> Option<Diagnostic> {
             }
         } else if let Err(wants) = set(config, key, value) {
             let wrong = problem(text, at, format!("{} must be {}", quoted, wants));
-            if NEEDED.contains(&key.as_str()) {
+            // (nor does an app go on with an empty database in place of the one it names)
+            if NEEDED.contains(&key.as_str()) || key == "database" && value.as_str().is_some_and(|v| !v.trim().is_empty()) {
                 stops = stops.or(Some(wrong));
             } else {
                 config.problems.push(wrong);
@@ -158,7 +159,10 @@ fn set(config: &mut LynConfig, key: &str, value: &Json) -> Result<(), &'static s
             }
         }
         "bootstrap" => config.bootstrap = Some(text("a Rust file in quotes")?),
-        "database" => config.database = Some(text("a SQLite file in quotes")?),
+        "database" => {
+            let wants = "a SQLite file in quotes: Lyn Rust has no other databases";
+            config.database = Some(LynConfig::sqlite_file(&text("a SQLite file in quotes")?).map_err(|_| wants)?);
+        }
         "port" => {
             let number = value.as_i64().and_then(|p| u16::try_from(p).ok()).or_else(|| value.as_str()?.parse().ok());
             config.port = Some(number.filter(|p| *p > 0).ok_or("a number from 1 to 65535")?);
@@ -183,6 +187,11 @@ fn sources(value: &Json) -> Option<std::collections::BTreeMap<String, String>> {
 
 /// Whether `b` is likely `a` with a typo in it: at most two letters are different, missing or too many.
 fn alike(a: &str, b: &str) -> bool {
+    distance(a, b) <= 2
+}
+
+/// How many letters are different, missing or too many.
+pub(crate) fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.to_lowercase().chars().take(a.len() + 3).collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {
@@ -192,12 +201,30 @@ fn alike(a: &str, b: &str) -> bool {
             before = std::mem::replace(&mut row[j + 1], here);
         }
     }
-    row[b.len()] <= 2
+    row[b.len()]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_is_a_file() {
+        for (named, file) in [
+            ("data/shop.sqlite", "data/shop.sqlite"), ("sqlite:data/shop.sqlite", "data/shop.sqlite"), ("SQLite://data/shop.sqlite", "data/shop.sqlite"),
+            ("sqlite:///srv/shop.sqlite", "/srv/shop.sqlite"), ("file:shop.db", "shop.db"), ("file:///srv/shop.db", "/srv/shop.db"), ("sqlite::memory:", ":memory:"),
+            ("C:\\data\\shop.db", "C:\\data\\shop.db"), ("./a:b.db", "./a:b.db"), ("a:b.db", "a:b.db"), ("ab:c.db", "ab:c.db"),
+        ] {
+            assert_eq!(LynConfig::sqlite_file(named).as_deref(), Ok(file), "{named}");
+            assert_eq!(of_text(&format!("{{\"database\": {}}}", Json::from(named).to_json_string())).unwrap().database.as_deref(), Some(file));
+        }
+        for named in ["postgres://app:S3cr/et@1@db.test/shop", "mysql:host=db.test;password=S3cr/et@1", "libsql://S3cr/et@1", "sqlite:", "file://", "sqlite:shop.db?mode=ro"] {
+            let why = LynConfig::sqlite_file(named).unwrap_err();
+            assert!(!why.contains("S3cr"), "{why}");
+            let why = of_text(&format!("{{\"name\": \"Shop\",\n\"database\": \"{named}\"}}")).unwrap_err();
+            assert!(why.contains("lyn.json:2:") && why.contains("a SQLite file") && !why.contains("S3cr"), "{why}");
+        }
+    }
 
     #[test]
     fn says_where_lyn_json_is_wrong() {

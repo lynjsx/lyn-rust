@@ -556,7 +556,7 @@ impl Studio {
         }
         let mut found = self.found.lock().held();
         if found.is_none() {
-            let path = crate::native::rt::serve::database_path(&self.project_dir, &self.env);
+            let path = crate::native::rt::serve::database_path(&self.project_dir, &self.env)?;
             if path.is_file() {
                 let db = Connection::open_sqlite(&path.to_string_lossy(), true)?;
                 db.list_tables()?; // (SQLite reads the file only now)

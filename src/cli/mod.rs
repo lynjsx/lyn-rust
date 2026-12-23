@@ -211,7 +211,11 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
     } else {
         let mut proj = CompiledProject::scan_and_compile(path);
         proj.config.problems.clear(); // (they are among the diagnostics)
-        settings::say_notices(&proj.config, &crate::config::Env::load_file(path.join(".env")));
+        let env = crate::config::Env::load_file(path.join(".env"));
+        settings::say_notices(&proj.config, &env);
+        if env.readable().is_err() {
+            return 1; // (an app doesn't start with it)
+        }
         if proj.files.is_empty() {
             let _ = writeln!(out, "[lynrs] there are no .lynrs or .lrs files in {}", target);
             return 1;

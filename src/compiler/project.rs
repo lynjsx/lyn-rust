@@ -86,6 +86,30 @@ impl LynConfig {
         }
     }
 
+    /// The file that a setting names: `data/shop.sqlite`, also as an address (`sqlite:data/shop.sqlite`,
+    /// `sqlite:///srv/shop.sqlite`, `file:...`). An address of another database is refused, never the name of a new file.
+    /// The error doesn't repeat it, as there may be a password in it.
+    pub(crate) fn sqlite_file(named: &str) -> Result<String, String> {
+        const OTHERS: &[&str] = &["postgres", "postgresql", "pgsql", "mysql", "mariadb", "mssql", "sqlsrv", "sqlserver", "oracle", "mongodb", "redis"];
+        let named = named.trim();
+        // (one letter before the colon is a drive of Windows)
+        let Some((scheme, rest)) = named.split_once(':').filter(|(s, _)| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))) else {
+            return Ok(named.to_string());
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        if ["sqlite", "sqlite3", "file"].contains(&scheme.as_str()) {
+            let file = rest.strip_prefix("//").unwrap_or(rest);
+            if file.contains('?') {
+                return Err(format!("options behind a ? aren't read: {}:{}", scheme, file.split('?').next().unwrap_or("")));
+            }
+            return if file.is_empty() { Err("it names no file".into()) } else { Ok(file.to_string()) };
+        }
+        if rest.starts_with("//") || OTHERS.contains(&scheme.as_str()) {
+            return Err(format!("Lyn Rust works with SQLite, not with {}: give the path of a file", scheme));
+        }
+        Ok(named.to_string())
+    }
+
     /// Links load the next page in the background.
     pub fn is_spa(&self) -> bool {
         self.navigation == "spa"
