@@ -30,7 +30,8 @@ const [address] = process.argv.slice(2);
       assert.ok(Date.now() < end, `${what}: ${sent.join(' ')}\n${window.document.body.innerHTML}`);
     }
   };
-  await until('the page has started', () => window.__lyn);
+  // The handlers are there when the page has loaded, not when the runtime's script has run: a click in between does nothing
+  await until('the page has started', () => window.__lyn && window.document.readyState === 'complete');
   assert.deepEqual(rows(), ['b -9007199254740993', 'a 9007199254740993']);
 
   button(0, 'Edit').click();
