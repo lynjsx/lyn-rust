@@ -206,9 +206,10 @@ impl Server {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let host = if headers.iter().any(|h| h.starts_with("Host:")) { String::new() } else { format!("Host: 127.0.0.1:{}\r\n", self.port) };
         let more: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
-        write!(s, "{method} {path} HTTP/1.1\r\n{host}{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        // (at once: in pieces, a server that has answered already may be gone before the last one)
+        s.write_all(format!("{method} {path} HTTP/1.1\r\n{host}{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
         let mut all = Vec::new();
-        s.read_to_end(&mut all).unwrap();
+        s.read_to_end(&mut all).unwrap_or_else(|e| panic!("{method} {path}: {e}, after {:?}", String::from_utf8_lossy(&all)));
         let all = String::from_utf8_lossy(&all).into_owned();
         let (head, body) = all.split_once("\r\n\r\n").unwrap_or((&all, ""));
         (head.split(' ').nth(1).unwrap().parse().unwrap(), head.to_string(), body.to_string())

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::db::{Connection, Row, SqlValue};
 use crate::http::middleware::{in_secs, now_unix};
@@ -128,6 +128,8 @@ struct QueueInner {
 /// How long a job is its worker's. The worker takes it again before that, for as long as the job runs.
 const LEASE_SECS: u64 = 60;
 const RENEW_EVERY: Duration = Duration::from_secs(20);
+/// How long the note about a finished job waits for a database that is away. The job is this worker's for longer than that
+const NOTE_WAITS: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Queue {
@@ -439,7 +441,19 @@ impl Queue {
             Some(db) => {
                 let done = j.status == "completed";
                 let result = j.result.as_ref().filter(|_| done).map(Json::to_json_string);
-                or_say(db.execute(
+                // (without this note the job would run again, though it did what it does: a database that is away for a
+                // moment is waited for)
+                let until = Instant::now() + NOTE_WAITS;
+                let patiently = |sql: &str, args: &[SqlValue]| loop {
+                    match db.execute(sql, args) {
+                        Err(e) if Instant::now() < until => {
+                            crate::sync::say_now_and_then(&format!("how job {} went can't be written down yet: {}", job.id, crate::dev::mask::message(&e)));
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        r => break r,
+                    }
+                };
+                or_say(patiently(
                     "UPDATE _lyn_jobs SET status = ?, available_at = ?, progress_pct = CASE WHEN ? THEN 100 ELSE progress_pct END, progress_msg = ?, result = COALESCE(?, result), last_error = ?, updated_at = ? WHERE id = ? AND status = 'reserved' AND attempts = ?",
                     &[
                         j.status.as_str().into(),
@@ -772,6 +786,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The database is away when a job ends: it is waited for, and the job isn't done twice.
+    #[test]
+    fn a_database_that_is_away_when_a_job_ends() {
+        let db = Connection::open_memory().unwrap();
+        let q = Queue::with_sqlite(db.clone()).unwrap();
+        let (away, times) = (db.clone(), Arc::new(Mutex::new(0)));
+        let n = times.clone();
+        q.register("pay", move |_, _| {
+            *n.lock().held() += 1;
+            away.exec("ALTER TABLE _lyn_jobs RENAME TO away")?;
+            let db = away.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                db.exec("ALTER TABLE away RENAME TO _lyn_jobs").unwrap();
+            });
+            Ok(Json::Int(7))
+        });
+        let id = q.dispatch("pay", Json::Null, Default::default()).unwrap();
+        assert_eq!((q.work("default", 9), *times.lock().held()), (1, 1));
+        let j = q.find(id).unwrap();
+        assert_eq!((j.status.as_str(), j.result), ("completed", Some(Json::Int(7))));
     }
 
     /// A payload that can't be read is no payload of `null`: the job fails, once, and those behind it are done.

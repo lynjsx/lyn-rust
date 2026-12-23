@@ -442,6 +442,8 @@ fn a_made_page_keeps_its_rows() {
     assert!(std::fs::read_to_string(dir.join("ui/pages/login.lynrs")).unwrap().contains("password_hash (can't be empty)"));
     let (fine, said) = says(&["make:crud", "member"]);
     let page = std::fs::read_to_string(dir.join("ui/pages/member.lynrs")).unwrap();
+    assert!(page.contains("// Left out, as they hold secrets: api_token\n"), "{page}");
+    let page = page.split_once("#[derive").unwrap().1;
     assert!(fine && !said.contains(".sql") && page.contains("pub age: i64") && !page.contains("token") && !page.contains("created_at"), "{said}");
     let (fine, said) = says(&["check", "--full"]);
     assert!(fine, "{said}");
@@ -465,4 +467,75 @@ fn a_made_page_keeps_its_rows() {
     let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     let ann = db.query("SELECT password_hash, remember_token FROM users WHERE id = 1", &[]).unwrap();
     assert_eq!((ann[0].get("password_hash").unwrap().as_str(), ann[0].get("remember_token").unwrap().as_str()), (Some("$2y$12$hash-of-ann"), Some("token-of-ann")), "saving leaves them as they are");
+}
+
+/// An app that is updated finds everything in the database that v0.4.1 made: who has an account, who is signed in, who may do
+/// what, jobs that wait, live events. Nobody is asked anything, and nothing is lost.
+#[test]
+fn the_database_of_the_last_release() {
+    use lyn::auth::{AuthManager, Permissions};
+    use lyn::queue::Queue;
+    use lyn::{Json, Request};
+    fresh("old.db");
+    let path = format!("{}/old.db", env!("CARGO_TARGET_TMPDIR"));
+    let open = || lyn::db::Connection::open_sqlite(&path, true).unwrap();
+    open().exec(include_str!("upgrade/v0.4.1.sql")).unwrap();
+    const ANN: &str = "lyn_session=854fc67a0c43329b8eb7135bfd829d71b444b9419eba9c2263b01c5c0dabfb56.qiMyPTmjkAfUFlZeaqF7vTwJvjb58hpJGHKpWrcKTLY";
+
+    // The app itself, twice: it changes the tables once
+    for _ in 0..2 {
+        let s = start("old.db", &[]);
+        assert!(page(&s, "/team", ANN).2.contains("Signed in: Ann") && call(&s, "team_secret", "[]", ANN).0 == 200);
+        let (status, body, cookie) = call(&s, "enter", r#"["bob@example.com","battery staple"]"#, "");
+        assert!(status == 200 && call(&s, "add_note", r#"["Buy tea"]"#, &cookie.unwrap()).1.contains("Bob"), "{body}");
+        assert_eq!(call(&s, "enter", r#"["ann@example.com","battery staple"]"#, "").0, 401);
+    }
+
+    let db = open();
+    let auth = AuthManager::with_database(SECRET, false, &db).unwrap();
+    let perms = Permissions::new();
+    perms.attach_db(db.clone()).unwrap();
+    assert!(perms.check(Some("1"), "anything") && perms.check(Some("2"), "cups.view") && !perms.check(Some("2"), "cups.save"));
+    assert_eq!((perms.role_by_slug("admin").unwrap().id, perms.user_groups()[0].name.as_str()), (2, "Night Shift"));
+    assert_eq!(perms.create_role("New", "new", "").unwrap().id, 4, "no role gets the number of one that is gone");
+    let users: Vec<String> = auth.list_users().into_iter().map(|u| u.name).collect();
+    assert_eq!(users, ["Ann", "Bob"]);
+
+    // The job that waits is done, and the one that failed tells pages no more than that
+    let q = Queue::with_sqlite(db.clone()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    q.register("wash", move |_, p| {
+        tx.send(p.to_json_string()).map_err(|e| e.to_string())?;
+        Ok(Json::Bool(true))
+    });
+    let old = q.job_progress(1).unwrap().to_json_string();
+    assert!(old.contains("The job failed") && !old.contains("hunter2"), "{old}");
+    assert_eq!((q.failed().len(), q.work("default", 9), rx.recv().unwrap()), (1, 1, r#"{"cup":1,"to":"é"}"#.to_string()));
+    assert!(q.retry(1) && q.failed().is_empty());
+
+    // Pages that were open go on from the event they had
+    let hub = lyn::live::LiveHub::new();
+    hub.use_database(&db).unwrap();
+    hub.channel("cups", |_, _| true);
+    let after = |n: i64| {
+        let j = Json::parse(&hub.handle_http(&Request::new("GET", format!("/_lyn/live?channels=cups&since={n}").as_str())).body_string()).unwrap();
+        let all: Vec<String> = j["events"].as_array().unwrap().iter().map(|e| e["payload"].to_json_string()).collect();
+        (j["cursor"].as_i64().unwrap(), all.join(" "))
+    };
+    assert_eq!(after(1), (3, "2 3".into()));
+    hub.publish("cups", Json::Int(4));
+    let (cursor, news) = after(3);
+    assert!(cursor > 1_700_000_000_000 && news == "4", "{cursor} {news}");
+    assert_eq!(lyn::cache::Cache::database(&db).unwrap().get("greeting").unwrap().as_deref(), Some("hello"));
+
+    // Its migrations are known as those that ran
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("old-migrations");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("001_cups.sql"), "CREATE TABLE cups (id INTEGER);\n-- down\nDROP TABLE cups;\n").unwrap();
+    std::fs::write(dir.join("002_plates.sql"), "CREATE TABLE plates (id INTEGER PRIMARY KEY);\n").unwrap();
+    assert_eq!(lyn::db::Migrator::from_dir(&dir).unwrap().migrate(&db).unwrap(), ["002_plates"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(db);
+    fresh("old.db");
 }

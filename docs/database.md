@@ -313,7 +313,7 @@ users.restore(&db, ann)?;
 - Without `fillable`, `create` and `update` refuse everything: `No mass-assignable attributes provided (check ModelRepo::fillable)`.
 - `hidden` columns are never in the JSON of `with` and `to_public_json`, also not for rows that came along. A `Row` of your own query still has them.
 - `with(&db, &rows, &["user", "comments.author"])` asks one query for each relation, however many rows there are.
-- `query()`, `find` and relations leave out soft-deleted rows. Queries of your own don't.
+- `query()`, `find` and relations leave out soft-deleted rows, whatever `where` and `or_where` say after `query()`, also when it changes or deletes rows. Queries of your own don't.
 - `update` writes only what differs, and sets `updated_at` if the model has `with_timestamps()`. `changes(&row, &data)` says what would.
 - `find_or_fail` and `update` give an `RpcError` with status 404 for a missing row. When the query itself fails, the error is logged and the visitor sees
   `Internal Server Error`.

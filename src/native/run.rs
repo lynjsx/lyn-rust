@@ -572,6 +572,55 @@ fn fingerprint(dir: &Path, config: &LynConfig) -> String {
 /// Ends a process of the app with `lynrs serve`, whatever ends that.
 struct Running(Option<Child>);
 
+/// The copy of an app's program that one `lynrs serve` runs: another one of the same project has its own.
+struct Copied(PathBuf);
+
+impl Copied {
+    /// Its name has the number of this process, so that what a killed `lynrs` left can be told from what still runs.
+    fn new(exe: &Path) -> Self {
+        static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for e in exe.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let left = name.strip_prefix("app-running").map(|n| n.split(['-', '.']).find_map(|p| p.parse::<u32>().ok()));
+            // (one without a number is an older lynrs's)
+            if left.is_some_and(|id| id.is_none_or(|id| id != std::process::id() && !is_running(id))) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(exe.with_file_name(format!("app-running-{}-{}{}", std::process::id(), n, std::env::consts::EXE_SUFFIX)))
+    }
+
+    /// (a copy: the next build replaces the program while this one runs)
+    fn take(&self, exe: &Path) -> Result<(), String> {
+        let _ = fs::remove_file(&self.0);
+        fs::copy(exe, &self.0).map(drop).map_err(|e| format!("{}: {}", self.0.display(), e))
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Whether there is a process with this number. Where nobody can say, a program that runs can't be removed anyway.
+fn is_running(id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // (somebody else's process may not be asked: then it is there)
+        i32::try_from(id).is_ok_and(|id| id > 0 && (unsafe { kill(id, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        false
+    }
+}
+
 impl Running {
     fn stop(&mut self) {
         if let Some(mut c) = self.0.take() {
@@ -709,6 +758,8 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
             return Err(format!("port {} is already in use on {}, perhaps by another `lynrs serve`: stop that program, or choose another port with --port", port, opts.host));
         }
     }
+    // (dropped last, when nothing runs any more)
+    let mut copied: Option<Copied> = None;
     let mut app = Running(None);
     let mut parts: Option<SplitRun> = None;
     let mut last = String::new();
@@ -738,10 +789,9 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                     app.stop();
                     parts = None;
                     write(&status, &format!("ok {}\n", now))?;
-                    // (a copy: the next build replaces the program while this one runs)
-                    let run = exe.with_file_name(format!("app-running{}", std::env::consts::EXE_SUFFIX));
-                    let _ = fs::remove_file(&run);
-                    fs::copy(&exe, &run).map_err(|e| format!("{}: {}", run.display(), e))?;
+                    let copy = copied.get_or_insert_with(|| Copied::new(&exe));
+                    copy.take(&exe)?;
+                    let run = copy.0.clone();
                     let mut cmd = Command::new(&run);
                     cmd.current_dir(&builder.dir).args(["--supervised", "--host", &opts.host, "--build", &now, "--status"]).arg(&status);
                     if let Some(p) = &opts.port {
@@ -928,6 +978,32 @@ mod tests {
 
     /// Cargo's messages that aren't about a line of a page: not errors, without a place, in the setup file, in a
     /// macro of the standard library.
+    /// Each `lynrs serve` has a copy of the program of its own; what one left that was killed goes with the next.
+    #[test]
+    #[cfg(unix)]
+    fn copies_of_the_program() {
+        let dir = crate::temp::Temp::new("copies of the program");
+        let exe = dir.join("app");
+        fs::write(&exe, "program").unwrap();
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        for old in ["app-running".to_string(), format!("app-running-{}-0", gone.id()), "app-running-1-0".into(), "app-runner".into()] {
+            fs::write(dir.join(old), "old").unwrap();
+        }
+        let (one, two) = (Copied::new(&exe), Copied::new(&exe));
+        one.take(&exe).unwrap();
+        two.take(&exe).unwrap();
+        one.take(&exe).unwrap();
+        let names = || { let mut n: Vec<String> = fs::read_dir(&*dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); n.sort(); n };
+        let own = |c: &Copied| c.0.file_name().unwrap().to_string_lossy().into_owned();
+        let mut left = vec!["app".into(), "app-runner".into(), "app-running-1-0".into(), own(&one), own(&two)];
+        left.sort();
+        assert_eq!(names(), left, "the first process of all is there, and somebody else's");
+        drop((one, two));
+        assert_eq!(names(), ["app", "app-runner", "app-running-1-0"]);
+        assert!(Copied::new(&exe).take(&dir.join("nowhere")).unwrap_err().contains("app-running-"));
+    }
+
     #[test]
     fn cargo_messages_without_a_place_in_a_page() {
         let dir = fs::canonicalize(std::env::temp_dir()).unwrap();

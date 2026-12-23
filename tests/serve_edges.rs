@@ -101,8 +101,10 @@ fn the_split_supervisor_starts_a_service_again() {
     }
     // ... and when its program can't be started again, that is said, and the rest goes on
     let restarted = serving(port + 1);
-    let program = Path::new(dir).join(".lyn-cache/app/target/debug").join(format!("app-running{}", std::env::consts::EXE_SUFFIX));
-    let kept = program.with_extension("kept");
+    let named = format!("app-running-{}-", std::process::id());
+    let mut all = std::fs::read_dir(Path::new(dir).join(".lyn-cache/app/target/debug")).unwrap().flatten().map(|e| e.path());
+    let program = all.find(|p| p.file_name().unwrap().to_string_lossy().starts_with(&named)).expect("the copy that runs");
+    let kept = program.with_file_name("kept");
     std::fs::rename(&program, &kept).unwrap();
     assert!(Command::new("kill").args(["-9", &restarted[0]]).status().unwrap().success());
     said.wait_for("[lynrs] could not start", 30);

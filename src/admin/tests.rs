@@ -595,6 +595,28 @@ fn what_went_wrong_is_for_the_developer() {
     }
 }
 
+/// The sign-in page lists 50 administrators at most, and no other one can be picked.
+#[test]
+fn as_many_accounts_as_the_page_has() {
+    use crate::auth::AuthUser;
+    let mut auth = AuthManager::new("0123456789abcdef0123456789abcdef", false).unwrap();
+    auth.password_rounds = 1000;
+    for i in 0..60 {
+        auth.add_user(AuthUser { id: format!("{i:03}"), email: format!("a{i}@example.com"), name: format!("Ann {i}"), password_hash: "x".into(), roles: vec![if i % 6 == 5 { "member" } else { "admin" }.into()] });
+    }
+    for i in 60..70 {
+        auth.add_user(AuthUser { id: format!("{i:03}"), email: format!("a{i}@example.com"), name: format!("Ann {i}"), password_hash: "x".into(), roles: vec!["admin".into()] });
+    }
+    let p = AdminPanel::new(AdminOptions::default());
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    let all = p.administrators().unwrap();
+    assert_eq!(all.len(), 50);
+    let pick = |id: &str| post(&p, "dev-login", &format!(r#"{{"id":"{id}"}}"#)).0;
+    assert_eq!(all.iter().filter(|a| pick(&a.id) == 200).count(), 50);
+    let others: Vec<String> = (0..70).map(|i| format!("{i:03}")).filter(|id| all.iter().all(|a| a.id != *id)).collect();
+    assert!(others.len() == 20 && others.iter().all(|id| pick(id) == 403));
+}
+
 /// A rule of the app that panics lets nobody in, and is no error of the whole Console.
 #[test]
 fn a_rule_that_panics() {

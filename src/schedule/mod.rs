@@ -428,6 +428,19 @@ mod tests {
         assert!(out[0].1.is_ok());
     }
 
+    /// What can't be a time is an error that says what is wrong, not a task that never runs.
+    #[test]
+    fn expressions_that_are_none() {
+        for (wrong, why) in [
+            ("5-2 * * * *", "Cron range '5-2' out of bounds 0..=59"), ("* 22-3 * * *", "Cron range '22-3'"), ("0-60 * * * *", "Cron range '0-60'"), ("* * 0-5 * *", "Cron range '0-5'"), ("* * * 12-1 *", "Cron range '12-1'"),
+            ("a-5 * * * *", "Invalid cron range 'a-5'"), ("5- * * * *", "Invalid cron range '5-'"), ("*/0 * * * *", "Cron step cannot be 0"), ("*/x * * * *", "Invalid cron step 'x'"), ("60 * * * *", "Cron value 60"), ("-1 * * * *", "Invalid cron range '-1'"),
+        ] {
+            let e = CronExpression::parse(wrong).err().unwrap_or_else(|| panic!("{wrong} is taken"));
+            assert!(e.contains(why), "{wrong}: {e}");
+        }
+        assert!(CronExpression::parse("5-5 2-5 1-31/7 * *").is_ok());
+    }
+
     #[test]
     fn the_next_minute_that_matches() {
         // 2027-01-01 00:00:30, a Friday

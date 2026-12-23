@@ -381,12 +381,15 @@ impl LiveHub {
         }
 
         // (`since` is what the browser's runtime calls it)
-        let cursor: u64 = req
+        let is_stream = req.query_param("stream").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let asked: u64 = req
             .query_param("cursor")
             .or_else(|| req.query_param("since"))
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let is_stream = req.query_param("stream").map(|v| v == "1" || v == "true").unwrap_or(false);
+        // (an EventSource comes back with the address that it had, and says here what it got last)
+        let had = req.header("last-event-id").filter(|_| is_stream).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let cursor = asked.max(had);
 
         let News { newest: latest_cursor, unknown, events: mut matching } = self.after(cursor).unwrap_or_else(|e| {
             // (the browser asks again from where it was)
@@ -785,6 +788,13 @@ mod tests {
         let res_sse = hub.handle_http(&req_sse);
         assert_eq!(res_sse.status, 200);
         assert!(res_sse.header("Content-Type").unwrap().contains("text/event-stream"));
+        assert!(res_sse.body_string().contains(r#""channel":"orders.1""#), "{}", res_sse.body_string());
+        // One that comes back says what it had, and doesn't get that again
+        let id = res_sse.body_string().lines().next().unwrap().strip_prefix("id: ").unwrap().to_string();
+        for (last, news) in [(id.as_str(), false), ("no number", true), ("1", true)] {
+            req_sse.set_header("Last-Event-ID", last);
+            assert_eq!(hub.handle_http(&req_sse).body_string().contains(r#""channel":"orders.1""#), news, "{last}");
+        }
     }
 
     #[test]

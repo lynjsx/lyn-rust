@@ -127,6 +127,8 @@ pub struct QueryBuilder {
     distinct: bool,
     aggregates: Vec<Aggregate>,
     joins: Vec<Join>,
+    /// What holds for every row whatever `where` and `or_where` say: a model's soft deletes
+    always: Option<Box<Cond>>,
     wheres: Vec<(&'static str, Cond)>,
     groups: Vec<String>,
     havings: Vec<(String, String, SqlValue)>,
@@ -149,6 +151,7 @@ impl QueryBuilder {
             distinct: false,
             aggregates: Vec::new(),
             joins: Vec::new(),
+            always: None,
             wheres: Vec::new(),
             groups: Vec::new(),
             havings: Vec::new(),
@@ -363,9 +366,19 @@ impl QueryBuilder {
     }
 
     fn append_where_sql(&self, sql: &mut String, params: &mut Vec<SqlValue>) -> Result<(), String> {
-        if !self.wheres.is_empty() {
+        // (in brackets, or an `or_where` would be beside what always holds)
+        let own = match self.wheres.as_slice() {
+            [] => None,
+            [(_, one)] => Some(one.clone()),
+            all => Some(Cond::Group(all.to_vec())),
+        };
+        let list = match &self.always {
+            None => self.wheres.clone(),
+            Some(c) => [Some((**c).clone()), own].into_iter().flatten().map(|c| ("AND", c)).collect(),
+        };
+        if !list.is_empty() {
             sql.push_str(" WHERE ");
-            self.append_conds(&self.wheres, sql, params)?;
+            self.append_conds(&list, sql, params)?;
         }
         Ok(())
     }
@@ -1160,8 +1173,9 @@ impl ModelRepo {
 
     /// A query of the model's rows, without the soft-deleted ones.
     pub fn query(&self) -> QueryBuilder {
-        let q = QueryBuilder::table(&self.table);
-        if self.soft_deletes { q.where_null("deleted_at") } else { q }
+        let mut q = QueryBuilder::table(&self.table);
+        q.always = self.soft_deletes.then(|| Box::new(Cond::Null("deleted_at".into(), true)));
+        q
     }
 
     pub fn find(&self, db: &Connection, id: i64) -> Result<Option<Row>, String> {
@@ -1525,6 +1539,24 @@ mod tests {
         assert!(make(|t| { t.int("a"); t.index(&["a", "b;"]); }).is_err() && !db.list_tables().unwrap().contains(&"other".to_string()));
         let pg = { let mut t = TableBuilder::new(Dialect::Postgres, "x"); t.varchar("a", 9); t.decimal("b", 8, 2); t.json("c"); t.to_create_sql().unwrap() };
         assert_eq!(pg, r#"CREATE TABLE IF NOT EXISTS "x" ("a" VARCHAR(9) NOT NULL, "b" DECIMAL(8, 2) NOT NULL, "c" JSONB NOT NULL)"#);
+    }
+
+    /// `or_where` widens what was asked for, not which rows there are.
+    #[test]
+    fn soft_deleted_rows_stay_away_from_every_query() {
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE cups (id INTEGER PRIMARY KEY, a INT, b INT, deleted_at INT); INSERT INTO cups VALUES (1, 1, 0, NULL), (2, 0, 2, NULL), (3, 0, 2, 5), (4, 1, 0, 5), (5, 9, 9, NULL)").unwrap();
+        let cups = ModelRepo::new("cups").with_soft_deletes();
+        let ids = |q: QueryBuilder| q.order_by("id", "asc").get(&db).unwrap().iter().map(|r| r.get("id").unwrap().as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(cups.query().where_eq("a", 1).or_where("b", "=", 2)), [1, 2]);
+        assert_eq!(ids(cups.query().or_where("b", "=", 2)), [2]);
+        assert_eq!(ids(cups.query().or_where("b", "=", 2).or_where_group(|q| q.where_eq("a", 1).or_where("a", "=", 0))), [1, 2]);
+        assert_eq!((ids(cups.query()), cups.query().where_eq("a", 1).or_where("b", "=", 2).count(&db).unwrap()), (vec![1, 2, 5], 2));
+        assert_eq!(cups.query().where_eq("a", 1).to_select_sql().unwrap().0, r#"SELECT * FROM "cups" WHERE "deleted_at" IS NULL AND "a" = ?"#);
+        assert_eq!(cups.query().where_eq("a", 1).or_where("b", "=", 2).update(&db, &[("a", 7.into())]).unwrap(), 2);
+        assert_eq!(cups.query().where_eq("a", 7).or_where("b", "=", 2).delete(&db).unwrap(), 2);
+        assert_eq!(ids(QueryBuilder::table("cups")), [3, 4, 5], "the deleted ones are as they were");
+        assert_eq!(ids(QueryBuilder::table("cups").where_null("deleted_at").or_where("b", "=", 2)), [3, 5], "a query of your own says what it says");
     }
 
     #[test]

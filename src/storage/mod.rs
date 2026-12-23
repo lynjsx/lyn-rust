@@ -304,6 +304,13 @@ impl S3Disk {
         host.strip_suffix(usual).unwrap_or(host)
     }
 
+    /// What the server's address has before the bucket (`https://host/minio`): the server sees it in the path, so it is
+    /// signed too.
+    fn base(&self) -> &str {
+        let rest = self.endpoint.split_once("://").map_or(self.endpoint.as_str(), |e| e.1);
+        rest.find('/').map_or("", |i| &rest[i..])
+    }
+
     fn signature(&self, amz_date: &str, scope: &str, canonical_request: &str) -> String {
         let to_sign = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, sha256_hex(canonical_request.as_bytes()));
         let mut key = hmac_sha256(format!("AWS4{}", self.secret_key).as_bytes(), amz_date.get(..8).unwrap_or("").as_bytes());
@@ -330,7 +337,7 @@ impl S3Disk {
         let names = signed.iter().map(|h| h.0).collect::<Vec<_>>().join(";");
         let lines: String = signed.iter().map(|h| format!("{}:{}\n", h.0, h.1)).collect();
         let scope = format!("{}/{}/s3/aws4_request", amz_date.get(..8).unwrap_or(""), self.region);
-        let canonical_request = format!("{}\n{}\n{}\n{}\n{}\n{}", method, canonical_uri, query, lines, names, payload_hash);
+        let canonical_request = format!("{}\n{}{}\n{}\n{}\n{}\n{}", method, self.base(), canonical_uri, query, lines, names, payload_hash);
         let signature = self.signature(amz_date, &scope, &canonical_request);
         let auth = format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", self.access_key, scope, names, signature);
         let mut out: Vec<(String, String)> = signed[1..].iter().map(|h| (h.0.to_string(), h.1.to_string())).collect();
@@ -358,7 +365,7 @@ impl S3Disk {
         query.extend(self.session_token.iter().map(|t| ("X-Amz-Security-Token", t.clone())));
         query.push(("X-Amz-SignedHeaders", "host".to_string()));
         let query = canonical_query(&query);
-        let request = format!("GET\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD", uri, query, self.host());
+        let request = format!("GET\n{}{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD", self.base(), uri, query, self.host());
         Ok(format!("{}{}?{}&X-Amz-Signature={}", self.endpoint, uri, query, self.signature(amz_date, &scope, &request)))
     }
 
@@ -566,5 +573,30 @@ mod tests {
         assert_eq!(signed.verify_temporary_url(tea, 1, sig).unwrap_err(), "Signed storage URL has expired");
         assert_eq!(signed.verify_temporary_url(tea, i64::MAX as u64 - 1, sig).unwrap_err(), "Invalid storage URL signature");
         assert!(files.temporary_url("/f", tea, 60).is_err() && files.verify_temporary_url(tea, 1, sig).is_err() && LocalDisk::new(temp.join("x"), Some("short".into())).is_err());
+    }
+
+    /// The examples of AWS's own documentation ("Authenticating Requests: Using the Authorization Header" and "Using Query
+    /// Parameters"), with the keys that are made up there.
+    #[test]
+    fn the_signatures_of_the_documentation() {
+        let s3 = |endpoint: &str| S3Disk::new(endpoint, "examplebucket", "us-east-1", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        let signed = |s: &S3Disk, uri: &str, query: &str| s.sign_headers("GET", uri, query, b"", "20130524T000000Z").pop().unwrap().1;
+        let there = s3("https://examplebucket.s3.amazonaws.com");
+        for (query, signature) in [("lifecycle=", "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"), ("max-keys=2&prefix=J", "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")] {
+            assert_eq!(signed(&there, "/", query), format!("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}"));
+        }
+        // A link: the bucket is in the name there and in the path here, so what is signed is written out
+        let query = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host";
+        let scope = "20130524/us-east-1/s3/aws4_request";
+        let request = |path: &str, host: &str| format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+        assert_eq!(there.signature("20130524T000000Z", scope, &request("/test.txt", "examplebucket.s3.amazonaws.com")), "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
+        // A server that is below a path sees the path, and signs what it sees
+        for (endpoint, path) in [("https://host.test/minio/", "/minio/examplebucket/a%20b.txt"), ("https://host.test", "/examplebucket/a%20b.txt"), ("https://host.test:443/a/b", "/a/b/examplebucket/a%20b.txt")] {
+            let s = s3(endpoint);
+            let link = s.presigned("a b.txt", 86400, "20130524T000000Z").unwrap();
+            assert_eq!(link, format!("{}/examplebucket/a%20b.txt?{query}&X-Amz-Signature={}", endpoint.trim_end_matches('/'), s.signature("20130524T000000Z", scope, &request(path, "host.test"))));
+            let plain = s3("https://host.test");
+            assert_eq!(signed(&s, &s.canonical_uri("a b.txt").unwrap(), ""), signed(&plain, path, ""), "{endpoint}");
+        }
     }
 }

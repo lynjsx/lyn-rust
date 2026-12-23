@@ -160,6 +160,7 @@ pub struct Setup<'a> {
     /// Tasks for `lynrs schedule:run` and `schedule:work`
     pub schedule: Scheduler,
     dir: &'a Path,
+    bootstrap: Option<&'a str>,
     migrations: PathBuf,
     user: Option<UserFn>,
     ability: Option<AbilityFn>,
@@ -168,6 +169,15 @@ pub struct Setup<'a> {
     repeatable: Vec<String>,
     auth: Option<AuthManager>,
     users: Option<crate::dev::people::UserList>,
+}
+
+/// A file of the app as its developer calls it. A program that was built runs elsewhere than its files are, and where they
+/// were is nobody's business.
+fn own_name(file: &str, dir: &Path, bootstrap: Option<&str>) -> String {
+    let path = Path::new(file);
+    let own = path.strip_prefix(dir).ok().or_else(|| bootstrap.map(Path::new).filter(|b| path.ends_with(b)));
+    let own = own.unwrap_or_else(|| if path.is_absolute() { Path::new(path.file_name().unwrap_or_default()) } else { path });
+    own.to_string_lossy().replace('\\', "/")
 }
 
 impl Setup<'_> {
@@ -183,8 +193,7 @@ impl Setup<'_> {
         // For Studio: the function's name, or where the closure is
         let name = std::any::type_name::<F>().split('<').next().and_then(|n| n.rsplit("::").next()).filter(|n| !n.starts_with('{'));
         let at = std::panic::Location::caller();
-        let file = Path::new(at.file());
-        let file = file.strip_prefix(self.dir).unwrap_or(file).display();
+        let file = own_name(at.file(), self.dir, self.bootstrap);
         self.everywhere.push((name.map_or_else(|| format!("closure ({}:{})", file, at.line()), str::to_string), Arc::new(f)));
     }
     /// The first value of a context for each request: `context("theme")` in a component starts with it, and it is in the
@@ -780,7 +789,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     if let Some(name) = env.get("LYN_ADMIN_EMAIL").or_else(|| env.get("LYN_ADMIN_USER")).filter(|n| !n.trim().is_empty()) {
         admin.set_admin_name(name.trim());
     }
-    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, cache: None, schedule: Scheduler::new(), dir, migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new(), repeatable: Vec::new(), auth: None, users: None };
+    let mut setup = Setup { app: &mut app, env: &env, live: live.clone(), permissions: perms.clone(), admin: admin.clone(), production, db: None, queue: None, cache: None, schedule: Scheduler::new(), dir, bootstrap: config.bootstrap.as_deref(), migrations: dir.join(&config.migrations), user: None, ability: None, middlewares: BTreeMap::new(), everywhere: Vec::new(), repeatable: Vec::new(), auth: None, users: None };
     if let Some(f) = spec.setup {
         f(&mut setup)?;
     }
@@ -1333,6 +1342,16 @@ mod tests {
     const OPEN: Guard = Guard { admin: false, auth: false, ability: None, redirect: None, permissions: &[], middleware: &[], rate: None };
     /// With a password in it, which not even the developer is shown.
     const WHY: &str = "no answer from redis://app:S3cr/et@1@cache.test in src/boot.rs";
+
+    /// Studio names the app's files as they are in the project, also in a program that was built and runs elsewhere.
+    #[test]
+    #[cfg(unix)]
+    fn files_by_their_own_names() {
+        for (file, name) in [("/shop/app/boot.rs", "app/boot.rs"), ("/shop/app/more/teas.rs", "app/more/teas.rs"), ("/home/ann/shop/app/boot.rs", "app/boot.rs"), ("/home/ann/shop/app/teas.rs", "teas.rs"), ("src/file3.rs", "src/file3.rs")] {
+            assert_eq!(own_name(file, Path::new("/shop"), Some("app/boot.rs")), name);
+        }
+        assert_eq!(own_name("/home/ann/shop/setup.rs", Path::new("/shop"), None), "setup.rs");
+    }
 
     fn fine() -> Result<Node, Response> {
         Ok(Node::Text("fine".into()))
