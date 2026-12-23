@@ -258,6 +258,15 @@ impl Response {
 mod tests {
     use super::*;
 
+    /// What an app answers with has its name, also a status that few use.
+    #[test]
+    fn names_of_statuses() {
+        for (status, name) in [(206, "Partial Content"), (208, "OK"), (408, "Request Timeout"), (410, "Gone"), (412, "Precondition Failed"), (416, "Range Not Satisfiable"), (423, "Locked"), (425, "Too Early"), (428, "Precondition Required"), (451, "Unavailable For Legal Reasons"), (599, "Unknown")] {
+            let sent = String::from_utf8(Response::text(status, "").to_http1_bytes()).unwrap();
+            assert!(sent.starts_with(&format!("HTTP/1.1 {status} {name}\r\n")), "{sent}");
+        }
+    }
+
     #[test]
     fn refuses_header_splitting_and_cross_origin_redirect() {
         let mut res = Response::text(200, "ok");

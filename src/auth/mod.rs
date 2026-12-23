@@ -661,6 +661,27 @@ mod tests {
         assert!(a.user(&Request::new("GET", "/")).is_none());
     }
 
+    /// A store of the app's own that says nothing about roles is asked for its first thousand users.
+    #[test]
+    fn a_store_without_a_search_for_roles() {
+        struct Own(MemoryUsers);
+        impl UserStore for Own {
+            fn find(&self, id: &str) -> Result<Option<AuthUser>, String> { self.0.find(id) }
+            fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, String> { self.0.find_by_email(email) }
+            fn all(&self) -> Result<Vec<AuthUser>, String> { self.0.all() }
+            fn add(&self, user: AuthUser) -> Result<AuthUser, String> { self.0.add(user) }
+            fn put(&self, user: AuthUser) -> Result<(), String> { self.0.put(user) }
+            fn set_password_hash(&self, id: &str, hash: &str) -> Result<(), String> { self.0.set_password_hash(id, hash) }
+        }
+        let mut a = AuthManager::new(SECRET, false).unwrap().with_users(Own(MemoryUsers::default()));
+        a.password_rounds = 1000;
+        for (id, role) in [("1", "Admin "), ("2", "member"), ("3", "administrator")] {
+            a.create_user_with_password(id, &format!("{id}@lyn.test"), "", "correct horse", vec![role.into()]).unwrap();
+        }
+        assert_eq!(a.with_role(&["owner", "admin"]).unwrap().into_iter().map(|u| u.id).collect::<Vec<_>>(), ["1"]);
+        assert_eq!(a.of_email("2@LYN.test").unwrap().map(|u| u.id).as_deref(), Some("2"));
+    }
+
     /// A right password isn't called wrong because the database can't say, and nobody is half signed in.
     #[cfg(feature = "sqlite")]
     #[test]

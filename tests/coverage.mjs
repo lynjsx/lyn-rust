@@ -12,7 +12,7 @@ import { join, relative, resolve } from 'node:path';
 
 // Percent of lines that must be run: a little under what was measured. `parts` are files or folders of src/.
 const MINIMUM = {
-  all: 92,
+  all: 92.3,
   parts: {
     // Studio, the Admin Console and the UI kit; the project's settings and layout
     'admin dev ui': 98.4,
