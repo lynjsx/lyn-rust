@@ -29,6 +29,7 @@
 .lg-legend{position:absolute;bottom:8px;left:8px;display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted,#656d76);background:var(--panel,#fff);border:1px solid var(--border,#d0d7de);border-radius:3px;padding:4px 8px}
 .lg-legend i{display:inline-block;width:18px;border-top:2px solid;vertical-align:middle;margin-right:4px}
 .lg-info h3{margin:0 0 2px;font-size:15px;word-break:break-all}
+.lg-info h3:focus{outline:none}
 .lg-info .lg-sub{color:var(--muted,#656d76);font:12px ui-monospace,monospace;margin-bottom:10px;word-break:break-all}
 .lg-info h4{margin:14px 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted,#656d76)}
 .lg-info table{width:100%;border-collapse:collapse;font-size:12px}
@@ -45,7 +46,7 @@
 .lg svg .n.ctx rect{fill:#fffbeb;stroke:#f59e0b;stroke-width:1.5;rx:18} .lg svg .n.ctx.server rect{fill:#eef2ff;stroke:#6366f1}
 .lg svg .n.sel rect{stroke-width:3;filter:drop-shadow(0 0 4px rgba(59,130,246,.6))}
 .lg svg .n text{fill:var(--text,#1f2328);font:600 12px ui-sans-serif,system-ui} .lg svg .n text.s{font:11px ui-monospace,monospace;fill:var(--muted,#656d76)}
-.lg svg .n{cursor:pointer} .lg svg .dim{opacity:.13}
+.lg svg .n{cursor:pointer} .lg svg .n:focus{outline:none} .lg svg .n:focus-visible rect{stroke:var(--link,#0969da);stroke-width:3.5} .lg svg .dim{opacity:.13}
 .lg svg path.e{fill:none;stroke-width:1.6} .lg svg path.render{stroke:#64748b} .lg svg path.wrap{stroke:#8b5cf6;stroke-dasharray:6 4}
 .lg svg path.read{stroke:#0ea5e9;stroke-dasharray:2 4} .lg svg path.write{stroke:#f97316}
 .lg svg text.el{font:10px ui-monospace,monospace;fill:var(--muted,#656d76);paint-order:stroke;stroke:var(--code-bg,#f6f8fa);stroke-width:3px}
@@ -125,15 +126,15 @@
     let selected = null, filter = '';
 
     root.innerHTML = `<div class="lg">
-  <div class="lg-list"><input type="search" placeholder="Filter components and contexts" aria-label="Filter"><div class="lg-items"></div></div>
+  <div class="lg-list"><input type="search" placeholder="Filter components and contexts" aria-label="Filter components and contexts"><div class="lg-items"></div></div>
   <div class="lg-stage"><div class="lg-tools">
     <label><input type="checkbox" data-o="contexts" checked> Contexts</label>
     <label><input type="checkbox" data-o="layouts" checked> Layouts</label>
     <label><input type="checkbox" data-o="labels" checked> Props on arrows</label>
-    <button type="button" data-fit>Fit</button></div>
+    <button type="button" data-zoom="0.8" aria-label="Zoom in">+</button><button type="button" data-zoom="1.25" aria-label="Zoom out">−</button><button type="button" data-fit>Fit</button></div>
     <div class="lg-legend"><span><i style="border-color:#64748b"></i>renders</span><span><i style="border-color:#8b5cf6;border-top-style:dashed"></i>layout wraps</span><span><i style="border-color:#0ea5e9;border-top-style:dotted"></i>reads context</span><span><i style="border-color:#f97316"></i>writes context</span></div>
-    <svg role="img" aria-label="Component graph"></svg></div>
-  <div class="lg-info"></div></div>`;
+    <svg role="group" aria-label="Component graph"></svg></div>
+  <div class="lg-info" role="region" aria-label="Details"></div></div>`;
     const svg = root.querySelector('svg'), stage = root.querySelector('.lg-stage'), info = root.querySelector('.lg-info'), items = root.querySelector('.lg-items');
     let view = { x: 0, y: 0, w: 800, h: 600 }, size = { width: 800, height: 600 };
     const setView = () => svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`);
@@ -141,6 +142,16 @@
       const r = stage.getBoundingClientRect(), ratio = (r.width || 800) / (r.height || 600);
       const w = Math.max(size.width, size.height * ratio), h = w / ratio;
       view = { x: (size.width - w) / 2, y: (size.height - h) / 2, w, h };
+      setView();
+    };
+
+    // Moves the picture when the node that gets the focus is outside of it. Not under a pointer that is just pressing it
+    let pointed = false;
+    stage.addEventListener('pointerdown', () => { pointed = true; }, true);
+    stage.addEventListener('click', () => { pointed = false; }, true);
+    const bring = p => {
+      if (p.x >= view.x && p.y >= view.y && p.x + NODE_W <= view.x + view.w && p.y + NODE_H <= view.y + view.h) return;
+      view = { ...view, x: p.x + NODE_W / 2 - view.w / 2, y: p.y + NODE_H / 2 - view.h / 2 };
       setView();
     };
 
@@ -189,19 +200,20 @@
         const p = lay.pos.get(id);
         if (!p) return;
         const dim = near && !near.has(id) ? ' dim' : '';
-        const g = el('g', { class: `n ${cls}${dim}${selected === id ? ' sel' : ''}`, transform: `translate(${p.x},${p.y})`, tabindex: 0 }, nodes);
+        const g = el('g', { class: `n ${cls}${dim}${selected === id ? ' sel' : ''}`, transform: `translate(${p.x},${p.y})`, tabindex: 0, role: 'button', 'aria-pressed': selected === id, 'aria-label': `${title}, ${sub}`, 'data-id': id }, nodes);
         el('rect', { width: NODE_W, height: NODE_H }, g);
         const t1 = el('text', { x: 10, y: 19 }, g); t1.textContent = short(title, 25);
         const t2 = el('text', { x: 10, y: 35, class: 's' }, g); t2.textContent = short(sub, 29);
         const tt = el('title', {}, g); tt.textContent = id;
         g.addEventListener('click', ev => { ev.stopPropagation(); onClick(); });
-        g.addEventListener('keydown', ev => { if (ev.key === 'Enter') onClick(); });
+        g.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onClick(); } });
+        g.addEventListener('focusin', () => { if (!pointed) bring(p); });
       };
       for (const c of data.components) {
         const sub = c.kind === 'page' ? (c.route || 'page') : `${c.kind} · ${c.props.length} prop${c.props.length === 1 ? '' : 's'}`;
         node(c.id, c.kind, c.name, sub, () => select(c.id));
       }
-      if (opts.contexts) for (const x of data.contexts) node('ctx:' + x.id, 'ctx ' + x.kind, x.key, x.kind === 'server' ? 'server context' : 'context()', () => select('ctx:' + x.id));
+      if (opts.contexts) for (const x of data.contexts) node('ctx:' + x.id, 'ctx ' + x.kind, x.key, x.kind === 'server' ? 'server context' : 'browser context', () => select('ctx:' + x.id));
     }
 
     function neighbourhood(id) {
@@ -225,10 +237,10 @@
       for (const [label, kind] of groups) {
         const cs = data.components.filter(c => c.kind === kind && match(c.name, c.id, c.route, c.file)).sort((a, b) => a.name.localeCompare(b.name));
         if (!cs.length) continue;
-        html += `<div class="lg-group">${label} (${cs.length})</div>` + cs.map(c => `<button type="button" class="lg-item${selected === c.id ? ' on' : ''}" data-id="${esc(c.id)}"><span>${esc(c.name)}</span><small>${c.kind === 'page' ? esc(c.route || '') : c.props.length}</small></button>`).join('');
+        html += `<div class="lg-group">${label} (${cs.length})</div>` + cs.map(c => `<button type="button" class="lg-item${selected === c.id ? ' on' : ''}" aria-pressed="${selected === c.id}" data-id="${esc(c.id)}"><span>${esc(c.name)}</span><small>${c.kind === 'page' ? esc(c.route || '') : c.props.length}</small></button>`).join('');
       }
       const xs = data.contexts.filter(x => match(x.key, x.kind));
-      if (xs.length) html += `<div class="lg-group">Contexts (${xs.length})</div>` + xs.map(x => `<button type="button" class="lg-item${selected === 'ctx:' + x.id ? ' on' : ''}" data-id="ctx:${esc(x.id)}"><span>${esc(x.key)}</span><small>${esc(x.kind)}</small></button>`).join('');
+      if (xs.length) html += `<div class="lg-group">Contexts (${xs.length})</div>` + xs.map(x => `<button type="button" class="lg-item${selected === 'ctx:' + x.id ? ' on' : ''}" aria-pressed="${selected === 'ctx:' + x.id}" data-id="ctx:${esc(x.id)}"><span>${esc(x.key)}</span><small>${esc(x.kind)}</small></button>`).join('');
       items.innerHTML = html || '<div class="lg-group">Nothing matches</div>';
       items.querySelectorAll('.lg-item').forEach(b => b.onclick = () => select(b.dataset.id));
     }
@@ -251,7 +263,7 @@ ${data.problems.length ? `<h4 class="lg-warn">Files the graph could not read (${
         const x = ctxById.get(selected.slice(4));
         const who = id => byId.has(id) ? link(id) : `<code>${esc(id)}</code>`;
         info.innerHTML = `<h3><span class="lg-badge lg-k-${esc(x.kind)}">${esc(x.kind)}</span>${esc(x.key)}</h3>
-<div class="lg-sub">${x.kind === 'server' ? 'Request value on the server (Context)' : 'Shared browser state (context())'}${x.default != null ? ` · default <code>${esc(x.default)}</code>` : ''}</div>
+<div class="lg-sub">${x.kind === 'server' ? 'Shared in one request, on the server' : 'Shared in the browser'}${x.default != null ? ` · default <code>${esc(x.default)}</code>` : ''}</div>
 <h4>Written by (${x.writers.length})</h4>${x.writers.length ? `<ul>${x.writers.map(w => `<li>${who(w)}</li>`).join('')}</ul>` : '<p>Nobody: it keeps its default.</p>'}
 <h4>Read by (${x.readers.length})</h4>${x.readers.length ? `<ul>${x.readers.map(r => `<li>${who(r)}</li>`).join('')}</ul>` : '<p>Nobody.</p>'}`;
       } else {
@@ -270,36 +282,50 @@ ${c.layouts && c.layouts.length ? `<h4>Inside layouts</h4><ul>${c.layouts.map(l 
 ${wrapped.length ? `<h4>Wraps (${wrapped.length})</h4><ul>${wrapped.map(o => `<li>${link(o.id)}</li>`).join('')}</ul>` : ''}
 <h4>Contexts (${c.contexts.length})</h4>${c.contexts.length ? `<ul>${c.contexts.map(u => `<li>${link('ctx:' + u.id)} <span class="lg-badge lg-k-${esc(u.kind)}">${esc(u.kind)}</span>${u.access === 'write' ? 'reads and writes' : 'reads'}${u.variable ? ` as <code>${esc(u.variable)}</code>` : ''}</li>`).join('')}</ul>` : '<p>None.</p>'}`;
       }
+      info.querySelector('h3').setAttribute('tabindex', '-1');
       info.querySelectorAll('[data-go]').forEach(b => b.onclick = () => select(b.dataset.go));
     }
 
+    // Draws all three anew; what had the keyboard's focus has it again: the same node, entry of the list or link. A link
+    // that is gone now gives it to the heading of the details
+    const focusOf = () => {
+      const at = document.activeElement;
+      if (!at || !root.contains(at)) return null;
+      for (const [box, attr] of [[svg, 'data-id'], [items, 'data-id'], [info, 'data-go']]) if (box.contains(at)) return { box, attr, id: at.getAttribute(attr) };
+      return null;
+    };
     function select(id) {
+      const had = focusOf();
       selected = selected === id ? null : id;
       draw(); list(); details();
+      if (!had) return;
+      const again = [...had.box.querySelectorAll(`[${had.attr}]`)].find(e => e.getAttribute(had.attr) === had.id);
+      (again || info.querySelector('h3')).focus({ preventScroll: true });
     }
 
     root.querySelector('input[type=search]').oninput = e => { filter = e.target.value; list(); };
     root.querySelectorAll('[data-o]').forEach(i => i.onchange = () => { opts[i.dataset.o] = i.checked; draw(); fit(); });
     root.querySelector('[data-fit]').onclick = fit;
+    const zoom = (k, mx, my) => { view = { x: mx - (mx - view.x) * k, y: my - (my - view.y) * k, w: view.w * k, h: view.h * k }; setView(); };
+    root.querySelectorAll('[data-zoom]').forEach(b => b.onclick = () => zoom(Number(b.dataset.zoom), view.x + view.w / 2, view.y + view.h / 2));
     let moved = false;
     svg.addEventListener('click', () => { if (!moved && selected) select(selected); });
     svg.addEventListener('wheel', ev => {
       ev.preventDefault();
       const r = svg.getBoundingClientRect(), k = ev.deltaY > 0 ? 1.12 : 1 / 1.12;
       const mx = view.x + (ev.clientX - r.left) / r.width * view.w, my = view.y + (ev.clientY - r.top) / r.height * view.h;
-      view = { x: mx - (mx - view.x) * k, y: my - (my - view.y) * k, w: view.w * k, h: view.h * k };
-      setView();
+      zoom(k, mx, my);
     }, { passive: false });
     let drag = null;
-    svg.addEventListener('pointerdown', ev => { if (ev.target.closest('.n')) return; moved = false; drag = { x: ev.clientX, y: ev.clientY, v: { ...view } }; stage.classList.add('drag'); });
-    window.addEventListener('pointermove', ev => {
-      if (!drag) return;
+    svg.addEventListener('pointerdown', ev => { if (ev.target.closest('.n')) return; moved = false; drag = { x: ev.clientX, y: ev.clientY, v: { ...view } }; stage.classList.add('drag'); window.addEventListener('pointermove', move); for (const end of ['pointerup', 'pointercancel']) window.addEventListener(end, stop); });
+    const move = ev => {
       if (Math.abs(ev.clientX - drag.x) + Math.abs(ev.clientY - drag.y) > 3) moved = true;
       const r = svg.getBoundingClientRect();
       view = { ...drag.v, x: drag.v.x - (ev.clientX - drag.x) * view.w / r.width, y: drag.v.y - (ev.clientY - drag.y) * view.h / r.height };
       setView();
-    });
-    window.addEventListener('pointerup', () => { drag = null; stage.classList.remove('drag'); });
+    };
+    // (only while something is dragged: a page that draws the graph again and again doesn't collect listeners)
+    const stop = () => { drag = null; stage.classList.remove('drag'); window.removeEventListener('pointermove', move); for (const end of ['pointerup', 'pointercancel']) window.removeEventListener(end, stop); };
 
     draw(); list(); details(); fit();
     return { select };

@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="frame-src 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lyn Studio — Developer Management UI</title>
 <script>(()=>{try{const t=localStorage.getItem('lyn_studio_theme')||(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark');document.documentElement.dataset.theme=t;}catch{}})();</script>
@@ -90,11 +91,17 @@
   .menu-sep{height:1px;background:var(--border);margin:4px 2px}
   .tb-sections{display:none}
   #tb-section-btn{max-width:190px;overflow:hidden;text-overflow:ellipsis}
-  @media (max-width: 960px){.tb-center{display:none}.tb-sections{display:flex}}
+  /* For screen readers, and the link that Tab shows first */
+  .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+  .skip{position:absolute;left:-9999px;top:8px;z-index:50;background:var(--panel);color:var(--link);padding:8px 14px;border-radius:3px}
+  .skip:focus{left:8px}
+  main:focus,h1:focus,[data-title]:focus{outline:none}
+  @media (max-width: 1040px){.tb-center{display:none}.tb-sections{display:flex}}
   @media (max-width: 560px){.tb-brand .tb-word{display:none}.topbar #tb-user{max-width:90px}.topbar{padding:0 8px}}
 </style>
 </head>
 <body>
+<a class="skip" href="#studio-main">Skip to the content</a>
 <header class="topbar">
   <div class="tb-left">
     <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Sidebar" aria-expanded="true" aria-controls="sidebar">☰</button>
@@ -105,11 +112,12 @@
     </div>
   </div>
   <nav class="tb-center" aria-label="Primary sections">
-    <button class="top-nav active" data-tab="overview">Overview</button>
+    <button class="top-nav active" data-tab="overview" aria-current="page">Overview</button>
     <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
     <button class="top-nav" data-tab="graph">Components</button>
     <button class="top-nav" data-tab="auth">Auth &amp; Middleware</button>
     <button class="top-nav" data-tab="db">Database</button>
+    <button class="top-nav" data-tab="activity">Activity</button>
     <button class="top-nav" data-tab="ui">UI &amp; Generator</button>
     <button class="top-nav" data-tab="profiler">Profiler</button>
     <button class="top-nav" data-tab="diagnostics">Diagnostics</button>
@@ -131,16 +139,20 @@
 </header>
 <div class="shell">
   <aside class="sidebar" id="sidebar" aria-label="Section menu"></aside>
-  <main id="studio-main"></main>
+  <main id="studio-main" tabindex="-1"></main>
 </div>
+<div id="said" class="sr-only" role="status"></div>
 <script>
 const API = '/_lyn/studio/api/';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // Any value as data for a handler, inside an attribute: JSON.parse(this.dataset.x) gives it back with its type, so an
 // id that is text doesn't become a number, nor the other way round
 const jsonAttr = v => esc(JSON.stringify(v ?? null));
-// Only these may become a link or an image: what a component's author writes could be a javascript: address
-const webUrl = u => /^https?:\/\//i.test(String(u ?? '')) ? String(u) : '';
+// Only these may become a link or an image: what a component's author writes could be a javascript: address. A web
+// address, or a path of this site. No control character: browsers drop a tab or line break, and /<tab>/other.example is
+// //other.example then
+const webUrl = u => /^https?:\/\/[^\x00-\x1f\x7f]+$/i.test(String(u ?? '')) ? String(u) : '';
+const pathUrl = u => /^\/(?![\/\\])[^\x00-\x1f\x7f]*$/.test(String(u ?? '')) ? String(u) : '';
 
 // The answer's data. Whatever goes wrong is in its `error`: every view and action shows it
 async function api(path, opts = {}) {
@@ -161,24 +173,44 @@ async function api(path, opts = {}) {
   return data;
 }
 const errorCard = text => `<div class="card" role="alert" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(text)}</div></div>`;
+// Says something to a screen reader: what changed somewhere else than where the focus is
+function say(text) {
+  const box = document.getElementById('said');
+  box.textContent = box.textContent === text ? text + '\u00a0' : text; // (the same words again are said again)
+}
+const textOf = html => { const box = document.createElement('div'); box.innerHTML = html; return box.textContent.trim(); };
 const okCard = html => `<div class="card" role="status" style="border-left:3px solid var(--ok)"><div class="pad" style="color:var(--ok-text)">${html}</div></div>`;
 
-// Runs an action and reloads the view, with the outcome above it: `said` is what to say (HTML) when it worked.
-// A second click while it runs does nothing
+// Runs an action and reloads the view, with the outcome above it: `said` is what to say (HTML) when it worked. When the
+// visitor is somewhere else by then, nothing is reloaded: the outcome is above what they open next.
+// A second click while it runs does nothing. With `one`, that goes for this one thing only (its id), and an error says
+// its name: another one can be started meanwhile
 let notice = '';
 const running = new Set();
-async function act(path, body, said, reload) {
-  if (running.has(path)) return null;
-  running.add(path);
+const runKey = (path, id) => path + ' ' + JSON.stringify(id);
+async function act(path, body, said, reload, one = null) {
+  const key = one ? runKey(path, one.id) : path;
+  if (running.has(key)) return null;
+  running.add(key);
+  const from = [activeTab, activeSub];
   try {
     const res = await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
-    notice = res.error ? errorCard(res.error) : (res.ok === false ? errorCard('The server didn\'t do it.') : okCard(said(res)));
-    await reload();
+    const failed = res.error || (res.ok === false ? 'The server didn\'t do it.' : '');
+    const outcome = failed ? errorCard((one ? one.name + ': ' : '') + failed) : okCard(said(res));
+    notice += outcome;
+    const here = activeTab === from[0] && activeSub === from[1];
+    if (!failed || !here) say(textOf(outcome)); // (an error that is drawn is an alert: it is said anyway)
+    if (one) running.delete(key); // its button can be used again in what is drawn now
+    if (here) await reload();
     return res;
   } finally {
-    running.delete(path);
+    running.delete(key);
   }
 }
+// Each drawing of a view that waits for answers takes a number. An answer that comes when another drawing has begun,
+// here or on another tab, isn't drawn over it
+let drawing = 0;
+const beginDrawing = () => { const mine = ++drawing; return () => mine === drawing; };
 const plural = (n, one, many = one + 's') => `${esc(n)} ${Number(n) === 1 ? one : many}`;
 
 let activeTab = 'overview';
@@ -199,12 +231,17 @@ const SECTIONS = {
   routes: ['pages', 'endpoints', 'rpc', 'services', 'playground'],
   auth: ['impersonation', 'matrix', 'global', 'builtin'],
   db: ['tables', 'sql', 'migrations', 'queue'],
+  activity: ['live', 'schedules', 'mail', 'workflows', 'traces'],
   ui: ['catalog', 'remote', 'crud', 'export', 'install'],
 };
+// One thing of a section, "table:users", belongs to it
+const OPENED = { table: 'tables', mail: 'mail', run: 'workflows', trace: 'traces' };
+const opened = sub => { const at = String(sub || '').indexOf(':'); return at < 0 ? null : { kind: sub.slice(0, at), id: sub.slice(at + 1) }; };
 // The section to show: the one asked for if this port has it, else the first it has
 function section(tab, sub) {
-  const wanted = String(sub || '').startsWith('table:') ? 'tables' : sub;
-  if (wanted && has(`${tab}.${wanted}`)) return sub;
+  const one = opened(sub);
+  const wanted = one ? OPENED[one.kind] : sub;
+  if (SECTIONS[tab].includes(wanted) && has(`${tab}.${wanted}`)) return sub;
   return SECTIONS[tab].find(s => has(`${tab}.${s}`)) || SECTIONS[tab][0];
 }
 // Every overview answer has them: a server that was restarting, or was changed, is caught up with
@@ -227,7 +264,10 @@ function switchTab(tab, sub = null) {
   if (!tabHas(tab)) return;
   activeTab = tab;
   activeSub = sub;
-  document.querySelectorAll('.top-nav, #tb-section-menu .menu-item').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.top-nav, #tb-section-menu .menu-item').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+    if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
   const current = document.querySelector(`.top-nav[data-tab="${tab}"]`);
   if (current) document.getElementById('tb-section-btn').textContent = current.textContent + ' ▾';
   closeMenus();
@@ -329,67 +369,85 @@ document.getElementById('toggle-theme').onclick = () => {
 };
 syncThemeBtn();
 
-function setSidebar(html) {
-  const side = document.getElementById('sidebar');
-  side.innerHTML = html;
-  keepFeatures(side);
+// Draws a box anew. The button or field in it that has the keyboard's focus has it again when it is still there: after
+// Refresh or Send, Tab doesn't start over at the top of the page. When it is gone, the heading has it
+const sameControl = el => el.id || el.hasAttribute('onclick') ? [el.tagName, el.id, el.getAttribute('onclick'), JSON.stringify({ ...el.dataset })].join('\n') : null;
+function redraw(box, html) {
+  const had = box !== document.activeElement && box.contains(document.activeElement) ? sameControl(document.activeElement) : null;
+  const lost = box !== document.activeElement && box.contains(document.activeElement);
+  box.innerHTML = html;
+  keepFeatures(box);
+  box.querySelectorAll('.nav.active').forEach(el => el.setAttribute('aria-current', 'page'));
+  box.querySelectorAll('th').forEach(el => { if (!el.textContent.trim()) el.setAttribute('aria-label', 'Actions'); });
+  const heading = box.querySelector('h1');
+  if (heading) heading.setAttribute('tabindex', '-1');
+  if (!lost) return;
+  const again = had && [...box.querySelectorAll('button, input, select, textarea')].find(el => !el.disabled && sameControl(el) === had);
+  const next = again || heading || box.querySelector('.nav.active');
+  if (next) next.focus({ preventScroll: true });
 }
+const setSidebar = html => redraw(document.getElementById('sidebar'), html);
 function setMain(html) {
-  const main = document.getElementById('studio-main');
-  main.innerHTML = notice + html;
+  const above = notice;
   notice = '';
-  keepFeatures(main);
+  const main = document.getElementById('studio-main');
+  const title = () => main.querySelector('h1')?.childNodes[0]?.textContent.trim() || '';
+  const before = title();
+  redraw(main, above + html);
+  if (!above && title() !== before) say(title());
 }
 // What belongs to a section this port doesn't have goes
 function keepFeatures(box) {
   box.querySelectorAll('[data-f]').forEach(el => { if (!has(el.dataset.f)) el.remove(); });
 }
+const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString() : '—';
+// [name, value] pairs as a table of two columns; a name may be there twice
+const pairTable = pairs => '<table><tbody>' + pairs.map(([k, v]) => `<tr><td style="width:200px"><code>${esc(k)}</code></td><td><code>${esc(typeof v === 'object' && v !== null ? JSON.stringify(v) : v)}</code></td></tr>`).join('') + '</tbody></table>';
+const kvTable = obj => {
+  const entries = Object.entries(obj || {});
+  return entries.length ? pairTable(entries) : '<div class="pad muted">None</div>';
+};
 // A view whose data didn't come: says why, and offers to try again
 function setFailed(title, error) {
   setMain(`<h1>${esc(title)} <button class="btn sec" onclick="loadTab(activeTab, activeSub)">Try again</button></h1>${errorCard(error)}`);
 }
 
 async function refreshChrome() {
-  {
-    const [ov, imp] = await Promise.all([api('overview'), api('impersonation')]);
-    if (ov.error || imp.error) return; // the view says it
-    document.getElementById('tb-db-note').textContent = ov.dbConnected ? `${ov.dbDriver} · ${ov.tablesCount} tables` : 'none';
-    const userEl = document.getElementById('tb-user');
-    const u = imp.currentUser;
-    if (imp.isImpersonating && u) {
-      userEl.classList.add('imp');
-      userEl.textContent = 'Impersonating: ' + (u.name || u.fullName || u.email || ('#' + u.id));
-    } else if (u) {
-      userEl.classList.remove('imp');
-      userEl.textContent = u.name || u.fullName || u.email || ('#' + u.id);
-    } else {
-      userEl.classList.remove('imp');
-      userEl.textContent = 'Guest';
-    }
-  }
+  const [ov, imp] = await Promise.all([api('overview'), has('auth.impersonation') ? api('impersonation') : { error: 'not here' }]);
+  if (!ov.error) document.getElementById('tb-db-note').textContent = ov.dbConnected ? `${ov.dbDriver} · ${ov.tablesCount} table${Number(ov.tablesCount) === 1 ? '' : 's'}` : 'none';
+  if (imp.error) return; // the view says it
+  const userEl = document.getElementById('tb-user');
+  const u = imp.currentUser;
+  const name = u ? u.name || u.fullName || u.email || ('#' + u.id) : 'Guest';
+  userEl.classList.toggle('imp', !!(imp.isImpersonating && u));
+  userEl.textContent = imp.isImpersonating && u ? 'Impersonating: ' + name : name;
 }
 
 async function loadTab(tab, sub = null) {
   if (!FW.name) await api('overview'); // the first one failed
   if (!tabHas(tab)) return;
+  beginDrawing(); // what the tab before still waits for isn't drawn any more
   if (tab === 'overview') return renderOverview(sub || 'summary');
   if (tab === 'routes') return renderRoutes(sub || 'pages');
   if (tab === 'graph') return renderGraph();
   if (tab === 'auth') return renderAuth(sub || 'impersonation');
   if (tab === 'db') return renderDb(sub || 'tables', dbPage);
+  if (tab === 'activity') return renderActivity(sub || 'live');
   if (tab === 'ui') return renderUi(sub || 'catalog');
   if (tab === 'profiler') return renderProfiler(sub || 'all');
-  if (tab === 'diagnostics') return renderDiagnostics();
+  if (tab === 'diagnostics') return renderDiagnostics(sub || 'problems');
 }
 
 // --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
 async function renderGraph() {
   setSidebar(`<div class="side-group">Components</div><div class="pad muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>`);
   setMain('<h1>Component graph <button class="btn sec" onclick="renderGraph()">Refresh</button></h1><div id="lyn-graph"><p class="muted">Reading the project…</p></div>');
+  const current = beginDrawing();
   const data = await api('graph');
+  if (!current()) return;
   const box = document.getElementById('lyn-graph');
   if (!box) return;
-  if (data.error) { box.innerHTML = errorCard(data.error); return; }
+  if (data.error) { redraw(box, errorCard(data.error)); return; }
   LynGraph.mount(box, data);
 }
 
@@ -447,12 +505,15 @@ window.copyEnv = async (i) => {
     btn.textContent = 'Copy failed';
     btn.title = err.message;
   }
+  say(btn.textContent);
   setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
 };
 
 // --- 1. OVERVIEW ---
 async function renderOverview(sub) {
+  const current = beginDrawing();
   const d = await api('overview');
+  if (!current()) return;
   sub = activeSub = section('overview', sub);
   if (d.error) return setFailed('Overview', d.error);
   const envList = envRowsFrom(d.env);
@@ -486,6 +547,7 @@ async function renderOverview(sub) {
 
   if (sub === 'cache') {
     const c = await api('cache');
+    if (!current()) return;
     if (c.error && !c.store) return setFailed('Cache', c.error);
     const left = e => e.expiresAt === null ? 'until forgotten' : Math.max(0, e.expiresAt - c.now) + ' s';
     const rows = (c.entries || []).map(e => `<tr><td><code>${esc(e.key)}</code></td><td>${esc(e.bytes)} B</td><td>${esc(left(e))}</td><td style="text-align:right"><button class="btn sec" data-k="${jsonAttr(e.key)}" onclick="cacheForget(JSON.parse(this.dataset.k))">Forget</button></td></tr>`).join('')
@@ -530,7 +592,9 @@ window.cacheFlush = () => act('cache/flush', null, () => 'The cache is empty.', 
 // --- 2. ROUTES & RPC ---
 async function renderRoutes(sub) {
   sub = activeSub = section('routes', sub);
+  const current = beginDrawing();
   const [d, svc] = await Promise.all([api('routes'), api('services')]);
+  if (!current()) return;
   if (d.error || (sub === 'services' && svc.error)) return setFailed('Routes & RPC', d.error || svc.error);
   cache.routes = d;
   setSidebar(`
@@ -565,10 +629,10 @@ async function renderRoutes(sub) {
       <h1>RPC Playground (POST /_lyn/rpc)</h1>
       <div class="card"><div class="pad">
         <div class="row" style="margin-bottom:10px">
-          <input id="rpc-fn" value="${esc(prefill)}" placeholder="${esc(T('rpcPlaceholder'))}" style="flex:1">
+          <input id="rpc-fn" aria-label="Server function" value="${esc(prefill)}" placeholder="${esc(T('rpcPlaceholder'))}" style="flex:1">
           <button class="btn" onclick="runRpc()">Invoke</button>
         </div>
-        <textarea id="rpc-args" placeholder='JSON args array or object, e.g. ["hello"]'>[]</textarea>
+        <textarea id="rpc-args" aria-label="Arguments (JSON)" placeholder='JSON args array or object, e.g. ["hello"]'>[]</textarea>
         <pre id="rpc-out" style="margin-top:10px" class="muted">Response will appear here...</pre>
       </div></div>`);
     return;
@@ -588,7 +652,7 @@ async function renderRoutes(sub) {
     return;
   }
 
-  const rows = d.pages.map(p => `<tr><td><span class="badge b-get">GET</span></td><td><a href="${esc(p.path)}" style="color:var(--link)">${esc(p.path)}</a></td><td><code>${esc(p.component)}</code></td><td>${attrs(p.attributes)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No pages</td></tr>';
+  const rows = d.pages.map(p => `<tr><td><span class="badge b-get">GET</span></td><td>${pathUrl(p.path) ? `<a href="${esc(pathUrl(p.path))}" style="color:var(--link)">${esc(p.path)}</a>` : esc(p.path)}</td><td><code>${esc(p.component)}</code></td><td>${attrs(p.attributes)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No pages</td></tr>';
   setMain(`<h1>Pages (${d.pages.length}) <button class="btn sec" onclick="renderRoutes('pages')">Refresh</button></h1>
     <div class="card"><table><thead><tr><th>Method</th><th>Path</th><th>Component</th><th>Attributes</th></tr></thead><tbody>${rows}</tbody></table></div>`);
 }
@@ -608,6 +672,7 @@ window.runRpc = async () => {
     const body = await res.json();
     out.textContent = `HTTP ${res.status} (${(performance.now() - t0).toFixed(1)} ms)\n` + JSON.stringify(body, null, 2);
   } catch (e) { out.textContent = 'Error: ' + e.message; }
+  say(out.textContent.split('\n')[0]);
 };
 
 // --- 3. AUTH & MIDDLEWARE ---
@@ -616,7 +681,9 @@ let mwDataCache = null;
 
 async function renderAuth(sub) {
   sub = activeSub = section('auth', sub);
+  const current = beginDrawing();
   const [imp, mw] = await Promise.all([api('impersonation'), api('middlewares')]);
+  if (!current()) return;
   const wrong = sub === 'impersonation' ? imp.error : mw.error;
   if (wrong) return setFailed('Auth & Middleware', wrong);
   mwDataCache = mw;
@@ -649,12 +716,7 @@ async function renderAuth(sub) {
     setMain(`
       <h1>Route &amp; RPC Middleware Matrix (${(mw.routes || []).length})
         <div class="row">
-          <button class="btn sec" onclick="setMwFilter('all')">All</button>
-          <button class="btn sec" onclick="setMwFilter('protected')">Protected</button>
-          <button class="btn sec" onclick="setMwFilter('public')">Public</button>
-          <button class="btn sec" onclick="setMwFilter('page')">Pages</button>
-          <button class="btn sec" onclick="setMwFilter('endpoint')">Endpoints</button>
-          <button class="btn sec" onclick="setMwFilter('rpc')">RPC</button>
+          ${[['all', 'All'], ['protected', 'Protected'], ['public', 'Public'], ['page', 'Pages'], ['endpoint', 'Endpoints'], ['rpc', 'RPC']].map(([f, label]) => `<button class="btn sec" data-mw="${f}" onclick="setMwFilter(this.dataset.mw)">${label}</button>`).join('')}
         </div>
       </h1>
       <div class="card"><table><thead><tr><th>Kind</th><th>Route / Function</th><th>Middlewares &amp; Attributes</th><th>Access</th></tr></thead><tbody id="mw-matrix-body"></tbody></table></div>`);
@@ -692,7 +754,7 @@ async function renderAuth(sub) {
       <div class="pad" style="border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div>Active session: <strong>${userLabel}</strong></div>
         <div class="row">
-          <input id="imp-id" placeholder="User ID or email..." style="width:200px">
+          <input id="imp-id" aria-label="User ID or email" placeholder="User ID or email..." style="width:200px">
           <button class="btn" onclick="impersonateManual()">Impersonate</button>
         </div>
       </div>
@@ -709,6 +771,10 @@ function renderMwMatrix() {
     if (mwFilter === 'page' || mwFilter === 'endpoint' || mwFilter === 'rpc') return r.kind === mwFilter;
     return true;
   });
+  document.querySelectorAll('[data-mw]').forEach(b => {
+    b.classList.toggle('sec', b.dataset.mw !== mwFilter);
+    b.setAttribute('aria-pressed', String(b.dataset.mw === mwFilter));
+  });
   body.innerHTML = rows.map(r => {
     const attrs = (r.middlewares || []).map(a => `<span class="badge b-attr">${esc(a)}</span>`).join('') || '<span class="muted">none</span>';
     const access = r.protected ? '<span class="badge b-get">Protected</span>' : '<span class="badge b-warn">Public</span>';
@@ -721,7 +787,7 @@ function renderMwMatrix() {
   }).join('') || '<tr><td colspan="4" class="muted">No matching routes.</td></tr>';
 }
 
-window.setMwFilter = f => { mwFilter = f; renderMwMatrix(); };
+window.setMwFilter = f => { mwFilter = f; renderMwMatrix(); say(document.getElementById('mw-matrix-body').children.length + ' shown'); };
 const impersonate = who => act('impersonation/start', who, () => 'You are now signed in as that account.', () => renderAuth('impersonation')).then(refreshChrome);
 window.impersonateAccount = (id, email) => impersonate({ id, email });
 window.impersonateManual = () => {
@@ -732,38 +798,122 @@ window.stopImpersonating = () => act('impersonation/stop', null, () => 'Stopped.
 
 // --- 4. DATABASE & MIGRATIONS (Sidebar lists every table directly!) ---
 let dbPage = 1; // of the table that is open
+// The connections of an app that has several. A view keeps the one it was drawn for (viewConnection), so its buttons
+// never do on another what was meant for it. With one connection nothing is said about it, here or to the server
+let dbConnections = [];
+let dbConnection = null;
+let dbDefault = null;
+let dbTyped = null; // SQL that was typed when another connection was chosen
+let dbChoice = 0;
+const several = () => dbConnections.length > 1;
+const viewConnection = () => document.getElementById('studio-main').dataset.connection ?? null;
+const otherThanDefault = name => several() && name !== dbDefault;
+const onConnection = name => several() ? ' on ' + esc(name) : '';
+const withConnection = (body, name) => several() ? { ...body, connection: name } : body;
+
+// The select has a box of its own: drawn once, before anything is asked of the connection, so one that hangs can be left
+function dbSidebar(html) {
+  const list = JSON.stringify(dbConnections);
+  let box = document.getElementById('db-connections');
+  const drawn = box ? box.dataset.list === list : !several() && document.getElementById('db-nav');
+  if (!drawn) {
+    setSidebar(several() ? `<div id="db-connections" data-list="${esc(list)}">
+      <div class="side-group"><label for="db-connection">Connection</label></div>
+      <div style="padding:4px 10px 8px"><select id="db-connection" style="width:100%" onchange="chooseConnection(this.selectedIndex)">${dbConnections.map(c => `<option>${esc(c.name)}${c.driver ? ` (${esc(c.driver)})` : ''}</option>`).join('')}</select></div>
+    </div><div id="db-nav"></div>` : '<div id="db-nav"></div>');
+  }
+  box = document.getElementById('db-connections');
+  if (box) box.hidden = activeSub === 'queue'; // the jobs are the default connection's, whichever is chosen
+  const select = document.getElementById('db-connection');
+  if (select) select.selectedIndex = dbConnections.findIndex(c => c.name === dbConnection);
+  const nav = document.getElementById('db-nav');
+  redraw(nav, html);
+}
+window.chooseConnection = at => {
+  const input = document.getElementById('sql-input');
+  if (input) dbTyped = input.value;
+  dbConnection = dbConnections[at].name;
+  beginDrawing(); // what the one before still answers isn't drawn
+  const sub = opened(activeSub) ? 'tables' : activeSub;
+  activeSub = sub;
+  dbSidebar('');
+  setMain(`<h1>Database &amp; Migrations</h1><p class="muted">Opening ${esc(dbConnection)}…</p>`);
+  // The arrow keys go through all of them: only the one they stop at is opened
+  clearTimeout(dbChoice);
+  dbChoice = setTimeout(() => { if (activeTab === 'db') renderDb(sub); }, 300);
+};
+// On another connection than the default a button asks once more, in its place. (Not at the second click of a double one)
+window.askAgain = (btn, question, go) => {
+  if (!otherThanDefault(viewConnection())) return go();
+  if (btn.dataset.asked) return Date.now() - Number(btn.dataset.asked) < 500 ? undefined : go();
+  const label = btn.textContent;
+  btn.dataset.asked = String(Date.now());
+  btn.textContent = question;
+  say(question + ' Press the button again.');
+  setTimeout(() => { delete btn.dataset.asked; btn.textContent = label; }, 5000);
+};
+
+const keyMark = column => column.pk ? ' <span class="badge b-attr" title="Primary key" style="padding:0 4px;font-size:10px">PK</span>' : '';
 async function renderDb(sub, page = 1) {
   sub = activeSub = section('db', sub);
   dbPage = page;
-  const [t, m, q] = await Promise.all([api('db/tables'), api('migrations'), api('queue')]);
-  const wrong = t.error || (sub === 'migrations' && m.error) || (sub === 'queue' && q.error);
-  if (wrong) return setFailed('Database & Migrations', wrong);
-  if (!t.connected) {
-    setSidebar('<div class="side-group">Database</div><div class="pad muted" style="font-size:12px">Not connected</div>');
-    setMain(`<h1>Database &amp; Migrations</h1><div class="card"><div class="pad muted">${T('dbNotConnected')}</div></div>`);
-    return;
+  clearTimeout(dbChoice);
+  const current = beginDrawing();
+  if (has('db.connections')) {
+    const c = await api('db/connections');
+    if (!current()) return;
+    if (c.error) return setFailed('Database & Migrations', c.error);
+    dbConnections = c.connections || [];
+    dbDefault = c.default ?? null;
+    if (!dbConnections.some(x => x.name === dbConnection)) dbConnection = dbDefault ?? (dbConnections[0] || {}).name ?? null;
+    const box = document.getElementById('db-connections');
+    if (box) box.hidden = sub === 'queue';
+    else if (several()) dbSidebar('');
+  } else {
+    dbConnections = [];
   }
-
+  const name = dbConnection;
+  const on = several() ? 'connection=' + encodeURIComponent(name) : '';
+  // Only what this port has: the rest would be an error
+  const [t, m, q] = await Promise.all([
+    has('db.tables') ? api('db/tables' + (on && '?' + on)) : { connected: true, tables: [] },
+    has('db.migrations') ? api('migrations' + (on && '?' + on)) : {},
+    has('db.queue') ? api('queue') : {},
+  ]);
+  if (!current()) return;
+  document.getElementById('studio-main').dataset.connection = name ?? '';
+  // The jobs are on the default connection: they are there when another one, still chosen, isn't
+  const elsewhere = sub === 'queue' && several();
+  const wrong = (!elsewhere && t.error) || (sub === 'migrations' && m.error) || (sub === 'queue' && q.error);
+  if (wrong) return setFailed('Database & Migrations' + (several() ? ' on ' + name : ''), wrong);
+  // Jobs may be kept somewhere else than in a database
+  const queueNav = () => `<button class="nav ${sub === 'queue' ? 'active' : ''}" data-f="db.queue" onclick="renderDb('queue')"><span>Queue &amp; Jobs</span><span class="nav-count">${esc(qTotal)}</span></button>`;
   const qStats = q.stats || {pending:0, delayed:0, reserved:0, failed:0, queues:{}};
   const qTotal = (qStats.pending || 0) + (qStats.delayed || 0) + (qStats.reserved || 0) + (qStats.failed || 0);
+  if (!t.connected && !elsewhere) {
+    dbSidebar(`<div class="side-group">Database</div><div class="pad muted" style="font-size:12px">Not connected</div>${q.connected ? queueNav() : ''}`);
+    if (sub !== 'queue' || !q.connected) {
+      setMain(`<h1>Database &amp; Migrations</h1><div class="card"><div class="pad muted">${T('dbNotConnected')}</div></div>`);
+      return;
+    }
+  }
 
   const tableNav = (t.tables || []).map(tb => {
     const key = 'table:' + tb.name;
     return `<button class="nav ${sub === key ? 'active' : ''}" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)"><span>${esc(tb.name)}</span><span class="nav-count">${esc(tb.rows ?? '?')}</span></button>`;
   }).join('');
 
-  setSidebar(`
+  const driver = t.driver ? ` (${esc(t.driver)})` : '';
+  if (t.connected || elsewhere) dbSidebar(`
     <div class="side-group">Tools</div>
     <button class="nav ${sub === 'tables' ? 'active' : ''}" data-f="db.tables" onclick="renderDb('tables')"><span>All Tables</span><span class="nav-count">${(t.tables || []).length}</span></button>
     <button class="nav ${sub === 'sql' ? 'active' : ''}" data-f="db.sql" onclick="renderDb('sql')"><span>SQL Runner</span></button>
     <button class="nav ${sub === 'migrations' ? 'active' : ''}" data-f="db.migrations" onclick="renderDb('migrations')"><span>Migrations</span><span class="nav-count">${(m.migrations || []).length}</span></button>
-    <button class="nav ${sub === 'queue' ? 'active' : ''}" data-f="db.queue" onclick="renderDb('queue')"><span>Queue &amp; Jobs</span><span class="nav-count">${esc(qTotal)}</span></button>
-    <div class="side-group">Tables (${esc(t.driver)})</div>
-    ${tableNav}
+    ${queueNav()}
+    ${tableNav ? `<div data-f="db.tables"><div class="side-group">Tables${driver}</div>${tableNav}</div>` : ''}
   `);
 
   if (sub === 'queue') {
-    const fmtTs = (ts) => ts ? new Date(ts * 1000).toLocaleString() : '—';
     const nowSec = Math.floor(Date.now() / 1000);
     const jobRows = (q.jobs || []).map(j => {
       const stateBadge = j.reservedAt
@@ -776,7 +926,7 @@ async function renderDb(sub, page = 1) {
         <td>${esc(j.priority)}</td>
         <td>${esc(j.attempts)}/${esc(j.maxAttempts)}</td>
         <td style="white-space:nowrap">${esc(fmtTs(j.availableAt))}</td>
-        <td><code style="font-size:11px">${esc(JSON.stringify(j.payload || {}))}</code></td>
+        <td><code style="font-size:11px">${esc(JSON.stringify(j.payload ?? {}))}</code></td>
         <td style="color:var(--err);font-size:11px">${esc(j.lastError || '')}</td>
       </tr>`;
     }).join('') || `<tr><td colspan="8" class="muted">${T('queueEmpty')}</td></tr>`;
@@ -787,7 +937,7 @@ async function renderDb(sub, page = 1) {
       <td><code>${esc(f.name)}</code></td>
       <td><code>${esc(f.exception_class || '')}</code></td>
       <td style="color:var(--err);font-size:11px">${esc(f.error_message || '')}</td>
-      <td><code style="font-size:11px">${esc(f.payload || '{}')}</code></td>
+      <td><code style="font-size:11px">${esc(typeof f.payload === 'string' ? f.payload : JSON.stringify(f.payload ?? {}))}</code></td>
       <td style="white-space:nowrap;text-align:right">
         <button class="btn sec" data-id="${jsonAttr(f.id)}" onclick="queueRetry({ id: JSON.parse(this.dataset.id) })">Retry</button>
         <button class="btn sec" data-id="${jsonAttr(f.id)}" onclick="queueForget({ id: JSON.parse(this.dataset.id) })">Forget</button>
@@ -797,7 +947,7 @@ async function renderDb(sub, page = 1) {
     const progItems = q.progress || [];
     const progRows = progItems.map(p => {
       const pct = Math.max(0, Math.min(100, Number(p.progress || 0)));
-      const stCls = p.status === 'completed' ? 'b-get' : (p.status === 'failed' ? 'b-post' : 'b-warn');
+      const stCls = p.status === 'completed' ? 'b-get' : (p.status === 'failed' ? 'b-err' : 'b-warn');
       const barCol = p.status === 'failed' ? 'var(--err)' : (p.status === 'completed' ? 'var(--ok)' : 'var(--accent)');
       return `<tr>
         <td><code>#${esc(p.jobId)}</code></td>
@@ -844,46 +994,50 @@ async function renderDb(sub, page = 1) {
   }
 
   if (sub.startsWith('table:')) {
-    const name = sub.slice(6);
-    const d = await api(`db/rows?table=${encodeURIComponent(name)}&page=${encodeURIComponent(page)}`);
-    if (d.error) return setFailed('Table: ' + name, d.error);
+    const table = sub.slice(6);
+    const d = await api(`db/rows?table=${encodeURIComponent(table)}&page=${encodeURIComponent(page)}${on && '&' + on}`);
+    if (!current()) return;
+    if (d.error) return setFailed('Table: ' + table, d.error);
     const cols = (d.columns || []).map(c => c.name);
-    const head = cols.map(c => `<th>${esc(c)}</th>`).join('');
+    const head = (d.columns || []).map(c => `<th>${esc(c.name)}${keyMark(c)}</th>`).join('');
     const body = (d.items || []).map(r => '<tr>' + cols.map(c => `<td><code>${sqlCell(r[c])}</code></td>`).join('') + '</tr>').join('') || `<tr><td colspan="${cols.length}" class="muted">Empty table</td></tr>`;
     setMain(`
-      <h1>Table: ${esc(name)} <div class="row"><span class="badge b-get">${esc(d.total)} rows</span>${Number(d.lastPage) > 1 ? `
-        <button class="btn sec sm" data-t="${esc(name)}" ${Number(d.page) > 1 ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage - 1)">Previous</button>
+      <h1><span>Table: ${esc(table)}${onConnection(name)}</span> <div class="row"><span class="badge b-get">${esc(d.total)} rows</span>${Number(d.lastPage) > 1 ? `
+        <button class="btn sec sm" data-t="${esc(table)}" ${Number(d.page) > 1 ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage - 1)">Previous</button>
         <span class="muted" style="font-size:12px;font-weight:400">Page ${esc(d.page)} of ${esc(d.lastPage)}</span>
-        <button class="btn sec sm" data-t="${esc(name)}" ${Number(d.page) < Number(d.lastPage) ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage + 1)">Next</button>` : ''}</div></h1>
+        <button class="btn sec sm" data-t="${esc(table)}" ${Number(d.page) < Number(d.lastPage) ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage + 1)">Next</button>` : ''}</div></h1>
       <div class="card"><div style="overflow:auto"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`);
     return;
   }
 
   if (sub === 'sql') {
     setMain(`
-      <h1>SQL Query Runner (${esc(t.driver)})</h1>
+      <h1>SQL Query Runner${onConnection(name)}${driver}</h1>
       <div class="card">
         <div class="card-head"><span>Query</span><label style="font-weight:400;text-transform:none"><input type="checkbox" id="sql-write"> Allow write queries</label></div>
         <div class="pad">
-          <textarea id="sql-input" placeholder="SELECT * FROM members LIMIT 20"></textarea>
+          <textarea id="sql-input" aria-label="SQL" placeholder="SELECT * FROM members LIMIT 20">${esc(dbTyped ?? '')}</textarea>
           <div class="row" style="margin-top:8px"><button class="btn" onclick="runSql()">Execute</button></div>
           <div id="sql-out" style="margin-top:10px" class="muted">Results appear here...</div>
         </div>
       </div>`);
+    dbTyped = null;
     return;
   }
 
   if (sub === 'migrations') {
+    const other = otherThanDefault(name) ? onConnection(name) : '';
     const migRows = (m.migrations || []).map(r => `<tr><td><code>${esc(r.migration)}</code></td><td><span class="badge ${r.status === 'ran' ? 'b-get' : 'b-warn'}">${esc(r.status)}</span></td><td>${esc(r.batch ?? '—')}</td><td>${esc(r.ran_at ?? '—')}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No migrations found in ' + esc(m.directory) + '</td></tr>';
     setMain(`
-      <h1>Migrations <div class="row"><button class="btn" onclick="runMigrate()">Run Migrations</button><button class="btn sec" onclick="runRollback()">Rollback Last Batch</button></div></h1>
+      <h1><span>Migrations${onConnection(name)}</span> ${m.runnable === false ? '' : `<div class="row"><button class="btn" onclick="askAgain(this, 'Really run migrations on ' + viewConnection() + '?', runMigrate)">Run Migrations${other}</button><button class="btn sec" onclick="askAgain(this, 'Really roll back on ' + viewConnection() + '?', runRollback)">${other ? 'Roll back last batch' + other : 'Rollback Last Batch'}</button></div>`}</h1>
+      ${m.runnable === false ? '<p class="muted">This app\'s migrations run on the default connection only.</p>' : ''}
       <div class="card"><div class="card-head"><span>Directory</span><code>${esc(m.directory)}</code></div><table><thead><tr><th>File</th><th>Status</th><th>Batch</th><th>Ran At</th></tr></thead><tbody>${migRows}</tbody></table></div>`);
     return;
   }
 
-  const tableRows = (t.tables || []).map(tb => `<tr><td><code>${esc(tb.name)}</code></td><td>${esc(tb.rows ?? '?')}</td><td>${tb.error ? `<span style="color:var(--err-text)">${esc(tb.error)}</span>` : (tb.columns || []).map(c => `<code>${esc(c.name)}</code>`).join(', ')}</td><td style="text-align:right"><button class="btn sec" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)">Browse</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tables yet</td></tr>';
+  const tableRows = (t.tables || []).map(tb => `<tr><td><code>${esc(tb.name)}</code></td><td>${esc(tb.rows ?? '?')}</td><td>${tb.error ? `<span style="color:var(--err-text)">${esc(tb.error)}</span>` : (tb.columns || []).map(c => `<code>${esc(c.name)}</code>${keyMark(c)}`).join(', ')}</td><td style="text-align:right"><button class="btn sec" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)">Browse</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tables yet</td></tr>';
   setMain(`
-    <h1>Database Tables (${esc(t.driver)}) <div class="row"><button class="btn sec" data-f="db.sql" onclick="renderDb('sql')">SQL Runner</button><button class="btn" data-f="db.migrations" onclick="renderDb('migrations')">Migrations</button></div></h1>
+    <h1>Database Tables${onConnection(name)}${driver} <div class="row"><button class="btn sec" data-f="db.sql" onclick="renderDb('sql')">SQL Runner</button><button class="btn" data-f="db.migrations" onclick="renderDb('migrations')">Migrations</button></div></h1>
     <div class="card"><table><thead><tr><th>Table</th><th>Rows</th><th>Columns</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div>`);
 }
 
@@ -893,11 +1047,19 @@ window.runSql = async () => {
   const out = document.getElementById('sql-out');
   out.className = 'muted';
   out.textContent = 'Running...';
-  sqlResult = await api('db/query', {method:'POST', body: JSON.stringify({sql, allowWrite})});
+  const name = viewConnection();
+  const mine = ++sqlRun;
+  const res = await api('db/query', {method:'POST', body: JSON.stringify(withConnection({sql, allowWrite}, name))});
+  if (mine !== sqlRun || !out.isConnected) return; // a newer query, or another view
+  sqlResult = res;
+  sqlOn = onConnection(name);
   showSqlResult('table');
+  say(textOf(out.innerHTML.split('<table')[0]).replace(/\s+/g, ' ').replace(/ Table JSON$/, ''));
 };
-// The last result, shown as a table of its rows, or as the JSON the server sent
+// The last result, shown as a table of its rows, or as the JSON the server sent, and where it is from
 let sqlResult = null;
+let sqlOn = '';
+let sqlRun = 0;
 function sqlCell(v) {
   if (v === null || v === undefined) return '<span class="muted">NULL</span>';
   if (typeof v === 'object') return `<code>${esc(JSON.stringify(v))}</code>`;
@@ -918,34 +1080,274 @@ window.showSqlResult = (view) => {
   if (!out || !res) return;
   out.className = '';
   if (res.error) {
-    out.innerHTML = `<span class="badge b-err">Error</span> ${esc(res.error)}`;
+    out.innerHTML = `<span class="badge b-err">Error${sqlOn}</span> ${esc(res.error)}`;
     return;
   }
   const time = res.durationMs !== undefined ? ` in ${esc(res.durationMs)} ms` : '';
   if (res.type === 'statement') {
-    out.innerHTML = `<span class="badge b-get">OK</span> ${esc(res.affected)} row(s) affected${time}`;
+    out.innerHTML = `<span class="badge b-get">OK</span> ${esc(res.affected)} row(s) affected${sqlOn}${time}`;
     return;
   }
   const rows = Array.isArray(res.rows) ? res.rows : [];
   const shown = rows.length < (res.count ?? rows.length) ? `, first ${rows.length} shown` : '';
   const views = `<div class="row" style="gap:6px">
-      <button class="btn sm ${view === 'table' ? '' : 'sec'}" onclick="showSqlResult('table')">Table</button>
-      <button class="btn sm ${view === 'json' ? '' : 'sec'}" onclick="showSqlResult('json')">JSON</button></div>`;
-  out.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <span class="muted">${esc(res.count ?? rows.length)} row(s)${shown}${time}</span>${views}</div>`
-    + (view === 'json' ? `<pre>${esc(JSON.stringify(res, null, 2))}</pre>` : sqlTable(rows));
+      <button class="btn sm ${view === 'table' ? '' : 'sec'}" aria-pressed="${view === 'table'}" onclick="showSqlResult('table')">Table</button>
+      <button class="btn sm ${view === 'json' ? '' : 'sec'}" aria-pressed="${view === 'json'}" onclick="showSqlResult('json')">JSON</button></div>`;
+  redraw(out, `<div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <span class="muted">${esc(res.count ?? rows.length)} row(s)${sqlOn}${shown}${time}</span>${views}</div>`
+    + (view === 'json' ? `<pre>${esc(JSON.stringify(res, null, 2))}</pre>` : sqlTable(rows)));
 };
-const migrated = (list, did, none) => (list || []).length ? `${did} ${plural(list.length, 'migration')}: ${list.map(m => `<code>${esc(m)}</code>`).join(', ')}` : none;
-window.runMigrate = () => act('migrations/run', null, res => migrated(res.applied, 'Ran', 'Nothing to migrate.'), () => renderDb('migrations')).then(refreshChrome);
-window.runRollback = () => act('migrations/rollback', null, res => migrated(res.rolledBack, 'Rolled back', 'Nothing to roll back.'), () => renderDb('migrations')).then(refreshChrome);
+const migrated = (list, did, none, name) => ((list || []).length ? `${did} ${plural(list.length, 'migration')}: ${list.map(m => `<code>${esc(m)}</code>`).join(', ')}` : none) + (several() ? ` (connection <code>${esc(name)}</code>)` : '');
+const migrate = (action, said) => {
+  const name = viewConnection();
+  return act('migrations/' + action, withConnection({}, name), res => said(res, name), () => renderDb('migrations')).then(refreshChrome);
+};
+window.runMigrate = () => migrate('run', (res, name) => migrated(res.applied, 'Ran', 'Nothing to migrate.', name));
+window.runRollback = () => migrate('rollback', (res, name) => migrated(res.rolledBack, 'Rolled back', 'Nothing to roll back.', name));
 window.queueWork = () => act('queue/work', null, res => `Processed ${plural(res.processed ?? 0, 'job')}.`, () => renderDb('queue'));
 window.queueRetry = what => act('queue/retry', what, res => `Queued ${plural(res.retried ?? 0, 'failed job')} again.`, () => renderDb('queue'));
 window.queueForget = what => act('queue/forget', what, res => `Removed ${plural(res.removed ?? 0, 'failed job')}.`, () => renderDb('queue'));
 
+// --- 4A. ACTIVITY: what the app does when nobody looks (live events, scheduled tasks, mail, workflows, traces) ---
+const ACTIVITY = { live: 'Live Hub', schedules: 'Schedules', mail: 'Sent Mail', workflows: 'Workflows', traces: 'Traces' };
+const errorText = text => `<div style="color:var(--err);font-size:12px;margin-top:3px">${esc(text)}</div>`;
+const mutedText = text => `<div class="muted" style="font-size:11px">${esc(text)}</div>`;
+const orDash = v => v === null || v === undefined ? '—' : esc(v);
+const fmtMs = ms => ms === null || ms === undefined ? '—' : esc(ms) + ' ms';
+const badge = (cls, text) => `<span class="badge ${cls}">${esc(text)}</span>`;
+const listCard = (name, heads, rows, empty, note = '') => `<div class="card">
+    <div class="card-head"><span>${esc(name)}</span><span>${rows.length} shown</span></div>
+    <div style="overflow:auto"><table><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('') || `<tr><td colspan="${heads.length}" class="muted">${empty}</td></tr>`}</tbody></table></div>
+    ${note && `<div class="pad muted" style="font-size:12px;border-top:1px solid var(--border)">${note}</div>`}
+  </div>`;
+const openCell = (kind, id) => `<td style="text-align:right"><button class="btn sec sm" data-id="${jsonAttr(id)}" onclick="renderActivity('${kind}:' + JSON.parse(this.dataset.id), 'h1')">Open</button></td>`;
+const refreshBtn = '<button class="btn sec" onclick="renderActivity(activeSub)">Refresh</button>';
+// The way back from one mail, run or trace, to the row it was opened from
+const backBtn = (name, id) => `<button class="btn sec" data-id="${jsonAttr(id)}" onclick="renderActivity('${name}', this.dataset.id)">← All ${name === 'mail' ? 'mail' : name}</button>`;
+
+// `focus`: what has the keyboard's focus then, the heading ('h1') or the button of the row with this id (as JSON)
+async function renderActivity(sub, focus = null) {
+  sub = activeSub = section('activity', sub);
+  const current = beginDrawing();
+  const one = opened(sub);
+  const name = one ? OPENED[one.kind] : sub;
+  // Before anything is asked: a store that hangs doesn't take away the way to the other sections
+  setSidebar('<div class="side-group">Activity</div>' + SECTIONS.activity.map(s =>
+    `<button class="nav ${s === name ? 'active' : ''}" data-f="activity.${s}" onclick="renderActivity('${s}')"><span>${ACTIVITY[s]}</span></button>`).join(''));
+  const [path, view] = one
+    ? { mail: ['mail/message', mailOpened], run: ['workflows/run', workflowOpened], trace: ['traces/trace', traceOpened] }[one.kind]
+    : { live: ['live', liveView], schedules: ['schedules', schedulesView], mail: ['mail', mailList], workflows: ['workflows', workflowList], traces: ['traces', traceList] }[name];
+  const d = await api(one ? `${path}?id=${encodeURIComponent(one.id)}` : path);
+  if (!current()) return;
+  if (d.error && !(name === 'live' && d.channels) && !(one && d.id !== undefined)) return setFailed(ACTIVITY[name], d.error);
+  const { title = esc(ACTIVITY[name]), buttons = refreshBtn, html } = view(d);
+  setMain(`<h1 tabindex="-1"><span>${title}</span> <div class="row">${buttons}</div></h1>
+    ${d.scope === 'process' ? '<p class="muted">Only this server process: what another one does, such as a queue worker, isn\'t here.</p>' : ''}${html}`);
+  const main = document.getElementById('studio-main');
+  const target = focus === 'h1' ? main.querySelector('h1') : focus && [...main.querySelectorAll('button[data-id]')].find(b => b.dataset.id === focus);
+  if (target) target.focus();
+}
+window.renderActivity = renderActivity;
+const againIn = (sub, focus) => () => renderActivity(sub, focus);
+
+let liveTyped = {}; // what is in the form, through a reload
+function liveView(d) {
+  const channels = d.channels || [];
+  const events = d.events;
+  const names = channels.filter(c => !c.pattern).map(c => c.name);
+  const payloads = d.payloads !== false;
+  const counted = channels.some(c => c.subscribers !== null && c.subscribers !== undefined);
+  const named = (events || []).some(e => e.event !== null && e.event !== undefined);
+  const channelRows = channels.map(c => `<tr><td><code>${esc(c.name)}</code> ${c.pattern ? badge('b-attr', 'pattern') : ''}</td>${counted ? `<td>${orDash(c.subscribers)}</td>` : ''}</tr>`);
+  const eventRows = (events || []).map(e => `<tr><td><code>${esc(e.id)}</code></td><td><code>${esc(e.channel)}</code></td>${named ? `<td>${orDash(e.event)}</td>` : ''}${payloads ? `<td><code style="font-size:11px">${orDash(e.payload)}</code></td>` : ''}<td style="white-space:nowrap">${esc(fmtTs(e.createdAt))}</td></tr>`);
+  const heads = ['ID', 'Channel', ...(named ? ['Event'] : []), ...(payloads ? ['Payload'] : []), 'Time'];
+  return { html: `
+    <div class="card">
+      <div class="card-head"><span>Send a test event</span>${badge('b-attr', d.transport)}</div>
+      <div class="pad"><div class="row">
+        <input id="live-channel" list="live-names" aria-label="Channel" placeholder="Channel" value="${esc(liveTyped.channel ?? names[0] ?? '')}" oninput="liveTyped.channel = this.value">
+        <datalist id="live-names">${names.map(n => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+        ${payloads ? `<input id="live-payload" aria-label="Payload (JSON)" placeholder="Payload (JSON)" style="flex:1;min-width:200px" value="${esc(liveTyped.payload ?? '{"ping": true}')}" oninput="liveTyped.payload = this.value">` : ''}
+        <button class="btn" onclick="liveSend()">Send</button>
+      </div></div>
+    </div>
+    ${listCard('Channels', ['Channel', ...(counted ? ['Subscribers'] : [])], channelRows, T('liveEmpty'),
+      [channels.length === 200 ? 'The latest 200 channels.' : '', counted ? 'Subscribers are open streams to this server process. Pages that ask every few seconds, as live() does without a hub, aren\'t counted.' : ''].filter(Boolean).join(' '))}
+    ${listCard('Recent events', heads, eventRows, events ? T('liveEventsEmpty') : `<span style="color:var(--err-text)">${esc(d.error ?? 'The events can\'t be listed.')}</span>`,
+      events && d.history === 'latest' ? 'This port keeps only the newest event of each channel.' : '')}` };
+}
+window.liveSend = () => {
+  const channel = document.getElementById('live-channel').value;
+  const payload = document.getElementById('live-payload');
+  liveTyped = payload ? { channel, payload: payload.value } : { channel };
+  return act('live/send', { ...liveTyped }, res => res.registered === false
+    ? `Sent, but no page can follow <code>${esc(channel)}</code>: the app registers no channel for this name.`
+    : `Sent to <code>${esc(channel)}</code>.`, againIn('live'));
+};
+
+function schedulesView(d) {
+  const rows = (d.tasks || []).map(t => {
+    const last = t.lastRun;
+    const waits = running.has(runKey('schedules/run', t.id));
+    return `<tr>
+      <td><code>${esc(t.name)}</code>${t.description ? mutedText(t.description) : ''}</td>
+      <td><code>${esc(t.expression)}</code>${mutedText(t.timezone ?? 'local time')}${t.problem ? errorText(t.problem) : ''}</td>
+      <td style="white-space:nowrap">${t.nextRun ? esc(fmtTs(t.nextRun)) : (t.problem ? '—' : 'never')}</td>
+      <td style="white-space:nowrap">${last ? esc(fmtTs(last.startedAt)) + (last.durationMs === null || last.durationMs === undefined ? '' : mutedText(last.durationMs + ' ms')) : '—'}</td>
+      <td>${t.running ? badge('b-warn', 'running') + ' ' : ''}${last ? badge(last.status === 'ran' ? 'b-get' : 'b-err', last.status) + (last.error ? errorText(last.error) : '') : (t.running ? '' : '—')}</td>
+      <td style="text-align:right"><button class="btn sec sm" data-id="${jsonAttr(t.id)}" data-name="${esc(t.name)}" ${waits ? 'disabled' : ''} onclick="runTask(this)">${waits ? 'Running…' : 'Run now'}</button></td>
+    </tr>`;
+  });
+  return { html: `<p class="muted">${T('schedulesNote')}</p>` + listCard('Scheduled tasks', ['Task', 'When', 'Next run', 'Last run', 'Result', ''], rows, T('schedulesEmpty')) };
+}
+window.runTask = btn => {
+  const id = JSON.parse(btn.dataset.id);
+  const name = btn.dataset.name;
+  const run = act('schedules/run', { id }, res => res.status === 'running'
+    ? `<code>${esc(name)}</code> is still running. Its result will be in this list.`
+    : `Ran <code>${esc(name)}</code> in ${fmtMs(res.durationMs)}.`, againIn('schedules', btn.dataset.id), { id, name });
+  btn.disabled = true;
+  btn.textContent = 'Running…';
+  return run;
+};
+
+const MAIL_STATUS = { sent: 'b-get', logged: 'b-attr', failed: 'b-err' };
+const subjectOf = m => m.subject ? esc(m.subject) : '<span class="muted">(no subject)</span>';
+function mailList(d) {
+  const to = m => {
+    const all = m.to || [];
+    if (!all.length) return Number(m.recipients) > 0 ? `<span class="muted">only Cc or Bcc (${esc(m.recipients)})</span>` : '—';
+    const shown = all.slice(0, 3);
+    const more = Number(m.recipients) - shown.length;
+    return esc(shown.join(', ')) + (more > 0 ? mutedText(`+ ${more} more recipient${more === 1 ? '' : 's'}`) : '');
+  };
+  const rows = (d.messages || []).map(m => `<tr>
+      <td style="white-space:nowrap">${esc(fmtTs(m.sentAt))}</td><td>${to(m)}</td><td>${subjectOf(m)}</td><td>${esc(m.transport)}</td>
+      <td>${badge(MAIL_STATUS[m.status] || 'b-attr', m.status)}${m.error ? errorText(m.error) : ''}</td>${openCell('mail', m.id)}</tr>`);
+  return {
+    buttons: refreshBtn + '<button class="btn danger" onclick="clearMail()">Clear</button>',
+    html: listCard('Mail', ['Time', 'To', 'Subject', 'Transport', 'Result', ''], rows, T('mailEmpty'),
+      'Kept for this page in development only: the last 50, for 24 hours. They may hold links that sign somebody in.'),
+  };
+}
+window.clearMail = () => act('mail/clear', null, () => 'The list is empty.', againIn('mail'));
+
+// A mail's HTML as something to look at. What could load, run or lead away is taken out first (a policy doesn't stop
+// preconnect, nor a click inside the frame), then the frame's sandbox and policy refuse it again. HTML that was taken
+// apart and written again can be read in another way than the first time, so this goes on until nothing changes; a mail
+// that never gets there isn't shown
+const MAIL_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
+const MAIL_HEAD = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${MAIL_CSP}"><meta charset="utf-8">`;
+const MAIL_GONE = 'script, link, meta, base, template, iframe, frame, frameset, object, embed, animate, set';
+function mailView(source) {
+  const read = html => new DOMParser().parseFromString(MAIL_HEAD + html, 'text/html');
+  const strip = html => {
+    const doc = read(html);
+    doc.querySelectorAll(MAIL_GONE).forEach(el => el.remove());
+    doc.querySelectorAll('*').forEach(el => ['href', 'xlink:href', 'ping', 'action', 'formaction'].forEach(a => el.removeAttribute(a)));
+    return doc.documentElement.outerHTML;
+  };
+  const links = [...read(source).querySelectorAll('a[href], area[href]')].map(a => ({ text: [...a.textContent.trim().replace(/\s+/g, ' ')].slice(0, 80).join(''), href: a.getAttribute('href') }));
+  let out = strip(source);
+  for (let tries = 0; ; tries++) {
+    const next = strip(out);
+    if (next === out) break;
+    if (tries === 5) return { links, frame: null };
+    out = next;
+  }
+  return { links, frame: `<iframe sandbox="" referrerpolicy="no-referrer" title="The mail's HTML" srcdoc="${esc(MAIL_HEAD + out)}" style="width:100%;height:460px;border:1px solid var(--border);border-radius:8px;background:#fff;display:block"></iframe>` };
+}
+let mailLinks = [];
+window.copyMailLink = async (at, btn) => {
+  try { await copyText(mailLinks[at].href); btn.textContent = 'Copied'; } catch (e) { btn.textContent = e.message; }
+  say(btn.textContent);
+};
+const plainCard = (name, html, note = '') => `<div class="card"><div class="card-head"><span>${name}</span>${note && `<span class="muted">${note}</span>`}</div>${html}</div>`;
+function mailOpened(m) {
+  const { links, frame } = m.html ? mailView(String(m.html)) : { links: [], frame: '' };
+  mailLinks = links.slice(0, 20);
+  const list = v => (v || []).join(', ');
+  const about = [['From', m.from], ['To', list(m.to)], ['Cc', list(m.cc)], ['Bcc', list(m.bcc)], ['Reply-To', m.replyTo], ['Recipients', m.recipients],
+    ['Sent', fmtTs(m.sentAt)], ['Transport', m.transport], ['Result', m.status], ['Error', m.error]].filter(([, v]) => v !== null && v !== undefined && v !== '');
+  // One `cut` for both: the one that was cut ends with …
+  const cut = body => m.cut && String(body).endsWith('…') ? '<div class="pad muted" style="font-size:12px">Cut at 256 KiB.</div>' : '';
+  const linkRows = mailLinks.map((l, i) => `<tr><td>${l.text ? esc(l.text) : '<span class="muted">(no text)</span>'}</td><td><code style="word-break:break-all">${esc(l.href)}</code></td><td style="text-align:right"><button class="btn sec sm" onclick="copyMailLink(${i}, this)">Copy</button></td></tr>`).join('');
+  const files = (m.attachments || []).map(a => `<tr><td><code>${esc(a.name)}</code></td><td>${orDash(a.type)}</td><td>${a.bytes === null || a.bytes === undefined ? '—' : esc(a.bytes) + ' B'}</td></tr>`).join('');
+  return {
+    title: subjectOf(m),
+    buttons: backBtn('mail', m.id),
+    html: plainCard('Mail', pairTable(about))
+      + (m.html ? plainCard('HTML', `<div class="pad">${frame ?? '<p style="color:var(--err-text)">This HTML can\'t be shown safely. Its source is below.</p>'}
+          <details style="margin-top:8px"><summary style="cursor:pointer" class="muted">HTML source</summary><pre style="max-height:50vh;overflow:auto">${esc(m.html)}</pre></details></div>${cut(m.html)}`, 'Pictures from the web and links are off') : '')
+      + (linkRows && plainCard('Links in the HTML', `<div style="overflow:auto"><table><tbody>${linkRows}</tbody></table></div>`, links.length > 20 ? `20 of ${links.length} shown` : ''))
+      + (m.text ? plainCard('Text', `<div class="pad"><pre style="white-space:pre-wrap">${esc(m.text)}</pre></div>${cut(m.text)}`) : '')
+      + ((m.headers || []).length ? plainCard('Headers', pairTable(m.headers.map(h => [h.name, h.value]))) : '')
+      + (files && plainCard('Attachments', `<table><thead><tr><th>Name</th><th>Type</th><th>Size</th></tr></thead><tbody>${files}</tbody></table>`, 'content isn\'t kept')),
+  };
+}
+
+const RUN_STATUS = { completed: 'b-get', failed: 'b-err', running: 'b-warn', sleeping: 'b-attr', waiting: 'b-attr' };
+const runState = r => badge(RUN_STATUS[r.status] || 'b-attr', r.status) + (r.error ? errorText(r.error) : '');
+function workflowList(d) {
+  const rows = (d.runs || []).map(r => `<tr>
+      <td><code>${esc(r.name)}</code>${mutedText(r.id)}</td><td>${runState(r)}</td>
+      <td>${orDash(r.step)}${r.wakeAt ? mutedText('until ' + fmtTs(r.wakeAt)) : ''}</td>
+      <td>${orDash(r.attempts)}</td><td style="white-space:nowrap">${esc(fmtTs(r.updatedAt))}</td>${openCell('run', r.id)}</tr>`);
+  return { html: listCard('Workflow runs', ['Workflow', 'State', 'Step', 'Attempts', 'Updated', ''], rows, T('workflowsEmpty')) };
+}
+const cutNote = d => d.cut ? 'The first 200 are shown.' : '';
+function workflowOpened(r) {
+  const about = [['ID', r.id], ['State', r.status], ['Step', r.step], ['Goes on', r.wakeAt ? fmtTs(r.wakeAt) : null], ['Attempts', r.attempts],
+    ['Created', r.createdAt ? fmtTs(r.createdAt) : null], ['Updated', r.updatedAt ? fmtTs(r.updatedAt) : null], ['Error', r.error]].map(([k, v]) => [k, v ?? '—']);
+  const steps = (r.steps || []).map(s => `<tr>
+      <td><code>${esc(s.name)}</code></td><td>${esc(s.kind)}</td><td>${badge(RUN_STATUS[s.status] || 'b-attr', s.status)}</td><td>${orDash(s.attempts)}</td>
+      <td>${fmtMs(s.durationMs)}</td><td><code style="font-size:11px">${orDash(s.result)}</code></td><td style="color:var(--err);font-size:12px">${orDash(s.error)}</td></tr>`);
+  return {
+    title: esc(r.name),
+    buttons: backBtn('workflows', r.id),
+    html: plainCard('Run', pairTable(about))
+      + (r.input === null || r.input === undefined ? '' : plainCard('Input', `<div class="pad"><pre>${esc(r.input)}</pre></div>`))
+      + listCard('Steps', ['Step', 'Kind', 'State', 'Attempts', 'Duration', 'Result', 'Error'], steps, 'No steps yet',
+        [cutNote(r), r.ordered === false ? 'By name: this port\'s journal doesn\'t keep the order.' : ''].filter(Boolean).join(' ')),
+  };
+}
+
+function traceList(d) {
+  const rows = (d.traces || []).map(t => `<tr>
+      <td><code>${esc(t.name)}</code> ${t.partial ? badge('b-warn', 'incomplete') : ''}${mutedText(t.id)}</td><td style="white-space:nowrap">${esc(fmtTs(t.startedAt))}</td>
+      <td>${fmtMs(t.durationMs)}</td><td>${esc(t.spans)}</td><td ${Number(t.errors) === 0 ? '' : 'style="color:var(--err)"'}>${esc(t.errors)}</td>${openCell('trace', t.id)}</tr>`);
+  return {
+    buttons: refreshBtn + '<button class="btn danger" onclick="clearTraces()">Clear</button>',
+    html: listCard('Traces', ['Trace', 'Started', 'Duration', 'Spans', 'Errors', ''], rows, T('tracesEmpty')),
+  };
+}
+window.clearTraces = () => act('traces/clear', null, () => 'The list is empty.', againIn('traces'));
+function traceOpened(t) {
+  const total = Number(t.durationMs) || 0;
+  const share = ms => total > 0 ? Math.max(0, Math.min(100, (Number(ms) || 0) / total * 100)) : 0;
+  const rows = (t.spans || []).map(s => {
+    const from = share(s.offsetMs);
+    const width = total > 0 ? Math.min(100 - from, share(s.durationMs)) : 100;
+    const attributes = Object.keys(s.attributes || {}).length ? `<details><summary class="muted" style="cursor:pointer;font-size:11px">Attributes</summary>${kvTable(s.attributes)}</details>` : '';
+    return `<tr>
+      <td><div style="padding-left:${Math.max(0, Math.min(10, Number(s.depth) || 0)) * 14}px"><code>${esc(s.name)}</code> <span class="muted" style="font-size:11px">${esc(s.kind)}</span>${s.error ? errorText(s.error) : ''}${attributes}</div></td>
+      <td style="min-width:200px;width:45%"><div style="height:6px;background:var(--border);border-radius:3px;overflow:hidden"><div style="margin-left:${from}%;width:${width}%;min-width:2px;height:100%;background:${s.status === 'error' ? 'var(--err)' : 'var(--accent)'}"></div></div></td>
+      <td style="white-space:nowrap">${fmtMs(s.durationMs)}</td></tr>`;
+  });
+  return {
+    title: esc(t.name),
+    buttons: backBtn('traces', t.id),
+    html: `<p class="muted">${esc(fmtTs(t.startedAt))}, ${fmtMs(t.durationMs)}</p>` + listCard('Spans', ['Span', 'When', 'Duration'], rows, 'No spans',
+      [cutNote(t), t.partial ? 'Some spans of this trace aren\'t here: they were dropped, haven\'t ended, or belong to another service.' : ''].filter(Boolean).join(' ')),
+  };
+}
+
 // --- 4B. UI LIBRARY & MODEL CRUD GENERATOR ---
 async function renderUi(sub) {
   sub = activeSub = section('ui', sub);
+  const current = beginDrawing();
   const d = await api('ui/catalog');
+  if (!current()) return;
   if (d.error) return setFailed('UI & Generator', d.error);
   cache.ui = d;
 
@@ -960,19 +1362,20 @@ async function renderUi(sub) {
     <div class="pad muted" style="font-size:11px;margin-top:8px">Target: <code>${esc(d.componentsDir)}</code></div>
   `);
 
+  const target = d.componentsNamespace ? ` (${esc(d.componentsNamespace)})` : ''; // not every language has namespaces
   if (sub === 'remote') {
     const repo = cache.remoteRepo || FW.componentsRepo || '';
     const branch = cache.remoteBranch || 'main';
     cache.remCategory = '';
     cache.remTag = '';
     setMain(`
-      <h1>Online Component Explorer <a href="https://github.com/${esc(repo)}" target="_blank" class="pill" style="color:var(--link);font-weight:500">${esc(repo)} ↗</a></h1>
+      <h1>Online Component Explorer <a id="rem-link" target="_blank" rel="noopener" class="pill" style="color:var(--link);font-weight:500"></a></h1>
       <div class="card"><div class="pad">
         <div class="row" style="margin-bottom:10px">
-          <input id="rem-repo" value="${esc(repo)}" placeholder="owner/repo" style="width:220px">
-          <input id="rem-branch" value="${esc(branch)}" placeholder="main" style="width:80px">
-          <select id="rem-cat" onchange="cache.remCategory = this.value; renderRemoteList()" style="min-width:150px"><option value="">All Categories</option></select>
-          <input id="rem-search" placeholder="Search name, description, tags..." oninput="renderRemoteList()" style="flex:1;min-width:180px">
+          <input id="rem-repo" aria-label="Repository" value="${esc(repo)}" placeholder="owner/repo" style="width:220px">
+          <input id="rem-branch" aria-label="Branch, tag or commit" value="${esc(branch)}" placeholder="main" style="width:80px">
+          <select id="rem-cat" aria-label="Category" onchange="cache.remCategory = this.value; renderRemoteList()" style="min-width:150px"><option value="">All Categories</option></select>
+          <input id="rem-search" aria-label="Search" placeholder="Search name, description, tags..." oninput="renderRemoteList()" style="flex:1;min-width:180px">
           <button class="btn sec" onclick="loadRemoteCatalog(true)">Refresh</button>
         </div>
         <div id="rem-tags" class="row" style="gap:6px"></div>
@@ -991,19 +1394,19 @@ async function renderUi(sub) {
       <div class="card"><div class="pad">
         <div class="row" style="margin-bottom:12px">
           <div style="flex:1;min-width:200px">
-            <div class="muted" style="font-size:12px;margin-bottom:4px">Pick existing DB table (optional)</div>
+            <label for="crud-table" class="muted" style="display:block;font-size:12px;margin-bottom:4px">Pick existing DB table (optional)</label>
             <select id="crud-table" style="width:100%" onchange="if(this.value) document.getElementById('crud-model').value = this.value">
-              <option value="">— Select table to introspect —</option>
+              <option value="">— Select a table —</option>
               ${tableOpts}
             </select>
           </div>
           <div style="flex:1;min-width:200px">
-            <div class="muted" style="font-size:12px;margin-bottom:4px">Model or Table Name</div>
+            <label for="crud-model" class="muted" style="display:block;font-size:12px;margin-bottom:4px">Model or Table Name</label>
             <input id="crud-model" placeholder="e.g. Product or store_products" style="width:100%">
           </div>
         </div>
         <div style="margin-bottom:12px">
-          <div class="muted" style="font-size:12px;margin-bottom:4px">Fields override (leave blank to introspect Model / SQLite columns)</div>
+          <label for="crud-fields" class="muted" style="display:block;font-size:12px;margin-bottom:4px">Fields (leave blank to take those of the model or table)</label>
           <input id="crud-fields" placeholder="title:string,price:float,category:string,notes:string:nullable" style="width:100%">
         </div>
         <div class="row" style="margin-bottom:14px">
@@ -1023,13 +1426,13 @@ async function renderUi(sub) {
       <h1>Export Shareable UI Bundle (<code>.lyn-ui.json</code>)</h1>
       <div class="card"><div class="pad">
         <div class="row" style="margin-bottom:10px">
-          <select id="exp-file" style="flex:1;min-width:240px">${fileOpts}</select>
-          <input id="exp-name" placeholder="Bundle name (optional)" style="width:180px">
-          <input id="exp-ver" value="1.0.0" placeholder="Version" style="width:90px">
+          <select id="exp-file" aria-label="Component" style="flex:1;min-width:240px">${fileOpts}</select>
+          <input id="exp-name" aria-label="Bundle name" placeholder="Bundle name (optional)" style="width:180px">
+          <input id="exp-ver" aria-label="Version" value="1.0.0" placeholder="Version" style="width:90px">
         </div>
         <div class="row" style="margin-bottom:12px">
-          <input id="exp-author" placeholder="Author / GitHub handle" style="width:200px">
-          <input id="exp-desc" placeholder="Short description for online UI libraries" style="flex:1;min-width:220px">
+          <input id="exp-author" aria-label="Author" placeholder="Author / GitHub handle" style="width:200px">
+          <input id="exp-desc" aria-label="Description" placeholder="Short description for online UI libraries" style="flex:1;min-width:220px">
           <button class="btn" onclick="exportBundleUi()">Export JSON</button>
         </div>
         <pre id="exp-out" class="muted">Shareable lyn-ui/v1 JSON bundle will appear here...</pre>
@@ -1041,8 +1444,8 @@ async function renderUi(sub) {
     setMain(`
       <h1>Install Shared UI Bundle (<code>.lyn-ui.json</code>)</h1>
       <div class="card"><div class="pad">
-        <div class="muted" style="font-size:12px;margin-bottom:6px">Paste any <code>lyn-ui/v1</code> JSON bundle from GitHub or an online UI library. Namespace is rewritten automatically to <code>${esc(d.componentsNamespace)}</code>.</div>
-        <textarea id="inst-json" style="min-height:180px" placeholder="${esc(T('bundlePlaceholder'))}"></textarea>
+        <div class="muted" style="font-size:12px;margin-bottom:6px">Paste any <code>lyn-ui/v1</code> JSON bundle from GitHub or an online UI library. ${d.componentsNamespace ? `Its namespace is changed to <code>${esc(d.componentsNamespace)}</code>.` : `It goes to <code>${esc(d.componentsDir)}</code>.`}</div>
+        <textarea id="inst-json" aria-label="Bundle (JSON)" style="min-height:180px" placeholder="${esc(T('bundlePlaceholder'))}"></textarea>
         <div class="row" style="margin-top:10px">
           <label><input type="checkbox" id="inst-force"> Overwrite if exists</label>
           <button class="btn" onclick="installBundleUi()">Install Component</button>
@@ -1073,19 +1476,35 @@ async function renderUi(sub) {
   }).join('');
 
   setMain(`
-    <h1>Shareable UI Kit <span class="muted" style="font-size:13px;font-weight:400">Installs into <code>${esc(d.componentsDir)}</code> (${esc(d.componentsNamespace)})</span></h1>
+    <h1>Shareable UI Kit <span class="muted" style="font-size:13px;font-weight:400">Installs into <code>${esc(d.componentsDir)}</code>${target}</span></h1>
     ${cards}`);
 }
 
+// What is listed is what a preview, a demo and an install are of: the repository and branch it was asked for, at the
+// commit it was read at. What is typed for the next listing doesn't count before that is there
+let remoteAsked = 0;
+let remotePreview = 0;
+const listed = () => cache.remoteData || { repo: '', branch: '', commit: null, items: [] };
 window.loadRemoteCatalog = async (refresh = false) => {
-  const repo = (document.getElementById('rem-repo')?.value || FW.componentsRepo || '').trim();
-  const branch = (document.getElementById('rem-branch')?.value || 'main').trim();
+  const box = document.getElementById('rem-list');
+  if (!box) return; // the visitor went somewhere else
+  const repo = document.getElementById('rem-repo').value.trim() || FW.componentsRepo || '';
+  const branch = document.getElementById('rem-branch').value.trim() || 'main';
   cache.remoteRepo = repo;
   cache.remoteBranch = branch;
-  const box = document.getElementById('rem-list');
+  const link = document.getElementById('rem-link');
+  link.textContent = repo + ' ↗';
+  link.setAttribute('href', webUrl('https://github.com/' + encodeURI(repo)));
+  const mine = ++remoteAsked;
   const res = await api(`ui/remote?repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}&refresh=${refresh ? '1' : '0'}`);
-  cache.remoteData = res.error ? null : res;
-  if (res.error) box.innerHTML = errorCard(res.error);
+  if (mine !== remoteAsked || !box.isConnected) return; // another one was asked for since
+  const was = demoKey();
+  cache.remoteData = res.error ? null : { ...res, repo, branch };
+  if (demoKey() !== was) { // what is open is of the listing before
+    remotePreview++;
+    document.getElementById('rem-preview').innerHTML = '';
+  }
+  if (res.error) redraw(box, errorCard(res.error));
   else renderRemoteList();
 };
 
@@ -1105,11 +1524,11 @@ window.renderRemoteList = () => {
   if (tagsEl) {
     const allTags = d.tags || [];
     const activeTag = cache.remTag || '';
-    tagsEl.innerHTML = allTags.length
+    redraw(tagsEl, allTags.length
       ? '<span class="muted" style="font-size:12px">Tags:</span>'
         + (activeTag ? '<button class="btn sec" style="padding:3px 8px;font-size:11px" onclick="cache.remTag=\'\';renderRemoteList()">Clear tag ✕</button>' : '')
-        + allTags.map(t => `<button class="btn ${t === activeTag ? '' : 'sec'}" style="padding:3px 8px;font-size:11px" data-tag="${esc(t)}" onclick="cache.remTag=(cache.remTag===this.dataset.tag?\'\':this.dataset.tag);renderRemoteList()">#${esc(t)}</button>`).join('')
-      : '';
+        + allTags.map(t => `<button class="btn ${t === activeTag ? '' : 'sec'}" style="padding:3px 8px;font-size:11px" data-tag="${esc(t)}" aria-pressed="${t === activeTag}" onclick="cache.remTag=(cache.remTag===this.dataset.tag?\'\':this.dataset.tag);renderRemoteList()">#${esc(t)}</button>`).join('')
+      : '');
   }
 
   const q = (document.getElementById('rem-search')?.value || '').trim().toLowerCase();
@@ -1122,7 +1541,7 @@ window.renderRemoteList = () => {
     return [it.name, it.description, it.category, ...(it.tags || [])].join(' ').toLowerCase().includes(q);
   });
   if (d.empty || !items.length) {
-    box.innerHTML = `<div class="card"><div class="pad">
+    redraw(box, `<div class="card"><div class="pad">
       <div style="margin-bottom:8px"><strong>${d.empty ? `No components published in ${esc(d.repo)} yet.` : 'No components match your filter.'}</strong></div>
       <div class="muted" style="font-size:13px;margin-bottom:10px">Organize components by category under <code>components/&lt;Category&gt;/&lt;Name&gt;/</code> with separate <code>component/</code>, <code>demo/</code>, <code>docs/</code>, and <code>faq/</code> folders (plus an optional root <code>registry.json</code>), push to <code>https://github.com/${esc(d.repo)}</code>, and click <strong>Refresh</strong>:</div>
       <pre>components/
@@ -1149,15 +1568,15 @@ window.renderRemoteList = () => {
     }
   ]
 }</pre>
-    </div></div>`;
+    </div></div>`);
     return;
   }
-  box.innerHTML = '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">' + items.map(c => {
+  redraw(box, '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">' + items.map(c => {
     const idx = (d.items || []).indexOf(c);
     const tags = (c.tags || []).map(t => `<button class="badge b-attr" style="border:none;cursor:pointer" data-tag="${esc(t)}" onclick="cache.remTag=this.dataset.tag;renderRemoteList()">#${esc(t)}</button>`).join('');
     const imgHtml = webUrl(c.imageUrl)
       ? `<div style="background:var(--code-bg);border-bottom:1px solid var(--border);aspect-ratio:16/9;overflow:hidden;display:flex;align-items:center;justify-content:center;cursor:pointer" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'file')">
-           <img src="${esc(c.imageUrl)}" alt="${esc(c.name)} preview" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block">
+           <img src="${esc(webUrl(c.imageUrl))}" alt="${esc(c.name)} preview" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block">
          </div>`
       : '';
     const byHtml = c.author
@@ -1193,7 +1612,7 @@ window.renderRemoteList = () => {
         </div>
       </div>
     </div>`;
-  }).join('') + '</div>';
+  }).join('') + '</div>');
 };
 
 function renderMarkdown(md) {
@@ -1202,7 +1621,7 @@ function renderMarkdown(md) {
     out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    out = out.replace(/\[([^[\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    out = out.replace(/\[([^[\]]+)\]\((https?:\/\/[^)\s\x00-\x1f\x7f]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
     return out;
   };
   const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
@@ -1272,10 +1691,18 @@ function renderMarkdown(md) {
 
 // Extra keywords a port's language highlights (from the API: framework.keywords)
 let HL_EXTRA = '';
+// How comments look in the languages where they aren't as in C
+const COMMENTS = Object.create(null); // (a language could be called constructor)
+for (const [langs, pattern] of [
+  ['python ruby perl elixir tcl roc sh bash shell yaml toml', String.raw`(?<!\S)#[^\n]*`], ['lua sql', String.raw`--[^\n]*`],
+  ['erlang', String.raw`(?<!\S)%[^\n]*`], ['cobol', String.raw`\*>[^\n]*`], ['ocaml', String.raw`\(\*[\s\S]{0,4000}?\*\)`],
+  ['pascal', String.raw`\(\*[\s\S]{0,4000}?\*\)|\{[^{}\n]*\}|\/\/[^\n]*`],
+]) for (const lang of langs.split(' ')) COMMENTS[lang] = pattern;
 function highlightCode(code, lang = '') {
   const s = String(code ?? '');
   if (lang === 'text' || lang === 'plain' || lang === 'txt') return esc(s);
-  const re = new RegExp(String.raw`(\/\*[\s\S]{0,4000}?\*\/|\/\/[^\n]*)|(#\[[^\]\n]{1,200}\])|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\$[A-Za-z_][A-Za-z0-9_]*)|(<\/?[A-Za-z][A-Za-z0-9_:-]*|\/?>)|\b(function|return|use|namespace|class|final|readonly|public|private|protected|static|if|elseif|else|foreach|for|while|as|new|match|fn|try|catch|finally|throw|true|false|null|string|int|float|bool|array|mixed|void|object|declare|const|echo|require|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|DELETE|CREATE|TABLE|ORDER|BY|LIMIT|AND|OR|JOIN|ON|git|curl|ssh|lyn${HL_EXTRA})\b|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()`, 'g');
+  const comment = COMMENTS[lang] || String.raw`\/\*[\s\S]{0,4000}?\*\/|\/\/[^\n]*`;
+  const re = new RegExp(String.raw`(${comment})|(#\[[^\]\n]{1,200}\])|('(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\])*")|(\$[A-Za-z_][A-Za-z0-9_]*)|(<\/?[A-Za-z][A-Za-z0-9_:-]*|\/?>)|\b(function|return|use|namespace|class|final|readonly|public|private|protected|static|if|elseif|else|foreach|for|while|as|new|match|fn|try|catch|finally|throw|true|false|null|string|int|float|bool|array|mixed|void|object|declare|const|echo|require|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|DELETE|CREATE|TABLE|ORDER|BY|LIMIT|AND|OR|JOIN|ON|git|curl|ssh|lyn${HL_EXTRA})\b|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()`, 'g');
   let out = '', last = 0, m;
   while ((m = re.exec(s)) !== null) {
     if (m.index > last) out += esc(s.slice(last, m.index));
@@ -1292,25 +1719,30 @@ function highlightCode(code, lang = '') {
 // asking; for another one the answer counts for the commit that is listed
 const demosAllowed = new Set();
 // The commit the listing was read at, so a preview, a demo and an install are what the list showed
-const listedRef = () => cache.remoteData?.commit || cache.remoteBranch || 'main';
-const demoKey = () => `${cache.remoteRepo}@${listedRef()}`;
-const isOwnLibrary = repo => repo === FW.componentsRepo && (cache.remoteBranch || 'main') === 'main';
+const listedRef = () => listed().commit || listed().branch;
+const demoKey = () => `${listed().repo}@${listedRef()}`;
+const isOwnLibrary = () => listed().repo === FW.componentsRepo && listed().branch === 'main';
 window.runRemoteDemo = idx => {
   demosAllowed.add(demoKey());
   return inspectRemoteComponent(idx, 'demo');
 };
 
 window.inspectRemoteComponent = async (idx, section = 'file') => {
-  const item = (cache.remoteData?.items || [])[idx];
+  const item = (listed().items || [])[idx];
   if (!item) return;
   const targetFile = item[section] || item.file;
-  const repo = cache.remoteRepo || FW.componentsRepo || '';
+  const { repo } = listed();
   const branch = listedRef();
   const box = document.getElementById('rem-preview');
-  box.innerHTML = '<div class="card"><div class="pad muted">Fetching ' + esc(targetFile) + '...</div></div>';
+  const mine = ++remotePreview;
+  // From the list the focus goes to what opens above it; Close brings it back
+  if (!box.contains(document.activeElement)) remoteOpener = sameControl(document.activeElement);
+  const inside = box.contains(document.activeElement);
+  if (!inside) box.innerHTML = '<div class="card"><div class="pad muted">Fetching ' + esc(targetFile) + '...</div></div>';
   const res = await api(`ui/remote/preview?file=${encodeURIComponent(targetFile)}&repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`);
+  if (mine !== remotePreview || !box.isConnected) return; // another one was opened, or the list is another one now
   if (res.error) {
-    box.innerHTML = errorCard(res.error);
+    redraw(box, errorCard(res.error));
     return;
   }
   const tabs = [
@@ -1318,12 +1750,12 @@ window.inspectRemoteComponent = async (idx, section = 'file') => {
     ...(item.demo ? [['demo', 'Demo']] : []),
     ...(item.docs ? [['docs', 'Docs']] : []),
     ...(item.faq ? [['faq', 'FAQ']] : []),
-  ].map(([k, label]) => `<button class="btn ${k === section ? '' : 'sec'}" data-idx="${idx}" data-sec="${k}" onclick="inspectRemoteComponent(+this.dataset.idx, this.dataset.sec)">${label}</button>`).join('');
+  ].map(([k, label]) => `<button class="btn ${k === section ? '' : 'sec'}" aria-pressed="${k === section}" data-idx="${idx}" data-sec="${k}" onclick="inspectRemoteComponent(+this.dataset.idx, this.dataset.sec)">${label}</button>`).join('');
 
   let content;
   if (section === 'demo' && item.demo) {
     const demoUrl = `${API}ui/remote/demo?file=${encodeURIComponent(item.file)}&demo=${encodeURIComponent(item.demo)}&repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`;
-    const ask = !isOwnLibrary(repo) && !demosAllowed.has(demoKey());
+    const ask = !isOwnLibrary() && !demosAllowed.has(demoKey());
     content = (ask ? `
       <div style="padding:14px;border:1px solid var(--border);border-left:3px solid var(--warn);border-radius:3px">
         <strong>This runs code from <code>${esc(repo)}</code></strong>
@@ -1349,31 +1781,41 @@ window.inspectRemoteComponent = async (idx, section = 'file') => {
     ? `<div class="muted" style="font-size:11px;margin-top:2px">${byHtml ? 'By ' + byHtml : ''}${byHtml && item.contributedAt ? ' · ' : ''}${item.contributedAt ? esc(item.contributedAt) : ''}</div>`
     : '';
 
-  box.innerHTML = `<div class="card">
+  redraw(box, `<div class="card">
     <div class="card-head">
       <div>
-        <span>${esc(item.name)} — <code>${esc(res.file)}</code></span>
+        <span data-title tabindex="-1">${esc(item.name)} — <code>${esc(res.file)}</code></span>
         ${contribMeta}
       </div>
-      <div class="row">${tabs}<button class="btn sec" onclick="document.getElementById('rem-preview').innerHTML = ''">Close</button></div>
+      <div class="row">${tabs}<button class="btn sec" onclick="closeRemotePreview()">Close</button></div>
     </div>
     <div class="pad">${content}</div>
-  </div>`;
+  </div>`);
+  if (!inside || !box.contains(document.activeElement)) box.querySelector('[data-title]').focus();
+};
+let remoteOpener = null;
+window.closeRemotePreview = () => {
+  remotePreview++;
+  document.getElementById('rem-preview').innerHTML = '';
+  const opener = remoteOpener && [...document.querySelectorAll('#rem-list button')].find(b => sameControl(b) === remoteOpener);
+  (opener || document.querySelector('#studio-main h1')).focus();
 };
 
 window.installRemoteComponent = async (file, force) => {
-  const repo = cache.remoteRepo || FW.componentsRepo || '';
-  const branch = cache.remoteBranch || 'main';
-  const commit = cache.remoteData?.commit || null;
+  const { repo, branch, commit } = listed();
   const res = await api('ui/remote/install', {method:'POST', body: JSON.stringify({file, repo, branch, commit, force})});
-  const msg = document.getElementById('rem-msg');
-  msg.innerHTML = res.ok
+  const outcome = res.ok
     ? okCard(`${installed(res)}${res.commit ? ` at <code>${esc(String(res.commit).slice(0, 12))}</code>` : ''}`)
     : errorCard(res.error || 'It was not installed.');
+  say(textOf(outcome));
+  const msg = document.getElementById('rem-msg');
+  if (!msg) { notice += outcome; return; } // the visitor is somewhere else: it is above what they open next
+  msg.innerHTML = outcome;
   if (res.ok) loadRemoteCatalog(false);
 };
 
-const installed = res => `Installed <code>${esc(res.path)}</code> (${esc(res.namespace)})`;
+const installed = res => `Installed <code>${esc(res.path)}</code>${res.namespace ? ` (${esc(res.namespace)})` : ''}`;
+const shown = (out, text, done) => { out.textContent = text; say(text.startsWith('Error: ') ? text : done); };
 window.addUiComponent = (name, force) => act('ui/add', { name, force }, installed, () => renderUi('catalog'));
 window.generateCrudUi = async () => {
   const out = document.getElementById('crud-out');
@@ -1384,7 +1826,7 @@ window.generateCrudUi = async () => {
     auth: document.getElementById('crud-auth').checked,
     force: document.getElementById('crud-force').checked,
   })});
-  out.textContent = res.error ? ('Error: ' + res.error) : JSON.stringify(res, null, 2);
+  shown(out, res.error ? 'Error: ' + res.error : JSON.stringify(res, null, 2), 'The page was generated.');
   refreshChrome();
 };
 window.exportBundleUi = async () => {
@@ -1396,7 +1838,7 @@ window.exportBundleUi = async () => {
     author: document.getElementById('exp-author').value,
     description: document.getElementById('exp-desc').value,
   })});
-  out.textContent = res.ok ? JSON.stringify(res.bundle, null, 2) : ('Error: ' + res.error);
+  shown(out, res.ok ? JSON.stringify(res.bundle, null, 2) : 'Error: ' + res.error, 'The bundle is below.');
 };
 window.installBundleUi = async () => {
   const out = document.getElementById('inst-out');
@@ -1404,13 +1846,15 @@ window.installBundleUi = async () => {
     bundle: document.getElementById('inst-json').value,
     force: document.getElementById('inst-force').checked,
   })});
-  out.textContent = res.error ? ('Error: ' + res.error) : JSON.stringify(res, null, 2);
+  shown(out, res.error ? 'Error: ' + res.error : JSON.stringify(res, null, 2), 'The component was installed.');
 };
 
 // --- 5. PROFILER & SQL (Full Request Inspector: context, params, headers, response, SQL) ---
 async function renderProfiler(sub) {
   activeSub = sub;
+  const current = beginDrawing();
   const d = await api('profiler');
+  if (!current()) return;
   if (d.error) return setFailed('Requests & SQL Profiler', d.error);
   const all = d.entries || [];
   cache.profiler = all;
@@ -1448,12 +1892,7 @@ async function renderProfiler(sub) {
       return;
     }
     const cls = e.status >= 500 ? 'b-err' : (e.status >= 400 ? 'b-warn' : 'b-get');
-    const kvTable = obj => {
-      const entries = Object.entries(obj || {});
-      if (!entries.length) return '<div class="pad muted">None</div>';
-      return '<table><tbody>' + entries.map(([k, v]) => `<tr><td style="width:200px"><code>${esc(k)}</code></td><td><code>${esc(typeof v === 'object' && v !== null ? JSON.stringify(v) : v)}</code></td></tr>`).join('') + '</tbody></table>';
-    };
-    const qRows = (e.queries || []).map((q, i) => `<tr><td>${i + 1}</td><td><code>${esc(q.sql)}</code>${q.bindings && q.bindings.length ? `<div class="muted" style="font-size:11px;margin-top:3px">Bindings: <code>${esc(JSON.stringify(q.bindings))}</code></div>` : ''}</td><td>${esc(q.rows)}</td><td>${esc(q.durationMs)} ms</td></tr>`).join('')
+    const qRows = (e.queries || []).map((q, i) => `<tr><td>${i + 1}</td><td><code>${esc(q.sql)}</code>${q.bindings && Object.keys(q.bindings).length ? `<div class="muted" style="font-size:11px;margin-top:3px">Bindings: <code>${esc(JSON.stringify(q.bindings))}</code></div>` : ''}</td><td>${esc(q.rows)}</td><td>${esc(q.durationMs)} ms</td></tr>`).join('')
       || '<tr><td colspan="4" class="muted">No SQL queries executed.</td></tr>';
 
     const ctx = e.context || {};
@@ -1520,19 +1959,37 @@ async function renderProfiler(sub) {
 window.clearProfiler = () => act('profiler/clear', null, () => 'The list is empty.', () => renderProfiler('all'));
 
 // --- 6. DIAGNOSTICS ---
-async function renderDiagnostics() {
+async function renderDiagnostics(sub = 'problems') {
+  if (sub !== 'problems' && !has('diagnostics.files')) sub = 'problems';
+  activeSub = sub;
+  const current = beginDrawing();
   const d = await api('diagnostics');
+  if (!current()) return;
   if (d.error) return setFailed('Diagnostics', d.error);
-  const cnt = (d.problems || []).length;
+  if (!d.checked) sub = activeSub = 'problems'; // the list of files isn't known this time
+  const problems = d.problems || [];
+  const checked = d.checked || [];
+  const one = opened(sub);
   setSidebar(`
     <div class="side-group">Diagnostics</div>
-    <button class="nav active" onclick="renderDiagnostics()"><span>lyn check</span><span class="nav-count">${cnt}</span></button>
+    <button class="nav ${sub === 'problems' ? 'active' : ''}" onclick="renderDiagnostics('problems')"><span>Problems</span><span class="nav-count">${problems.length}</span></button>
+    ${d.checked ? `<button class="nav ${sub === 'problems' ? '' : 'active'}" data-f="diagnostics.files" onclick="renderDiagnostics('files')"><span>Checked files</span><span class="nav-count">${checked.length}</span></button>` : ''}
     <div class="pad muted" style="font-size:12px">Checked ${esc(d.files)} file(s).</div>
   `);
-  const rows = (d.problems || []).map(p => `<tr><td><code>${esc(p.file)}:${esc(p.line)}:${esc(p.column)}</code></td><td>${esc(p.message)}</td></tr>`).join('')
-    || '<tr><td colspan="2" style="color:var(--ok)">✓ No problems found across ' + esc(d.files) + ' file(s).</td></tr>';
+  const recheck = '<button class="btn sec" onclick="renderDiagnostics(activeSub)">Re-check</button>';
+  if (sub === 'files') {
+    const count = (n, color) => Number(n) === 0 ? '0' : `<span style="color:${color}">${esc(n)}</span>`;
+    const rows = checked.map(f => `<tr><td><code>${esc(f.file)}</code></td><td>${count(f.errors, 'var(--err)')}</td><td>${count(f.warnings, 'var(--warn-text)')}</td><td style="text-align:right"><button class="btn sec sm" data-file="${esc(f.file)}" onclick="renderDiagnostics('file:' + this.dataset.file)">Show</button></td></tr>`).join('')
+      || '<tr><td colspan="4" class="muted">No files</td></tr>';
+    setMain(`
+      <h1>Checked files ${recheck}</h1>
+      <div class="card"><div style="overflow:auto;max-height:60vh"><table><thead><tr><th>File</th><th>Errors</th><th>Warnings</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`);
+    return;
+  }
+  const rows = (one ? problems.filter(p => p.file === one.id) : problems).map(p => `<tr><td><code>${esc(p.file)}:${esc(p.line)}:${esc(p.column)}</code></td><td>${p.severity === 'warning' ? badge('b-warn', 'warning') + ' ' : ''}${esc(p.message)}</td></tr>`).join('')
+    || `<tr><td colspan="2" style="color:var(--ok)">${one ? '✓ No problems in this file.' : `✓ No problems found across ${esc(d.files)} file(s).`}</td></tr>`;
   setMain(`
-    <h1>Diagnostics (lyn check) <button class="btn sec" onclick="renderDiagnostics()">Re-check</button></h1>
+    <h1>${one ? esc(one.id) + ' <div class="row"><button class="btn sec" onclick="renderDiagnostics(\'problems\')">← All problems</button>' + recheck + '</div>' : 'Problems ' + recheck}</h1>
     <div class="card"><table><thead><tr><th>Location</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></div>`);
 }
 

@@ -65,8 +65,10 @@
   table{width:100%;border-collapse:collapse;font-size:13px}
   th,td{padding:9px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
   th{color:var(--muted);font-weight:600;font-size:12px;background:var(--th-bg);white-space:nowrap}
-  th.sortable{cursor:pointer;user-select:none}
-  th.sortable:hover{color:var(--text)}
+  .th-btn{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+  .th-btn:hover{color:var(--text)}
+  .lnk{background:none;border:0;padding:0;color:var(--link);font:inherit;text-align:left;cursor:pointer}
+  .lnk:hover{text-decoration:underline}
   tr:last-child td{border-bottom:none}
   code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
   pre{margin:0;padding:14px;background:var(--code-bg);overflow:auto;max-height:360px;border-radius:3px;border:1px solid var(--border);white-space:pre-wrap;word-break:break-word}
@@ -78,7 +80,7 @@
   .b-attr{background:var(--accent-soft);color:var(--teal-text)}
   .btn{background:var(--accent);color:var(--btn-text);border:none;padding:7px 13px;border-radius:3px;font:600 12px/1 "Fira Sans",ui-sans-serif,system-ui;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
   .btn:hover{filter:brightness(1.08)}
-  .btn:disabled{opacity:.55;cursor:not-allowed}
+  .btn:disabled,.btn[aria-disabled="true"]{opacity:.55;cursor:not-allowed}
   .btn.sec{background:var(--panel2);border:1px solid var(--border);color:var(--text)}
   .btn.danger{background:var(--err);color:#fff}
   .btn.sm{padding:5px 9px;font-size:11px}
@@ -102,10 +104,10 @@
   .status-banner.ok{background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);color:var(--ok-text)}
   .status-banner.err{background:rgba(244,63,94,.14);border:1px solid rgba(244,63,94,.4);color:var(--err-text)}
   .confirm-bar{padding:10px 14px;border-radius:3px;margin-top:10px;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.4);color:var(--warn-text);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-  .csv-drop{border:2px dashed var(--border);border-radius:4px;padding:18px 16px;text-align:center;background:var(--code-bg);transition:border-color .15s,background .15s;margin-bottom:12px;cursor:pointer}
-  .csv-drop:hover,.csv-drop.dragover{border-color:var(--accent);background:var(--accent-soft)}
+  .csv-drop{position:relative;display:block;border:2px dashed var(--border);border-radius:4px;padding:18px 16px;text-align:center;background:var(--code-bg);transition:border-color .15s,background .15s;margin-bottom:12px;cursor:pointer}
+  .csv-drop:hover,.csv-drop:focus-within,.csv-drop.dragover{border-color:var(--accent);background:var(--accent-soft)}
   .csv-drop-title{display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--text);font-size:13px}
-  .csv-drop-sub{font-size:12px;color:var(--muted);margin-top:4px}
+  .csv-drop-sub{display:block;font-size:12px;color:var(--muted);margin-top:4px}
   .csv-preview{border:1px solid var(--border);border-radius:3px;margin-bottom:12px;overflow:hidden}
   .csv-preview-head{padding:7px 12px;background:var(--th-bg);border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);display:flex;justify-content:space-between;align-items:center}
   .bar-chart{display:flex;flex-direction:column;gap:10px}
@@ -151,6 +153,10 @@
   .pager{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);gap:10px;flex-wrap:wrap}
   a{color:var(--link);text-decoration:none}
   a:hover{text-decoration:underline}
+  .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+  .skip{position:absolute;left:-9999px;top:8px;z-index:50;background:var(--panel);color:var(--link);padding:8px 14px;border-radius:3px}
+  .skip:focus{left:8px}
+  [tabindex="-1"]:focus{outline:none}
   /* Menus: the Sections menu replaces the tabs when the bar is narrow; the ⋯ menu holds the less used actions */
   .tb-drop{position:relative;display:flex;align-items:center}
   .tb-menu{position:absolute;top:calc(100% + 8px);right:0;min-width:220px;max-height:calc(100vh - var(--topbar-h) - 20px);overflow-y:auto;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(0,0,0,.3);padding:5px;z-index:40;display:flex;flex-direction:column;gap:1px}
@@ -169,6 +175,7 @@
 </style>
 </head>
 <body>
+<a class="skip" href="#admin-main" onclick="event.preventDefault();document.getElementById('admin-main').focus()">Skip to the content</a>
 <header class="topbar">
   <div class="tb-left">
     <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Sidebar" aria-expanded="true" aria-controls="sidebar">
@@ -209,8 +216,9 @@
 </header>
 <div class="shell">
   <aside class="sidebar" id="sidebar" aria-label="Admin menu"></aside>
-  <main id="admin-main"><div class="card"><div class="pad muted">Loading admin console...</div></div></main>
+  <main id="admin-main" tabindex="-1"><div class="card"><div class="pad muted">Loading admin console...</div></div></main>
 </div>
+<div id="said" class="sr-only" role="status"></div>
 <script>
 const BASE = __BASE_JSON__;
 const API = BASE + '/api/';
@@ -226,8 +234,9 @@ function jsonBody(value) {
   const mark = 'n' + Math.random().toString(36).slice(2) + ':';
   return JSON.stringify(value, (k, v) => typeof v === 'bigint' ? mark + v : v).replace(new RegExp(`"${mark}(-?\\d+)"`, 'g'), '$1');
 }
-// Only a page of this site or an http(s) address may become a link
-const pageUrl = u => /^(https?:\/\/|\/(?![\/\\]))/i.test(String(u ?? '')) ? String(u) : '';
+// Only a page of this site or an http(s) address may become a link or a location. One with a control character may not:
+// browsers leave tabs and newlines out, and what is left can be another site ("/<tab>/other.example")
+const pageUrl = u => /^(https?:\/\/|\/(?![\/\\]))[^\x00-\x1f\x7f]*$/i.test(String(u ?? '')) ? String(u) : '';
 const plural = (n, one, many = one + 's') => `${esc(n)} ${Number(n) === 1 ? one : many}`;
 const humanize = s => String(s ?? '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
@@ -316,6 +325,49 @@ async function adminApi(path, opts = {}) {
 }
 const errorBanner = text => `<div class="status-banner err" role="alert"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>${esc(text)}</span></span></div>`;
 
+// Says something to a screen reader: what changed somewhere else than where the focus is
+function say(text) {
+  const box = document.getElementById('said');
+  box.textContent = box.textContent === text ? text + '\u00a0' : text; // (the same words again are said again)
+}
+
+// Draws a box anew. The button or field in it that has the keyboard's focus has it again when it is still there, with
+// the cursor where it was; when it is gone, what `next` names has it, or the heading. So Tab never starts over at the
+// top of the page. A file that was chosen stays chosen
+const sameControl = el => el.id ? '#' + el.id : el.hasAttribute('onclick') ? [el.tagName, el.getAttribute('onclick'), JSON.stringify({ ...el.dataset })].join('\n') : null;
+function redraw(box, html, next = 'h1') {
+  const active = document.activeElement;
+  const lost = active !== box && box.contains(active);
+  const had = lost ? sameControl(active) : null;
+  let cursor = null;
+  if (lost) try { cursor = [active.selectionStart, active.selectionEnd]; } catch {} // (not every kind of field has one)
+  const files = [...box.querySelectorAll('input[type="file"]')].filter(el => el.id && el.files && el.files.length);
+  box.innerHTML = html;
+  for (const file of files) {
+    const fresh = document.getElementById(file.id);
+    if (!fresh) continue;
+    for (const name of ['aria-describedby', 'aria-invalid']) if (fresh.hasAttribute(name)) file.setAttribute(name, fresh.getAttribute(name)); else file.removeAttribute(name);
+    fresh.replaceWith(file);
+  }
+  box.querySelectorAll('.nav.active, .top-nav.active, .menu-item.active').forEach(el => el.setAttribute('aria-current', 'page'));
+  box.querySelectorAll('th').forEach(el => { if (!el.textContent.trim()) el.setAttribute('aria-label', 'Actions'); });
+  const heading = box.querySelector('h1');
+  if (heading) heading.setAttribute('tabindex', '-1');
+  if (!lost) return;
+  const again = had && [...box.querySelectorAll('button, input, select, textarea')].find(el => !el.disabled && sameControl(el) === had);
+  const to = again || box.querySelector(next);
+  if (!to) return;
+  to.focus({ preventScroll: true });
+  if (again && cursor && cursor[0] !== null && cursor[0] !== undefined) try { to.setSelectionRange(cursor[0], cursor[1]); } catch {}
+}
+function setMain(html) {
+  const main = document.getElementById('admin-main');
+  const title = () => main.querySelector('.h1-title')?.textContent.replace(/\s+/g, ' ').trim() || '';
+  const before = title();
+  redraw(main, html);
+  if (title() !== before) say(title());
+}
+
 let schema = null;
 // What differs between Lyn ports comes from the API (schema): framework, text (trusted HTML written by the port),
 // features (none listed = all), and the Docs tab's sections (api/docs)
@@ -330,8 +382,9 @@ let activeTab = 'overview';
 let activeSub = null;
 let overviewQuery = '';
 let docsQuery = '';
-const groupDocsOpen = {};
-const itemState = {};
+// (without a prototype: a group may be called "constructor")
+const groupDocsOpen = Object.create(null);
+const itemState = Object.create(null);
 let rbacData = null;
 let rbacLoading = false;
 let rbacFlash = null;
@@ -343,11 +396,14 @@ let rbacConfirmDelete = null;
 let rbacInspectUserId = '';
 let rbacInspectCheck = '';
 let rbacInspectResult = null;
+let rbacInspectRun = 0;
 
+// What is only read, and may be read again without asking
+const READ_TYPES = ['table', 'stats', 'log', 'detail', 'chart'];
 function stOf(id) {
   if (!itemState[id]) {
     itemState[id] = {
-      loading: false, status: null, ok: null, durationMs: null,
+      run: 0, loading: false, status: null, ok: null, durationMs: null,
       result: undefined, error: null, fieldErrors: {}, rawOpen: false,
       sortCol: null, sortDir: 'asc', search: '', page: 1, perPage: 25,
       confirmPending: false,
@@ -437,7 +493,7 @@ document.getElementById('toggle-sidebar').onclick = () => {
 document.getElementById('btn-refresh').onclick = () => refreshActive();
 document.getElementById('btn-logout').onclick = async () => {
   const res = await adminApi('logout', { method: 'POST' });
-  if (res.ok) window.location.href = BASE;
+  if (res.ok) window.location.href = pageUrl(BASE) || '/';
   else document.getElementById('admin-main').insertAdjacentHTML('afterbegin', errorBanner('Not signed out: ' + res.data.error));
 };
 
@@ -474,10 +530,10 @@ function renderTopTabs() {
   const rbacSum = schema.rbacSummary || { roles: 0, permissions: 0, groups: 0 };
   if (has('rbac')) html += `<button class="top-nav ${activeTab === 'rbac' ? 'active' : ''}" data-tab="rbac" onclick="switchTab('rbac', 'roles')">${svgIcon('shield', 14)}<span>Access Control</span><span class="top-count">${esc(rbacSum.roles)}</span></button>`;
   if (has('docs')) html += `<button class="top-nav ${activeTab === 'docs' ? 'active' : ''}" data-tab="docs" onclick="switchTab('docs', 'quickstart')">${svgIcon('book', 14)}<span>Docs</span></button>`;
-  nav.innerHTML = html;
+  redraw(nav, html, '.top-nav.active');
   // The Sections menu lists the same tabs, standing in for the bar when it is too narrow
   const menu = document.getElementById('tb-section-menu');
-  menu.innerHTML = html.replace(/class="top-nav /g, 'role="menuitem" class="menu-item ');
+  redraw(menu, html.replace(/class="top-nav /g, 'role="menuitem" class="menu-item '));
   const current = nav.querySelector('.top-nav.active span');
   document.getElementById('tb-section-btn').textContent = (current ? current.textContent : 'Sections') + ' ▾';
 
@@ -549,7 +605,7 @@ async function refreshActive() {
   }
   const items = visibleGroupItems(activeTab);
   for (const it of items) {
-    if (it.autoLoad || stOf(it.id).result !== undefined) {
+    if (it.autoLoad || (READ_TYPES.includes(it.type) && stOf(it.id).result !== undefined)) { // (an action isn't done again)
       executeItem(it.id, true);
     }
   }
@@ -581,7 +637,7 @@ function renderOverview() {
   renderSidebar(side, null, null);
 
   if (!items.length) {
-    document.getElementById('admin-main').innerHTML = `
+    setMain(`
       <h1>
         <span class="h1-title">${svgIcon('layers', 18)}<span>${esc(schema.title)}</span> <span class="badge b-attr">0 discovered</span></span>
         ${docsButton('quickstart', 'Open Admin Docs')}
@@ -592,7 +648,7 @@ function renderOverview() {
           <p class="muted" style="margin-top:0">${T('emptyIntro')}</p>
           ${docCodeBlock(T('emptyCode'))}
         </div>
-      </div>`;
+      </div>`);
     return;
   }
 
@@ -607,7 +663,7 @@ function renderOverview() {
     const gItems = items.filter(x => x.groupSlug === g.slug);
     const preview = gItems.slice(0, 4).map(it => `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px dotted var(--border)">
-        <a href="javascript:void(0)" onclick="openItem(${jsArg(it.id)})" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.title)}</a>
+        <button type="button" class="lnk" onclick="openItem(${jsArg(it.id)})" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.title)}</button>
         <span class="badge ${typeBadgeClass(it.type)}">${esc(it.type)}</span>
       </div>`).join('');
     return `<div class="card" style="margin-bottom:0;display:flex;flex-direction:column">
@@ -626,7 +682,7 @@ function renderOverview() {
   }).join('')}</div>` : '';
 
   const dirRows = filtered.map(it => `<tr>
-    <td><strong><a href="javascript:void(0)" onclick="openItem(${jsArg(it.id)})" style="display:inline-flex;align-items:center;gap:6px">${itemIcon(it, 13)}<span>${esc(it.title)}</span></a></strong>${it.description ? `<div class="muted" style="font-size:12px">${esc(it.description)}</div>` : ''}</td>
+    <td><strong><button type="button" class="lnk" onclick="openItem(${jsArg(it.id)})" style="display:inline-flex;align-items:center;gap:6px">${itemIcon(it, 13)}<span>${esc(it.title)}</span></button></strong>${it.description ? `<div class="muted" style="font-size:12px">${esc(it.description)}</div>` : ''}</td>
     <td><button class="btn sec sm" onclick="switchTab(${jsArg(it.groupSlug)}, null)">${esc(it.group)}</button></td>
     <td><span class="badge ${typeBadgeClass(it.type)}">${esc(it.type)}</span></td>
     <td>${transportBadge(it)}</td>
@@ -634,7 +690,7 @@ function renderOverview() {
     <td style="text-align:right"><button class="btn sm" onclick="openItem(${jsArg(it.id)})">Open</button></td>
   </tr>`).join('') || '<tr><td colspan="6" class="muted">No matching admin endpoints or RPCs.</td></tr>';
 
-  document.getElementById('admin-main').innerHTML = `
+  setMain(`
     <h1>
       <span class="h1-title">${svgIcon(filterType || 'layers', 18)}<span>${filterType ? esc(humanize(filterType)) + ' Panels' : esc(schema.title) + ' Overview'}</span> <span class="badge b-attr">${esc(schema.framework.id)} · ${esc(schema.framework.runtime)} ${esc(schema.framework.runtimeVersion)}</span></span>
       <div class="row">
@@ -658,12 +714,7 @@ function renderOverview() {
           <tbody>${dirRows}</tbody>
         </table>
       </div>
-    </div>`;
-  const searchEl = document.getElementById('ov-search');
-  if (searchEl && overviewQuery) {
-    searchEl.focus();
-    searchEl.setSelectionRange(overviewQuery.length, overviewQuery.length);
-  }
+    </div>`);
 }
 window.renderOverview = renderOverview;
 
@@ -674,6 +725,7 @@ function copyDocCode(btn) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(() => {
       btn.innerHTML = `${svgIcon('check', 12)}<span>Copied</span>`;
+      say('Copied');
       setTimeout(() => { btn.innerHTML = `${svgIcon('copy', 12)}<span>Copy</span>`; }, 1400);
     }).catch(() => {});
   }
@@ -688,6 +740,7 @@ function copyIconName(btn, key) {
   const label = btn.querySelector('span');
   if (label) {
     label.textContent = key + ' (copied)';
+    say(label.textContent);
     setTimeout(() => {
       btn.classList.remove('copied');
       label.textContent = key;
@@ -711,7 +764,7 @@ function discoveryBadge(mode) {
 // The Docs tab's HTML (from api/docs) with its tokens filled in: see docs/studio-api.md
 function docRows() {
   return (schema.items || []).map(it => `<tr>
-      <td><strong><a href="javascript:void(0)" onclick="openItem(${jsArg(it.id)})" style="display:inline-flex;align-items:center;gap:6px">${itemIcon(it, 13)}<span>${esc(it.title)}</span></a></strong></td>
+      <td><strong><button type="button" class="lnk" onclick="openItem(${jsArg(it.id)})" style="display:inline-flex;align-items:center;gap:6px">${itemIcon(it, 13)}<span>${esc(it.title)}</span></button></strong></td>
       <td>${discoveryBadge(it.discovery)}</td>
       <td><button class="btn sec sm" onclick="switchTab(${jsArg(it.groupSlug)}, null)">${esc(it.group)}</button></td>
       <td><span class="badge ${typeBadgeClass(it.type)}">${esc(it.type)}</span></td>
@@ -751,7 +804,7 @@ function renderSidebar(mainHtml, activeDocId = null, groupSlug = null, filterDoc
     ? visibleSections.map(s => `<button class="nav ${activeDocId === s.id ? 'active' : ''}" onclick="switchTab('docs', ${jsArg(s.id)})"><span class="nav-label">${svgIcon(s.icon, 13)}<span>${esc(s.label)}</span></span></button>`).join('')
     : `<div class="muted" style="padding:6px 10px;font-size:12px">No matching docs.</div>`;
 
-  document.getElementById('sidebar').innerHTML = `
+  redraw(document.getElementById('sidebar'), `
     <div class="side-main">${mainHtml}</div>
     ${has('docs') ? `<div class="side-docs" aria-label="Documentation">
       <div class="side-docs-head">
@@ -759,7 +812,7 @@ function renderSidebar(mainHtml, activeDocId = null, groupSlug = null, filterDoc
         ${tabDocsPill}
       </div>
       <div class="side-docs-list">${docsList}</div>
-    </div>` : ''}`;
+    </div>` : ''}`, '.nav.active');
 }
 
 function renderDocs(sec = 'quickstart') {
@@ -798,7 +851,7 @@ function renderDocs(sec = 'quickstart') {
     ? `<div class="doc-callout" style="margin-top:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong>Matching guides (${visibleSections.length}):</strong>${visibleSections.length ? visibleSections.map(s => `<button class="btn ${valid === s.id ? '' : 'sec'} sm" onclick="switchTab('docs', ${jsArg(s.id)})">${svgIcon(s.icon, 12)}<span>${esc(s.label)}</span></button>`).join('') : '<span class="muted">No sections matched "' + esc(docsQuery) + '".</span>'}</div>`
     : '';
 
-  document.getElementById('admin-main').innerHTML = `
+  setMain(`
     <h1>
       <span class="h1-title">${svgIcon('book', 18)}<span>Lyn Admin Documentation</span> <span class="badge b-attr">${esc(schema.prefix)} · ${DOC_SECTIONS.length} guides</span></span>
       <div class="row">
@@ -809,13 +862,7 @@ function renderDocs(sec = 'quickstart') {
     </h1>
     ${matchBar}
     ${content}
-    ${pager}`;
-
-  const dsEl = document.getElementById('docs-search');
-  if (dsEl && docsQuery) {
-    dsEl.focus();
-    dsEl.setSelectionRange(docsQuery.length, docsQuery.length);
-  }
+    ${pager}`);
 }
 window.renderDocs = renderDocs;
 
@@ -829,7 +876,7 @@ function renderGroupDocsCard(group, items) {
   const uniqueTypes = [...new Set(items.map(it => it.type))];
   const typeDocTarget = t => (t === 'import' ? 'csv' : (t === 'form' ? 'fields' : 'types'));
   const rows = items.map(it => `<tr>
-    <td><strong><a href="javascript:void(0)" onclick="openItem(${jsArg(it.id)})">${esc(it.title)}</a></strong></td>
+    <td><strong><button type="button" class="lnk" onclick="openItem(${jsArg(it.id)})">${esc(it.title)}</button></strong></td>
     <td>${discoveryBadge(it.discovery)}</td>
     <td><span class="badge ${typeBadgeClass(it.type)}">${esc(it.type)}</span></td>
     <td>${it.autoLoad ? '<span class="badge b-get">Auto</span>' : '<span class="badge b-attr">On submit</span>'}</td>
@@ -909,16 +956,19 @@ function renderGroup(slug) {
       ? `<button class="btn sec" onclick="switchTab(${jsArg(slug)}, null)">${svgIcon('arrow-left', 13)}<span>All in ${esc(group.name)}</span></button>`
       : `<button class="btn sec" onclick="refreshActive()">${svgIcon('refresh', 13)}<span>Refresh Group</span></button>`}`;
 
-  document.getElementById('admin-main').innerHTML = `
+  // (cards that stay keep what is typed in them)
+  const cards = new Map(shown.map(it => [it.id, document.getElementById('card-wrap-' + cssId(it.id))]));
+  setMain(`
     <h1>
       <span class="h1-title">${groupIcon(group, 18)}<span>${esc(group.name)}${focusedId && shown[0] ? ' / ' + esc(shown[0].title) : ''}</span></span>
       <div class="row">${headerRight}</div>
     </h1>
     ${!focusedId && group.description ? `<p class="muted" style="margin:-10px 0 16px">${esc(group.description)}</p>` : ''}
     ${docsVisible ? renderGroupDocsCard(group, shown) : ''}
-    <div id="group-cards">${shown.map(it => `<div id="card-wrap-${cssId(it.id)}"></div>`).join('')}</div>`;
+    <div id="group-cards">${shown.map(it => `<div id="card-wrap-${cssId(it.id)}"></div>`).join('')}</div>`);
 
   for (const it of shown) {
+    if (cards.get(it.id)) document.getElementById('card-wrap-' + cssId(it.id)).replaceWith(cards.get(it.id));
     renderItemCard(it);
     const st = stOf(it.id);
     if (it.autoLoad && st.result === undefined && !st.loading && st.error === null) {
@@ -930,14 +980,16 @@ function renderGroup(slug) {
 // --- ACCESS CONTROL (RBAC: PERMISSION OBJECTS, ROLES, USER GROUPS, INSPECTOR) ---
 function setRbacFlash(ok, text) {
   rbacFlash = { ok, text };
+  if (ok) say(text);
 }
-const rbacFlashHtml = () => !rbacFlash ? '' : `<div class="status-banner ${rbacFlash.ok ? 'ok' : 'err'}" role="${rbacFlash.ok ? 'status' : 'alert'}"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon(rbacFlash.ok ? 'check' : 'alert', 14)}<span>${esc(rbacFlash.text)}</span></span><button class="btn sec sm" onclick="rbacFlash=null;showRbacFlash()">Dismiss</button></div>`;
+const rbacFlashHtml = () => !rbacFlash ? '' : `<div class="status-banner ${rbacFlash.ok ? 'ok' : 'err'}" ${rbacFlash.ok ? '' : 'role="alert"'}><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon(rbacFlash.ok ? 'check' : 'alert', 14)}<span>${esc(rbacFlash.text)}</span></span><button class="btn sec sm" onclick="rbacFlash=null;showRbacFlash()">Dismiss</button></div>`;
 // Puts the message in the page as it is, so what was typed in a form that the server refused stays
 function showRbacFlash() {
   const box = document.getElementById('rbac-flash');
   if (!box) return;
-  box.innerHTML = rbacFlashHtml();
+  redraw(box, rbacFlashHtml());
   if (rbacFlash) box.scrollIntoView({ block: 'nearest' });
+  else document.querySelector('#admin-main h1').focus({ preventScroll: true });
 }
 
 // Runs one change and gives the server's answer, or null when it wasn't done (the page then says why). A second
@@ -950,7 +1002,7 @@ async function rbacChange(path, method, body, failed) {
   rbacBusy = false;
   if (res.ok) return res.data;
   setRbacFlash(false, res.data.error || failed);
-  if (method === 'DELETE') renderRbacView(); // its question is answered
+  if (method === 'DELETE') renderRbacView(true); // its question is answered
   else showRbacFlash();
   return null;
 }
@@ -1019,7 +1071,9 @@ function rbacPermMatches(grants, needed) {
   return false;
 }
 
-function renderRbacView() {
+// `keep`: only the list or a question changed, so what is typed in the forms stays
+function renderRbacView(keep = false) {
+  if (activeTab !== 'rbac') return; // the visitor went on meanwhile
   const sub = ['roles', 'groups', 'permissions', 'inspect'].includes(activeSub) ? activeSub : 'roles';
   const data = rbacData || { dbAvailable: true, permissions: [], roles: [], groups: [], users: [] };
   const perms = data.permissions || [];
@@ -1048,9 +1102,9 @@ function renderRbacView() {
   renderSidebar(side, null, null);
 
   if (rbacLoading && !rbacData) {
-    document.getElementById('admin-main').innerHTML = `
+    setMain(`
       <h1><span class="h1-title">${svgIcon('shield', 18)}<span>Access Control</span></span></h1>
-      <div class="card"><div class="pad muted">Loading Permission Objects, Roles, and User Groups...</div></div>`;
+      <div class="card"><div class="pad muted">Loading Permission Objects, Roles, and User Groups...</div></div>`);
     return;
   }
 
@@ -1076,7 +1130,7 @@ function renderRbacView() {
     const filteredPerms = pq
       ? perms.filter(p => [p.key, p.label, p.category, p.description].join(' ').toLowerCase().includes(pq))
       : perms;
-    const byCat = {};
+    const byCat = Object.create(null);
     for (const p of filteredPerms) {
       const cat = p.category || 'General';
       if (!byCat[cat]) byCat[cat] = [];
@@ -1101,11 +1155,11 @@ function renderRbacView() {
               <div class="perm-cat-head">
                 <span>${esc(cat)} <span class="muted">(${cPerms.length})</span></span>
                 <div class="row" style="gap:6px">
-                  <button type="button" class="btn sec sm" onclick="rbacToggleCategory(${jsArg(cat)}, true)">Select All</button>
-                  <button type="button" class="btn sec sm" onclick="rbacToggleCategory(${jsArg(cat)}, false)">Clear</button>
+                  <button type="button" class="btn sec sm" aria-label="Select All: ${esc(cat)}" onclick="rbacToggleCategory(${jsArg(cat)}, true)">Select All</button>
+                  <button type="button" class="btn sec sm" aria-label="Clear: ${esc(cat)}" onclick="rbacToggleCategory(${jsArg(cat)}, false)">Clear</button>
                 </div>
               </div>
-              <div class="perm-grid">${cPerms.map(p => {
+              <div class="perm-grid" role="group" aria-label="${esc(cat)}">${cPerms.map(p => {
                 const checked = grantedSet.has(p.key);
                 const srcTags = (p.sources || []).slice(0, 2).map(s => `<span class="badge b-attr">${esc(rbacSourceLabel(s))}</span>`).join('');
                 return `<label class="perm-check ${checked ? 'checked' : ''}" data-perm-cat="${esc(cat)}">
@@ -1145,7 +1199,7 @@ function renderRbacView() {
 
             <div class="row" style="justify-content:space-between;margin:14px 0 10px">
               <strong style="font-size:13px">Granular Permission Objects</strong>
-              <input id="rbac-perm-search" value="${esc(rbacPermQuery)}" placeholder="Filter permission keys..." style="width:220px" oninput="rbacPermQuery=this.value;renderRbacView()">
+              <input id="rbac-perm-search" aria-label="Filter permissions" value="${esc(rbacPermQuery)}" placeholder="Filter permission keys..." style="width:220px" oninput="rbacPermQuery=this.value;renderRbacView(true)">
             </div>
 
             <label class="perm-check ${hasWildcard ? 'checked' : ''}" style="margin-bottom:12px">
@@ -1163,13 +1217,13 @@ function renderRbacView() {
                 <button type="submit" class="btn" ${!data.dbAvailable ? 'disabled' : ''}>${svgIcon('check', 13)}<span>Save Role &amp; Permissions</span></button>
                 <button type="button" class="btn sec" onclick="switchTab('rbac', 'groups')">${svgIcon('users', 13)}<span>Assign to User Groups</span></button>
               </div>
-              <button type="button" class="btn danger sm" ${!data.dbAvailable ? 'disabled' : ''} onclick="rbacConfirmDelete=${jsArg('role:' + activeRole.id)};renderRbacView()">Delete Role</button>
+              <button type="button" class="btn danger sm" ${!data.dbAvailable ? 'disabled' : ''} id="rbac-delete-${cssId('role:' + activeRole.id)}" onclick="rbacAsk(${jsArg('role:' + activeRole.id)}, ${jsArg(`Delete role "${activeRole.name}" and remove it from all user groups?`)})">Delete Role</button>
             </div>
             ${isConfirming ? `<div class="confirm-bar">
               <span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>Delete role "${esc(activeRole.name)}" and remove it from all user groups?</span></span>
               <div class="row">
                 <button type="button" class="btn danger sm" data-id="${jsonAttr(activeRole.id)}" onclick="rbacDeleteRole(JSON.parse(this.dataset.id))">Confirm Delete</button>
-                <button type="button" class="btn sec sm" onclick="rbacConfirmDelete=null;renderRbacView()">Cancel</button>
+                <button type="button" class="btn sec sm" onclick="rbacAsk(null)">Cancel</button>
               </div>
             </div>` : ''}
           </form>
@@ -1205,7 +1259,7 @@ function renderRbacView() {
         </div>
       </div>
 
-      ${roles.length ? `<div class="role-pills">${roles.map(r => `<button type="button" class="role-pill ${activeRole && activeRole.id === r.id ? 'active' : ''}" data-id="${jsonAttr(r.id)}" onclick="rbacSelectedRoleId=JSON.parse(this.dataset.id);rbacConfirmDelete=null;renderRbacView()">${svgIcon('shield', 12)}<span>${esc(r.name)}</span><span class="top-count">${r.permissions.includes('*') ? '*' : esc(r.permissionCount)}</span></button>`).join('')}</div>` : '<div class="card"><div class="pad muted">No roles created yet. Create your first role above to configure granular permissions.</div></div>'}
+      ${roles.length ? `<div class="role-pills">${roles.map(r => `<button type="button" class="role-pill ${activeRole && activeRole.id === r.id ? 'active' : ''}" aria-pressed="${!!activeRole && activeRole.id === r.id}" data-id="${jsonAttr(r.id)}" onclick="rbacSelectedRoleId=JSON.parse(this.dataset.id);rbacConfirmDelete=null;renderRbacView(true)">${svgIcon('shield', 12)}<span>${esc(r.name)}</span><span class="top-count">${r.permissions.includes('*') ? '*' : esc(r.permissionCount)}</span></button>`).join('')}</div>` : '<div class="card"><div class="pad muted">No roles created yet. Create your first role above to configure granular permissions.</div></div>'}
       ${editorHtml}`;
   } else if (sub === 'groups') {
     const groupCards = groups.map(g => {
@@ -1235,7 +1289,7 @@ function renderRbacView() {
             </div>
 
             <div class="doc-sub" style="font-size:12px">${svgIcon('shield', 13)}<span>Assigned Roles (Granular Access Control)</span></div>
-            <div class="perm-grid" style="padding:8px 0 12px">${roles.length ? roles.map(r => {
+            <div class="perm-grid" role="group" aria-label="Assigned Roles" style="padding:8px 0 12px">${roles.length ? roles.map(r => {
               const checked = assignedRoles.has(r.id);
               return `<label class="perm-check ${checked ? 'checked' : ''}">
                 <input type="checkbox" name="group_role" value="${jsonAttr(r.id)}" ${checked ? 'checked' : ''} onchange="this.closest('.perm-check').classList.toggle('checked', this.checked)">
@@ -1247,7 +1301,7 @@ function renderRbacView() {
             }).join('') : '<div class="muted">Create roles in Roles &amp; Permissions first.</div>'}</div>
 
             <div class="doc-sub" style="font-size:12px">${svgIcon('users', 13)}<span>Group Members</span></div>
-            <div class="perm-grid" style="padding:8px 0 12px">${users.length ? users.map(u => {
+            <div class="perm-grid" role="group" aria-label="Group Members" style="padding:8px 0 12px">${users.length ? users.map(u => {
               const checked = memberSet.has(String(u.id));
               return `<label class="perm-check ${checked ? 'checked' : ''}">
                 <input type="checkbox" name="group_member" value="${esc(u.id)}" ${checked ? 'checked' : ''} onchange="this.closest('.perm-check').classList.toggle('checked', this.checked)">
@@ -1266,13 +1320,13 @@ function renderRbacView() {
 
             <div class="row" style="justify-content:space-between">
               <button type="submit" class="btn" ${!data.dbAvailable ? 'disabled' : ''}>${svgIcon('check', 13)}<span>Save User Group</span></button>
-              <button type="button" class="btn danger sm" ${!data.dbAvailable ? 'disabled' : ''} onclick="rbacConfirmDelete=${jsArg('group:' + g.id)};renderRbacView()">Delete Group</button>
+              <button type="button" class="btn danger sm" ${!data.dbAvailable ? 'disabled' : ''} id="rbac-delete-${cssId('group:' + g.id)}" onclick="rbacAsk(${jsArg('group:' + g.id)}, ${jsArg(`Delete user group "${g.name}"?`)})">Delete Group</button>
             </div>
             ${isConfirming ? `<div class="confirm-bar">
               <span style="display:inline-flex;align-items:center;gap:6px">${svgIcon('alert', 14)}<span>Delete user group "${esc(g.name)}"?</span></span>
               <div class="row">
                 <button type="button" class="btn danger sm" data-id="${jsonAttr(g.id)}" onclick="rbacDeleteGroup(JSON.parse(this.dataset.id))">Confirm Delete</button>
-                <button type="button" class="btn sec sm" onclick="rbacConfirmDelete=null;renderRbacView()">Cancel</button>
+                <button type="button" class="btn sec sm" onclick="rbacAsk(null)">Cancel</button>
               </div>
             </div>` : ''}
           </form>
@@ -1301,7 +1355,7 @@ function renderRbacView() {
             </div>
             ${roles.length ? `<div style="margin-bottom:10px">
               <div class="muted" style="font-size:12px;margin-bottom:6px">Initial Roles</div>
-              <div class="row" style="gap:10px">${roles.map(r => `<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" name="init_role" value="${jsonAttr(r.id)}"><span>${esc(r.name)}</span></label>`).join('')}</div>
+              <div class="row" role="group" aria-label="Initial Roles" style="gap:10px">${roles.map(r => `<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" name="init_role" value="${jsonAttr(r.id)}"><span>${esc(r.name)}</span></label>`).join('')}</div>
             </div>` : ''}
             <button type="submit" class="btn" ${!data.dbAvailable ? 'disabled' : ''}>${svgIcon('users', 13)}<span>Create User Group</span></button>
           </form>
@@ -1329,7 +1383,7 @@ function renderRbacView() {
         <td><strong>${esc(p.label)}</strong>${p.description ? `<div class="muted" style="font-size:12px">${esc(p.description)}</div>` : ''}</td>
         <td>${srcHtml}</td>
         <td>${roleBadges}</td>
-        <td style="text-align:right">${p.isCustom ? `<button class="btn danger sm" onclick="rbacDeletePermission(${jsArg(p.key)})">Remove</button>` : '<span class="muted" style="font-size:11px">Code</span>'}</td>
+        <td style="text-align:right">${p.isCustom ? `<button class="btn danger sm" aria-label="Remove ${esc(p.key)}" onclick="rbacDeletePermission(${jsArg(p.key)})">Remove</button>` : '<span class="muted" style="font-size:11px">Code</span>'}</td>
       </tr>`;
     }).join('') || '<tr><td colspan="6" class="muted">No permission objects discovered yet.</td></tr>';
 
@@ -1338,7 +1392,7 @@ function renderRbacView() {
         <div class="card-head">
           <span>Discovered &amp; Custom Permission Objects</span>
           <div class="row" style="gap:8px">
-            <input id="rbac-perm-search" value="${esc(rbacPermQuery)}" placeholder="Filter keys, labels..." style="width:200px" oninput="rbacPermQuery=this.value;renderRbacView()">
+            <input id="rbac-perm-search" aria-label="Filter permissions" value="${esc(rbacPermQuery)}" placeholder="Filter keys, labels..." style="width:200px" oninput="rbacPermQuery=this.value;renderRbacView(true)">
             <span>${filteredPerms.length} shown</span>
           </div>
         </div>
@@ -1383,7 +1437,7 @@ function renderRbacView() {
     if (rbacInspectResult && rbacInspectResult.ok) {
       const ins = rbacInspectResult;
       const checkBanner = ins.check
-        ? `<div class="status-banner ${ins.check.allowed ? 'ok' : 'err'}"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon(ins.check.allowed ? 'check' : 'alert', 14)}<span><code>isAllowed(${esc(JSON.stringify(ins.check.key))})</code> → <strong>${ins.check.allowed ? 'ALLOWED' : 'DENIED'}</strong></span></span></div>`
+        ? `<div class="status-banner ${ins.check.allowed ? 'ok' : 'err'}"><span style="display:inline-flex;align-items:center;gap:6px">${svgIcon(ins.check.allowed ? 'check' : 'alert', 14)}<span>Permission <code>${esc(ins.check.key)}</code>: <strong>${ins.check.allowed ? 'ALLOWED' : 'DENIED'}</strong></span></span></div>`
         : '';
       const groupPills = (ins.groups || []).length
         ? ins.groups.map(g => `<span class="badge b-post">${esc(g.name)}</span>`).join(' ')
@@ -1425,7 +1479,7 @@ function renderRbacView() {
 
     body = `
       <div class="card">
-        <div class="card-head"><span>Effective Access Inspector</span><span>Live isAllowed() evaluation</span></div>
+        <div class="card-head"><span>Effective Access Inspector</span><span>What the app allows this user now</span></div>
         <div class="pad">
           <form onsubmit="event.preventDefault();rbacInspect()" style="margin-bottom:16px">
             <div class="form-grid">
@@ -1445,7 +1499,8 @@ function renderRbacView() {
       </div>`;
   }
 
-  document.getElementById('admin-main').innerHTML = `
+  const typed = keep ? typedText() : [];
+  setMain(`
     <h1>
       <span class="h1-title">${svgIcon('shield', 18)}<span>Access Control — Roles, User Groups &amp; Permission Objects</span></span>
       <div class="row">
@@ -1456,14 +1511,38 @@ function renderRbacView() {
     <div id="rbac-flash">${rbacFlashHtml()}</div>
     ${dbWarn}
     ${statsHtml}
-    ${body}`;
-
-  const psEl = document.getElementById('rbac-perm-search');
-  if (psEl && rbacPermQuery) {
-    psEl.focus();
-    psEl.setSelectionRange(rbacPermQuery.length, rbacPermQuery.length);
-  }
+    ${body}`);
+  putTyped(typed);
 }
+
+// What is typed and ticked in the forms, and not saved yet: it stays when only the list or a question in the page
+// changes. The ticks of a role's permissions are in rbacDraftPerms
+const typedKey = el => { const form = el.closest('form'); return form && !['', 'role_perm'].includes(el.name) ? JSON.stringify([form.id, form.dataset.id || '', el.name, el.type === 'checkbox' ? el.value : '']) : ''; };
+const typedText = () => [...document.querySelectorAll('#admin-main form input')]
+  .filter(el => typedKey(el) && (el.type === 'checkbox' ? el.checked !== el.defaultChecked : el.value !== el.defaultValue))
+  .map(el => [typedKey(el), el.type === 'checkbox' ? el.checked : el.value]);
+function putTyped(typed) {
+  if (!typed.length) return;
+  const values = new Map(typed);
+  document.querySelectorAll('#admin-main form input').forEach(el => {
+    const key = typedKey(el);
+    if (!values.has(key)) return;
+    if (el.type !== 'checkbox') { el.value = values.get(key); return; }
+    el.checked = values.get(key);
+    if (el.closest('.perm-check')) el.closest('.perm-check').classList.toggle('checked', el.checked);
+  });
+}
+
+// Asks before a role or a group is deleted; null: not any more, and the focus is on the Delete button again
+function rbacAsk(what, question) {
+  const before = rbacConfirmDelete;
+  rbacConfirmDelete = what;
+  renderRbacView(true);
+  const button = document.getElementById('rbac-delete-' + cssId(before));
+  if (what) say(question);
+  else if (button) button.focus();
+}
+window.rbacAsk = rbacAsk;
 
 // A group's members that the list of users doesn't show (it ends after a number of them)
 function unlisted(group) {
@@ -1602,9 +1681,12 @@ async function rbacInspect() {
   rbacInspectUserId = uid;
   rbacInspectCheck = check;
   const qs = 'userId=' + encodeURIComponent(uid) + (check ? '&check=' + encodeURIComponent(check) : '');
+  const run = ++rbacInspectRun;
   const res = await adminApi('rbac/inspect?' + qs);
+  if (run !== rbacInspectRun) return; // another user or key was asked for meanwhile
   rbacInspectResult = { ...res.data, ok: res.ok };
   renderRbacView();
+  if (res.ok && activeTab === 'rbac') say(res.data.check ? `Permission ${res.data.check.key}: ${res.data.check.allowed ? 'ALLOWED' : 'DENIED'}` : plural((res.data.permissions || []).length, 'granted key'));
 }
 window.rbacInspect = rbacInspect;
 
@@ -1649,13 +1731,15 @@ function parseCsv(text) {
 function renderInputControl(it, p, val, fieldErr) {
   const fid = `f_${cssId(it.id)}_${cssId(p.name)}`;
   const req = p.required ? '<span class="req">*</span>' : '';
-  const help = p.help ? `<div class="help">${esc(p.help)}</div>` : '';
-  const errHtml = fieldErr ? `<div class="ferr">${esc(fieldErr)}</div>` : '';
+  const help = p.help ? `<div class="help" id="${fid}_help">${esc(p.help)}</div>` : '';
+  const errHtml = fieldErr ? `<div class="ferr" id="${fid}_err">${esc(fieldErr)}</div>` : '';
+  const about = [p.help ? fid + '_help' : '', fieldErr ? fid + '_err' : ''].filter(Boolean).join(' ');
+  const aria = (about ? ` aria-describedby="${about}"` : '') + (fieldErr ? ' aria-invalid="true"' : '') + (p.required ? ' aria-required="true"' : '');
 
   if (p.input === 'checkbox') {
     const checked = val === true || val === 'true' || val === '1' || val === 1 ? 'checked' : '';
     return `<div class="field inline-check">
-      <input type="checkbox" id="${fid}" name="${esc(p.name)}" ${checked}>
+      <input type="checkbox" id="${fid}" name="${esc(p.name)}"${aria} ${checked}>
       <label for="${fid}">${esc(p.label)}${req}</label>
       ${help}${errHtml}
     </div>`;
@@ -1665,7 +1749,7 @@ function renderInputControl(it, p, val, fieldErr) {
     const opts = (p.options || []).map(o => `<option value="${esc(o.value)}" ${String(val ?? '') === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
     return `<div class="field">
       <label for="${fid}">${esc(p.label)}${req}</label>
-      <select id="${fid}" name="${esc(p.name)}">${!p.required ? '<option value="">— Any —</option>' : ''}${opts}</select>
+      <select id="${fid}" name="${esc(p.name)}"${aria}>${!p.required ? '<option value="">— Any —</option>' : ''}${opts}</select>
       ${help}${errHtml}
     </div>`;
   }
@@ -1675,7 +1759,7 @@ function renderInputControl(it, p, val, fieldErr) {
     const ph = p.placeholder || (p.input === 'json' ? '[]' : '');
     return `<div class="field full">
       <label for="${fid}">${esc(p.label)}${req} ${p.input === 'json' ? '<span class="badge b-attr">JSON</span>' : ''}</label>
-      <textarea id="${fid}" name="${esc(p.name)}" rows="${esc(p.rows || 3)}" placeholder="${esc(ph)}">${esc(textVal)}</textarea>
+      <textarea id="${fid}" name="${esc(p.name)}"${aria} rows="${esc(p.rows || 3)}" placeholder="${esc(ph)}">${esc(textVal)}</textarea>
       ${help}${errHtml}
     </div>`;
   }
@@ -1683,7 +1767,7 @@ function renderInputControl(it, p, val, fieldErr) {
   if (p.input === 'file') {
     return `<div class="field">
       <label for="${fid}">${esc(p.label)}${req}</label>
-      <input type="file" id="${fid}" name="${esc(p.name)}">
+      <input type="file" id="${fid}" name="${esc(p.name)}"${aria}>
       ${help}${errHtml}
     </div>`;
   }
@@ -1698,7 +1782,7 @@ function renderInputControl(it, p, val, fieldErr) {
 
   return `<div class="field">
     <label for="${fid}">${esc(p.label)}${req}</label>
-    <input type="${esc(p.input)}" id="${fid}" name="${esc(p.name)}" value="${esc(val ?? '')}" ${extra}>
+    <input type="${esc(p.input)}" id="${fid}" name="${esc(p.name)}" value="${esc(val ?? '')}"${aria} ${extra}>
     ${help}${errHtml}
   </div>`;
 }
@@ -1786,8 +1870,8 @@ function renderImportControls(it, st, curVals) {
 
   const modeTabs = `<div class="row" style="justify-content:space-between;margin-bottom:10px">
     <div class="row" style="gap:6px">
-      <button type="button" class="btn sm ${st.csvMode === 'file' ? '' : 'sec'}" onclick="setCsvMode(${jsArg(it.id)}, 'file')">${svgIcon('upload', 12)}<span>Upload .csv File</span></button>
-      <button type="button" class="btn sm ${st.csvMode === 'paste' ? '' : 'sec'}" onclick="setCsvMode(${jsArg(it.id)}, 'paste')">${svgIcon('spreadsheet', 12)}<span>Paste CSV</span></button>
+      <button type="button" class="btn sm ${st.csvMode === 'file' ? '' : 'sec'}" aria-pressed="${st.csvMode === 'file'}" onclick="setCsvMode(${jsArg(it.id)}, 'file')">${svgIcon('upload', 12)}<span>Upload .csv File</span></button>
+      <button type="button" class="btn sm ${st.csvMode === 'paste' ? '' : 'sec'}" aria-pressed="${st.csvMode === 'paste'}" onclick="setCsvMode(${jsArg(it.id)}, 'paste')">${svgIcon('spreadsheet', 12)}<span>Paste CSV</span></button>
     </div>
     ${templateBtn}
   </div>`;
@@ -1797,11 +1881,11 @@ function renderImportControls(it, st, curVals) {
         <label for="csvt_${cid}">CSV Content${it.columns && it.columns.length ? ` <span class="muted" style="font-weight:400">(Columns: <code>${esc(it.columns.join(','))}</code>)</span>` : ''}</label>
         <textarea id="csvt_${cid}" name="csv_text" rows="5" placeholder="${esc((it.columns && it.columns.length ? it.columns.join(',') + '\n' : 'name,email\n'))}" oninput="onCsvPaste(${jsArg(it.id)}, this.value)">${esc(st.csvText || '')}</textarea>
       </div>`
-    : `<div class="csv-drop" id="csvd_${cid}" onclick="document.getElementById(${jsArg('csvf_' + cid)}).click()" ondragover="event.preventDefault();this.classList.add('dragover')" ondragleave="this.classList.remove('dragover')" ondrop="onCsvDrop(event, ${jsArg(it.id)})">
-        <input type="file" id="csvf_${cid}" name="csv_file" accept=".csv,text/csv,text/plain" style="display:none" onchange="onCsvFilePick(${jsArg(it.id)}, this.files)">
-        <div class="csv-drop-title">${svgIcon('upload', 16)}<span>${st.csvFileName ? esc(st.csvFileName) : 'Drop a .csv file here or click to browse'}</span></div>
-        <div class="csv-drop-sub">${it.columns && it.columns.length ? 'Expected columns: ' + esc(it.columns.join(', ')) : 'UTF-8 CSV with header row'}</div>
-      </div>`;
+    : `<label class="csv-drop" id="csvd_${cid}" ondragover="event.preventDefault();this.classList.add('dragover')" ondragleave="this.classList.remove('dragover')" ondrop="onCsvDrop(event, ${jsArg(it.id)})">
+        <input type="file" id="csvf_${cid}" name="csv_file" class="sr-only" accept=".csv,text/csv,text/plain" onchange="onCsvFilePick(${jsArg(it.id)}, this.files)">
+        <span class="csv-drop-title">${svgIcon('upload', 16)}<span>${st.csvFileName ? esc(st.csvFileName) : 'Drop a .csv file here or click to browse'}</span></span>
+        <span class="csv-drop-sub">${it.columns && it.columns.length ? 'Expected columns: ' + esc(it.columns.join(', ')) : 'UTF-8 CSV with header row'}</span>
+      </label>`;
 
   const btnCls = it.danger ? 'btn danger' : 'btn';
   return `<form novalidate class="pad" style="border-bottom:${st.result !== undefined || st.error ? '1px solid var(--border)' : 'none'}" onsubmit="event.preventDefault(); requestExecute(${jsArg(it.id)})">
@@ -1810,7 +1894,7 @@ function renderImportControls(it, st, curVals) {
     ${previewHtml}
     ${extraParams.length > 0 ? `<div class="form-grid">${extraParams.map(p => renderInputControl(it, p, curVals[p.name], st.fieldErrors[p.name])).join('')}</div>` : ''}
     <div class="row">
-      <button type="submit" class="${btnCls}" ${st.loading ? 'disabled' : ''}>${svgIcon('upload', 13)}<span>${st.loading ? 'Importing...' : esc(it.submitLabel)}</span></button>
+      <button type="submit" id="run_${cssId(it.id)}" class="${btnCls}" aria-disabled="${!!st.loading}">${svgIcon('upload', 13)}<span>${st.loading ? 'Importing...' : esc(it.submitLabel)}</span></button>
       ${it.source ? `<span class="muted" style="font-size:11px">Source: <code>${esc(it.source)}</code></span>` : ''}
     </div>
     ${st.confirmPending ? `<div class="confirm-bar">
@@ -1866,11 +1950,7 @@ function onCsvPaste(id, text) {
   st.csvFile = null;
   st.csvFileName = '';
   st.csvPreview = text.trim() ? parseCsv(text) : null;
-  if (it) {
-    renderItemCard(it);
-    const el = document.getElementById(`csvt_${cssId(id)}`);
-    if (el) { el.focus(); el.setSelectionRange(text.length, text.length); }
-  }
+  if (it) renderItemCard(it);
 }
 window.onCsvPaste = onCsvPaste;
 
@@ -1892,7 +1972,7 @@ function renderItemCard(it) {
   if (!wrap) return;
   const st = stOf(it.id);
   const focused = activeSub === 'item:' + it.id;
-  const isReadType = ['table', 'stats', 'log', 'detail', 'chart'].includes(it.type);
+  const isReadType = READ_TYPES.includes(it.type);
 
   const curVals = {};
   for (const p of (it.params || [])) {
@@ -1912,7 +1992,7 @@ function renderItemCard(it) {
     ? `<button class="btn sec sm" onclick="toggleRaw(${jsArg(it.id)})">${st.rawOpen ? 'View Rendered' : 'Raw JSON'}</button>`
     : '';
   const reloadBtn = isReadType
-    ? `<button class="btn sec sm" onclick="executeItem(${jsArg(it.id)}, true)" ${st.loading ? 'disabled' : ''}>${svgIcon('refresh', 12)}<span>${st.loading ? 'Loading...' : 'Refresh'}</span></button>`
+    ? `<button class="btn sec sm" onclick="executeItem(${jsArg(it.id)}, true)" aria-disabled="${!!st.loading}">${svgIcon('refresh', 12)}<span>${st.loading ? 'Loading...' : 'Refresh'}</span></button>`
     : '';
 
   let controlsHtml = '';
@@ -1921,14 +2001,14 @@ function renderItemCard(it) {
   } else if (isReadType && (it.params || []).length > 0) {
     controlsHtml = `<form novalidate class="filter-bar" onsubmit="event.preventDefault(); executeItem(${jsArg(it.id)}, true)">
       ${it.params.map(p => renderInputControl(it, p, curVals[p.name], st.fieldErrors[p.name])).join('')}
-      <button type="submit" class="btn" ${st.loading ? 'disabled' : ''}>${st.loading ? 'Running...' : esc(it.submitLabel)}</button>
+      <button type="submit" id="run_${cssId(it.id)}" class="btn" aria-disabled="${!!st.loading}">${st.loading ? 'Running...' : esc(it.submitLabel)}</button>
     </form>`;
   } else if (!isReadType) {
     const btnCls = it.danger ? 'btn danger' : 'btn';
     controlsHtml = `<form novalidate class="pad" style="border-bottom:${st.result !== undefined || st.error ? '1px solid var(--border)' : 'none'}" onsubmit="event.preventDefault(); requestExecute(${jsArg(it.id)})">
       ${(it.params || []).length > 0 ? `<div class="form-grid">${it.params.map(p => renderInputControl(it, p, curVals[p.name], st.fieldErrors[p.name])).join('')}</div>` : ''}
       <div class="row">
-        <button type="submit" class="${btnCls}" ${st.loading ? 'disabled' : ''}>${st.loading ? 'Running...' : esc(it.submitLabel)}</button>
+        <button type="submit" id="run_${cssId(it.id)}" class="${btnCls}" aria-disabled="${!!st.loading}">${st.loading ? 'Running...' : esc(it.submitLabel)}</button>
         ${it.source ? `<span class="muted" style="font-size:11px">Source: <code>${esc(it.source)}</code></span>` : ''}
       </div>
       ${st.confirmPending ? `<div class="confirm-bar">
@@ -1956,11 +2036,11 @@ function renderItemCard(it) {
     bodyHtml = `<div class="pad muted">Fill the parameters above and click <strong>${esc(it.submitLabel)}</strong>.</div>`;
   }
 
-  wrap.innerHTML = `<div class="card ${it.danger ? 'danger-card' : ''}">
+  redraw(wrap, `<div class="card ${it.danger ? 'danger-card' : ''}">
     <div class="card-head">
       <div class="card-title">
         ${itemIcon(it, 15)}
-        <span>${esc(it.title)}</span>
+        <span role="heading" aria-level="2" tabindex="-1">${esc(it.title)}</span>
         <span class="badge ${typeBadgeClass(it.type)}">${esc(it.type)}</span>
         ${transportBadge(it)}
         ${it.ability ? `<span class="badge b-warn">auth: ${esc(it.ability)}</span>` : ''}
@@ -1970,16 +2050,18 @@ function renderItemCard(it) {
     ${it.description ? `<div class="card-desc">${esc(it.description)}</div>` : ''}
     ${controlsHtml}
     ${bodyHtml}
-  </div>`;
+  </div>`, '[role="heading"]');
 }
 
 function requestExecute(id) {
   const it = (schema.items || []).find(x => x.id === id);
   if (!it) return;
   const st = stOf(id);
+  if (st.loading) return;
   if (it.confirm && !st.confirmPending) {
     st.confirmPending = true;
     renderItemCard(it);
+    say(it.confirm);
     return;
   }
   st.confirmPending = false;
@@ -1997,7 +2079,10 @@ window.confirmExecute = confirmExecute;
 function cancelConfirm(id) {
   const it = (schema.items || []).find(x => x.id === id);
   stOf(id).confirmPending = false;
-  if (it) renderItemCard(it);
+  if (!it) return;
+  renderItemCard(it);
+  const button = document.getElementById('run_' + cssId(id));
+  if (button) button.focus();
 }
 window.cancelConfirm = cancelConfirm;
 
@@ -2013,7 +2098,7 @@ async function executeItem(id, userTriggered) {
   const it = (schema.items || []).find(x => x.id === id);
   if (!it) return;
   const st = stOf(id);
-  if (st.loading && ['form', 'action', 'import'].includes(it.type)) return; // a second click doesn't do it twice
+  if (st.loading && (userTriggered || !READ_TYPES.includes(it.type))) return; // a second click doesn't do it twice
 
   let vals = {}, files = {};
   try {
@@ -2022,9 +2107,11 @@ async function executeItem(id, userTriggered) {
     st.error = 'Invalid input: ' + e.message;
     st.ok = false;
     renderItemCard(it);
+    if (userTriggered) say(st.error);
     return;
   }
 
+  const run = ++st.run;
   st.loading = true;
   st.error = null;
   st.fieldErrors = {};
@@ -2034,10 +2121,12 @@ async function executeItem(id, userTriggered) {
   try {
     let status = 200, ok = true, payload = null;
     if (it.kind === 'endpoint') {
-      let url = it.path;
+      let url = pageUrl(it.path);
+      if (!url) throw new Error('This is no address of a page or an endpoint: ' + it.path);
       const usedPath = new Set();
       for (const ph of (it.placeholders || [])) {
         usedPath.add(ph);
+        if (['.', '..'].includes(String(vals[ph]))) throw new Error(`"${vals[ph]}" can't be in an address: it would be another one.`);
         url = url.replace('{' + ph + '}', encodeURIComponent(vals[ph] ?? ''));
       }
       const rest = {};
@@ -2084,6 +2173,7 @@ async function executeItem(id, userTriggered) {
       payload = ok ? res.data.result : res.data;
     }
 
+    if (run !== st.run) return; // it was asked for again meanwhile, and that answer counts
     st.durationMs = Number((performance.now() - t0).toFixed(1));
     st.status = status;
     st.ok = ok;
@@ -2106,13 +2196,17 @@ async function executeItem(id, userTriggered) {
       }
     }
   } catch (e) {
+    if (run !== st.run) return;
     st.durationMs = Number((performance.now() - t0).toFixed(1));
     st.ok = false;
     st.status = 0;
     st.error = e.message;
   } finally {
-    st.loading = false;
-    renderItemCard(it);
+    if (run === st.run) {
+      st.loading = false;
+      renderItemCard(it);
+      if (userTriggered) say(st.error ? `${it.title}: ${st.error}` : READ_TYPES.includes(it.type) ? `${it.title}: loaded` : `${it.title} ${it.type === 'import' ? 'completed' : 'succeeded'}`);
+    }
   }
 }
 window.executeItem = executeItem;
@@ -2256,7 +2350,7 @@ function renderTable(it, st, isLog = false) {
       <table>
         <thead><tr>${cols.map(c => {
           const arrow = st.sortCol === c ? svgIcon(st.sortDir === 'asc' ? 'chevron-up' : 'chevron-down', 12) : '';
-          return `<th class="sortable" onclick="tableSort(${jsArg(it.id)}, ${jsArg(c)})"><span>${esc(humanize(c))}</span> ${arrow}</th>`;
+          return `<th aria-sort="${st.sortCol !== c ? 'none' : st.sortDir === 'desc' ? 'descending' : 'ascending'}"><button type="button" class="th-btn" onclick="tableSort(${jsArg(it.id)}, ${jsArg(c)})"><span>${esc(humanize(c))}</span>${arrow}</button></th>`;
         }).join('')}</tr></thead>
         <tbody>${slice.map(r => `<tr>${cols.map(c => `<td>${formatCell(r?.[c])}</td>`).join('')}</tr>`).join('')}</tbody>
       </table>
@@ -2264,8 +2358,8 @@ function renderTable(it, st, isLog = false) {
     ${totalPages > 1 ? `<div class="pager">
       <span>Page ${page} of ${totalPages}</span>
       <div class="row">
-        <button class="btn sec sm" ${page <= 1 ? 'disabled' : ''} onclick="tablePage(${jsArg(it.id)}, ${page - 1})">${svgIcon('arrow-left', 12)}<span>Prev</span></button>
-        <button class="btn sec sm" ${page >= totalPages ? 'disabled' : ''} onclick="tablePage(${jsArg(it.id)}, ${page + 1})"><span>Next</span>${svgIcon('arrow-right', 12)}</button>
+        <button class="btn sec sm" id="prev_${cssId(it.id)}" ${page <= 1 ? 'disabled' : ''} onclick="tablePage(${jsArg(it.id)}, ${page - 1})">${svgIcon('arrow-left', 12)}<span>Prev</span></button>
+        <button class="btn sec sm" id="next_${cssId(it.id)}" ${page >= totalPages ? 'disabled' : ''} onclick="tablePage(${jsArg(it.id)}, ${page + 1})"><span>Next</span>${svgIcon('arrow-right', 12)}</button>
       </div>
     </div>` : ''}`;
 }
@@ -2275,11 +2369,7 @@ function tableSearch(id, val) {
   const st = stOf(id);
   st.search = val;
   st.page = 1;
-  if (it) {
-    renderItemCard(it);
-    const el = document.getElementById(`tbls_${cssId(id)}`);
-    if (el) { el.focus(); el.setSelectionRange(val.length, val.length); }
-  }
+  if (it) renderItemCard(it);
 }
 window.tableSearch = tableSearch;
 
@@ -2296,6 +2386,7 @@ function tablePage(id, page) {
   const it = (schema.items || []).find(x => x.id === id);
   stOf(id).page = page;
   if (it) renderItemCard(it);
+  say('Page ' + stOf(id).page);
 }
 window.tablePage = tablePage;
 
@@ -2386,8 +2477,8 @@ function renderTypedResult(it, st) {
 async function boot(readHash = true) {
   const res = await adminApi('schema');
   if (!res.ok) {
-    document.getElementById('admin-main').innerHTML = errorBanner('Failed to load the Admin schema: ' + res.data.error)
-      + `<button class="btn sec" onclick="boot(!schema)">${svgIcon('refresh', 13)}<span>Try again</span></button>`;
+    setMain(errorBanner('Failed to load the Admin schema: ' + res.data.error)
+      + `<button class="btn sec" onclick="boot(!schema)">${svgIcon('refresh', 13)}<span>Try again</span></button>`);
     return;
   }
   schema = res.data;

@@ -110,12 +110,15 @@
 </main>
 <script>
 const BASE = __BASE_JSON__;
+// Only a page of this site or an http(s) address may become a link or a location. One with a control character may not:
+// browsers leave tabs and newlines out, and what is left can be another site ("/<tab>/other.example")
+const pageUrl = u => /^(https?:\/\/|\/(?![\/\\]))[^\x00-\x1f\x7f]*$/i.test(String(u ?? '')) ? String(u) : '';
 // From the server: {studioUrl: string|null, devAccounts: [{id, name, email, role}]} (accounts only on localhost in dev)
 const LOGIN = __LOGIN_JSON__;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const EXT_SVG = '<svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
 const SHIELD_SVG = '<svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
-if (/^(https?:\/\/|\/(?![\/\\]))/i.test(LOGIN.studioUrl || '')) { // a page of this site or an http(s) address
+if (pageUrl(LOGIN.studioUrl)) {
   document.getElementById('toggle-theme').insertAdjacentHTML('beforebegin', '<a class="pill" href="' + esc(LOGIN.studioUrl) + '"><span>Studio</span>' + EXT_SVG + '</a>\n    ');
 }
 if ((LOGIN.devAccounts || []).length) {
@@ -187,7 +190,7 @@ document.getElementById('admin-login-form').onsubmit = async (e) => {
       errEl.classList.add('show');
       return;
     }
-    window.location.href = BASE;
+    window.location.href = pageUrl(BASE) || '/';
   } catch (err) {
     errEl.textContent = err.message || 'Network error while signing in.';
     errEl.classList.add('show');
@@ -214,7 +217,7 @@ document.querySelectorAll('[data-dev-id]').forEach(btn => {
         errEl.classList.add('show');
         return;
       }
-      window.location.href = BASE;
+      window.location.href = pageUrl(BASE) || '/';
     } catch (err) {
       errEl.textContent = err.message || 'Network error while signing in.';
       errEl.classList.add('show');
