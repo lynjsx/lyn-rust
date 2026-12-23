@@ -670,6 +670,10 @@ mod tests {
     /// A page is made also when Redis is down, and the next ones don't wait for it either.
     #[test]
     fn a_page_without_a_number() {
+        // (in memory there always is one)
+        let memory = LiveHub::new();
+        let one = memory.publish("orders", Json::Null);
+        assert!(one > 0 && memory.newest_for_page() == one);
         use crate::cache::redis::stand_in::{server, text};
         let asked = Arc::new(AtomicU64::new(0));
         let (n, says) = (asked.clone(), Arc::new(RwLock::new("-LOADING it isn't ready\r\n".to_string())));

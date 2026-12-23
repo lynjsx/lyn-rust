@@ -228,11 +228,6 @@ impl UiKit {
             .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 
-    /// The folder for components: `"components"` in lyn.json.
-    pub fn folder(project_dir: &Path) -> PathBuf {
-        project_dir.join(LynConfig::load(project_dir).components)
-    }
-
     /// Where a component goes in a project: the file that it has there with either extension, else a new one with the
     /// project's.
     pub fn place(project_dir: &Path, name: &str) -> PathBuf {

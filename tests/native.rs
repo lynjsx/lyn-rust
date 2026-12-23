@@ -260,7 +260,7 @@ fn an_error_names_its_line() {
     let mut said = Vec::new();
     for (n, file, at, what) in [
         (11, page, "off(at, 11)", outside(11)), (12, page, "off(at, 12)", "no entry found for key".into()), (22, page, "let sum: i64", "attempt to add with overflow".into()), (13, page, "nothing is left of 13", "nothing is left of 13".into()),
-        (14, page, "stock_of(at, 14)", "no stock of 14".into()), (15, page, "off(at, 15)", outside(15)), (17, page, "off(at, 17)", outside(17)), (18, page, "the eighteenth", outside(18)),
+        (14, page, "stock_of(at, 14)", "no stock of 14".into()), (15, page, "off(at, 15)", outside(15)), (17, page, "off(at, 17)", outside(17)), (18, page, "the eighteenth", outside(18)), (24, page, "off(at, 24)", outside(24)),
         (21, page, "off(at, 21)", outside(21)), (20, own, "at == 20", outside(20)),
     ] {
         let place = place(file, at);
@@ -293,6 +293,11 @@ fn an_error_names_its_line() {
         assert_eq!(s.ask("GET", &path, PROXIED, "").2, r#"{"error":"Internal Server Error"}"#);
         said.push(format!("[lyn] {log}{what} ({place})"));
     }
+    // The Console says it too when it runs an endpoint
+    let run = |at: i64| s.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"id":"endpoint:GET:/api/admin/breaks","args":{{"at":{at}}}}}"#));
+    let (failed, ran, at) = (run(51), run(1), place(page, "stock_of(at, 51)"));
+    assert!(failed.0 == 500 && failed.2.contains(&format!(r#""error":"no stock of 51 ({at})""#)) && ran.0 == 200, "{failed:?} {ran:?}");
+    said.push(format!("[lyn] an endpoint failed: no stock of 51 ({at})"));
     assert_eq!((s.get("/breaks").0, s.rpc("break_call", "[1]", &[]).1, s.rpc("break_number", "[1]", &[]).1), (200, r#"{"ok":true,"result":33}"#.into(), r#"{"ok":true,"result":33}"#.into()));
     drop(s);
     let text = std::fs::read_to_string(&log).unwrap();

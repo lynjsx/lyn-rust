@@ -43,6 +43,11 @@ pub fn Count(at: i64) -> Node {
             {if n > 0 {
                 <b>{list[off(at, 19)]}</b>
             }}
+            {if n < 1 {
+                <i>{if list[off(at, 24)] == 1 {
+                    <u>shown</u>
+                }}</i>
+            }}
             {if n > 1 {
                 <i>{if list[off(at, 23)] == 1 {
                     <u>one</u>
@@ -93,6 +98,12 @@ pub fn break_call(at: i64) -> Result<i64, RpcError> {
 
 pub fn break_number(at: i64) -> Result<i64, Box<dyn std::error::Error>> {
     number(at, 33)
+}
+
+#[admin]
+#[route("GET", "/api/admin/breaks")]
+pub fn break_report(at: i64) -> Result<i64, RpcError> {
+    Ok(stock_of(at, 51)?)
 }
 
 #[route("GET", "/api/breaks")]
