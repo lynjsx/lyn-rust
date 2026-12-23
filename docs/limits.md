@@ -41,7 +41,7 @@ What version 0.4.1 doesn't do, or does differently than you may expect.
 
 ## Database
 
-- SQLite only. One connection, so queries run one after another: a slow one, also one typed into [Studio](studio.md), makes every request wait that needs the database.
+- SQLite only. One connection, so queries run one after another: a slow one, also one typed into [Studio](studio.md), makes every request wait that needs the database. Studio stops one after ten seconds.
 - The builder has no subqueries. Migrations are SQL files.
 
 ## Users, jobs, mail

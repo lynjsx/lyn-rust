@@ -263,6 +263,7 @@ struct InnerDb {
     query_log: Vec<QueryLogEntry>,
     told: Told,
     /// Changes with each write to the tables of roles and permissions, and with what could have undone one
+    #[cfg(feature = "sqlite")]
     access: u64,
 }
 

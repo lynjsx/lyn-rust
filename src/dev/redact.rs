@@ -357,6 +357,9 @@ mod tests {
         }
         assert_eq!(none.redact("state=%7B%22apiKey%22%3A%22hunter2%22%7D"), format!("state={MASK}"));
         assert_eq!(none.redact("next=%2Freset%3Ftoken%3Dhunter2%FF&a=1"), format!("next={MASK}&a=1"), "what isn't text");
+        // More often than anybody encodes one: what it says isn't looked for any further
+        let deep = |times: usize| (0..times).fold("a b".to_string(), |s, _| crate::native::rt::url_encode(&s));
+        assert_eq!((none.redact_value(&deep(4)), none.redact_value(&deep(5))), (deep(4), MASK.into()));
         for same in ["/login?next=%2Fshop%3Fpage%3D2%26q%3D100%2525", "/a?x=50%&y=%zz&z=%2", "a: 7%, b=100%25", "q=caf%C3%A9"] {
             assert_eq!((none.redact(same), none.redact_value(same)), (same.into(), same.into()));
         }
@@ -384,6 +387,8 @@ mod tests {
         for form in [secret.to_string(), crate::native::rt::url_encode(secret), crate::native::rt::url_encode(secret).replace("%20", "+"), Json::from(secret).to_json_string().trim_matches('"').to_string(), crate::core::escape_html(secret)] {
             assert_eq!(s.forget(&format!("no {form}, or {form}")), format!("no {MASK}, or {MASK}"), "{form}");
         }
+        s.collect(&Json::from("came later"), "password");
+        assert_eq!(s.forget("came later, in there"), format!("{MASK}, {MASK}"));
         assert_eq!(s.forget("in there, far down, 12345, 123, 7, Ann, true"), format!("{MASK}, {MASK}, {MASK}, 123, 7, Ann, true"), "short ones are in every text");
         assert!(s.has(&Json::from("123")) && s.has(&Json::Int(12345)) && s.has(&Json::from("$2b$12$x")) && !s.has(&Json::Int(7)) && !s.has(&Json::from("")) && !s.has(&Json::array()));
     }

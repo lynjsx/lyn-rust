@@ -193,7 +193,7 @@ s.admin_login(|name, password| {                        // the Console's sign-in
 With `admin_login` and with an account, the Console's functions and endpoints run for that user, or for the one who is signed in to the app in the same browser. Signing in to the
 Console signs nobody in to the app; signing out ends both.
 
-In development, the sign-in page lists the administrators' accounts of `s.open_auth()`, for signing in with one click and without a password. Production has no such list, and refuses the call behind it. As it asks for no password, it is only for you, at this computer:
+In development, the sign-in page lists up to 50 administrators' accounts of `s.open_auth()`, for signing in with one click and without a password. Production has no such list, and refuses the call behind it. As it asks for no password, it is only for you, at this computer:
 
 - The address in the browser has to be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. A name in `LYN_ADMIN_HOSTS` doesn't count, since it may be a tunnel's: the sign-in page then says to open it at `localhost`.
 - It is off once `LYN_ADMIN_PASSWORD` (or its hash), `s.admin_ability(...)`, `s.admin_login(...)` or `s.admins(...)` says who may come in: sign in with that instead. Whoever came in with a click before is asked too.

@@ -76,7 +76,33 @@ impl People {
         if let Some(a) = &self.auth {
             return Ok(none_without_table(a.all_users())?.into_iter().take(limit).map(|u| self.of_account(u)).collect());
         }
-        self.db.as_ref().map_or(Ok(Vec::new()), |db| self.of_table(db, None, limit))
+        self.db.as_ref().map_or(Ok(Vec::new()), |db| self.of_table(db, "id", &format!("ORDER BY id LIMIT {}", limit.min(1000)), &[]))
+    }
+
+    /// The account with this address, wherever it is among all.
+    pub(crate) fn by_email(&self, email: &str) -> Result<Option<Person>, String> {
+        if self.list.is_none() {
+            if let Some(a) = &self.auth {
+                return Ok(none_without_table(a.of_email(email))?.map(|u| self.of_account(u)));
+            }
+            if let Some(db) = &self.db {
+                return Ok(self.of_table(db, "email", "WHERE lower(email) = lower(?) ORDER BY id LIMIT 1", &[email.into()])?.pop());
+            }
+        }
+        Ok(self.list(usize::MAX)?.into_iter().find(|p| p.email.eq_ignore_ascii_case(email)))
+    }
+
+    /// Accounts that may have one of these roles, also behind the first thousand: `list` ends there.
+    pub(crate) fn with_role(&self, roles: &[&str]) -> Result<Vec<Person>, String> {
+        if self.list.is_some() {
+            return self.list(usize::MAX);
+        }
+        if let Some(a) = &self.auth {
+            return Ok(none_without_table(a.with_role(roles))?.into_iter().map(|u| self.of_account(u)).collect());
+        }
+        let args: Vec<SqlValue> = roles.iter().map(|r| (*r).into()).collect();
+        let which = format!("WHERE {} ORDER BY id LIMIT 1000", vec!["instr(lower(role), ?) > 0"; roles.len()].join(" OR "));
+        self.db.as_ref().map_or(Ok(Vec::new()), |db| self.of_table(db, "role", &which, &args))
     }
 
     pub(crate) fn look_up(&self, id: &str) -> Result<Option<Person>, String> {
@@ -85,7 +111,7 @@ impl People {
                 return Ok(none_without_table(a.look_up(id))?.map(|u| self.of_account(u)));
             }
             if let Some(db) = &self.db {
-                return Ok(self.of_table(db, Some(id), 1)?.pop());
+                return Ok(self.of_table(db, "id", "WHERE CAST(id AS TEXT) = ? LIMIT 1", &[id.into()])?.pop());
             }
         }
         Ok(self.list(usize::MAX)?.into_iter().find(|p| p.id == id))
@@ -100,20 +126,19 @@ impl People {
         self.list.is_some() || self.auth.is_some()
     }
 
-    /// The rows of a table `users`, with the columns of these that it has.
-    fn of_table(&self, db: &Connection, id: Option<&str>, limit: usize) -> Result<Vec<Person>, String> {
+    /// Rows of a table `users`, with the columns of these that it has; none when it hasn't the one that `which` is about.
+    fn of_table(&self, db: &Connection, about: &str, which: &str, args: &[SqlValue]) -> Result<Vec<Person>, String> {
         if !db.list_tables()?.iter().any(|t| t == "users") {
             return Ok(Vec::new());
         }
         let columns = db.columns("users")?;
         let has = |c: &&str| columns.iter().any(|x| x.get("name").and_then(Json::as_str) == Some(c));
-        if !has(&"id") {
+        if !has(&"id") || !has(&about) {
             return Ok(Vec::new());
         }
         let cols: Vec<&str> = ["id", "name", "email", "role"].into_iter().filter(has).collect();
-        let sql = format!("SELECT {} FROM users{} ORDER BY id LIMIT {}", cols.join(", "), if id.is_some() { " WHERE CAST(id AS TEXT) = ?" } else { "" }, limit.min(1000));
-        let args: Vec<SqlValue> = id.map(SqlValue::from).into_iter().collect();
-        Ok(db.query(&sql, &args)?.iter().map(|r| {
+        let sql = format!("SELECT {} FROM users {}", cols.join(", "), which);
+        Ok(db.query(&sql, args)?.iter().map(|r| {
             let text = |k: &str| r.get(k).map(|v| v.to_json().to_string_value()).unwrap_or_default();
             Person { id: text("id"), name: text("name"), email: text("email"), role: self.roles(&text("id"), &text("role")) }
         }).collect())

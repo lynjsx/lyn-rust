@@ -325,6 +325,14 @@ impl AuthManager {
         self.users.all()
     }
 
+    pub(crate) fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        self.users.with_role(roles)
+    }
+
+    pub(crate) fn of_email(&self, email: &str) -> Result<Option<AuthUser>, String> {
+        self.users.find_by_email(email)
+    }
+
     pub fn define_gate(
         &self,
         ability: impl Into<String>,

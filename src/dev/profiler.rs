@@ -451,6 +451,8 @@ mod tests {
         assert_eq!(whole("application/json", r#"{"n":1,"password":"hun"#), format!(r#""{{\"n\":1,\"password\":\"{MASK}""#));
         assert_eq!(whole("application/json", "7"), "\"7\"");
         assert_eq!(whole("", r#"{"password":"hunter2","n":9007199254740993}"#), format!(r#"{{"password":"{MASK}","n":9007199254740993}}"#));
+        let address = crate::native::rt::url_encode("/reset?token=hunter2");
+        assert_eq!(whole("application/json", &format!(r#"{{"next":["{address}"],"n":"a%20b"}}"#)), format!(r#"{{"next":["{MASK}"],"n":"a%20b"}}"#), "a value that is an encoded address");
         assert_eq!(whole("multipart/form-data; boundary=x", "--x"), r#""multipart, 3 bytes""#);
         let many = Json::Object((0..150).map(|i| (format!("k{i}"), Json::Int(i))).collect());
         let none = Secrets::default();

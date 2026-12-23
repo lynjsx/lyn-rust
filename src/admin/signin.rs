@@ -247,7 +247,27 @@ impl AdminPanel {
     /// Up to 50 accounts whose role is an administrator's, for signing in with one click in development.
     pub(super) fn administrators(&self) -> Result<Vec<Person>, String> {
         let people = self.people.read().held().clone();
-        Ok(people.list(1000)?.into_iter().filter(|p| self.is_administrator(&p.id, &p.role)).take(50).collect())
+        let first = people.list(1000)?;
+        let all_seen = first.len() < 1000;
+        let mut found: Vec<Person> = first.into_iter().filter(|p| self.is_administrator(&p.id, &p.role)).take(50).collect();
+        if all_seen || found.len() == 50 {
+            return Ok(found);
+        }
+        // Behind the first thousand: who has such a role with their account, and who got it, or the permission `*`, in here
+        let mut more = people.with_role(&ADMIN_ROLES)?;
+        let permissions = self.permissions.read().held().clone();
+        for id in permissions.known_users() {
+            let roles: Vec<String> = permissions.roles_for(&id).into_iter().map(|r| r.slug).collect();
+            if self.is_administrator(&id, &roles.join(",")) {
+                more.extend(people.look_up(&id)?);
+            }
+        }
+        for p in more {
+            if found.len() < 50 && found.iter().all(|f| f.id != p.id) && self.is_administrator(&p.id, &p.role) {
+                found.push(p);
+            }
+        }
+        Ok(found)
     }
 
     /// Having an account of the app isn't being an admin of it.

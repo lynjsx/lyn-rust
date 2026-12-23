@@ -41,6 +41,7 @@ impl Said {
 }
 
 /// The tests that write the .env of tests/accounts_app, one at a time; and those that serve examples/site.
+#[cfg(feature = "sqlite")]
 static ACCOUNTS: Mutex<()> = Mutex::new(());
 static SITE: Mutex<()> = Mutex::new(());
 

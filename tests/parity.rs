@@ -284,7 +284,9 @@ fn an_app_that_cant_be_run_or_built() {
     assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with("postgres")));
     std::fs::write(dir.join(".env"), "DB_PATH=sqlite:data/shop.sqlite\n").unwrap();
     let (code, says) = said(&["migrate"]);
-    assert!(code == 0 && dir.join("data/shop.sqlite").is_file(), "{says}");
+    if cfg!(feature = "sqlite") {
+        assert!(code == 0 && dir.join("data/shop.sqlite").is_file(), "{says}");
+    }
 }
 
 /// Files of a Windows editor: the same app, and the same places in what is said about it.

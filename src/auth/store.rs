@@ -18,6 +18,11 @@ pub trait UserStore: Send + Sync {
     fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, String>;
     /// The first thousand, by id.
     fn all(&self) -> Result<Vec<AuthUser>, String>;
+    /// Up to a thousand with one of these roles (in small letters), whatever their place among all. A store of your own that
+    /// has more than a thousand users should ask for them itself: this one looks through the first thousand.
+    fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        Ok(self.all()?.into_iter().filter(|u| has_role(u, roles)).collect())
+    }
     /// Adds a user with an id of the store's choice. An error when there is one with this address.
     fn add(&self, user: AuthUser) -> Result<AuthUser, String>;
     /// Adds a user, or changes the one that has the id.
@@ -37,6 +42,10 @@ pub trait SessionStore: Send + Sync {
     fn remove_user(&self, user_id: &str, keep: Option<&str>) -> Result<(), String>;
 }
 
+fn has_role(u: &AuthUser, roles: &[&str]) -> bool {
+    u.roles.iter().any(|r| roles.contains(&r.trim().to_ascii_lowercase().as_str()))
+}
+
 pub(super) const TAKEN: &str = "There is an account with this address already";
 
 #[derive(Default)]
@@ -51,6 +60,9 @@ impl UserStore for MemoryUsers {
     }
     fn all(&self) -> Result<Vec<AuthUser>, String> {
         Ok(self.0.read().held().values().take(1000).cloned().collect())
+    }
+    fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        Ok(self.0.read().held().values().filter(|u| has_role(u, roles)).take(1000).cloned().collect())
     }
     fn add(&self, mut user: AuthUser) -> Result<AuthUser, String> {
         let mut all = self.0.write().held();
@@ -258,6 +270,13 @@ impl UserStore for DatabaseUsers {
     }
     fn all(&self) -> Result<Vec<AuthUser>, String> {
         self.select("ORDER BY id LIMIT 1000", &[])
+    }
+    fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        if !self.has_roles || roles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args: Vec<SqlValue> = roles.iter().map(|r| Json::from(*r).to_json_string().into()).collect();
+        self.select(&format!("WHERE {} ORDER BY id LIMIT 1000", vec!["instr(lower(roles), ?) > 0"; roles.len()].join(" OR ")), &args)
     }
     fn add(&self, mut user: AuthUser) -> Result<AuthUser, String> {
         self.db.transaction(true, |db| {

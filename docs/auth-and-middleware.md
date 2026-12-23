@@ -198,7 +198,7 @@ if s.production {
 }
 ```
 
-It needs the columns `id`, `email`, `name` and `password_hash`; others are yours. For users that are somewhere else, write an `impl UserStore`, and an `impl SessionStore` for sessions.
+It needs the columns `id`, `email`, `name` and `password_hash`; others are yours. For users that are somewhere else, write an `impl UserStore`, and an `impl SessionStore` for sessions. Give a `UserStore` with more than a thousand users its own `with_role`: without it, the Admin Console's sign-in with one click looks for administrators among the first thousand only.
 `AuthManager::new(secret, production)?` keeps both in memory, for tests: `create_user_with_password(id, email, name, password, roles)` adds its users.
 
 Passwords are hashed with PBKDF2-HMAC-SHA256 in 600,000 rounds. That takes about half a second, and with `lynrs serve` a little more. For tests,

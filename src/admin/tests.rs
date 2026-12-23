@@ -431,6 +431,14 @@ fn sessions_of_the_database() {
     let token = cookie.split_once('=').unwrap().1;
     let kept = db.query("SELECT id, data FROM _lyn_admin_sessions", &[]).unwrap();
     assert!(kept.len() == 1 && !format!("{:?}", kept).contains(token) && !format!("{:?}", kept).contains("sesame"), "neither the token nor the password is there");
+    // Another password, or another name for it, ends what the old one opened
+    for (password, name) in [("another one", None), ("open sesame", Some("root"))] {
+        let other = AdminPanel::new(AdminOptions { admin_password: Some(password.into()), ..Default::default() });
+        other.own.write().held().name = name.map(String::from);
+        other.use_database(&db);
+        assert_eq!(with_cookie(&other, &cookie), 401, "{password} {name:?}");
+    }
+    let (_, cookie) = sign_in(&one, "admin", "open sesame");
     // Its time is up
     db.exec("UPDATE _lyn_admin_sessions SET expires_at = 5").unwrap();
     assert_eq!((with_cookie(&two, &cookie), db.query("SELECT id FROM _lyn_admin_sessions", &[]).unwrap().len()), (401, 0));
@@ -615,6 +623,61 @@ fn as_many_accounts_as_the_page_has() {
     assert_eq!(all.iter().filter(|a| pick(&a.id) == 200).count(), 50);
     let others: Vec<String> = (0..70).map(|i| format!("{i:03}")).filter(|id| all.iter().all(|a| a.id != *id)).collect();
     assert!(others.len() == 20 && others.iter().all(|id| pick(id) == 403));
+}
+
+/// An administrator is found behind more than a thousand customers too, wherever the app has its accounts and their roles.
+#[test]
+fn administrators_behind_a_thousand_customers() {
+    use crate::auth::AuthUser;
+    let ids = |p: &AdminPanel| p.administrators().unwrap().into_iter().map(|a| a.id).collect::<Vec<_>>();
+    let user = |n: usize, role: &str| AuthUser { id: n.to_string(), email: format!("a{n}@example.com"), name: format!("Ann {n}"), password_hash: "x".into(), roles: if role.is_empty() { vec![] } else { vec![role.into()] } };
+    let customers = 10_000..11_050;
+    let with_roles = |auth: &AuthManager| {
+        let p = AdminPanel::new(AdminOptions::default());
+        p.attach_auth(auth.clone(), auth.permissions.clone());
+        assert!(ids(&p).is_empty());
+        auth.add_user(user(20_001, "Owner"));
+        auth.add_user(user(20_002, "shop_owner"));
+        auth.add_user(user(20_003, ""));
+        auth.add_user(user(20_004, ""));
+        let role = auth.permissions.create_role("Everything", "", "").unwrap();
+        auth.permissions.set_role_permissions(role.id, vec!["*".into()]).unwrap();
+        for id in ["20003", "20001", "gone"] {
+            auth.permissions.assign_role_to_user(id, role.id).unwrap();
+        }
+        assert_eq!(ids(&p), ["20001", "20003"]);
+        assert_eq!((post(&p, "dev-login", r#"{"id":"20003"}"#).0, post(&p, "dev-login", r#"{"id":"20002"}"#).0), (200, 403));
+        // One of the first thousand comes first, and nobody twice
+        auth.add_user(user(10_005, "admin"));
+        assert_eq!(ids(&p), ["10005", "20001", "20003"]);
+    };
+    let auth = AuthManager::new("0123456789abcdef0123456789abcdef", false).unwrap();
+    customers.clone().for_each(|n| auth.add_user(user(n, "")));
+    with_roles(&auth);
+    #[cfg(feature = "sqlite")]
+    {
+        use crate::db::Connection;
+        let db = Connection::open_memory().unwrap();
+        let auth = AuthManager::with_database("0123456789abcdef0123456789abcdef", false, &db).unwrap();
+        db.exec("WITH RECURSIVE n(i) AS (SELECT 10000 UNION ALL SELECT i + 1 FROM n WHERE i < 11049) INSERT INTO users (id, email, name, password_hash) SELECT i, 'a' || i || '@example.com', 'Ann', 'x' FROM n").unwrap();
+        with_roles(&auth);
+        // A table of the app's own, without its sign-in
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE users (id INTEGER, email TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100) INSERT INTO users SELECT i, 'a' || i || '@example.com' FROM n").unwrap();
+        let p = AdminPanel::new(AdminOptions::default());
+        p.set_people(People { db: Some(db.clone()), ..Default::default() });
+        assert!(ids(&p).is_empty(), "no column for roles");
+        db.exec("ALTER TABLE users ADD COLUMN role TEXT; UPDATE users SET role = 'Super_Admin' WHERE id = 1090; UPDATE users SET role = 'superXadmin' WHERE id = 1091").unwrap();
+        assert_eq!(ids(&p), ["1090"]);
+        let people = p.people.read().held().clone();
+        assert_eq!((people.by_email("A1095@Example.com").unwrap().map(|u| u.id), people.by_email("a%@example.com").unwrap()), (Some("1095".into()), None));
+    }
+    let p = AdminPanel::new(AdminOptions::default());
+    p.set_users(|| (0..1100).map(|n| ConsoleUser { id: n.to_string(), name: String::new(), email: String::new() }).collect());
+    let permissions = p.permissions.read().held().clone();
+    p.attach_permissions(permissions.clone());
+    permissions.assign_role_to_user("1099", permissions.create_role("Admin", "", "").unwrap().id).unwrap();
+    assert_eq!(ids(&p), ["1099"]);
 }
 
 /// A rule of the app that panics lets nobody in, and is no error of the whole Console.

@@ -506,7 +506,7 @@ impl Studio {
             return Err(no(400, "Specify an account id or email to impersonate"));
         }
         let found = if id.is_empty() {
-            self.people.list(usize::MAX).map(|all| all.into_iter().find(|p| p.email.eq_ignore_ascii_case(&email)))
+            self.people.by_email(&email)
         } else {
             self.people.look_up(&id)
         };

@@ -577,6 +577,10 @@ mod tests {
             ("Transfer-Encoding: identity", chunks(0), 501),
             ("Transfer-Encoding: chunked", "2\r\nabXX0\r\n\r\n".into(), 400),
             ("Transfer-Encoding: chunked", "2\r\nab\n0\r\n\r\n".into(), 400),
+            ("Content-Length: 2\r\ncontent-length: 2", "ab".into(), 400),
+            ("Content-Length: 2\r\nContent-Length: 3", "ab".into(), 400),
+            ("Content-Length: 2, 2", "ab".into(), 400),
+            ("Host: localhost\r\nContent-Length: 2", "ab".into(), 400),
             // The limit is for all chunks together: 400 bytes each
             ("Transfer-Encoding: chunked", chunks(2), 200),
             ("Transfer-Encoding: chunked", chunks(3), 413),

@@ -571,6 +571,17 @@ mod tests {
             assert_eq!(fs::metadata(files.path("total")).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(files.prune(), 1);
+        // One that has ended goes when it is asked for, and another key's file isn't this key's
+        files.put("ended", "x", Some(0)).unwrap();
+        assert_eq!((CacheStore::get(&files, "ended").unwrap(), files.path("ended").exists()), (None, false));
+        files.put("one", "x", None).unwrap();
+        fs::rename(files.path("one"), files.path("two")).unwrap();
+        assert_eq!(CacheStore::get(&files, "two").unwrap(), None);
+        CacheStore::forget(&files, "two").unwrap();
+        // One that can't be put there leaves nothing beside it
+        fs::create_dir(files.path("taken")).unwrap();
+        assert!(files.put("taken", "x", None).is_err());
+        assert!(fs::read_dir(&dir).unwrap().flatten().all(|f| f.path().extension().is_some_and(|x| x == "cache")));
         #[cfg(feature = "sqlite")]
         works(Cache::database(&Connection::open_memory().unwrap()).unwrap());
         works(Cache::redis_named(RedisClient::new(redis()), "shop:[*]:").unwrap());
