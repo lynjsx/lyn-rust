@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(db.columns("_lyn_jobs").unwrap().len(), 20);
         let (seen, made) = (Arc::new(Mutex::new(0)), Permissions::new());
         let s = seen.clone();
-        db.prepare("the app's", move |db| { *s.lock().held() += 1; db.transaction(true, |db| db.exec("CREATE TABLE IF NOT EXISTS teapots (id INTEGER)")) }).unwrap();
+        db.prepare("the app's", move |db| { *s.lock().held() += 1; std::thread::sleep(Duration::from_millis(300)); db.transaction(true, |db| db.exec("CREATE TABLE IF NOT EXISTS teapots (id INTEGER)")) }).unwrap();
         // A new file, and then one from before the queue had all its columns
         for (turn, old) in ["CREATE TABLE t (n INTEGER)", "CREATE TABLE _lyn_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, payload TEXT NOT NULL, owner_id TEXT, unique_key TEXT, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, available_at INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0, progress_pct INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '', result TEXT, last_error TEXT)"].iter().enumerate() {
             let next = dir.join("next.sqlite");

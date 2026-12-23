@@ -425,4 +425,95 @@ mod tests {
         forged.set_header("Cookie", format!("{}={}.{}", OAUTH_STATE_COOKIE, b64, sig));
         assert!(oauth.verify_state_cookie(&forged, "google", "abc").is_err());
     }
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    /// What a visitor is sent away with: to the provider's own page, with what it needs and nothing that is secret.
+    #[test]
+    fn the_way_to_each_provider() {
+        let at = |make: fn(&str, &str, &str) -> OAuthProviderConfig| make("my id", "shh", "https://app.test/cb?a=1");
+        for (p, page, scope) in [
+            (at(OAuthProviderConfig::github), "https://github.com/login/oauth/authorize?", "read%3Auser%20user%3Aemail"),
+            (at(OAuthProviderConfig::google), "https://accounts.google.com/o/oauth2/v2/auth?", "openid%20email%20profile"),
+            (at(OAuthProviderConfig::discord), "https://discord.com/api/oauth2/authorize?", "identify%20email"),
+            (at(OAuthProviderConfig::microsoft), "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?", "openid%20email%20profile"),
+        ] {
+            for secure in [true, false] {
+                let oauth = OAuthClient::new(SECRET, secure).unwrap();
+                let res = oauth.redirect_response(&p).unwrap();
+                let (to, cookie) = (res.header("location").unwrap().to_string(), res.header("set-cookie").unwrap().to_string());
+                assert!(res.status == 302 && to.starts_with(page), "{to}");
+                for part in ["client_id=my%20id&", "redirect_uri=https%3A%2F%2Fapp.test%2Fcb%3Fa%3D1&", &format!("scope={scope}&"), "code_challenge_method=S256"] {
+                    assert!(to.contains(part), "{part}: {to}");
+                }
+                assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Max-Age=600") && cookie.contains("Secure") == secure, "{cookie}");
+                // (what proves later that it was this browser is only in the cookie)
+                let mut req = Request::new("GET", "/cb");
+                req.set_header("Cookie", cookie.split(';').next().unwrap());
+                let state = to.split("&state=").nth(1).unwrap().split('&').next().unwrap();
+                let verifier = oauth.verify_state_cookie(&req, &p.name, state).unwrap();
+                assert!(to.contains(&format!("code_challenge={}&", pkce_s256_challenge(&verifier))) && !to.contains(&verifier) && !to.contains("shh"));
+                let mut gone = Response::text(200, "");
+                oauth.clear_state_cookie(&mut gone);
+                assert!(gone.header("set-cookie").unwrap().starts_with("lyn_oauth_state=;") && gone.header("set-cookie").unwrap().contains("Max-Age=0"));
+            }
+        }
+        assert!(OAuthClient::new("short", true).is_err());
+    }
+
+    /// A way back that isn't the one of this browser and this provider signs nobody in, and what a provider answers wrongly doesn't either.
+    #[test]
+    fn a_way_back_that_isnt_right() {
+        let answers = |token: (u16, &'static str), profile: (u16, &'static str)| {
+            OAuthClient::new(SECRET, true).unwrap().with_outbound(OutboundClient::with_mock(move |req| {
+                let (status, body) = if req.url.ends_with("/emails") { (200, r#"[{"email":"old@x.test","verified":true},{"email":"ann@x.test","primary":true,"verified":true}]"#) } else if req.method == "POST" { token } else { profile };
+                Ok(OutboundResponse { status, headers: vec![], body: body.as_bytes().to_vec() })
+            }))
+        };
+        let p = OAuthProviderConfig::github("cid", "shh", "https://app.test/cb");
+        let back = |oauth: &OAuthClient, change: &dyn Fn(String, String) -> (String, String)| {
+            let (url, cookie) = oauth.begin_authorize(&p).unwrap();
+            let (query, cookie) = change(format!("code=c&state={}", url.split("&state=").nth(1).unwrap().split('&').next().unwrap()), cookie);
+            let mut req = Request::new("GET", format!("/cb?{query}").as_str());
+            if !cookie.is_empty() {
+                req.set_header("Cookie", format!("{OAUTH_STATE_COOKIE}={cookie}"));
+            }
+            oauth.callback(&p, &req)
+        };
+        let token = (200, r#"{"access_token":"tok"}"#);
+        let ann = (200, r#"{"id":7,"login":"ann","email":"other@x.test","avatar_url":"https://x.test/a.png"}"#);
+        let oauth = answers(token, ann);
+        let u = back(&oauth, &|q, c| (q, c)).unwrap();
+        assert_eq!((u.id.as_str(), u.email.as_deref(), u.name.as_deref(), u.avatar.as_deref()), ("7", Some("ann@x.test"), Some("ann"), Some("https://x.test/a.png")), "the address that GitHub says is confirmed");
+        let signed = |payload: String| {
+            let text = base64url_encode(payload.as_bytes());
+            format!("{text}.{}", base64url_encode(&hmac_sha256(SECRET.as_bytes(), text.as_bytes())))
+        };
+        let cookie = |name: &str, until: u64| signed(format!(r#"{{"typ":"{OAUTH_STATE_TYPE}","p":"{name}","s":"abc","v":"w","exp":{until}}}"#));
+        type Change<'a> = &'a dyn Fn(String, String) -> (String, String);
+        let cases: [(Change, &str); 11] = [
+            (&|q, _| (q, String::new()), "Missing OAuth state cookie"),
+            (&|q, _| (q, "one-piece".into()), "Malformed"),
+            (&|q, c| (q, format!("{c}x")), "signature"),
+            (&|q, _| (q, signed("not json".into())), "Invalid JSON"),
+            (&|q, c| (format!("{q}x"), c), "mismatch"),
+            (&|_, _| ("code=c&state=abc".into(), cookie("google", now_unix() + 60)), "provider mismatch"),
+            (&|_, _| ("code=c&state=abc".into(), cookie("github", now_unix() - 60)), "expired"),
+            (&|_, c| ("code=c".into(), c), "without code and state"),
+            (&|_, c| ("error=access_denied".into(), c), "github didn't sign you in (access_denied)"),
+            (&|_, c| ("error=%3Cb%3E".into(), c), "github didn't sign you in"),
+            (&|q, c| (q.replace("code=c", "code="), c), "without code and state"),
+        ];
+        for (change, why) in cases {
+            let e = back(&oauth, change).unwrap_err();
+            assert!(e.contains(why) && !e.contains('<'), "{why}: {e}");
+        }
+        for (token, profile, why) in [
+            ((400, "{}"), ann, "token exchange failed (HTTP 400)"), ((200, "<html>"), ann, "Invalid OAuth token JSON"), ((200, r#"{"error":"bad_code"}"#), ann, "missing access_token"),
+            (token, (503, ""), "userinfo fetch failed (HTTP 503)"), (token, (200, "<html>"), "Invalid OAuth userinfo JSON"),
+        ] {
+            let e = back(&answers(token, profile), &|q, c| (q, c)).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+    }
 }

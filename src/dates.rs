@@ -154,4 +154,17 @@ mod tests {
         assert_eq!(format_ts_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(parse_ymd_days("2026-13-01"), None);
     }
+
+    #[test]
+    fn weeks_and_times_as_people_read_them() {
+        for (monday, label) in [("2026-12-14", "Dec 14 – 20, 2026"), ("2026-11-30", "Nov 30 – Dec 6, 2026"), ("2026-12-28", "Dec 28 – Jan 3, 2027"), ("2024-02-26", "Feb 26 – Mar 3, 2024")] {
+            assert_eq!(format_week_label(monday), label);
+        }
+        let months: Vec<String> = (1..=12).map(|m| format_ts_short(days_from_civil(2026, m, 5) * 86_400 + 9 * 3600 + 7 * 60)).collect();
+        assert_eq!(months.join("; "), "Jan 05, 09:07; Feb 05, 09:07; Mar 05, 09:07; Apr 05, 09:07; May 05, 09:07; Jun 05, 09:07; Jul 05, 09:07; Aug 05, 09:07; Sep 05, 09:07; Oct 05, 09:07; Nov 05, 09:07; Dec 05, 09:07");
+        assert_eq!((format_ts_short(-1), format_ts_iso(-1)), ("Dec 31, 23:59".into(), "1969-12-31T23:59:59Z".into()));
+        let days: Vec<&str> = (0..7).map(|d| dow_short(weekday_mon0(parse_ymd_days("2026-12-14").unwrap() + d))).collect();
+        assert_eq!(days, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+        assert_eq!((monday_of_ymd(None), add_days_ymd("no day", 0)), (monday_of_ymd(Some(&today_ymd())), today_ymd()));
+    }
 }

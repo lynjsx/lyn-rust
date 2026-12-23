@@ -362,12 +362,12 @@ fn set_nested(target: &mut Json, parts: &[&str], value: Json) {
     if parts.is_empty() {
         return;
     }
+    if !matches!(target, Json::Object(_)) {
+        *target = Json::object();
+    }
     if parts.len() == 1 {
         target.insert(parts[0], value);
         return;
-    }
-    if !matches!(target, Json::Object(_)) {
-        *target = Json::object();
     }
     if target.get(parts[0]).is_none() {
         target.insert(parts[0], Json::object());
@@ -535,5 +535,30 @@ DB_URL="sqlite://${APP_NAME}.db"
         cfg.set("db.pool.max", Json::Int(16));
         assert_eq!(cfg.get_str("app.name", ""), "SprintFlow");
         assert_eq!(cfg.get("db.pool.max").and_then(Json::as_i64), Some(16));
+    }
+
+    /// Settings of the app's own, by names with dots.
+    #[test]
+    fn settings_by_their_path() {
+        let mut c = Config::from_json(Json::parse(r#"{"mail":{"from":"tea@example.com","port":25},"name":"Tea"}"#).unwrap());
+        assert_eq!((c.get_str("mail.from", ""), c.get_str("mail.port", "none"), c.get_str("mail.to.name", "nobody")), ("tea@example.com".into(), "none".into(), "nobody".into()));
+        c.set("mail.port", Json::Int(587));
+        c.set("mail.to.name", Json::from("Ann"));
+        c.set("name.short", Json::from("T")); // (a value gives way to a group)
+        assert_eq!(c.get("mail").unwrap().to_json_string(), r#"{"from":"tea@example.com","port":587,"to":{"name":"Ann"}}"#);
+        assert_eq!((c.get_str("name.short", ""), c.get("name").unwrap().to_json_string(), c.get("mail.from.x")), ("T".into(), r#"{"short":"T"}"#.into(), None));
+    }
+
+    /// What stands in quotes, and values that name others.
+    #[test]
+    fn values_with_marks_and_names() {
+        let mut env = Env::new();
+        env.parse_str("A=\"one\\ntwo\\t\\\"three\\\" \\\\ \\d\"\nB='${A} \\n'\nLYN_TEST_C=${LYN_TEST_B:-x}-${LYN_TEST_NOBODY}-${unclosed\nLYN_TEST_D=${LYN_TEST_C}$\nE=\"\"\nF=${E:-empty}");
+        let is = |k: &str, v: &str| assert_eq!(env.get_local(k), Some(v), "{k}");
+        is("A", "one\ntwo\t\"three\" \\ \\d");
+        is("B", "${A} \\n");
+        is("LYN_TEST_C", "x--${unclosed");
+        is("LYN_TEST_D", "x--${unclosed$");
+        is("F", "empty");
     }
 }
