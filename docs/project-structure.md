@@ -156,7 +156,7 @@ The layout, the old names and the database of v0.4.1 go on working. What an app 
 3. Rename `APP_SECRET` to `APP_KEY` in `.env` and on the server, with the same value: a new one signs everybody out. In your own code, `s.env.app_key()` reads either of them.
 4. `"navigation": "ssr"` may become `"mpa"`; `"sources": { "ui": "app" }` may become `{ "ui": "" }`. Both work.
 5. Add the keys you want: `name`, `components`, `database`, `migrations`, `port`.
-6. Make pages that `make:crud` wrote for a table with passwords, tokens or roles again (`--force`, or compare the two): columns are left out by more names now, and those that say who may do what (`role`, `is_admin`, `permissions`) too.
+6. Make pages that `make:crud` wrote for a table with passwords, tokens or roles again (`--force`, or compare the two): columns are left out by more names now, and those that say who may do what (`role`, `is_admin`, `permissions`) too. Do it as well for a table that has whole numbers past 2^53 or will have them, such as ids of another service: an older page rounds them in the browser, and Delete then removes the row beside the one you meant.
    In a page of v0.4.1, whoever may edit a user can give out rights. It also made empty texts and zeros of NULLs.
 
 ### Stricter than v0.4.1

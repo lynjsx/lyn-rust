@@ -64,7 +64,7 @@ pub fn app_in(app: &'static str, folder: &str, env: &str) -> (PathBuf, &'static 
     (dir, exe)
 }
 
-/// The cases of `tests/js`, which are lyn-php's files as they are (but for areas.js and live.js), in a folder of their own: `changes` says where this
+/// The cases of `tests/js`, which are lyn-php's files as they are (but for areas.js, crud.js and live.js), in a folder of their own: `changes` says where this
 /// port's words are others, (file, what it says, what it says here). Each is somewhere in its file, or it was changed there.
 /// None: there is no Node here (GitHub's systems have it).
 pub fn cases_of_pages(folder: &str, changes: &[(&str, &str, &str)]) -> Option<PathBuf> {

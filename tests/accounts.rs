@@ -360,6 +360,7 @@ fn a_made_page_keeps_what_was_there() {
     let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     db.exec(
         "CREATE TABLE ids (id INT PRIMARY KEY, a TEXT, big INTEGER); INSERT INTO ids VALUES (9007199254740993, 'x', NULL), (2, 'y', -9007199254740993);
+         CREATE TABLE \"to do\" (id INTEGER PRIMARY KEY, name TEXT NOT NULL, n INT);
          CREATE TABLE guests (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone VARCHAR(20) UNIQUE, note TEXT, age INTEGER, weight REAL, vip BOOLEAN, born DATE, state TEXT NOT NULL DEFAULT 'new', nick TEXT NOT NULL DEFAULT '', seen DATETIME, big BIGINT NOT NULL DEFAULT 0);
          INSERT INTO guests (id, name) VALUES (1, ' Ann ');
          INSERT INTO guests VALUES (9007199254740993, 'Bo', '007', '', 0, 1.5, 0, '2026-01-02', 'old', 'b', 1700000000, 9223372036854775807);
@@ -370,7 +371,7 @@ fn a_made_page_keeps_what_was_there() {
     .unwrap();
     let rows = || db.query_json("SELECT * FROM guests ORDER BY id", &[], 9, true).unwrap().0.iter().map(lyn::Json::to_json_string).collect::<Vec<_>>();
     let before = rows();
-    for args in [&["make:crud", "guest"][..], &["make:crud", "ids"], &["check", "--full"]] {
+    for args in [&["make:crud", "guest"][..], &["make:crud", "ids"], &["make:crud", "to do"], &["check", "--full"]] {
         let out = run(args).current_dir(&dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }
@@ -381,6 +382,19 @@ fn a_made_page_keeps_what_was_there() {
     assert_eq!(s.rpc("save_id", r#"["2","z",""]"#, &[]).1, r#"{"ok":true,"result":[{"id":"9007199254740993","a":"x","big":""},{"id":"2","a":"z","big":""}]}"#);
     assert_eq!(s.rpc("save_id", r#"["","new","-9007199254740995"]"#, &[]).1, r#"{"ok":true,"result":[{"id":"9007199254740994","a":"new","big":"-9007199254740995"},{"id":"9007199254740993","a":"x","big":""},{"id":"2","a":"z","big":""}]}"#);
     assert_eq!(s.rpc("delete_id", r#"["9007199254740994"]"#, &[]).1.matches("\"id\"").count(), 2);
+    // Two neighbours that came after the page was made: each is itself, and no number is taken for one of them
+    db.exec("INSERT INTO \"to do\" VALUES (9007199254740992, 'a', 9007199254740993), (9007199254740993, 'b', -9007199254740993)").unwrap();
+    s.has("/to_do", &["9007199254740993", "-9007199254740993"]);
+    let (a, b) = (r#"{"id":"9007199254740992","name":"a","n":"9007199254740993"}"#, r#"{"id":"9007199254740993","name":"B","n":"-9007199254740993"}"#);
+    assert_eq!(s.rpc("save_to_do", r#"["9007199254740993","B","-9007199254740993"]"#, &[]), (200, format!(r#"{{"ok":true,"result":[{b},{a}]}}"#)));
+    assert_eq!((s.rpc("delete_to_do", "[9007199254740993]", &[]).0, s.rpc("save_to_do", r#"[9007199254740993,"c",""]"#, &[]).0), (422, 422));
+    assert_eq!(s.rpc("delete_to_do", r#"["9007199254740993"]"#, &[]), (200, format!(r#"{{"ok":true,"result":[{a}]}}"#)));
+    if let Some(js) = common::cases_of_pages("crud-page", &[]).filter(|_| common::has_jsdom()) {
+        db.exec("INSERT INTO \"to do\" VALUES (9007199254740993, 'b', -9007199254740993)").unwrap();
+        assert_eq!(common::node(&js, &["crud.js", &format!("http://127.0.0.1:{}/to_do", s.port)], &[]), (true, "ok\n".into()));
+    }
+    let gone = s.rpc("delete_to_do", r#"["9007199254740993"]"#, &[]);
+    assert!(gone.0 == 404 && gone.1.contains("It isn't there any more"), "{gone:?}");
     // What the page's form sends of rows that nobody changed
     for args in [r#"["1"," Ann ","","","","",false,"","new","","","0"]"#, r#"["9007199254740993","Bo","007","","0","1.5",false,"2026-01-02","old","b","1700000000","9223372036854775807"]"#] {
         let (status, said) = s.rpc("save_guest", args, &[]);
@@ -456,17 +470,17 @@ fn a_made_page_keeps_its_rows() {
     let port = common::free_port();
     let s = Server::wait_for(run(&["serve", "--no-hot", "--port", &port.to_string()]).current_dir(&dir), port).unwrap();
     let save = |args: &str| s.rpc("save_product", args, &[]);
-    assert_eq!(save(r#"[0," Tea ","","3","4.5",true,"2026-01-02"]"#), (200, r#"{"ok":true,"result":[{"id":1,"title":" Tea ","note":"","pieces":3,"price":4.5,"in_stock":true,"since":"2026-01-02"}]}"#.into()));
-    for (args, no) in [(r#"[0,"","","3","4",true,""]"#, "Title is missing"), (r#"[0,"a","","x","4",true,""]"#, "Pieces is a whole number"), (r#"[0,"a","","3","inf",true,""]"#, "Price is a number"), (r#"[0,"a","","3","4",true,"soon"]"#, "Since is a date")] {
+    assert_eq!(save(r#"[""," Tea ","","3","4.5",true,"2026-01-02"]"#), (200, r#"{"ok":true,"result":[{"id":"1","title":" Tea ","note":"","pieces":"3","price":4.5,"in_stock":true,"since":"2026-01-02"}]}"#.into()));
+    for (args, no) in [(r#"["","","","3","4",true,""]"#, "Title is missing"), (r#"["","a","","x","4",true,""]"#, "Pieces is a whole number"), (r#"["","a","","3","inf",true,""]"#, "Price is a number"), (r#"["","a","","3","4",true,"soon"]"#, "Since is a date")] {
         let (status, said) = save(args);
         assert!(status == 422 && said.contains(no), "{args}: {said}");
     }
-    assert_eq!(save(r#"[7,"a","","3","4",true,""]"#).0, 404);
-    assert!(save(r#"[1,"Green <tea>","","3","5",false,""]"#).1.contains(r#""price":5,"in_stock":false"#));
+    assert_eq!(save(r#"["7","a","","3","4",true,""]"#).0, 404);
+    assert!(save(r#"["1","Green <tea>","","3","5",false,""]"#).1.contains(r#""price":5,"in_stock":false"#));
     s.has("/product", &["Green &lt;tea&gt;", "<th>In stock</th>", "<td>no</td>"]);
-    assert_eq!(s.rpc("save_order", r#"[0,"tea & \"cups\"","3","0.5"]"#, &[]), (200, r#"{"ok":true,"result":[{"id":1,"group":"tea & \"cups\"","values":3,"error":0.5}]}"#.into()));
-    assert_eq!((s.rpc("save_order", r#"[1,"","4","1"]"#, &[]).0, s.rpc("delete_order", "[1]", &[]).1), (200, r#"{"ok":true,"result":[]}"#.into()));
-    assert!(s.rpc("save_node", r#"[0,"a","1","b","c","d","1.5"]"#, &[]).1.contains(r#""rows":"a","editing":1,"clear":"b""#));
+    assert_eq!(s.rpc("save_order", r#"["","tea & \"cups\"","3","0.5"]"#, &[]), (200, r#"{"ok":true,"result":[{"id":"1","group":"tea & \"cups\"","values":"3","error":0.5}]}"#.into()));
+    assert_eq!((s.rpc("save_order", r#"["1","","4","1"]"#, &[]).0, s.rpc("delete_order", r#"["1"]"#, &[]).1), (200, r#"{"ok":true,"result":[]}"#.into()));
+    assert!(s.rpc("save_node", r#"["","a","1","b","c","d","1.5"]"#, &[]).1.contains(r#""rows":"a","editing":"1","clear":"b""#));
     let land = |f: &str, args: &str| s.rpc(f, args, &[]);
     assert_eq!(land("save_land", r#"["","SE"," Sweden",true]"#), (200, r#"{"ok":true,"result":[{"id":"NO","name":"Norway","eu":false},{"id":"SE","name":" Sweden","eu":true}]}"#.into()));
     assert!(land("save_land", r#"["","SE","Sweden",true]"#).1.contains("There is one with this Group already"));
@@ -475,8 +489,8 @@ fn a_made_page_keeps_its_rows() {
     assert_eq!(land("save_land", r#"["NO","XX","Noreg <3",false]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false},{"id":"SE","name":" Sweden","eu":true}]}"#);
     assert_eq!(land("delete_land", r#"["SE"]"#).1, r#"{"ok":true,"result":[{"id":"NO","name":"Noreg <3","eu":false}]}"#);
     s.has("/land", &["<th>Group</th>", "<td>NO</td>", "<td>Noreg &lt;3</td>"]);
-    assert_eq!(land("save_order_item", r#"[0,"tea"]"#).1, r#"{"ok":true,"result":[{"id":8,"name":"tea"},{"id":7,"name":"cup"}]}"#);
-    assert_eq!((land("save_room", r#"[0,"a"]"#).0, land("save_room", r#"[0,"b"]"#).1), (200, r#"{"ok":true,"result":[{"id":2,"name":"b"},{"id":1,"name":"a"}]}"#.into()));
+    assert_eq!(land("save_order_item", r#"["","tea"]"#).1, r#"{"ok":true,"result":[{"id":"8","name":"tea"},{"id":"7","name":"cup"}]}"#);
+    assert_eq!((land("save_room", r#"["","a"]"#).0, land("save_room", r#"["","b"]"#).1), (200, r#"{"ok":true,"result":[{"id":"2","name":"b"},{"id":"1","name":"a"}]}"#.into()));
     let made = lyn::Json::parse(&land("save_token", r#"["","","mine"]"#).1).unwrap();
     assert!(made["result"].as_array().unwrap().len() == 1 && made["result"][0]["id"].as_str().is_some_and(|id| id.len() == 32), "{made:?}");
     for page in ["order", "staff", "news", "node", "results", "land", "order_item", "room", "tokens"] {
@@ -484,7 +498,7 @@ fn a_made_page_keeps_its_rows() {
     }
     // Nobody from elsewhere may see or change them, until the app has users
     let far = ["X-Forwarded-For: 203.0.113.9"];
-    assert_eq!((s.ask("GET", "/product", &far, "").0, s.rpc("save_product", r#"[0,"a","","3","4",true,""]"#, &far).0, s.rpc("delete_product", "[1]", &far).0), (401, 401, 401));
+    assert_eq!((s.ask("GET", "/product", &far, "").0, s.rpc("save_product", r#"["","a","","3","4",true,""]"#, &far).0, s.rpc("delete_product", r#"["1"]"#, &far).0), (401, 401, 401));
 
     // Studio writes one too, and only here
     let studio = |head: &[&str], body: &str| s.ask("POST", "/_lyn/studio/api/ui/crud", &[&["Content-Type: application/json"], head].concat(), body);
@@ -494,7 +508,11 @@ fn a_made_page_keeps_its_rows() {
     assert!(refused.0 >= 400 && refused.2.contains("can't be a name") && !dir.join("ui/note.lynrs").exists(), "{}", refused.2);
     let made = studio(&["X-Lyn-Studio: 1"], r#"{"model":"note","fields":"body:text, done:bool"}"#);
     assert!(made.0 == 200 && made.2.contains(r#""route":"/note""#) && made.2.contains(r#""table":"notes""#), "{}", made.2);
-    assert!(s.rpc("delete_product", "[1]", &[]).1.contains(r#""result":[]"#));
+    assert!(s.rpc("delete_product", r#"["1"]"#, &[]).1.contains(r#""result":[]"#));
+    // (written over while the app that has it runs)
+    assert_eq!(studio(&["X-Lyn-Studio: 1"], r#"{"model":"news"}"#).0, 422);
+    let over = studio(&["X-Lyn-Studio: 1"], r#"{"model":"news","force":true}"#);
+    assert!(over.0 == 200 && s.ask("GET", "/news", &[], "").0 == 200, "{}", over.2);
     drop(s);
 
     // A table that is there gives the fields, but not those that nobody should see
@@ -514,7 +532,7 @@ fn a_made_page_keeps_its_rows() {
     let page = std::fs::read_to_string(dir.join("ui/pages/member.lynrs")).unwrap();
     assert!(page.contains("// Left out, as they hold secrets or rights: api_token\n"), "{page}");
     let page = page.split_once("#[derive").unwrap().1;
-    assert!(fine && !said.contains(".sql") && page.contains("pub age: Option<i64>") && !page.contains("token") && !page.contains("created_at"), "{said}");
+    assert!(fine && !said.contains(".sql") && page.contains("pub age: String") && !page.contains("token") && !page.contains("created_at"), "{said}");
     let (fine, said) = says(&["check", "--full"]);
     assert!(fine, "{said}");
     // The browser gets a page's own columns: not in the page, in its data, or in what its functions answer
@@ -523,9 +541,9 @@ fn a_made_page_keeps_its_rows() {
     let answers = [
         s.ask("GET", "/user", &[], ""),
         s.ask("GET", "/user", &["Accept: application/json"], ""),
-        { let (status, said) = s.rpc("save_user", r#"[1,"ann@example.org"]"#, &[]); (status, String::new(), said) },
-        { let (status, said) = s.rpc("save_user", r#"[0,"bob@example.com"]"#, &[]); (status, String::new(), said) },
-        { let (status, said) = s.rpc("delete_user", "[2]", &[]); (status, String::new(), said) },
+        { let (status, said) = s.rpc("save_user", r#"["1","ann@example.org"]"#, &[]); (status, String::new(), said) },
+        { let (status, said) = s.rpc("save_user", r#"["","bob@example.com"]"#, &[]); (status, String::new(), said) },
+        { let (status, said) = s.rpc("delete_user", r#"["2"]"#, &[]); (status, String::new(), said) },
     ];
     for (i, (status, head, body)) in answers.iter().enumerate() {
         assert!(*status == 200 && body.contains("ann@example."), "{i}: {status} {body}");
