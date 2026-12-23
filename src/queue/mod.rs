@@ -24,6 +24,8 @@ pub struct JobRecord {
     pub queue: String,
     pub name: String,
     pub payload: Json,
+    /// Why the payload in the table can't be read, if it can't: such a job fails without having run
+    pub payload_problem: Option<String>,
     pub owner_id: Option<String>,
     pub unique_key: Option<String>,
     pub priority: i32,
@@ -70,11 +72,26 @@ impl Default for DispatchOptions {
 pub struct JobContext {
     pub job_id: i64,
     queue: Queue,
+    /// The error that visitors may read
+    told: Mutex<Option<String>>,
 }
+
+/// What pages can read of a job that failed. The reason may hold a path, SQL or an address: it is in the terminal, in Studio
+/// and in `last_error`.
+const FAILED: &str = "The job failed";
+const AGAIN: &str = "It didn't work, and is tried again";
 
 impl JobContext {
     pub fn progress(&self, pct: u8, message: &str, result: Option<Json>) {
         self.queue.update_progress(self.job_id, pct.min(100), message, result);
+    }
+
+    /// An error whose text is for whoever follows the job: `return Err(ctx.for_visitors("The file has no rows"))`. Of other
+    /// errors pages only get to know that the job failed.
+    pub fn for_visitors(&self, message: impl Into<String>) -> String {
+        let message = message.into();
+        *self.told.lock().held() = Some(message.clone());
+        message
     }
 
     /// Takes what the job was given out of the queue, as it has secrets and isn't needed again.
@@ -127,23 +144,29 @@ impl Default for Queue {
 fn record(r: &Row) -> JobRecord {
     let int = |k: &str| r.get(k).and_then(SqlValue::as_i64).unwrap_or(0);
     let text = |k: &str| r.get(k).and_then(SqlValue::as_str).map(str::to_string);
+    let payload = text("payload").ok_or_else(|| "it isn't text".to_string()).and_then(|s| Json::parse(&s).map_err(|e| e.to_string()));
+    let (status, last_error) = (text("status").unwrap_or_default(), text("last_error"));
+    // (before 0.5 the reason was in it)
+    let said = |before: &str| last_error.as_ref().is_some_and(|e| text("progress_msg").as_deref() == Some(&format!("{before}: {e}")));
+    let progress_msg = if said("Failed") { Some(FAILED.into()) } else if said("Retrying after error") { Some(AGAIN.into()) } else { text("progress_msg") };
     JobRecord {
         id: int("id"),
         queue: text("queue").unwrap_or_default(),
         name: text("name").unwrap_or_default(),
-        payload: text("payload").and_then(|s| Json::parse(&s).ok()).unwrap_or(Json::Null),
+        payload_problem: payload.as_ref().err().map(|e| format!("What the job was given can't be read: {e}")),
+        payload: payload.unwrap_or(Json::Null),
         owner_id: text("owner_id"),
         unique_key: text("unique_key"),
         priority: int("priority") as i32,
-        status: text("status").unwrap_or_default(),
+        status,
         attempts: int("attempts") as u32,
         max_attempts: int("max_attempts").max(1) as u32,
         available_at: int("available_at").max(0) as u64,
         reserved_until: int("reserved_until").max(0) as u64,
         progress_pct: int("progress_pct").clamp(0, 100) as u8,
-        progress_msg: text("progress_msg").unwrap_or_default(),
+        progress_msg: progress_msg.unwrap_or_default(),
         result: text("result").and_then(|s| Json::parse(&s).ok()),
-        last_error: text("last_error"),
+        last_error,
         created_at: int("created_at").max(0) as u64,
         reserved_at: int("reserved_at").max(0) as u64,
         updated_at: int("updated_at").max(0) as u64,
@@ -241,6 +264,7 @@ impl Queue {
             queue: opts.queue,
             name: name.to_string(),
             payload,
+            payload_problem: None,
             owner_id: opts.owner_id,
             unique_key: opts.unique_key,
             priority: opts.priority,
@@ -300,8 +324,9 @@ impl Queue {
         while processed < max_jobs {
             let Some(job) = &self.claim_next(queue_name) else { break };
             let handler = self.inner.handlers.read().held().get(&job.name).cloned();
-            let ctx = JobContext { job_id: job.id, queue: self.clone() };
+            let ctx = JobContext { job_id: job.id, queue: self.clone(), told: Mutex::default() };
             let result = match handler {
+                _ if job.payload_problem.is_some() => Err(job.payload_problem.clone().unwrap_or_default()),
                 None => Err(format!("No handler registered for job '{}'", job.name)),
                 Some(h) => std::thread::scope(|s| {
                     // Holds on to the job while it runs. (Dropping `done` ends this, also after a panic)
@@ -314,12 +339,15 @@ impl Queue {
                     let _done = done;
                     catch_unwind(AssertUnwindSafe(|| h(&ctx, &job.payload))).unwrap_or_else(|p| {
                         let why = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("no message");
-                        eprintln!("[lyn] job {} ({}) panicked: {}", job.id, job.name, why);
                         Err(format!("It panicked: {}", why))
                     })
                 }),
             };
-            self.finish(job, result);
+            if let Err(e) = &result {
+                eprintln!("[lyn] job {} ({}) failed: {}", job.id, job.name, crate::dev::mask::message(e));
+            }
+            let told = ctx.told.lock().held().take().filter(|t| result.as_ref().is_err_and(|e| e == t));
+            self.finish(job, result, told);
             processed += 1;
         }
         processed
@@ -333,6 +361,7 @@ impl Queue {
             for j in m.jobs.values_mut().filter(|j| j.status == "reserved" && j.reserved_until <= now && j.attempts >= j.max_attempts) {
                 j.status = "failed".into();
                 j.last_error = Some(STOPPED.into());
+                j.progress_msg = FAILED.into();
             }
             let due = |j: &&mut JobRecord| j.queue == queue_name && ((j.status == "pending" && j.available_at <= now) || (j.status == "reserved" && j.reserved_until <= now));
             let job = m.jobs.values_mut().filter(due).max_by_key(|j| (j.priority, -j.id))?;
@@ -347,8 +376,8 @@ impl Queue {
         or_say(Self::select(db, DUE, &due)).first()?; // (looking is cheaper than a transaction)
         or_say(db.transaction(true, |db| {
             db.execute(
-                "UPDATE _lyn_jobs SET status = 'failed', last_error = ?, updated_at = ? WHERE status = 'reserved' AND reserved_until <= ? AND attempts >= max_attempts",
-                &[STOPPED.into(), SqlValue::Int(now as i64), SqlValue::Int(now as i64)],
+                "UPDATE _lyn_jobs SET status = 'failed', last_error = ?, progress_msg = ?, updated_at = ? WHERE status = 'reserved' AND reserved_until <= ? AND attempts >= max_attempts",
+                &[STOPPED.into(), FAILED.into(), SqlValue::Int(now as i64), SqlValue::Int(now as i64)],
             )?;
             let Some(mut job) = Self::select(db, DUE, &due)?.pop() else { return Ok(None) };
             job.status = "reserved".to_string();
@@ -379,23 +408,24 @@ impl Queue {
         }
     }
 
-    /// Writes down how a job went, unless somebody else has it by now.
-    fn finish(&self, job: &JobRecord, result: Result<Json, String>) {
+    /// Writes down how a job went, unless somebody else has it by now. `told`: what visitors may read of its error.
+    fn finish(&self, job: &JobRecord, result: Result<Json, String>, told: Option<String>) {
         let mut j = job.clone();
         match result {
             Ok(r) => {
                 (j.status, j.progress_pct, j.progress_msg) = ("completed".into(), 100, "Completed".into());
                 (j.result, j.last_error) = (Some(r), None);
             }
-            Err(e) if job.attempts < job.max_attempts => {
+            // (what can't be read now can't be read later)
+            Err(e) if job.attempts < job.max_attempts && job.payload_problem.is_none() => {
                 j.status = "pending".into();
                 j.available_at = now_unix() + 2u64.saturating_pow(job.attempts.min(8));
-                j.progress_msg = format!("Retrying after error: {}", e);
+                j.progress_msg = AGAIN.into();
                 j.last_error = Some(e);
             }
             Err(e) => {
                 j.status = "failed".into();
-                j.progress_msg = format!("Failed: {}", e);
+                j.progress_msg = told.unwrap_or(FAILED.into());
                 j.last_error = Some(e);
             }
         }
@@ -472,12 +502,12 @@ impl Queue {
         obj.insert("name", Json::from(j.name));
         obj.insert("status", Json::from(j.status));
         obj.insert("progress", Json::Int(j.progress_pct as i64));
-        obj.insert("message", Json::from(j.progress_msg));
+        obj.insert("message", Json::from(j.progress_msg.as_str()));
         if let Some(r) = j.result {
             obj.insert("result", r);
         }
-        if let Some(e) = j.last_error {
-            obj.insert("error", Json::from(e));
+        if j.last_error.is_some() {
+            obj.insert("error", Json::from(j.progress_msg));
         }
         Some(obj)
     }
@@ -733,14 +763,81 @@ mod tests {
                 assert_eq!((next.is_some(), q.find(id).unwrap().status.as_str()), (then == "reserved", then));
                 // The first worker comes back: the job isn't its any more
                 if let Some(now) = next {
-                    q.finish(&JobRecord { attempts: 1, ..now.clone() }, Ok(Json::Null));
+                    q.finish(&JobRecord { attempts: 1, ..now.clone() }, Ok(Json::Null), None);
                     assert_eq!(q.find(id).unwrap().status, "reserved");
                     q.renew(&now);
                     assert!(q.claim_next("gone").is_none());
-                    q.finish(&now, Ok(Json::Int(1)));
+                    q.finish(&now, Ok(Json::Int(1)), None);
                     assert_eq!(q.find(id).unwrap().status, "completed");
                 }
             }
+        }
+    }
+
+    /// A payload that can't be read is no payload of `null`: the job fails, once, and those behind it are done.
+    #[test]
+    fn a_payload_that_cant_be_read() {
+        let db = Connection::open_memory().unwrap();
+        let q = Queue::with_sqlite(db.clone()).unwrap();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let r = ran.clone();
+        q.register("pay", move |_, p| {
+            r.lock().held().push(p.to_json_string());
+            Ok(Json::Null)
+        });
+        let ids: Vec<i64> = (0..4).map(|n| q.dispatch("pay", Json::Int(n), Default::default()).unwrap()).collect();
+        db.exec("UPDATE _lyn_jobs SET payload = '{\"amount\": 1' WHERE id = 1; UPDATE _lyn_jobs SET payload = x'00ff' WHERE id = 2; UPDATE _lyn_jobs SET payload = 'null' WHERE id = 3").unwrap();
+        assert_eq!(q.work("default", 9), 4);
+        assert_eq!(*ran.lock().held(), ["null", "3"]);
+        for id in &ids[..2] {
+            let j = q.find(*id).unwrap();
+            assert!((j.status.as_str(), j.attempts, j.progress_msg.as_str()) == ("failed", 1, FAILED) && j.last_error.unwrap().starts_with("What the job was given can't be read: "));
+        }
+        assert_eq!(q.failed().len(), 2);
+    }
+
+    /// Whoever follows a job reads that it failed. Why is for the developer, unless the job says it to visitors.
+    #[test]
+    fn what_pages_read_of_a_job_that_failed() {
+        let db = Connection::open_memory().unwrap();
+        for q in [Queue::memory(), Queue::with_sqlite(db.clone()).unwrap()] {
+            q.register("bad", |ctx, p| match p.as_str() {
+                Some("told") => Err(ctx.for_visitors("The file has no rows")),
+                Some("other") => {
+                    ctx.for_visitors("The file has no rows");
+                    Err("no such table: secrets".into())
+                }
+                _ => panic!("no answer from redis://app:pw@cache.test"),
+            });
+            for (what, max, message) in [("told", 1, "The file has no rows"), ("other", 1, FAILED), ("panic", 1, FAILED), ("told", 2, AGAIN), ("panic", 2, AGAIN)] {
+                let id = q.dispatch("bad", Json::from(what), DispatchOptions { max_attempts: max, ..Default::default() }).unwrap();
+                q.work("default", 1);
+                let p = q.job_progress(id).unwrap();
+                assert_eq!((p["message"].as_str(), p["error"].as_str()), (Some(message), Some(message)), "{what}");
+                let reason = q.find(id).unwrap().last_error.unwrap();
+                assert!(if what == "panic" { reason.contains("cache.test") } else { !reason.is_empty() }, "{reason}");
+            }
+        }
+        // What 0.4.1 wrote
+        let q = Queue::with_sqlite(db.clone()).unwrap();
+        db.exec("DELETE FROM _lyn_jobs; INSERT INTO _lyn_jobs (id, name, payload, status, progress_msg, last_error) VALUES (1, 'a', '1', 'failed', 'Failed: /srv/x', '/srv/x'), (2, 'a', '1', 'pending', 'Retrying after error: /srv/x', '/srv/x'), (3, 'a', '1', 'pending', 'Failed: by hand', NULL)").unwrap();
+        assert_eq!([1, 2, 3].map(|id| q.job_progress(id).unwrap()["message"].as_str().unwrap().to_string()), [FAILED, AGAIN, "Failed: by hand"]);
+        assert!(!q.job_progress(1).unwrap().to_json_string().contains("/srv/x"));
+    }
+
+    /// The wait before the next attempt doubles, up to 256 seconds: a job with many attempts isn't put off for years.
+    #[test]
+    fn the_wait_before_another_attempt() {
+        let q = Queue::memory();
+        let id = q.dispatch("bad", Json::Null, DispatchOptions { max_attempts: 40, ..Default::default() }).unwrap();
+        for (attempt, wait) in [(1, 2), (3, 8), (8, 256), (9, 256), (39, 256)] {
+            let now = now_unix();
+            let mut j = q.find(id).unwrap();
+            (j.status, j.attempts) = ("reserved".into(), attempt);
+            q.jobs().jobs.insert(id, j.clone());
+            q.finish(&j, Err("no".into()), None);
+            let at = q.find(id).unwrap().available_at - now;
+            assert!((wait..=wait + 2).contains(&at), "{attempt}: {at}");
         }
     }
 

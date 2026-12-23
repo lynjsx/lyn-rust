@@ -1350,7 +1350,8 @@ impl Store {
             ("status", Json::from(job.status.as_str())),
             ("progress", Json::Int(job.progress_pct as i64)),
             ("message", Json::from(job.progress_msg.as_str())),
-            ("error", Json::from(job.last_error.as_deref().unwrap_or(""))),
+            // (`last_error` is for the developer: it may hold SQL or a path)
+            ("error", Json::from(if job.status == "failed" { job.progress_msg.as_str() } else { "" })),
             ("result", job.result.clone().unwrap_or_else(Json::object)),
         ]))
     }

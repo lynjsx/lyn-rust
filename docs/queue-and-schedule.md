@@ -128,6 +128,10 @@ Anyone can ask for any id, so give a job an owner when its result isn't for ever
 
 A job's status is `pending`, `reserved` (it runs), `completed` or `failed`. `ctx.progress(50, "Half way", None)` sets the number and the text.
 
+Of a job that failed, `progress_msg` and what `live()` gives to pages only say `The job failed`, while developing too, as an error can hold a path, SQL or an address. The reason is in the
+terminal, in Studio, in `lynrs queue:failed` and in `last_error`, which isn't for pages. For an error that visitors may read, the job says so: `return Err(ctx.for_visitors("The file has no rows"));`.
+A job whose data in the table can't be read fails at once, without running.
+
 ### Who does the jobs
 
 Each job is done by one worker, however many there are: several threads, or several processes with the same database file.

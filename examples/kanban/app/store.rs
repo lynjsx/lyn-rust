@@ -2115,7 +2115,8 @@ fn job_to_json(j: &lyn::queue::JobRecord) -> Json {
         ("status", Json::from(j.status.as_str())),
         ("progress", Json::Int(j.progress_pct as i64)),
         ("message", Json::from(j.progress_msg.as_str())),
-        ("error", Json::from(j.last_error.as_deref().unwrap_or(""))),
+        // (`last_error` is for the developer: it may hold SQL or a path)
+        ("error", Json::from(if j.status == "failed" { j.progress_msg.as_str() } else { "" })),
         ("result", j.result.clone().unwrap_or_else(Json::object)),
     ])
 }

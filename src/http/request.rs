@@ -458,15 +458,42 @@ fn extract_boundary(ct: &str) -> Option<String> {
     None
 }
 
+/// A value of `form-data; name="photo"; filename="a;b.txt"`: a `;` in quotes is part of it.
 fn extract_cd_param(header: &str, key: &str) -> Option<String> {
-    let needle = format!("{}=", key);
-    for part in header.split(';') {
-        let p = part.trim();
-        if let Some(rest) = p.strip_prefix(&needle) {
-            return Some(rest.trim_matches('"').to_string());
+    let mut rest = header;
+    loop {
+        let (name, after) = rest.split_at(rest.find([';', '='])?);
+        let found = name.trim().eq_ignore_ascii_case(key);
+        rest = &after[1..];
+        if after.starts_with(';') {
+            continue;
         }
+        let mut value = String::new();
+        rest = rest.trim_start();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut chars = quoted.char_indices().peekable();
+            let mut end = quoted.len();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        end = i + 1;
+                        break;
+                    }
+                    // (only this one: some browsers send the \ of a name as it is)
+                    '\\' if chars.peek().is_some_and(|n| n.1 == '"') => value.extend(chars.next().map(|n| n.1)),
+                    _ => value.push(c),
+                }
+            }
+            rest = &quoted[end..];
+        } else {
+            value.push_str(rest.split(';').next().unwrap_or("").trim());
+        }
+        if found {
+            return Some(value);
+        }
+        let Some(next) = rest.find(';') else { return None };
+        rest = &rest[next + 1..];
     }
-    None
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -596,5 +623,24 @@ mod tests {
         for other in [("Origin", "https://evil.example"), ("Origin", "http://app.test"), ("Origin", "null"), ("Origin", "app.test:8080"), ("Sec-Fetch-Site", " Cross-Site ")] {
             assert!(of_another(&[host, other]), "{other:?}");
         }
+    }
+
+    #[test]
+    fn names_of_uploads() {
+        let of = |h: &str| (extract_cd_param(h, "name"), extract_cd_param(h, "filename"));
+        for (header, name, file) in [
+            (r#"form-data; name="photo"; filename="a;b.txt""#, Some("photo"), Some("a;b.txt")),
+            (r#"form-data; name="a; filename=x"; filename="b""#, Some("a; filename=x"), Some("b")),
+            (r#"form-data; Name=photo ; filename=b.txt"#, Some("photo"), Some("b.txt")),
+            (r#"form-data; name="a\"b"; filename="C:\x\y.txt""#, Some("a\"b"), Some("C:\\x\\y.txt")),
+            (r#"form-data; filename*=UTF-8''x; name="""#, Some(""), None),
+            (r#"form-data; name="open"#, Some("open"), None),
+            ("form-data", None, None),
+            ("form-data; name", None, None),
+            ("", None, None),
+        ] {
+            assert_eq!(of(header), (name.map(str::to_string), file.map(str::to_string)), "{header}");
+        }
+        assert_eq!(of(&format!("form-data; filename=\"{}\"", ";".repeat(400_000))).1.map(|n| n.len()), Some(400_000));
     }
 }

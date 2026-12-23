@@ -1248,6 +1248,7 @@ fn messages_without_secrets() {
     let q = Queue::memory();
     q.register("fails", |job, _| {
         job.progress(10, "asking redis://app:S3cr/et@1@host", None);
+        job.for_visitors("no answer from redis://app:S3cr/et@1@host");
         Err("password=s3cr3t-of-env; and pgsql://app:S3cr/et@1@host is down".into())
     });
     q.dispatch("fails", Json::Null, DispatchOptions { max_attempts: 1, ..Default::default() }).unwrap();
@@ -1255,7 +1256,8 @@ fn messages_without_secrets() {
     s.queue = Some(q);
     let j = get(&s, "queue").1;
     assert!(j["failed"][0]["error_message"].as_str().is_some_and(|e| e.starts_with("password=••••••••") && e.ends_with("pgsql://••••••••@host is down")), "{}", j.to_json_string());
-    assert_eq!(j["progress"][0]["message"].as_str(), Some("Failed: password=••••••••; and pgsql://••••••••@host is down"));
+    assert_eq!(j["progress"][0]["message"].as_str(), Some("The job failed"));
+    assert!(j["progress"][0]["error"].as_str().is_some_and(|e| e.starts_with("password=••••••••")));
     for a in [post(&s, "ui/add", r#"{"name":"s3cr3t-of-env"}"#), post(&s, "impersonation/start", r#"{"email":"x:S3cr/et@1@host"}"#), get(&s, "ui/remote?repo=app:S3cr/et@1@host")] {
         assert!(a.0 >= 400 && said(&a).contains("••••••••") && !said(&a).contains("s3cr3t-of-env"), "{}", said(&a));
     }

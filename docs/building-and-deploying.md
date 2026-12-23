@@ -147,7 +147,7 @@ Files are read whole for each request, without `ETag`, ranges or compression. Le
 
 ## One process
 
-A request gets a thread of its own, up to 512 at a time (the next ones get a 503). An app uses all processor cores.
+A request gets a thread of its own, up to 512 at a time (the next ones get a 503 or wait). An app uses all processor cores.
 
 A panic in a page, a function, a job or a task is an error of that one thing, and the server goes on. A `Mutex` of yours that was locked meanwhile is *poisoned*: `lock().unwrap()` panics from then on, for everybody. For what many requests
 share, write `lock().unwrap_or_else(|e| e.into_inner())`. Running out of memory or of stack ends the whole program, and with `panic = "abort"` every panic does. `lynrs` doesn't set that, but `CARGO_PROFILE_RELEASE_PANIC` or `~/.cargo/config.toml` may. So

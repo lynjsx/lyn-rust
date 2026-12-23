@@ -28,7 +28,7 @@ What Lyn Rust does by itself, and what you must do.
 | Redirects | `Page::redirect` and `Response::redirect` stay on the site. The address goes out in ASCII, percent-encoded |
 | Headers and cookies | Line breaks in names or values are an error. A header put into `Response::headers` directly with one isn't sent |
 | Static files | Only files really inside `public/`, also through links. Names that start with a dot are hidden, except `.well-known` |
-| Connections | 512 at a time, 15 seconds for reading, 64 KB of headers. A line among them that isn't a header, a second `Host` or `Content-Length`, and headers that end too early are refused |
+| Connections | 512 at a time; the next ones get a 503 or wait. 15 seconds for all headers (64 KB) and 15 for the body, plus one for each 4 KB of it that came; a slower request gets a 408 or no answer. A line among them that isn't a header, a second `Host` or `Content-Length`, and headers that end too early are refused |
 
 There is no token in forms: the origin of a request decides. A browser always sends it with a `POST`.
 
