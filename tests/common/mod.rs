@@ -164,7 +164,7 @@ impl Server {
     fn try_start(dir: &Path, exe: &Path, env: &[(&str, &str)], terminal: Stdio) -> Option<Self> {
         let port = free_port();
         let mut cmd = Command::new(exe);
-        cmd.current_dir(dir).args(["--port", &port.to_string(), "--supervised"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(terminal);
+        cmd.current_dir(dir).args(["--port", &port.to_string(), "--supervised"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(terminal);
         for k in ["LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD"] {
             cmd.env_remove(k);
         }
@@ -179,6 +179,21 @@ impl Server {
     /// Runs a command that serves on a port, and waits until it does.
     pub fn wait_for(cmd: &mut Command, port: u16) -> Option<Self> {
         let mut s = Server { port, child: cmd.spawn().unwrap() };
+        // An app says its address right before it listens there. Until then somebody else may answer: the port was free a moment
+        // ago, and other tests on this computer look for one too
+        if let Some(out) = s.child.stdout.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+                    if line.contains(&format!(":{port}")) {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            if rx.recv_timeout(Duration::from_secs(400)).is_err() {
+                return None;
+            }
+        }
         // (`lynrs serve` builds the app first, on GitHub's macOS beside other builds)
         let until = Instant::now() + Duration::from_secs(400);
         while Instant::now() < until {
@@ -187,6 +202,7 @@ impl Server {
                 return None;
             }
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                std::thread::sleep(Duration::from_millis(30));
                 return s.runs().then_some(s); // (it could be another program that answers there)
             }
         }

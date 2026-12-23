@@ -1215,6 +1215,50 @@ pub fn respond_json<T: ToJson>(v: T) -> Response {
 mod tests {
     use super::*;
 
+    /// What a server function can take and give: each kind goes to the browser and comes back the same, and what isn't one is
+    /// refused with its place.
+    #[test]
+    fn values_that_go_to_the_browser_and_back() {
+        fn both<T: ToJson + FromJson + PartialEq + std::fmt::Debug>(v: T, json: &str) {
+            let text = to_json(&v).to_json_string();
+            assert_eq!(text, json);
+            assert_eq!(T::from_json(&Json::parse(&text).unwrap()), Ok(v));
+        }
+        both('é', r#""é""#);
+        both(Box::new(7i64), "7");
+        both((1i64, "a".to_string()), r#"[1,"a"]"#);
+        both((1u8, true, Some(0.5)), "[1,true,0.5]");
+        both(vec![Some(1i64), None], "[1,null]");
+        both(HashMap::from([("b".to_string(), 2i64), ("a".to_string(), 1)]), r#"{"a":1,"b":2}"#);
+        both(BTreeMap::from([("a".to_string(), vec!['x'])]), r#"{"a":["x"]}"#);
+        assert_eq!(to_json(&f64::NAN), Json::Null);
+        assert_eq!((to_json(&&"a"), to_json(&std::borrow::Cow::Borrowed("b")), to_json(&Rc::new(3i64))), (Json::from("a"), Json::from("b"), Json::Int(3)));
+        fn no<T: FromJson + std::fmt::Debug>(json: &str) -> String {
+            T::from_json(&Json::parse(json).unwrap()).unwrap_err()
+        }
+        assert_eq!([no::<char>(r#""ab""#), no::<char>(r#""""#), no::<char>("7")], ["must be one character"; 3]);
+        assert_eq!((no::<(i64, i64)>("[1]"), no::<(i64, i64, i64)>("7")), ("must be a list of 2".into(), "must be a list of 3".into()));
+        assert_eq!((no::<Vec<i64>>(r#"[1,"x"]"#), no::<Vec<i64>>("{}")), ("item 2 must be a whole number".into(), "must be a list".into()));
+        assert_eq!((no::<HashMap<String, bool>>(r#"{"on":7}"#), no::<BTreeMap<String, bool>>("[]")), ("on must be true or false".into(), "must be an object".into()));
+        assert_eq!((no::<u8>("300"), no::<u8>("-1"), no::<i64>("1.5")), ("is a number out of range".into(), "is a number out of range".into(), "must be a whole number".into()));
+    }
+
+    /// JSON in markup: as text, and as an attribute.
+    #[test]
+    fn json_in_markup() {
+        let shown = |j: &str| {
+            let j = Json::parse(j).unwrap();
+            (el("p", vec![attr("class", &j)], vec![]).render(), node(j).render())
+        };
+        for (json, attribute, text) in [
+            ("null", "<p></p>", ""), ("7", r#"<p class="7"></p>"#, "7"), ("-2.5", r#"<p class="-2.5"></p>"#, "-2.5"), (r#""a<b""#, r#"<p class="a&lt;b"></p>"#, "a&lt;b"),
+            (r#"["a","b"]"#, r#"<p class="a b"></p>"#, "ab"), (r#"{"on":true,"off":false,"none":null,"zero":0,"n":2}"#, r#"<p class="on n"></p>"#, "02"),
+        ] {
+            assert_eq!(shown(json), (attribute.to_string(), text.to_string()), "{json}");
+        }
+        assert_eq!(css(Json::parse(r#"{"width":"5px","left":3,"top":null,"bold":true}"#).unwrap()), "width:5px;left:3;bold:1");
+    }
+
     #[test]
     fn values_of_the_address_have_types() {
         HERE.with(|h| h.borrow_mut().query = [("page", "3"), ("neg", "-2"), ("big", "300"), ("text", "x"), ("plus", "+5"), ("on", "true"), ("f", "-2.5"), ("exp", "1e3"), ("none", "")].map(|(k, v)| (k.to_string(), v.to_string())).into());
