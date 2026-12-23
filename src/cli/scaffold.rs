@@ -3,7 +3,8 @@
 use std::io::Write;
 use std::path::Path;
 
-use super::{first_positional, has_flag, write_new};
+use super::{first_positional, flag_value, has_flag, write_new};
+use crate::compiler::source_file;
 use crate::json::Json;
 use crate::ui::crud::{BOOT, SETUP, SETUP_WITHOUT_DATABASE};
 
@@ -149,13 +150,14 @@ pub(crate) fn app_title(folder: &str) -> String {
 }
 
 /// lyn.json with every key there is, so that they are easy to find and change.
-fn settings(title: &str) -> String {
+fn settings(title: &str, extension: &str) -> String {
     format!(
         r#"{{
   "name": {},
   "sources": {{ "ui": "" }},
   "pages": "ui/pages",
   "components": "ui/components",
+  "extension": "{}",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
@@ -166,20 +168,28 @@ fn settings(title: &str) -> String {
 }}
 "#,
         Json::from(title).to_json_string(),
+        extension,
         BOOT
     )
 }
 
+const USAGE: &str = "lynrs new <dir> [--minimal|--api] [--ext=lynrs|lrs] [--force]";
+
 pub(super) fn new_app(args: &[String], secret: std::io::Result<String>, out: &mut dyn Write) -> u8 {
     let dir = first_positional(args, "");
     if dir.is_empty() {
-        let _ = writeln!(out, "Usage: lynrs new <dir> [--minimal|--api] [--force]");
+        let _ = writeln!(out, "Usage: {}", USAGE);
         return 1;
     }
-    if let Some(unknown) = args.iter().find(|a| a.starts_with("--") && !matches!(a.as_str(), "--minimal" | "--api" | "--force")) {
-        let _ = writeln!(out, "[lynrs] there is no {}: lynrs new <dir> [--minimal|--api] [--force]", unknown);
+    if let Some(unknown) = args.iter().find(|a| a.starts_with("--") && !matches!(a.as_str(), "--minimal" | "--api" | "--force" | "--ext") && !a.starts_with("--ext=")) {
+        let _ = writeln!(out, "[lynrs] there is no {}: {}", unknown, USAGE);
         return 1;
     }
+    let asked = args.iter().any(|a| a == "--ext" || a.starts_with("--ext=")).then(|| flag_value(args, "--ext").unwrap_or(""));
+    let Some(extension) = asked.map_or(Some(source_file::EXTENSIONS[0]), source_file::extension) else {
+        let _ = writeln!(out, "[lynrs] Unknown extension '{}': Lyn's source files end in .{}", asked.unwrap_or(""), source_file::EXTENSIONS.join(" or ."));
+        return 1;
+    };
     let preset = match () {
         _ if has_flag(args, "--minimal") => "minimal",
         _ if has_flag(args, "--api") => "api",
@@ -204,7 +214,7 @@ pub(super) fn new_app(args: &[String], secret: std::io::Result<String>, out: &mu
     let quoted = format!("\"{}\"", title);
 
     let mut files = vec![
-        ("lyn.json", settings(&title)),
+        ("lyn.json", settings(&title, extension)),
         (".env", format!("APP_NAME={}\nAPP_ENV=development\n# Signs sessions, tokens and links. Another one for each place the app runs\nAPP_KEY={}\n", quoted, key)),
         (".gitignore", GITIGNORE.into()),
         (BOOT, if preset == "minimal" { SETUP_WITHOUT_DATABASE } else { SETUP }.into()),
@@ -225,14 +235,18 @@ pub(super) fn new_app(args: &[String], secret: std::io::Result<String>, out: &mu
     if preset != "api" {
         files.push(("database/migrations/.gitkeep", String::new()));
     }
+    let mut written = Vec::new();
     for (name, text) in &files {
-        if let Err(e) = write_new(&root.join(name), text, true) {
+        // (with --force, a file that is there with the other extension is the one to replace)
+        let path = if source_file::is(name) { source_file::target(root, source_file::bare(name), extension) } else { root.join(name) };
+        if let Err(e) = write_new(&path, text, true) {
             let _ = writeln!(out, "[lynrs] {}", e);
             return 1;
         }
+        written.push(path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/"));
     }
     let _ = writeln!(out, "Created {} ({}) in {}:", title, preset, dir);
-    for (name, _) in &files {
+    for name in &written {
         let _ = writeln!(out, "  + {}", name);
     }
     let _ = writeln!(out, "\nNext:\n  cd {}\n  lynrs serve\n  Open http://127.0.0.1:8080 and http://127.0.0.1:8080/_lyn/studio", dir);

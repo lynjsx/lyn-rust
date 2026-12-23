@@ -112,9 +112,7 @@ fn collect_mtimes(dir: &Path, out: &mut String) {
         let p = e.path();
         if p.is_dir() {
             collect_mtimes(&p, out);
-        } else if p.extension().and_then(|x| x.to_str()) == Some("lynrs")
-            || p.extension().and_then(|x| x.to_str()) == Some("css")
-        {
+        } else if crate::compiler::source_file::is(&name) || p.extension().and_then(|x| x.to_str()) == Some("css") {
             if let Ok(meta) = p.metadata() {
                 let len = meta.len();
                 let mtime = meta
@@ -183,4 +181,25 @@ h1{{margin:0 0 8px;color:#f87171;font-size:22px}}pre{{background:#020617;padding
         snip = snippet
     );
     Response::html(500, html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a page that is open asks for: a source file of either extension counts, and other files don't.
+    #[test]
+    fn a_change_of_a_source_file_is_seen() {
+        let dir = crate::temp::Temp::new("lyn_hmr");
+        let save = |file: &str, text: &str| fs::write(dir.join(file), text).unwrap();
+        save("index.lynrs", "one");
+        let hub = HmrHub::new(&*dir, false);
+        let first = hub.current_hash();
+        for (file, text, version) in [("notes.lrs.txt", "a", 1), ("index.lrs~", "a", 1), ("card.lrs", "one", 2), ("card.lrs", "three", 3), ("index.lynrs", "three", 4), ("style.css", "a", 5)] {
+            save(file, text);
+            assert_eq!(hub.current_hash().0, version, "{file} {text}");
+        }
+        fs::rename(dir.join("card.lrs"), dir.join("card.lynrs")).unwrap();
+        assert!(hub.current_hash().0 == 6 && hub.current_hash().1 != first.1);
+    }
 }

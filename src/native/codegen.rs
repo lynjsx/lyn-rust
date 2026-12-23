@@ -729,7 +729,7 @@ fn wrap_params(f: &Func, req: &str, read: &dyn Fn(&str, &str) -> String, problem
                 lets.push_str(&format!("let {}: {} = {}; ", name, ty, read(&p.name, &ty)));
                 args.push(pass);
             }
-            None => problems.push(Problem { at: f.at, code: "LYNRS016", message: format!("`{}` of {}() is a {}, which {} can't give: use String, numbers, bool, Vec, Option, Json or a struct of a .lynrs file", p.name, f.name, p.ty, what) }),
+            None => problems.push(Problem { at: f.at, code: "LYNRS016", message: format!("`{}` of {}() is a {}, which {} can't give: use String, numbers, bool, Vec, Option, Json or a struct of a source file", p.name, f.name, p.ty, what) }),
         }
     }
     (lets, format!("{}({})", f.name, args.join(", ")))
@@ -1116,7 +1116,7 @@ fn is_special(path: &str) -> bool {
 }
 
 fn stem(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).trim_end_matches(".lynrs").to_ascii_lowercase()
+    crate::compiler::source_file::name(path).to_ascii_lowercase()
 }
 
 /// Reads and translates an app. `sources`: each file's path from the project's folder, and its text.
@@ -1287,6 +1287,8 @@ fn translate_here(sources: Vec<(String, String)>, pages_dir: &str) -> App {
                 if layout {
                     if let Some(other) = layouts.iter().find(|l| l.name == p.name) {
                         probs.push(Problem { at: p.at, code: "LYNRS010", message: format!("{} is also the layout in {}: browsers know a layout by its function, so give this one another name", p.name, files[other.file].path) });
+                    } else if let Some(other) = layouts.iter().find(|l| f.path.strip_prefix(&l.dir).is_some_and(|rest| !rest.contains('/'))) {
+                        probs.push(Problem { at: p.at, code: "LYNRS010", message: format!("{} has the layout of this folder already: keep one of the two files", files[other.file].path) });
                     }
                 }
                 let mut args = Vec::new();

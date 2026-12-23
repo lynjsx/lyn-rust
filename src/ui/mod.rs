@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::compiler::LynConfig;
+use crate::compiler::{LynConfig, source_file};
 use crate::json::Json;
 use crate::sync::Held;
 
@@ -233,9 +233,11 @@ impl UiKit {
         project_dir.join(LynConfig::load(project_dir).components)
     }
 
-    /// Where a component of the kit goes in a project.
+    /// Where a component goes in a project: the file that it has there with either extension, else a new one with the
+    /// project's.
     pub fn place(project_dir: &Path, name: &str) -> PathBuf {
-        Self::folder(project_dir).join(format!("{}.lynrs", name))
+        let config = LynConfig::load(project_dir);
+        source_file::target(&project_dir.join(config.components), name, config.extension)
     }
 
     pub fn add_to_project(project_dir: &Path, name: &str, force: bool) -> Result<String, String> {
@@ -291,7 +293,8 @@ impl UiKit {
 
     /// Writes the bundle of a component of the project, or of the kit, to a file.
     pub fn export_bundle(project_dir: &Path, name: &str, out_path: &Path) -> Result<String, String> {
-        let file = Self::place(project_dir, name);
+        let own = Some(project_dir.join(name)).filter(|p| source_file::is(name) && p.is_file()); // (named by its file)
+        let file = own.unwrap_or_else(|| Self::place(project_dir, name));
         let bundle = match Self::find(name).filter(|_| !file.is_file()) {
             Some(c) => Self::bundle(c.name, c.source.into(), vec![c.name.into()], &Json::from_pairs([("version", Json::from(c.version)), ("description", Json::from(c.description))])),
             None => Self::export_of(project_dir, &file.strip_prefix(project_dir).unwrap_or(&file).to_string_lossy().replace('\\', "/"), &Json::Null),

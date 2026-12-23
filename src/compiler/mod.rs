@@ -3,6 +3,7 @@
 pub mod diagnostics;
 pub mod directives;
 pub mod project;
+pub mod source_file;
 
 pub use diagnostics::{Diagnostic, DiagnosticSeverity, SourceLoc};
 pub use directives::{AdminDirective, AdminPanelType, AuthDirective, FunctionDirectives, PermissionDirective, RateLimitDirective, RouteDirective};

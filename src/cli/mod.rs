@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::compiler::{CompiledProject, LynConfig};
+use crate::compiler::{CompiledProject, LynConfig, source_file};
 use crate::native::{run as native_run, settings};
 use crate::crypto::random_hex;
 use crate::json::Json;
@@ -87,22 +87,24 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
 fn print_help(out: &mut dyn Write) -> std::io::Result<()> {
     write!(
         out,
-        r#"Lyn-Rust CLI (lynrs) — Zero-dependency full-stack JSX-in-Rust (.lynrs) framework
+        r#"Lyn-Rust CLI (lynrs) — Zero-dependency full-stack JSX-in-Rust (.lynrs or .lrs) framework
 
 Usage:
   lynrs <command> [target] [options]
 
 Commands:
-  new <dir> [--minimal|--api] [--force]          Scaffold a new Lyn-Rust application
+  new <dir> [--minimal|--api] [--ext=lynrs|lrs] [--force]
+                                                 Scaffold a new Lyn-Rust application; --ext=lrs names its source
+                                                 files .lrs instead of .lynrs (both work, side by side too)
   serve [target] [--host 127.0.0.1] [--port N] [--no-hot] [--split [--replicas 1]]
                                                  Build the project's app, run it, and build it again when a file
                                                  changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin).
                                                  With --no-hot, and in production, it builds and runs it once
                                                  (without --port: APP_PORT, "port" in lyn.json, or 8080)
   check [target] [--full] [--format=text|github|json]
-                                                 Check all .lynrs files & routes; with --full, rustc's errors too
+                                                 Check all source files & routes; with --full, rustc's errors too
   list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
-  compile <file|dir> [--out-rs=...] [--out-js=...]  Compile .lynrs files to Rust + JS
+  compile <file|dir> [--out-rs=...] [--out-js=...]  Compile source files to Rust + JS
   build [target] [--out dist]                    Build the project's app as one optimized program: dist/app
   cache [target] / clear [target]                Write the app's Rust into .lyn-cache/app, or delete .lyn-cache/
   test [target]                                  The same as check --full
@@ -114,8 +116,8 @@ Commands:
                                                  Print microservice worker commands & LYN_SPLIT_SERVICES
   service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_KEY
   lsp                                            Start built-in LSP 3.17 stdio Language Server
-  make <Name> [--island] [--force]               Write a component: ui/components/<Name>.lynrs ("components" in
-                                                 lyn.json); make <folder/Name> writes ui/<folder>/<Name>.lynrs
+  make <Name> [--island] [--force]               Write a component: ui/components/<Name>.lynrs ("components" and
+                                                 "extension" in lyn.json); make <folder/Name> writes it in ui/<folder>
   make:migration <name> [--force]                Write a migration
   make:crud <name> [title price:float ...]       Write a page that lists, adds, changes and deletes, and its table
   ui:list|add|export|install [--force]           Manage built-in & shareable .lyn-ui.json UI Kit components
@@ -170,6 +172,7 @@ fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
                         | "--out-js"
                         | "--queue"
                         | "--max"
+                        | "--ext"
                 )
             {
                 skip = true;
@@ -210,7 +213,7 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
         proj.config.problems.clear(); // (they are among the diagnostics)
         settings::say_notices(&proj.config, &crate::config::Env::load_file(path.join(".env")));
         if proj.files.is_empty() {
-            let _ = writeln!(out, "[lynrs] there are no .lynrs files in {}", target);
+            let _ = writeln!(out, "[lynrs] there are no .lynrs or .lrs files in {}", target);
             return 1;
         }
         let mut found = proj.diagnostics;
@@ -266,7 +269,7 @@ fn cmd_check(args: &[String], out: &mut dyn Write) -> u8 {
             );
         }
     } else if diagnostics.is_empty() {
-        let _ = writeln!(out, "OK: checked {} .lynrs file(s), 0 problems.", files_checked);
+        let _ = writeln!(out, "OK: checked {} source file(s), 0 problems.", files_checked);
     } else {
         for d in &diagnostics {
             let _ = writeln!(
@@ -393,7 +396,7 @@ fn cmd_compile(args: &[String], out: &mut dyn Write) -> u8 {
     let config = LynConfig::load(p);
     match native_run::Builder::new(p, false).and_then(|b| b.write(&config)) {
         Ok((app, dir)) => {
-            let _ = writeln!(out, "Compiled {} .lynrs file(s) -> {}", app.files.len(), dir.display());
+            let _ = writeln!(out, "Compiled {} source file(s) -> {}", app.files.len(), dir.display());
             0
         }
         Err(e) => {
@@ -567,7 +570,7 @@ fn cmd_ui_add(args: &[String], out: &mut dyn Write) -> u8 {
 
 fn cmd_ui_export(args: &[String], out: &mut dyn Write) -> u8 {
     if args.len() < 2 {
-        let _ = writeln!(out, "Usage: lynrs ui:export <component.lynrs> <out.lyn-ui.json>");
+        let _ = writeln!(out, "Usage: lynrs ui:export <Component or its file> <out.lyn-ui.json>");
         return 1;
     }
     match UiKit::export_bundle(Path::new("."), &args[0], Path::new(&args[1])) {
@@ -634,7 +637,7 @@ fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
             let r = name.split('/').try_for_each(plain).and_then(|_| {
                 let ui = config.sources.keys().next().map_or("ui", String::as_str);
                 let folder = if name.contains('/') { inside("sources", ui)? } else { inside("components", &config.components)? };
-                let path = folder.join(format!("{}.lynrs", name));
+                let path = source_file::target(&folder, name, config.extension);
                 let last = name.rsplit('/').next().unwrap_or("");
                 let comp = format!("{}{}", last[..1].to_ascii_uppercase(), &last[1..]);
                 let text = if has_flag(args, "--island") {

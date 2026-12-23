@@ -25,7 +25,7 @@ my-app/
 
 There is no `Cargo.toml`: `lynrs` writes one, with the Rust made of your files, to `.lyn-cache/app`, and builds the app there.
 
-Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/admin/` for functions of the [Admin Console](admin.md), `ui/billing/` for a team's feature. Every `.lynrs` file under a source folder belongs to the
+Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/admin/` for functions of the [Admin Console](admin.md), `ui/billing/` for a team's feature. Every `.lynrs` or `.lrs` file under a source folder belongs to the
 project. Rust code without markup stands in `.rs` files beside `app/boot.rs`: [More Rust files](getting-started.md#more-rust-files).
 
 ## lyn.json
@@ -36,6 +36,7 @@ project. Rust code without markup stands in `.rs` files beside `app/boot.rs`: [M
   "sources": { "ui": "" },
   "pages": "ui/pages",
   "components": "ui/components",
+  "extension": "lynrs",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
@@ -54,6 +55,7 @@ Every key may be left out; the default is used then. `lynrs new` writes them all
 | `sources` | The source folders. What each one maps to isn't used in Rust, so `{"ui": ""}` and the list `["ui"]` mean the same | `{"ui": ""}` |
 | `pages` | The pages folder: each file in it is a page, [at the address of its name](pages.md). `false` for none: only `#[route]` makes a page or an endpoint then | `ui/pages` |
 | `components` | The components folder: where `lynrs make`, `lynrs ui:add`, Studio's UI kit and the generators put components | `ui/components` |
+| `extension` | `"lynrs"` or `"lrs"`: what the generators name new source files. Both are read, whatever stands here: [File extensions](#file-extensions) | `"lynrs"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | The Rust made of your files, and its builds. Don't commit it | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page. See [Navigation](pages.md#navigation) | `"spa"` |
@@ -94,6 +96,18 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
 `lynrs` writes the program that calls `setup` (its `main.rs` is in `.lyn-cache/app`), so there is no other entry. `.lynrs` files and tests reach what is in the file as `crate::bootstrap`, whatever its path:
 `use crate::bootstrap::db;`. A module that it declares (`pub mod prices;`) is the file beside it, `app/prices.rs`.
 
+## File extensions
+
+A source file ends in `.lynrs` or in `.lrs`: `card.lynrs` and `card.lrs` are the same kind of file. Use the one you like, or both in one project; components, pages, layouts and hot reloading work across them. To switch,
+rename the files: nothing in them changes, and addresses stay the same (`ui/pages/about.lrs` is still `/about`).
+
+`"extension"` in lyn.json says which one the generators write (`lynrs make`, `make:crud`, `ui:add`, `ui:install`, Studio's UI kit), without the dot. `lynrs new my-app --ext=lrs` starts an app with it. A component
+can't be in two files, so having both `card.lynrs` and `card.lrs` declare `Card` is an error that names both files; the generators refuse the file that is there, or with `--force` replace it, whichever extension it has.
+
+Only these names count: `card.lrs.txt`, `card.LRS` and `card.lrs~` are no source files.
+
+Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the language's (`.lphp`, `.lpy`, `.lgo`).
+
 ## Folder names and case
 
 The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its language has a hard rule that requires it.
@@ -130,7 +144,7 @@ Every preset (`--minimal`, `--api`, and the default) writes the same base: `lyn.
 | `--minimal` | The counter | No database. `lynrs make:crud` adds it | |
 | `--api` | Links to the endpoints | Opens the database, runs the migrations | `ui/api/items.lynrs` (`GET` and `POST /api/items`, `/api/health`), and a migration for the table `items` |
 
-The app's name comes from its folder: `lynrs new my-shop` names it "My Shop" in `lyn.json` and `.env`.
+With `--ext=lrs`, the source files end in `.lrs` instead: [File extensions](#file-extensions). The app's name comes from its folder: `lynrs new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
 ## Upgrading an existing project
 

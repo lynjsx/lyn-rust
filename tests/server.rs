@@ -335,7 +335,7 @@ fn commands_keep_the_files_that_are_there() {
 fn check_wants_something_to_check() {
     let dir = folder("nothing");
     assert!(matches!(run_in(&dir, &["check", "nowhere"], &[]), (1, s) if s.contains("there is no nowhere")));
-    assert!(matches!(run_in(&dir, &["check"], &[]), (1, s) if s.contains("there are no .lynrs files")));
+    assert!(matches!(run_in(&dir, &["check"], &[]), (1, s) if s.contains("there are no .lynrs or .lrs files")));
 }
 
 #[test]

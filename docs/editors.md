@@ -1,12 +1,12 @@
 # Editors
 
-`lynrs lsp` is a language server for `.lynrs` files. Any editor that can start a language server can use it.
+`lynrs lsp` is a language server for `.lynrs` and `.lrs` files, which are [the same](project-structure.md#file-extensions). Any editor that can start a language server can use it.
 
 | Feature | What it does |
 | --- | --- |
 | Errors | What [`lynrs check`](cli.md#check) finds, as you type, with the other files of the project in mind. When it finds nothing, `rustc`'s errors too: names that aren't declared, types that don't fit. See [below](#errors-in-rust-code). |
 | Hover | What a name is: the signature, guards and comment of a function, component or type of the project, the `let` of a state, and what Lyn's own words do. It doesn't know the types of Rust expressions |
-| Go to definition | For the same names, in this file or another `.lynrs` file. Not in `.rs` files |
+| Go to definition | For the same names, in this file or another `.lynrs` or `.lrs` file. Not in `.rs` files |
 | Completion | Lyn's functions and attributes. The same list everywhere; names from your code aren't in it |
 | Outline | Components and functions of the file |
 
@@ -24,7 +24,7 @@ Install from VSIX". Plugins for the other editors are in the same repository.
 Neovim 0.11 or newer, in `init.lua`:
 
 ```lua
-vim.filetype.add({ extension = { lynrs = 'lynrs' } })
+vim.filetype.add({ extension = { lynrs = 'lynrs', lrs = 'lynrs' } })
 vim.lsp.config('lynrs', { cmd = { 'lynrs', 'lsp' }, filetypes = { 'lynrs' }, root_markers = { 'lyn.json' } })
 vim.lsp.enable('lynrs')
 vim.treesitter.language.register('rust', 'lynrs')   -- highlighting as Rust, if you have its parser
@@ -42,7 +42,7 @@ args = ["lsp"]
 [[language]]
 name = "lynrs"
 scope = "source.lynrs"
-file-types = ["lynrs"]
+file-types = ["lynrs", "lrs"]
 roots = ["lyn.json"]
 language-servers = ["lynrs"]
 grammar = "rust"

@@ -98,14 +98,15 @@ pub(crate) fn forbidden_page(prefix: &str, title: &str, reason: &str) -> String 
 }
 
 /// The `framework` object of Studio's overview and of the Admin Console's schema.
-pub fn framework() -> Json {
+/// `extension`: of the project's files, as in its lyn.json.
+pub fn framework(extension: &str) -> Json {
     let keywords = ["fn", "let", "mut", "pub", "struct", "impl", "enum", "match", "crate", "mod", "use", "trait", "dyn", "ref", "self", "Self", "Some", "None", "Ok", "Err", "String", "Vec", "Option", "Result", "Node", "lyn", "lynrs", "cargo", "derive"];
     Json::from_pairs([
         ("name", Json::from("Lyn Rust")),
         ("id", Json::from("lyn-rust")),
         ("lang", Json::from("rust")),
         ("version", Json::from(env!("CARGO_PKG_VERSION"))),
-        ("fileExt", Json::from(".lynrs")),
+        ("fileExt", Json::from(format!(".{extension}"))),
         ("runtime", Json::from("Rust")),
         ("runtimeVersion", Json::from(option_env!("LYN_RUSTC_VERSION").unwrap_or("unknown"))),
         ("componentsRepo", Json::from(crate::ui::remote::DEFAULT_REPO)),
@@ -168,7 +169,7 @@ s.admin.register_group(lyn::admin::AdminGroupMeta {
     description: {descriptionJson}.into(),
 });
 
-// Add another function to this tab (in a .lynrs file):
+// Add another function to this tab (in a source file):
 #[admin(group = {nameJson}, kind = "table", title = "New Panel", order = {nextOrder})]
 #[route("GET", "/api/admin/{slug}/example")]
 pub fn example_{slugIdent}() -> Vec<String> {

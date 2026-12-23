@@ -3321,7 +3321,7 @@ impl<'a> Emitter<'a> {
             Kind::Struct(p, fs, base) => {
                 let name = p.last().unwrap();
                 let Some(fields) = self.known.types.structs.get(name) else {
-                    return self.err(e.span.start, "LYNRS012", format!("the browser doesn't know `{}`: declare the struct in a .lynrs file", name));
+                    return self.err(e.span.start, "LYNRS012", format!("the browser doesn't know `{}`: declare the struct in a source file", name));
                 };
                 let mut parts = Vec::new();
                 if let Some(b) = base {
@@ -3618,7 +3618,7 @@ impl<'a> Emitter<'a> {
             "replace_url" if count(1) && self.handler => format!("__lyn.navigate({}, {{ shallow: true, replace: true }})", a(0)),
             "alert" if count(1) && self.handler => format!("window.alert({})", a(0)),
             "confirm" if count(1) && self.handler => format!("window.confirm({})", a(0)),
-            _ => self.err(at, "LYNRS012", format!("the browser doesn't know {}(): it isn't a function of the project's .lynrs files, nor one of those Lyn has for browser code", p.join("::"))),
+            _ => self.err(at, "LYNRS012", format!("the browser doesn't know {}(): it isn't a function of the project's source files, nor one of those Lyn has for browser code", p.join("::"))),
         }
     }
 

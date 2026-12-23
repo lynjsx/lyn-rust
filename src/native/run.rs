@@ -17,7 +17,7 @@ use super::codegen::{translate, App};
 use super::place::number_of;
 use super::settings;
 use crate::compiler::Diagnostic;
-use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
+use crate::compiler::project::{collect_sources, CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
 use crate::db::Migrator;
@@ -26,14 +26,14 @@ use crate::json::Json;
 use crate::service::{is_worker, SplitPlan};
 use crate::sync::Held;
 
-/// The `.lynrs` files of a project: each with its path from the project's folder.
+/// The source files of a project (`.lynrs` and `.lrs`): each with its path from the project's folder.
 pub fn sources(dir: &Path, config: &LynConfig) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for s in config.sources.keys() {
-        collect_lynrs_files(&dir.join(s), &mut files);
+        collect_sources(&dir.join(s), &mut files);
     }
     if files.is_empty() {
-        collect_lynrs_files(dir, &mut files);
+        collect_sources(dir, &mut files);
     }
     files.sort();
     files.dedup();
@@ -309,7 +309,7 @@ impl Builder {
     pub fn write(&self, config: &LynConfig) -> Result<(App, PathBuf), String> {
         let list = sources(&self.dir, config);
         if list.is_empty() {
-            return Err(format!("there are no .lynrs files in {}", self.dir.display()));
+            return Err(format!("there are no .lynrs or .lrs files in {}", self.dir.display()));
         }
         let app = translate(list, &pages_dir(config));
         if !app.problems.is_empty() {

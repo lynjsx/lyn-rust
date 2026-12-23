@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{humanize, only, refused, slug, AdminItem, AdminPanel};
+use crate::compiler::source_file;
 use crate::dev::port;
 use crate::http::fields::Fields;
 use crate::http::request::Request;
@@ -206,7 +207,7 @@ impl AdminPanel {
             ("ok", Json::Bool(true)),
             ("title", Json::from(self.opts.title.as_str())),
             ("prefix", Json::from(self.opts.prefix.as_str())),
-            ("framework", port::framework()),
+            ("framework", port::framework(self.own.read().held().extension.unwrap_or(source_file::EXTENSIONS[0]))),
             ("features", port::features(&port::ADMIN_FEATURES)),
             ("text", port::admin_text()),
             ("rpcPath", Json::from("/_lyn/rpc")),

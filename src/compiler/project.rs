@@ -1,10 +1,11 @@
-//! `lyn.json`, the `.lynrs` files of a project, the addresses of its pages folder, and what is in a project.
+//! `lyn.json`, the source files of a project, the addresses of its pages folder, and what is in a project.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::compiler::diagnostics::{Diagnostic, DiagnosticSeverity};
+use crate::compiler::source_file;
 
 #[derive(Debug, Clone)]
 pub struct LynConfig {
@@ -16,6 +17,8 @@ pub struct LynConfig {
     pub pages: Option<String>,
     /// Where `lynrs ui:add` and Studio's UI kit put components
     pub components: String,
+    /// The extension of the source files that the generators write: `lynrs` or `lrs`. Both are read
+    pub extension: &'static str,
     pub public: String,
     /// `spa` or `mpa`
     pub navigation: String,
@@ -47,6 +50,7 @@ impl Default for LynConfig {
             cache: ".lyn-cache".to_string(),
             pages: Some("ui/pages".to_string()),
             components: "ui/components".to_string(),
+            extension: source_file::EXTENSIONS[0],
             public: "public".to_string(),
             navigation: "spa".to_string(),
             rpc_path: "/_lyn/rpc".to_string(),
@@ -188,7 +192,7 @@ impl CompiledProject {
     }
 }
 
-pub(crate) fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let p = entry.path();
@@ -198,8 +202,8 @@ pub(crate) fn collect_lynrs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         if p.is_dir() {
-            collect_lynrs_files(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("lynrs") {
+            collect_sources(&p, out);
+        } else if source_file::is(&name_str) {
             out.push(p);
         }
     }
@@ -212,9 +216,8 @@ pub fn infer_route_from_file(rel: &str, pages_prefix: &str) -> String {
     } else {
         rel
     };
-    let no_ext = stripped.strip_suffix(".lynrs").unwrap_or(stripped);
     let mut segs: Vec<String> = Vec::new();
-    for seg in no_ext.split('/') {
+    for seg in source_file::bare(stripped).split('/') {
         let lower = seg.to_ascii_lowercase();
         if lower == "index" {
             continue;

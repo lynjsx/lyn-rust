@@ -31,7 +31,7 @@ pub mod prelude {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be sent to the browser",
     label = "the browser reads this, and it has no JSON form",
-    note = "structs of .lynrs files have one when all their fields do: numbers, bool, String, Option, Vec, maps, Json and other such structs"
+    note = "structs of the project's source files have one when all their fields do: numbers, bool, String, Option, Vec, maps, Json and other such structs"
 )]
 pub trait ToJson {
     fn to_json(&self) -> Json;
@@ -40,7 +40,7 @@ pub trait ToJson {
 /// A value that can be read from what a browser sends.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be read from what a browser sends",
-    note = "use numbers, bool, String, Option, Vec, Json, or a struct of a .lynrs file made of these"
+    note = "use numbers, bool, String, Option, Vec, Json, or a struct of a source file made of these"
 )]
 pub trait FromJson: Sized {
     fn from_json(v: &Json) -> Result<Self, String>;

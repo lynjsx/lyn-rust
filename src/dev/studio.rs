@@ -17,7 +17,7 @@ use super::taskruns::TaskRuns;
 use super::{demo, mask, port, sqlguard};
 use crate::auth::permissions::Permissions;
 use crate::cache::Cache;
-use crate::compiler::{CompiledProject, LynConfig};
+use crate::compiler::{CompiledProject, LynConfig, source_file};
 use crate::config::Env;
 use crate::db::{Connection, Migrator};
 use crate::http::app::App;
@@ -334,7 +334,7 @@ impl Studio {
             ("lastCompile", last),
             ("refreshMs", refresh),
             ("env", Json::Array(env.collect())),
-            ("framework", port::framework()),
+            ("framework", port::framework(config.extension)),
             ("features", port::features(&self.features())),
             ("text", port::studio_text()),
         ])
@@ -846,7 +846,7 @@ impl Studio {
         let component = self.remote.preview(of("file"), &repo, &branch)?;
         let example = self.remote.preview(of("demo"), &repo, &component.commit)?;
         let _one = self.building.lock().held();
-        let name = of("file").rsplit('/').next().unwrap_or("").trim_end_matches(".lynrs");
+        let name = source_file::name(of("file"));
         Ok(Response::html(200, demo::page(&self.project_dir, &component.source, &example.source, &format!("{} Demo", name))?))
     }
 
@@ -902,14 +902,14 @@ impl Studio {
             about.insert(k, Json::from(body.text(k)?));
         }
         if file.is_empty() || file.contains("..") {
-            return Err(no(400, "Valid project .lynrs file is required"));
+            return Err(no(400, "Valid project .lynrs or .lrs file is required"));
         }
         let config = LynConfig::load(&self.project_dir);
         let known = crate::native::run::sources(&self.project_dir, &config).iter().any(|s| s.0 == file);
         let inside = |p: &Path| p.canonicalize().ok().zip(self.project_dir.canonicalize().ok()).is_some_and(|(p, d)| p.starts_with(d));
         let path = self.project_dir.join(file);
-        if !known || !file.ends_with(".lynrs") || !inside(&path) {
-            return Err(no(404, "Only .lynrs files inside configured project sources can be exported"));
+        if !known || !source_file::is(file) || !inside(&path) {
+            return Err(no(404, "Only .lynrs and .lrs files inside configured project sources can be exported"));
         }
         ok([("ok", Json::Bool(true)), ("bundle", UiKit::export_of(&self.project_dir, file, &about).map_err(mistake)?)])
     }

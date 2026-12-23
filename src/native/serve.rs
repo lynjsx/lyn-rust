@@ -763,6 +763,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         allowed_hosts: Vec::new(),
         studio_url: (!production).then(|| "/_lyn/studio".to_string()),
     });
+    admin.set_extension(config.extension);
     admin.attach_permissions(perms.clone());
     admin.set_permission_sources(spec.grants.to_vec());
     admin.set_hosts(host_names(&env.get("LYN_ADMIN_HOSTS").unwrap_or_default()));

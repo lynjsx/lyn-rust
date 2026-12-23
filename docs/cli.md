@@ -27,6 +27,7 @@
 lynrs new shop            # a page with a server function, and a database
 lynrs new shop --minimal  # a page with a counter, and no database
 lynrs new shop --api      # GET and POST /api/items with a table, and /api/health
+lynrs new shop --ext=lrs  # source files end in .lrs instead of .lynrs
 ```
 
 It writes the [standard layout](project-structure.md): `lyn.json` with every setting, `.env` with a new `APP_KEY`, `app/boot.rs`, pages, a component and the folders for migrations and static files, and lists them. The app's name is the
@@ -54,7 +55,7 @@ The first build of an app takes about ten seconds longer, as it compiles `lyn-ru
 
 ```bash
 lynrs check
-# OK: checked 8 .lynrs file(s), 0 problems.
+# OK: checked 8 source file(s), 0 problems.
 lynrs check --full
 lynrs check ui/pages/index.lynrs --format json
 ```
@@ -68,7 +69,7 @@ types and missing `use` lines, with the messages at the lines of your files. It 
 | `github` | Annotations for GitHub Actions |
 | `json` | `{"filesChecked": 1, "errorCount": 0, "diagnostics": [...]}` |
 
-It exits with 1 when there is an error, and when there is nothing to check: `there are no .lynrs files in .`
+It exits with 1 when there is an error, and when there is nothing to check: `there are no .lynrs or .lrs files in .`
 
 ### Checking in CI
 

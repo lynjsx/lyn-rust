@@ -1,6 +1,7 @@
 {
   "sources": { "ui": "app" },
   "pages": "ui/pages",
+  "extension": "lrs",
   "public": "public",
   "navigation": "spa",
   "bootstrap": "setup.rs"

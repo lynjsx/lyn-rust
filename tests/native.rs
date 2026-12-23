@@ -166,6 +166,8 @@ fn the_admin_console_and_its_functions_are_closed() {
     for (status, _) in everywhere(&dev, &[]) {
         assert_eq!(status, 200);
     }
+    // (the extension of the project's files, as its lyn.json says)
+    assert!(everywhere(&dev, &[])[1].1.contains(r#""fileExt":".lrs""#));
     // A request through a proxy isn't this computer's, whoever is signed in
     let mut ann: Vec<&str> = PROXIED.to_vec();
     ann.push("Cookie: who=ann");
@@ -253,7 +255,7 @@ fn an_error_names_its_line() {
     let s = Server::start_logged(APP, &[], &log);
     let source = |file: &str| std::fs::read_to_string(Path::new(APP).join(file)).unwrap();
     let place = |file: &str, text: &str| format!("{file}:{}", 1 + source(file).lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{file} has no {text}")));
-    let (page, own) = ("ui/pages/breaks.lynrs", "setup.rs");
+    let (page, own) = ("ui/pages/breaks.lrs", "setup.rs");
     let outside = |n: i64| format!("index out of bounds: the len is 1 but the index is {n}");
     let mut said = Vec::new();
     for (n, file, at, what) in [

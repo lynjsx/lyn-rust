@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use super::{install_source, UiKit};
+use crate::compiler::source_file;
 use crate::crypto::{base64_decode, sha256_hex};
 use crate::http::middleware::now_unix;
 use crate::http::outbound::{OutboundClient, OutboundRequest};
@@ -224,7 +225,7 @@ impl RemoteRegistry {
     pub fn install(&self, project_dir: &Path, file: &str, repo: &str, branch: &str, commit: Option<&str>, force: bool) -> Result<Installed, String> {
         let file = file.trim_start_matches('/');
         if !is_component(file) {
-            return Err(format!("Only .lynrs or .lyn-ui.json component files can be installed: '{}'", file));
+            return Err(format!("Only .lynrs, .lrs or .lyn-ui.json component files can be installed: '{}'", file));
         }
         if let Some(c) = commit.filter(|c| !is_commit(c)) {
             return Err(format!("Not a commit SHA: '{}'", c));
@@ -242,8 +243,7 @@ impl RemoteRegistry {
         let path = if found.kind == "bundle" {
             UiKit::install_text(project_dir, &found.raw, force)?
         } else {
-            let stem = file.rsplit('/').next().unwrap_or(file).trim_end_matches(".lynrs");
-            let kept: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let kept: String = source_file::name(file).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
             if !kept.starts_with(|c: char| c.is_ascii_alphabetic()) {
                 return Err(format!("Invalid component filename: '{}'", file));
             }
@@ -305,7 +305,8 @@ fn record(file: &Path, key: String, entry: Json) -> Result<(), String> {
     let _one = ONE_AT_A_TIME.lock().held();
     let mut lock = read_lock(file)?;
     if let Some(Json::Object(all)) = lock.get_mut("components") {
-        all.retain(|(k, _)| *k != key);
+        // (of a file that was renamed since: it is the same component)
+        all.retain(|(k, _)| source_file::bare(k) != source_file::bare(&key));
         all.push((key, entry));
         all.sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -467,7 +468,7 @@ fn words(s: &str) -> String {
 }
 
 fn stem(file: &str) -> String {
-    file.rsplit('/').next().unwrap_or(file).trim_end_matches(".lyn-ui.json").trim_end_matches(".lynrs").to_string()
+    source_file::name(file).trim_end_matches(".lyn-ui.json").to_string()
 }
 
 fn valid_repo(repo: &str) -> Result<String, String> {
@@ -496,7 +497,7 @@ fn is_path(f: &str) -> bool {
 }
 
 fn is_component(f: &str) -> bool {
-    is_path(f) && (f.ends_with(".lynrs") || f.ends_with(".lyn-ui.json"))
+    is_path(f) && (source_file::is(f) || f.ends_with(".lyn-ui.json"))
 }
 
 fn is_image(f: &str) -> bool {
@@ -600,6 +601,31 @@ mod tests {
         }
         fs::write(dir.join(LOCK_FILE), "not json").unwrap();
         assert!(r.install(&dir, "x/card.lynrs", "a/b", "main", None, true).unwrap_err().contains("not a Lyn UI lock file"));
+    }
+
+    /// The project's extension counts, not the repository's, and a component has one file and one entry in the lock file.
+    #[test]
+    fn a_repository_of_the_other_extension() {
+        let dir = Temp::new("lyn_remote_ext");
+        fs::write(dir.join("lyn.json"), r#"{"extension": "lrs"}"#).unwrap();
+        let r = github(&[("/x/card.lynrs", 200, CARD), ("/x/card.lrs", 200, CARD), ("/x/Tray.lrs", 200, "pub fn Tray() -> Node { return (<p></p>); }"),
+            ("?recursive=1", 200, r#"{"tree":[{"type":"blob","path":"Tray/component/Tray.lrs"},{"type":"blob","path":"Tray/demo/Demo.lrs"},{"type":"blob","path":"Tray/component/notes.lrs.txt"}]}"#), ("/commits/main", 200, r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#)]);
+        let path = |file: &str, force| r.install(&dir, file, "a/b", SHA, None, force).map(|i| Path::new(&i.path).strip_prefix(&*dir).unwrap().to_string_lossy().into_owned());
+        let locked = || Json::parse(&fs::read_to_string(dir.join(LOCK_FILE)).unwrap()).unwrap()["components"].as_object().unwrap().iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        assert_eq!(path("x/card.lynrs", false).unwrap(), "ui/components/Card.lrs");
+        fs::write(dir.join("lyn.json"), "{}").unwrap();
+        assert_eq!(path("x/Tray.lrs", false).unwrap(), "ui/components/Tray.lynrs");
+        assert!(path("x/card.lrs", false).unwrap_err().contains("Card.lrs is already there"));
+        assert_eq!(path("x/card.lrs", true).unwrap(), "ui/components/Card.lrs");
+        fs::rename(dir.join("ui/components/Card.lrs"), dir.join("ui/components/Card.lynrs")).unwrap();
+        assert_eq!(path("x/card.lrs", true).unwrap(), "ui/components/Card.lynrs");
+        assert_eq!(locked(), ["ui/components/Card.lynrs", "ui/components/Tray.lynrs"]);
+        for bad in ["x/card.lrs.txt", "x/card.rs", "x/.lrs", "x/../card.lrs"] {
+            assert!(path(bad, false).unwrap_err().starts_with("Only .lynrs, .lrs or .lyn-ui.json component files"), "{bad}");
+        }
+        let list = r.list("a/b", "main", true).unwrap();
+        let i = &list["items"].as_array().unwrap()[0];
+        assert_eq!((text(i, "name"), text(i, "file"), text(i, "demo"), text(i, "kind")), ("Tray", "Tray/component/Tray.lrs", "Tray/demo/Demo.lrs", "lyn"));
     }
 
     /// Several at once: each is in the lock file afterwards. And one that is too large for any port.

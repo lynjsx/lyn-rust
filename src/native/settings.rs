@@ -9,11 +9,12 @@ use std::sync::Mutex;
 use crate::compiler::diagnostics::loc_at;
 use crate::compiler::{Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::LynConfig;
+use crate::compiler::source_file;
 use crate::config::Env;
 use crate::json::{Json, JsonError};
 use crate::sync::Held;
 
-const KEYS: &[&str] = &["name", "sources", "pages", "components", "public", "cache", "navigation", "bootstrap", "database", "migrations", "port", "rpc_path"];
+const KEYS: &[&str] = &["name", "sources", "pages", "components", "extension", "public", "cache", "navigation", "bootstrap", "database", "migrations", "port", "rpc_path"];
 /// Without these an app would have no pages, or run without its sign-in and access rules: they stop it.
 const NEEDED: &[&str] = &["sources", "bootstrap"];
 
@@ -132,6 +133,7 @@ fn set(config: &mut LynConfig, key: &str, value: &Json) -> Result<(), &'static s
         "sources" => config.sources = sources(value).ok_or("folders, like {\"ui\": \"\"} or [\"ui\"]")?,
         "pages" => config.pages = if let Json::Bool(false) = value { None } else { Some(text("a folder in quotes, or false")?) },
         "components" => config.components = text(FOLDER)?,
+        "extension" => config.extension = value.as_str().and_then(source_file::extension).ok_or("\"lynrs\" or \"lrs\"")?,
         "public" => config.public = text(FOLDER)?,
         "migrations" => config.migrations = text(FOLDER)?,
         "cache" => {
@@ -242,10 +244,10 @@ mod tests {
     #[test]
     fn a_wrong_value_doesnt_lose_the_others() {
         let mut all = LynConfig::default();
-        let text = "{ \"$schema\": \"x\", \"name\": \" My app \", \"sources\": {\"ui\": \"app\", \"more\": null}, \"pages\": false, \"components\": \"c\", \"public\": \"p\", \"cache\": \"data/cache\", \"navigation\": \"MPA\", \"bootstrap\": \"setup.rs\", \"database\": \"d\", \"migrations\": \"m\", \"port\": \"8081\", \"rpc_path\": \"/calls\" }";
+        let text = "{ \"$schema\": \"x\", \"name\": \" My app \", \"sources\": {\"ui\": \"app\", \"more\": null}, \"pages\": false, \"components\": \"c\", \"extension\": \"lrs\", \"public\": \"p\", \"cache\": \"data/cache\", \"navigation\": \"MPA\", \"bootstrap\": \"setup.rs\", \"database\": \"d\", \"migrations\": \"m\", \"port\": \"8081\", \"rpc_path\": \"/calls\" }";
         assert!(values(text, &mut all).is_none() && all.problems.is_empty() && all.notices.is_empty(), "{:?} {:?}", all.problems, all.notices);
-        let shown = |c: &LynConfig| format!("{:?} {:?} {:?} {} {} {} {} {:?} {:?} {} {:?} {}", c.name, c.sources, c.pages, c.components, c.public, c.cache, c.navigation, c.bootstrap, c.database, c.migrations, c.port, c.rpc_path);
-        assert_eq!(shown(&all), r#"Some("My app") {"more": "", "ui": "app"} None c p data/cache mpa Some("setup.rs") Some("d") m Some(8081) /calls"#);
+        let shown = |c: &LynConfig| format!("{:?} {:?} {:?} {} {} {} {} {} {:?} {:?} {} {:?} {}", c.name, c.sources, c.pages, c.components, c.extension, c.public, c.cache, c.navigation, c.bootstrap, c.database, c.migrations, c.port, c.rpc_path);
+        assert_eq!(shown(&all), r#"Some("My app") {"more": "", "ui": "app"} None c lrs p data/cache mpa Some("setup.rs") Some("d") m Some(8081) /calls"#);
         // Left out, or as good as that
         let mut none = LynConfig::default();
         let nulls = format!("{{{}}}", KEYS.iter().map(|k| format!("\"{k}\": null")).collect::<Vec<_>>().join(","));
@@ -256,6 +258,7 @@ mod tests {
             ("name", "the app's name", &["3", "\"\"", "\"  \"", "[]", "\"a\\u0000b\""][..]),
             ("pages", "a folder in quotes, or false", &["true", "3", "\"\"", "{}"]),
             ("components", "a folder in quotes", &["false", "\"\"", "1e400"]),
+            ("extension", "\"lynrs\" or \"lrs\"", &["\"rs\"", "\".lrs\"", "\"LRS\"", "7", "[\"lynrs\"]", "\"\"", "\"../lrs\"", "\" lrs\""]),
             ("public", "a folder in quotes", &["false", "\"\"", "\"a\\u0000\""]),
             ("migrations", "a folder in quotes", &["[\"m\"]", "\"\""]),
             ("cache", "a folder of its own", &["\"\"", "\".\"", "\"./\"", "\"..\"", "\"/\"", "7"]),

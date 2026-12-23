@@ -153,7 +153,7 @@ Nothing checks these names, so a misspelled one fails in the browser. Fields can
 | `say what to add up` | `.sum::<i64>()`, or declare the local's type |
 | ``the browser can't run `?`: use match or if let`` | Look at the result with `match` |
 | `a server function can't be called for each item inside an expression` | Use a `for` loop in the handler |
-| `the browser doesn't know X: declare the struct in a .lynrs file` | Types from `.rs` files stay on the server |
+| `the browser doesn't know X: declare the struct in a source file` | Types from `.rs` files stay on the server |
 
 ## Debugging
 

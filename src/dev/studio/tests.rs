@@ -666,6 +666,33 @@ fn problems_of_the_project() {
     assert!(d["problems"][0]["message"].as_str().unwrap().contains("\"port\" must be a number"), "{}", d.to_json_string());
 }
 
+/// "extension" in lyn.json: what the pages are told, and how the files that Studio writes are called.
+#[test]
+fn studio_writes_files_of_the_projects_extension() {
+    let dir = folder("extension");
+    fs::write(dir.join("lyn.json"), r#"{"extension":"lrs"}"#).unwrap();
+    let s = studio(&dir, Env::default());
+    assert_eq!(get(&s, "overview").1["framework"]["fileExt"].as_str(), Some(".lrs"));
+    let added = |force: bool| post(&s, "ui/add", &format!(r#"{{"name":"Modal","force":{force}}}"#));
+    assert_eq!(added(false).1["path"].as_str(), Some("ui/components/Modal.lrs"));
+    fs::write(dir.join("ui/components/notes.lrs.txt"), "no source").unwrap();
+    let catalog = get(&s, "ui/catalog").1;
+    assert!(catalog["catalog"].as_array().unwrap().iter().any(|c| c["name"].as_str() == Some("Modal") && c["installed"].as_bool() == Some(true)));
+    assert_eq!(catalog["files"].to_json_string(), r#"["ui/components/Modal.lrs"]"#);
+    let b = post(&s, "ui/export", r#"{"file":"ui/components/Modal.lrs"}"#).1["bundle"].clone();
+    assert_eq!(b["name"].as_str(), Some("Modal"));
+    assert_eq!(post(&s, "ui/export", r#"{"file":"ui/components/notes.lrs.txt"}"#).0, 404);
+    // The project changes its mind: the component stays in its one file
+    fs::write(dir.join("lyn.json"), "{}").unwrap();
+    assert_eq!(get(&s, "overview").1["framework"]["fileExt"].as_str(), Some(".lynrs"));
+    assert!(added(false).0 == 422 && added(true).1["path"].as_str() == Some("ui/components/Modal.lrs") && !dir.join("ui/components/Modal.lynrs").exists());
+    let install = post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(b.to_json_string())), ("force", Json::Bool(true))]).to_json_string());
+    assert_eq!(install.1["path"].as_str(), Some("ui/components/Modal.lrs"), "{}", said(&install));
+    fs::write(dir.join("lyn.json"), r#"{"extension":"rs"}"#).unwrap();
+    assert_eq!(get(&s, "overview").1["framework"]["fileExt"].as_str(), Some(".lynrs"), "a wrong one: the default");
+    assert!(get(&s, "diagnostics").1["problems"][0]["message"].as_str().unwrap().contains("\"extension\" must be \"lynrs\" or \"lrs\""));
+}
+
 // --- UI kit ------------------------------------------------------------------------------------------------------------
 
 #[test]

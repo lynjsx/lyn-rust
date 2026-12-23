@@ -85,6 +85,7 @@ pub fn Index() -> Node {
 - `live(...)` asks again when the table changes, so a note added in one window shows up in the others.
 - The page works as HTML before any script runs, and a page without state or handlers brings no script in production.
 - Code that the browser can't run is an error when you build, at its line of the `.lynrs` file.
+- Source files end in `.lynrs` or `.lrs`, [as you like](docs/project-structure.md#file-extensions) (`lynrs new app --ext=lrs`).
 
 ## Quickstart
 

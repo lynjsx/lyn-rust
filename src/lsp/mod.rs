@@ -750,6 +750,30 @@ mod tests {
         assert_eq!(ask("textDocument/definition", 4, "n}")[0]["range"]["start"]["line"].as_i64(), Some(3));
     }
 
+    /// Files of both extensions know each other, and a mistake is shown in either.
+    #[test]
+    fn lsp_reads_both_extensions() {
+        let (dir, _, page) = project("both", "pub fn Index() -> Node {\n    return (<Tag />);\n}\n");
+        std::fs::create_dir_all(dir.join("ui/components")).unwrap();
+        let tag = dir.join("ui/components/tag.lrs");
+        std::fs::write(&tag, "// A label\npub fn Tag() -> Node {\n    return (<i>x</i>);\n}\n").unwrap();
+        let mut srv = LspServer::new();
+        let open = |srv: &mut LspServer, uri: &str, text: &str| {
+            let out = srv.handle_message(&message("textDocument/didOpen", Json::from_pairs([("textDocument", Json::from_pairs([("uri", Json::from(uri)), ("text", Json::from(text))]))])));
+            out[0]["params"]["diagnostics"].as_array().unwrap().iter().map(|d| d["message"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert!(open(&mut srv, &page, &std::fs::read_to_string(dir.join("ui/pages/index.lynrs")).unwrap()).is_empty());
+        let mut ask = |what: &str| {
+            let params = Json::from_pairs([("textDocument", Json::from_pairs([("uri", Json::from(page.as_str()))])), ("position", Json::from_pairs([("line", Json::Int(1)), ("character", Json::Int(14))]))]);
+            srv.handle_message(&Json::from_pairs([("id", Json::Int(1)), ("method", Json::from(what)), ("params", params)])).remove(0)["result"].clone()
+        };
+        let there = ask("textDocument/definition");
+        assert!(there[0]["uri"].as_str().unwrap().ends_with("/ui/components/tag.lrs") && there[0]["range"]["start"]["line"].as_i64() == Some(1), "{}", there.to_json_string());
+        assert!(ask("textDocument/hover")["contents"]["value"].as_str().unwrap().ends_with("ui/components/tag.lrs:2"));
+        let uri = format!("file://{}", tag.to_string_lossy().replace(' ', "%20"));
+        assert_eq!(open(&mut srv, &uri, "pub fn Tag() -> Node {\n    return (<i>x</b>);\n}\n").len(), 1);
+    }
+
     /// A project in a new temporary folder, with `ui/pages/index.lynrs`: its folder, the page and its URI.
     fn project(name: &str, page: &str) -> (Temp, PathBuf, String) {
         let dir = Temp::new(&format!("lyn lsp {name}"));

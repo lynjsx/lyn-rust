@@ -280,7 +280,7 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
     let table = there.as_ref().map_or_else(|| plural(&name), |t| t.1.clone());
     // (order_items and order_item are the same: the functions are for one, the table is for all)
     let one = singular(&snake(&table));
-    let page = dir.join(crate::native::run::pages_dir(&lyn)).join(format!("{}.lynrs", name));
+    let page = crate::compiler::source_file::target(&dir.join(crate::native::run::pages_dir(&lyn)), &name, lyn.extension);
     if page.exists() && !force {
         return Err(format!("{} is already there (--force writes over it)", page.display()));
     }

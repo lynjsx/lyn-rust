@@ -4,7 +4,7 @@ With `lynrs serve` running, save a file and look at the browser: the open page s
 
 | You change | What happens |
 | --- | --- |
-| A `.lynrs` file, `lyn.json`, `.env`, the setup file or another `.rs` file beside it, or a migration | The app is built again and restarted, and then the page is fetched and swapped in place. What was in `state()`, the scroll position and the fields stay |
+| A `.lynrs` or `.lrs` file, `lyn.json`, `.env`, the setup file or another `.rs` file beside it, or a migration | The app is built again and restarted, and then the page is fetched and swapped in place. What was in `state()`, the scroll position and the fields stay |
 | A `.css` file directly in `public/` | The stylesheets load again, within a second, without a build |
 | Another file in `public/` | Nothing. Reload the page |
 | The sources of Lyn Rust | Nothing. Stop `lynrs serve` and start it again |

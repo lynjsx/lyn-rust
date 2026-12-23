@@ -73,7 +73,7 @@ fn a_new_app_has_the_standard_layout() {
         let title = match name { "my-shop" => "My Shop", "api" => "Api", _ => "My Small Shop" };
         let all: Vec<String> = j.as_object().unwrap().iter().map(|(k, v)| format!("{k} {}", v.to_json_string())).collect();
         assert_eq!(all, [
-            &format!("name \"{title}\""), "sources {\"ui\":\"\"}", "pages \"ui/pages\"", "components \"ui/components\"", "public \"public\"", "cache \".lyn-cache\"", "navigation \"spa\"",
+            &format!("name \"{title}\""), "sources {\"ui\":\"\"}", "pages \"ui/pages\"", "components \"ui/components\"", "extension \"lynrs\"", "public \"public\"", "cache \".lyn-cache\"", "navigation \"spa\"",
             "bootstrap \"app/boot.rs\"", "database \"database/app.sqlite\"", "migrations \"database/migrations\"", "port 8080",
         ]);
         let env = read(".env");
@@ -90,6 +90,55 @@ fn a_new_app_has_the_standard_layout() {
     // Not over what is there, and not with an option that isn't one
     assert_eq!(lynrs(&dir, &["new", "api"]).0, 1);
     assert_eq!((lynrs(&dir, &["new", "other", "--nonsense"]).0, dir.join("other").exists()), (1, false));
+}
+
+/// `--ext=lrs`: every source file has that extension, in every preset, and what the generators write later too.
+#[test]
+fn a_new_app_of_the_other_extension() {
+    let dir = folder("new lrs");
+    for (name, args) in [("full", &["--ext=lrs"][..]), ("small", &["--minimal", "--ext", "lrs"]), ("api", &["--api", "--ext=lrs"])] {
+        let (code, says, _) = lynrs(&dir, &[&["new"], args, &[name]].concat());
+        assert!(code == 0 && says.contains("+ ui/pages/index.lrs") && !says.contains(".lynrs"), "{name}: {says}");
+        let app = dir.join(name);
+        assert!(["ui/pages/index.lrs", "ui/pages/layout.lrs", "ui/pages/not_found.lrs", "ui/components/counter.lrs"].iter().all(|f| app.join(f).is_file()) && !app.join("ui/pages/index.lynrs").exists());
+        assert_eq!(lyn::compiler::LynConfig::load(&app).extension, "lrs");
+        let (code, says, warns) = lynrs(&app, &["check"]);
+        assert!(code == 0 && warns.is_empty(), "{says}{warns}");
+    }
+    // The generators ask lyn.json, and never put a second file beside a component's first
+    let app = dir.join("small");
+    let set = |ext: &str| {
+        let text = std::fs::read_to_string(app.join("lyn.json")).unwrap();
+        std::fs::write(app.join("lyn.json"), text.replace(&format!("\"{}\"", if ext == "lrs" { "lynrs" } else { "lrs" }), &format!("\"{ext}\""))).unwrap();
+    };
+    for (args, file) in [(&["make", "Hero"][..], "ui/components/Hero.lrs"), (&["make", "shop/Basket"], "ui/shop/Basket.lrs"), (&["ui:add", "DataTable"], "ui/components/DataTable.lrs"), (&["make:crud", "gadget"], "ui/pages/gadget.lrs")] {
+        set("lrs");
+        let (code, says, _) = lynrs(&app, args);
+        assert!(code == 0 && says.contains(file) && app.join(file).is_file(), "{args:?}: {says}");
+        set("lynrs");
+        let (code, says, _) = lynrs(&app, args);
+        assert!(code == 1 && says.contains(&format!("{file} is already there")), "{args:?}: {says}");
+        std::fs::write(app.join(file), "mine").unwrap();
+        let (code, says, _) = lynrs(&app, &[args, &["--force"]].concat());
+        assert!(code == 0 && says.contains(file) && std::fs::read_to_string(app.join(file)).unwrap() != "mine", "{args:?}: {says}");
+        assert!(!app.join(file.replace(".lrs", ".lynrs")).exists(), "{args:?}");
+    }
+    // A bundle of a file, installed where files are called something else
+    let (code, says, _) = lynrs(&app, &["ui:export", "ui/shop/Basket.lrs", "basket.lyn-ui.json"]);
+    assert_eq!(code, 0, "{says}");
+    std::fs::remove_file(app.join("ui/shop/Basket.lrs")).unwrap();
+    let (code, says, _) = lynrs(&app, &["ui:install", "basket.lyn-ui.json"]);
+    assert!(code == 0 && says.contains("ui/components/Basket.lynrs"), "{says}");
+    let (code, says, _) = lynrs(&app, &["check"]);
+    assert!(code == 0 && says.starts_with("OK: checked 8 source file(s)"), "{says}");
+    // A new app over that one: its files are replaced, whatever their extension
+    let (code, says, _) = lynrs(&dir, &["new", "small", "--minimal", "--force"]);
+    assert!(code == 0 && says.contains("+ ui/pages/index.lrs") && !app.join("ui/pages/index.lynrs").exists(), "{says}");
+    // Not one of the two: nothing is written
+    for (wrong, args) in [("rs", &["--ext=rs"][..]), (".lrs", &["--ext=.lrs"]), ("", &["--ext="]), ("", &["--ext"]), ("../x", &["--ext", "../x"]), ("LRS", &["--ext=LRS"])] {
+        let (code, says, _) = lynrs(&dir, &[&["new", "wrong"], args].concat());
+        assert!(code == 1 && says.contains(&format!("Unknown extension '{wrong}': Lyn's source files end in .lynrs or .lrs")) && !dir.join("wrong").exists(), "{args:?}: {says}");
+    }
 }
 
 /// Where a new app can go, and where it can't: then nothing is written.
@@ -196,7 +245,7 @@ fn an_app_that_cant_be_run_or_built() {
     let said = |args: &[&str]| { let (code, out, err) = lynrs(&dir, args); (code, format!("{out}{err}")) };
     for args in [&["build"][..], &["serve", "--port", "1", "--no-hot"]] {
         let (code, says) = said(args);
-        assert!(code == 1 && says.contains("there are no .lynrs files"), "{args:?}: {says}");
+        assert!(code == 1 && says.contains("there are no .lynrs or .lrs files"), "{args:?}: {says}");
     }
     let (code, says) = said(&["build", "nowhere"]);
     assert!(code == 1 && says.contains("there is no folder"), "{says}");
@@ -842,7 +891,7 @@ mod app {
         assert_eq!(a.invoke("admin_rpc:import_orders", r#"{"csv":"title,total\nTea,4\nMilk,2","dry_run":false}"#).1["result"].as_i64(), Some(2));
         assert_eq!((a.invoke("registered:ping", "{}").1["result"].as_str(), a.invoke("endpoint:GET:/api/admin/stats", "{}").1["result"]["orders"].as_i64()), (Some("pong"), Some(3)));
         let (status, j) = a.invoke("admin_rpc:break_it", "{}");
-        assert!(status == 500 && j["error"].as_str() == Some("break_it() panicked: a secret of the inside"), "{}", j.to_json_string());
+        assert!(status == 500 && j["error"].as_str() == Some("break_it() panicked: a secret of the inside (ui/admin/orders.lynrs:25)"), "{}", j.to_json_string());
         assert_eq!((a.ask("POST", "invoke", "{}").0, a.invoke("admin_rpc:nothing", "{}").0, a.ask("GET", "invoke", "").0), (400, 404, 405));
         assert_eq!(a.ask("POST", "invoke", "{}").1.to_json_string(), r#"{"ok":false,"error":"Specify an admin item id"}"#);
         // One that pages call too, and one with an address and a JSON body

@@ -132,8 +132,9 @@ file's own.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `name` | none | The app's name, for the [Admin Console](admin.md) and pages without a title |
-| `sources` | `{"ui": ""}` | Folders with `.lynrs` files. Only the names on the left count |
+| `sources` | `{"ui": ""}` | Folders with `.lynrs` or `.lrs` files. Only the names on the left count |
 | `pages`, `components` | `ui/pages`, `ui/components` | The folder whose files are pages; the one where new components go |
+| `extension` | `lynrs` | How new source files end: `lynrs` or `lrs`. [Both work](project-structure.md#file-extensions) |
 | `public` | `public` | Folder with static files |
 | `navigation` | `spa` | `spa`: links swap the page in place. `mpa`: they load it normally. See [Navigation](pages.md#navigation) |
 | `bootstrap` | none | A Rust file with `pub fn setup(...)`: `app/boot.rs` |
@@ -280,7 +281,7 @@ Everything else is in the crate `lyn`: `use lyn::db::Connection;`, `use lyn::val
 
 ```bash
 lynrs check
-# OK: checked 2 .lynrs file(s), 0 problems.
+# OK: checked 2 source file(s), 0 problems.
 ```
 
 `lynrs check` finds mistakes in markup and code the browser can't run, in a moment. With `--full` it has `rustc` look too, for

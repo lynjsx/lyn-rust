@@ -176,7 +176,7 @@ fn serve_build_and_migrate_say_what_is_wrong() {
     let dir = project("edges-empty", &[("lyn.json", "{}")]);
     let mut out = Vec::new();
     assert_eq!(run::build(&dir, Path::new("dist"), &mut out), Ok(1));
-    assert!(String::from_utf8_lossy(&out).contains("there are no .lynrs files"));
+    assert!(String::from_utf8_lossy(&out).contains("there are no .lynrs or .lrs files"));
     let dir = project("edges-setup", &[("lyn.json", r#"{ "bootstrap": "setup.rs" }"#), page]);
     let mut out = Vec::new();
     assert_eq!(run::build(&dir, Path::new("dist"), &mut out), Ok(1));
@@ -208,6 +208,17 @@ fn serve_build_and_migrate_say_what_is_wrong() {
     }
 }
 
+/// A page of the server on `port`, or nothing while it starts.
+fn get(port: u16, path: &str) -> String {
+    use std::io::Read;
+    let mut text = Vec::new();
+    if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+        let _ = c.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = write!(c, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").and_then(|_| c.read_to_end(&mut text));
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// `lynrs serve` with hot reload: a change that doesn't build is said, and the app that runs goes on; when the app ends
 /// with an error, so does `lynrs serve`.
 #[test]
@@ -224,17 +235,27 @@ fn hot_serve_keeps_the_app_while_a_change_doesnt_build() {
         assert!(Instant::now() < until && !serve.is_finished(), "the app doesn't answer:\n{}", said.text());
         std::thread::sleep(Duration::from_millis(50));
     }
-    let page = dir.join("ui/pages/about.lynrs");
-    let before = std::fs::read_to_string(&page).unwrap();
+    // The other extension: the page keeps its address, and a change to it is seen
+    let (old, page) = (dir.join("ui/pages/about.lynrs"), dir.join("ui/pages/about.lrs"));
+    let before = std::fs::read_to_string(&old).unwrap();
+    assert!(before.contains("<h1>"));
+    std::fs::rename(&old, &page).unwrap();
+    std::fs::write(&page, before.replacen("<h1>", "<h1>Renamed ", 1)).unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    while !get(port, "/about").contains("<h1>Renamed ") {
+        assert!(Instant::now() < until && !serve.is_finished(), "{}\n{}", get(port, "/about"), said.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
     std::fs::write(&page, format!("{before}\npub fn Broken() -> Node {{\n    return (<div html={{x}}><span>bad</span></div>);\n}}\n")).unwrap();
-    said.wait_for("not rebuilt: the app's pages show this until it is fixed", 60);
+    assert!(said.wait_for("not rebuilt: the app's pages show this until it is fixed", 60).contains("ui/pages/about.lrs:"));
     assert!(answers(port));
     // (killed while the change is still there, so that nothing is built again in between)
     let app = serving(port);
     assert_eq!(app.len(), 1, "{app:?}");
     assert!(Command::new("kill").args(["-9", &app[0]]).status().unwrap().success());
     let ended = serve.join().unwrap();
-    std::fs::write(&page, &before).unwrap();
+    std::fs::remove_file(&page).unwrap();
+    std::fs::write(&old, &before).unwrap();
     assert_eq!(ended, Ok(1), "{}", said.text());
 }
 

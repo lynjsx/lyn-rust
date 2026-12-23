@@ -60,6 +60,7 @@ struct AdminHooks {
     hosts: Vec<String>,
     /// What is found by its address, name or folder is left out
     only_marked: bool,
+    extension: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -246,6 +247,11 @@ impl AdminPanel {
     /// The name that goes with `LYN_ADMIN_PASSWORD`; without it, `admin`.
     pub fn set_admin_name(&self, name: impl Into<String>) {
         self.own.write().held().name = Some(name.into());
+    }
+
+    /// The extension of the project's files: `"extension"` in lyn.json.
+    pub(crate) fn set_extension(&self, extension: &'static str) {
+        self.own.write().held().extension = Some(extension);
     }
 
     /// Names other than localhost under which the Console answers in development, or the only ones it answers to when it is
