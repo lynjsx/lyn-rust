@@ -410,6 +410,8 @@ impl<'a> Gen<'a> {
             "onpointerenter", "onpointerleave", "onpointerover", "onpointerout", "onpointercancel", "ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel", "ondrag", "ondragstart", "ondragend", "ondragenter",
             "ondragleave", "ondragover", "ondrop", "oncopy", "oncut", "onpaste", "onplay", "onpause", "onended", "onload", "onerror", "onabort", "ontoggle", "onclose", "oncancel",
         ];
+        // (an element of the app's own, `<role-editor>`, has attributes and events of its own; what a component takes is known)
+        let own = el.tag.contains('-');
         for a in &el.attrs {
             let lower = a.name.to_ascii_lowercase();
             let at = a.span.start;
@@ -423,9 +425,9 @@ impl<'a> Gen<'a> {
                 self.err(at, "LYNRS002", "an element with html={...} can't have children too");
             } else if a.name == "permission" && !matches!(&a.value, AttrValue::Str(s) if !s.trim().is_empty()) {
                 self.err(at, "LYNRS004", "permission is a key in quotes: permission=\"tasks.edit\"");
-            } else if a.name != "permission" && (super::settings::distance("permission", &lower) <= 2 || !el.component && !el.tag.contains('-') && GUARDS.contains(&lower.as_str())) {
+            } else if a.name != "permission" && !el.component && (super::settings::distance("permission", &lower) <= 2 && !(own && lower == "permissions") || !own && GUARDS.contains(&lower.as_str())) {
                 self.err(at, "LYNRS004", format!("{} hides nothing: what only some may see has permission=\"...\"", a.name));
-            } else if let Some(e) = EVENTS.iter().find(|e| a.is_event() && !el.component && !EVENTS.contains(&lower.as_str()) && !lower.starts_with(**e) && super::settings::distance(e, &lower) == 1) {
+            } else if let Some(e) = EVENTS.iter().find(|e| a.is_event() && !el.component && !own && !EVENTS.contains(&lower.as_str()) && !lower.starts_with(**e) && super::settings::distance(e, &lower) == 1) {
                 self.err(at, "LYNRS006", format!("there is no event {}: is it on{}{}?", a.name, e[2..3].to_ascii_uppercase(), &e[3..]));
             }
         }
@@ -1718,6 +1720,16 @@ pub fn Index(items: Vec<Item>) -> Node {
         for attr in ["permission=\"x\"", "class=\"can\"", "data-permission=\"x\"", "role=\"main\"", "onClick={|| {}}", "onKeyDown={|| {}}", "onChanged={|| {}}", "onRated={|| {}}"] {
             assert!(codes(attr).is_empty(), "{attr}: {:?}", codes(attr));
         }
+        // A component has the names it asks for, and an element of the app's own too
+        let codes = |markup: &str| {
+            let source = format!("pub fn Editor(permissions: &[String], can: bool) -> Node {{\n    return (<p>{{permissions.len()}} {{can}}</p>);\n}}\npub fn A(all: Vec<String>) -> Node {{\n    return (<main>{markup}</main>);\n}}\n");
+            translate(vec![("ui/components/a.lynrs".into(), source)], "ui/pages").problems.iter().map(|p| p.code.clone()).collect::<Vec<_>>()
+        };
+        for markup in ["<Editor permissions={&all} can={true} />", "<role-editor permissions=\"a b\" can=\"x\" onClik={|| {}}></role-editor>"] {
+            assert!(codes(markup).is_empty(), "{markup}: {:?}", codes(markup));
+        }
+        assert_eq!(codes("<Editor permision=\"x\" permissions={&all} can={true} />"), ["LYNRS013"]);
+        assert_eq!(codes("<role-editor permision=\"x\"></role-editor>"), ["LYNRS004"]);
     }
 
     /// The input that each kind of parameter gets.

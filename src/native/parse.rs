@@ -24,6 +24,8 @@ pub struct Parser<'a> {
     /// In a guard of a match arm: the `=>` is the arm's
     no_arrow: bool,
     depth: usize,
+    /// Where a guard is among the statements: it would guard nothing there
+    pub inside: Vec<usize>,
 }
 
 pub fn is_ident_byte(b: u8) -> bool {
@@ -185,7 +187,7 @@ const KEYWORDS: &[&str] = &[
 
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str, pos: usize, first_id: u32) -> Self {
-        Self { src, b: src.as_bytes(), pos, next_id: first_id, no_struct: false, no_arrow: false, depth: 0 }
+        Self { src, b: src.as_bytes(), pos, next_id: first_id, no_struct: false, no_arrow: false, depth: 0, inside: Vec::new() }
     }
 
     pub fn last_id(&self) -> u32 {
@@ -277,7 +279,9 @@ impl<'a> Parser<'a> {
         let (ns, na) = (std::mem::take(&mut self.no_struct), std::mem::take(&mut self.no_arrow));
         let mut stmts = Vec::new();
         loop {
+            let from = self.pos;
             self.trivia();
+            self.inside.extend(crate::compiler::directives::marked_lines(self.src, from, self.pos));
             if self.eat("}") {
                 break;
             }
@@ -297,7 +301,11 @@ impl<'a> Parser<'a> {
     fn stmt(&mut self) -> Res<Stmt> {
         let start = self.pos;
         while self.at("#[") {
+            let from = self.pos;
             self.pos = skip_balanced(self.b, self.pos + 1);
+            if crate::compiler::directives::is_lyn_guard(&self.src[from..self.pos]) {
+                self.inside.push(from);
+            }
             self.trivia();
         }
         let w = self.peek_word();

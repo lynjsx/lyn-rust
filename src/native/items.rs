@@ -3,7 +3,7 @@
 use super::ast::{Block, Span};
 use super::parse::{is_ident_byte, skip_balanced, skip_literal, skip_trivia, Parser, SyntaxError};
 use super::ty::{split_commas, strip_ref};
-use crate::compiler::directives::{directive_in, is_lyn_attribute, read_leading_block, FunctionDirectives};
+use crate::compiler::directives::{directive_in, is_lyn_attribute, is_lyn_guard, marked_lines, read_leading_block, FunctionDirectives};
 
 #[derive(Debug, Clone)]
 pub struct Param {
@@ -206,8 +206,10 @@ pub fn scan(path: &str, source: &str) -> FileItems {
                             }
                         }
                         next_id = p.last_id();
+                        f.inside(source, std::mem::take(&mut p.inside));
                     } else {
                         func.body = Span { start: e, end: skip_balanced(b, e) };
+                        f.inside(source, guards_in(source, func.body));
                     }
                 }
                 i = func.body.end.max(e + 1);
@@ -269,10 +271,16 @@ pub fn scan(path: &str, source: &str) -> FileItems {
                         i = end_of(b, e, false);
                     }
                 }
+                if item.kind == "other" {
+                    f.inside(source, guards_in(source, Span { start: at, end: i.min(b.len()) })); // (a trait or a module)
+                }
                 f.items.push(item);
             }
             "use" => i = end_of(b, i, false),
-            "impl" => i = end_of(b, i, true),
+            "impl" => {
+                i = end_of(b, i, true);
+                f.inside(source, guards_in(source, Span { start: at, end: i.min(b.len()) }));
+            }
             "macro_rules" => i = end_of(b, i, true),
             _ => i = end_of(b, i.max(at + 1), true),
         }
@@ -281,12 +289,49 @@ pub fn scan(path: &str, source: &str) -> FileItems {
     f
 }
 
+/// Where guards are inside of plain Rust: of a function's body, a module, the methods of a type.
+fn guards_in(source: &str, span: Span) -> Vec<usize> {
+    let b = source.as_bytes();
+    let (mut i, mut out) = (span.start, Vec::new());
+    while i < span.end {
+        let t = skip_trivia(b, i).min(span.end);
+        out.extend(marked_lines(source, i, t));
+        if t >= span.end {
+            break;
+        }
+        i = if source[t..].starts_with("#[") {
+            let e = skip_balanced(b, t + 1).min(span.end);
+            if is_lyn_guard(&source[t..e]) {
+                out.push(t);
+            }
+            e
+        } else {
+            // (a name may end in the letter that a string can begin with)
+            match skip_literal(b, t).filter(|_| t == 0 || !is_ident_byte(b[t - 1])) {
+                Some(e) => e,
+                None => t + source[t..].chars().next().map_or(1, char::len_utf8),
+            }
+        };
+    }
+    out
+}
+
 /// Where a part of `source` is in it.
 fn offset(source: &str, part: &str) -> usize {
     part.as_ptr() as usize - source.as_ptr() as usize
 }
 
 impl FileItems {
+    /// Guards that stand inside of something, where nobody reads them.
+    fn inside(&mut self, source: &str, mut places: Vec<usize>) {
+        places.sort_unstable();
+        places.dedup(); // (the parser may read a part twice)
+        for at in places {
+            let line = source[at..].lines().next().unwrap_or("").trim();
+            self.misread.push(SyntaxError { at, message: format!("{line} guards nothing in here: it belongs directly above a function of the file") });
+        }
+    }
+
     /// What stands before something that isn't a function, or before nothing: a guard among it would guard nothing.
     fn of_nobody(&mut self, source: &str, lines: &[&str]) {
         for l in lines {
@@ -420,5 +465,26 @@ pub fn load<'a>(x: &'a str) -> Result<i64, String> { Ok(1) }
         }
         assert!(wrong(&format!("//! A page\n\n// of tasks\n\n#[auth]\n\n{open}/// @permission a\n#[lyn::auth]\n{open}")).is_empty());
         assert_eq!(scan("a.lynrs", &format!("#[lyn::auth]\n{open}")).lyn_attrs.len(), 1, "Rust doesn't get to see it");
+        // Inside a function, a module or a type nobody reads it
+        for (source, line) in [
+            ("pub fn Page() -> Node {\n    // of tasks\n    //lyn:auth admin\n    let a = 1;\n    return (<p>{a}</p>);\n}\n", 3),
+            ("pub fn Page() -> Node {\n    let a = || {\n        //lyn:auth admin\n    };\n    return (<p>hi</p>);\n}\n", 3),
+            ("pub fn Page() -> Node {\n    #[auth(\"admin\")]\n    let a = 1;\n    return (<p>{a}</p>);\n}\n", 2),
+            ("pub fn remove(id: i64) -> i64 {\n    //lyn:auth admin\n    id\n}\n", 2),
+            ("pub fn remove(id: i64) -> i64 {\n    let s = \"é\"; let c = '\"';\n    #[permission(\"x\")]\n    id\n}\n", 3),
+            ("mod inner {\n    #[lyn::auth]\n    pub fn a() {}\n}\n", 2),
+            ("struct S;\nimpl S {\n    //lyn:auth\n    pub fn a() {}\n}\n", 3),
+        ] {
+            let found = wrong(source);
+            assert!(found.len() == 1 && found[0].0 == line, "{source}: {found:?}");
+        }
+        for source in [
+            "pub fn Page() -> Node {\n    #[allow(unused)]\n    let a = r#\"\n//lyn:auth\n#[auth]\n\"#;\n    // lyn has #[auth]\n    return (<pre>{a}\n//lyn:auth\n</pre>);\n}\n",
+            "pub fn guide() -> &'static str {\n    // what //lyn:auth says\n    \"\n//lyn:auth\n#[auth]\n\"\n}\n",
+            "pub fn first<'a>(x: &'a str) -> &'a str { /* '\" */ let c = 'a'; x }\n",
+            "mod inner {\n    #[derive(Clone)]\n    pub struct A;\n}\n",
+        ] {
+            assert!(wrong(source).is_empty(), "{source}: {:?}", wrong(source));
+        }
     }
 }

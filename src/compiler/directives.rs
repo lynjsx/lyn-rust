@@ -207,10 +207,31 @@ const NAMES: &[&str] = &["route", "auth", "permission", "admin", "field", "rate_
 const NOT_OURS: &[&str] = &["guest", "can", "cannot", "role", "roles", "ability", "guard", "gate", "protected", "login", "login_required", "signed_in", "authorize", "authenticated", "throttle", "limit", "get", "post", "put", "patch", "delete", "page", "endpoint"];
 /// Attributes of Rust, and marks in comments, that are close to a name of Lyn's.
 const CLOSE: &[&str] = &["path", "author", "authors"];
+/// Words after an `@` in a comment that mean what they say there, however close they are to a name of Lyn's.
+const WORDS: &[&str] = &["oauth", "auth0", "fields", "router", "routes", "device", "devices", "services", "admins"];
 
 /// Whether an attribute of this name is Lyn's own, which Rust doesn't get to see.
 pub(crate) fn is_lyn_attribute(name: &str) -> bool {
     NAMES.contains(&name)
+}
+
+/// Whether `attribute` (`#[...]`) is one of Lyn's own.
+pub(crate) fn is_lyn_guard(attribute: &str) -> bool {
+    !matches!(directive_in(attribute), Ok(None))
+}
+
+/// Where lines with `//lyn:` begin in spaces and comments.
+pub(crate) fn marked_lines(source: &str, from: usize, to: usize) -> Vec<usize> {
+    let mut at = from;
+    let mut out = Vec::new();
+    for line in source[from..to].split_inclusive('\n') {
+        let text = line.trim_start();
+        if text.starts_with("//lyn:") && !text.starts_with("//lyn::") {
+            out.push(at + line.len() - text.len());
+        }
+        at += line.len();
+    }
+    out
 }
 
 /// The name of Lyn's that `word` is likely meant to be: a letter is wrong, missing, too many or in another place.
@@ -245,8 +266,9 @@ pub(crate) fn directive_in(line: &str) -> Result<Option<Directive>, String> {
             if lyn.is_none() && line.starts_with("///") && known {
                 return Ok(Some(Directive { text: said[1..].trim().into(), attribute: false }));
             }
-            if known || meant(&name).is_some() {
-                return Err(format!("this comment says nothing to Lyn: write #[{0}...] or //lyn:{0}, without a space before `lyn`", if known { name.to_ascii_lowercase() } else { meant(&name).unwrap_or("").into() }));
+            let near = meant(&name).filter(|_| lyn.is_some() || !WORDS.contains(&name.to_ascii_lowercase().as_str()));
+            if known || near.is_some() {
+                return Err(format!("this comment says nothing to Lyn: write #[{0}...] or //lyn:{0}, without a space before `lyn`", if known { name.to_ascii_lowercase() } else { near.unwrap_or("").into() }));
             }
         }
         return Ok(None);
@@ -595,6 +617,7 @@ mod tests {
             ("//Lyn:auth", "says nothing to Lyn"),
             ("/// lyn: auth admin", "says nothing to Lyn"),
             ("//! lyn:atuh", "write #[auth...]"),
+            ("// lyn:fields a", "write #[field...]"),
             ("// @auth admin", "says nothing to Lyn"),
             ("/* lyn:auth admin */", "says nothing to Lyn"),
             ("/**\n * Orders\n * @permission orders\n */", "write #[permission...]"),
@@ -680,7 +703,7 @@ mod tests {
         assert_eq!(read_leading_block(&["#[admin(group = \"A\")]", "#[admin(title = \"B\")]"]).0.admin.map(|a| (a.group, a.title)), Some(("A".into(), Some("B".into()))));
         for line in [
             "#[derive(Clone)]", "#[allow(dead_code)]", "#![allow(unused)]", "#[path = \"a.rs\"]", "#[serde(rename = \"auth\")]", "#[tokio::main]", "#[other::auth(role = \"x\")]", "#[inline]", "#[cfg(test)]",
-            "#[cfg_attr(test, allow(unused))]", "#[must_use]", "#[test]", "// #[auth] comes later", "// lyn::auth has it", "//lyn::auth", "/// @param who asks", "/// @author Ann", "// The admin's: ask her", "/* #[auth] */", "/*\n//lyn:auth\n*/", "// @", "//", "///", "é", "#", "#[]",
+            "#[cfg_attr(test, allow(unused))]", "#[must_use]", "#[test]", "// #[auth] comes later", "// lyn::auth has it", "//lyn::auth", "/// @param who asks", "/// @author Ann", "// @oauth the provider", "/// @fields id, name", "// @Device any", "/* @routes of the shop */", "// The admin's: ask her", "/* #[auth] */", "/*\n//lyn:auth\n*/", "// @", "//", "///", "é", "#", "#[]",
         ] {
             assert_eq!(FunctionDirectives { doc_summary: None, ..of(line) }, FunctionDirectives::default(), "{line}");
         }
