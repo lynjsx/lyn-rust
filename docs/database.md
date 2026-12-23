@@ -279,6 +279,18 @@ Schema::drop_if_exists(&db, "old_products")?;
 There are also `float`, `decimal(name, digits, after_point)`, `date`, `json` and `blob`. `create` leaves a table that is there as it is. SQLite keeps a `decimal` as a float, so count money in cents. A `ModelRepo` with
 `with_timestamps()` keeps `updated_at`.
 
+## Backups
+
+`VACUUM INTO` writes a copy of the database into a new file, also while the app runs:
+
+```bash
+sqlite3 database/app.sqlite "VACUUM INTO 'backup.sqlite'"
+```
+
+To go back to one, stop the app, delete `app.sqlite-wal` and `app.sqlite-shm` beside the database, put the backup in its place, and start the app. While the app runs, use `mv` from a folder of the same disk, never `cp`: `cp` writes
+into the file that the app has open. The app then opens the new file with its next question, makes the tables of Lyn's that aren't there (accounts, sessions, jobs, roles), and runs the migrations if the setup has `s.migrate()`.
+What else the setup saves, such as roles that it creates, comes with the next start.
+
 ## Models
 
 A `ModelRepo` describes a table, what may be written to it, and what belongs to its rows:

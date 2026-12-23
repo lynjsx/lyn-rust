@@ -147,6 +147,8 @@ Pages that follow a job hear of it in both cases, as [live events](live.md#sever
 
 A job that was running when the app stopped is tried again about a minute later, from the beginning. So a job should do no harm when it runs twice: check what is done already. Each try counts: after `max_attempts` the job has failed.
 
+When the database is away as a job ends, the worker keeps how it went until that can be written down, and doesn't do the job again. `lynrs queue:work` ends only then.
+
 A job can take as long as it needs: while it runs, its worker tells the queue three times a minute that it still has it.
 
 ### Looking at jobs

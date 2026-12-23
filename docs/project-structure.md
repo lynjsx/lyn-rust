@@ -156,7 +156,8 @@ The layout, the old names and the database of v0.4.1 go on working. What an app 
 3. Rename `APP_SECRET` to `APP_KEY` in `.env` and on the server, with the same value: a new one signs everybody out. In your own code, `s.env.app_key()` reads either of them.
 4. `"navigation": "ssr"` may become `"mpa"`; `"sources": { "ui": "app" }` may become `{ "ui": "" }`. Both work.
 5. Add the keys you want: `name`, `components`, `database`, `migrations`, `port`.
-6. Make pages that `make:crud` wrote for a table with passwords or tokens again (`--force`, or compare the two): the columns are left out by more names now.
+6. Make pages that `make:crud` wrote for a table with passwords, tokens or roles again (`--force`, or compare the two): columns are left out by more names now, and those that say who may do what (`role`, `is_admin`, `permissions`) too.
+   In a page of v0.4.1, whoever may edit a user can give out rights. It also made empty texts and zeros of NULLs.
 
 ### Stricter than v0.4.1
 
@@ -165,12 +166,12 @@ Run `lynrs check` after the update. It finds the first three.
 - **Guards.** `#[auth]`, `#[permission]`, `#[rate_limit]`, `#[middleware]`, `#[admin]` and the other attributes of Lyn have to be exactly right: a misspelt one, an unknown option, a value of the wrong kind or one that belongs to no function is an error (`LYNRS011`) with its line. Before, some of them were left out without a word, and the function was open. A misspelt `permission` or `onClick` of an element is an error too.
 - **`.env`.** A name in `LYN_ENV` or `APP_ENV` that Lyn doesn't know counts as production, and is said once. Development is `development`, `dev`, `local`, `test` or `testing`. A `.env` that is there and can't be read stops the app. Comments after a value, quotes and a tab before a `#` are read as you mean them.
 - **The database's name.** `sqlite:` and `file:` before a path are fine. The address of another database is an error, no new file with that name.
-- **Jobs.** Pages that follow a job read `The job failed` and no more, also in development. What a job wants to tell visitors it says with `return Err(ctx.for_visitors("..."))`. `lynrs queue:failed` and Studio have the reason. A job whose payload can't be read fails at once.
+- **Jobs.** Pages that follow a job read `The job failed` and no more, also in development. What a job wants to tell visitors it says with `return Err(ctx.for_visitors("..."))`. `lynrs queue:failed` and Studio have the reason. A job whose payload can't be read fails at once. One that was done while the database was away isn't done again: `lynrs queue:work` waits with its end until that is written down.
 - **Schedules.** A task whose time can't be read doesn't keep the app from starting: it never runs, and says why. `schedule.call(...)?` gives no error for it any more.
 - **Requests.** One that isn't there as a whole after 15 seconds (longer for a large body) gets a 408 or no answer. A body with `Transfer-Encoding` and `Content-Length`, or with a coding other than `chunked`, is refused.
 - **The Admin Console** is closed while the app's accounts can't be read (403, and 503 for its API). A rule of `s.admins(...)` that panics lets nobody in.
-- **Roles and permissions** that another process takes away are gone at the next request here. While they can't be read, nobody has any.
-- **A database file that was replaced** is opened again. One that is gone is an error, no new empty file. After SQLite itself ended a transaction, the rest of it is an error too.
+- **Roles and permissions** that another process takes away are gone at the next request here. While they can't be read, nobody has any, and Access Control answers 503.
+- **A database file that was replaced** is opened again, with Lyn's tables and the migrations of `s.migrate()`: see [backups](database.md#backups). One that is gone is an error, no new empty file. After SQLite itself ended a transaction, the rest of it is an error too.
 - **Models.** `or_where` after `query()` doesn't bring soft-deleted rows back.
 - **Visitors.** Limits count an IPv6 network (`/64`) as one visitor. A visitor elsewhere reads that something went wrong, and no more, in development too: the details are for a browser on this computer, and in the terminal.
 - **Validation.** `email` takes one address, `url` needs a host, `numeric` is a finite number, and `alpha`, `alpha_num` and `uuid` take text only. An OAuth profile needs an id.
