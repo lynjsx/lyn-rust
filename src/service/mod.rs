@@ -21,6 +21,7 @@ use crate::http::request::Request;
 use crate::http::rpc::RpcError;
 use crate::http::security::require_secret;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const SERVICE_TOKEN_TYPE: &str = "lyn-service";
 pub const SERVICE_TOKEN_HEADER: &str = "X-Lyn-Service-Auth";
@@ -86,7 +87,7 @@ impl ReplayCache {
     /// Once a minute, removes the files of tokens that ended long ago.
     fn tidy(&self, dir: &std::path::Path, now: u64) {
         {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = self.seen.lock().held();
             if seen.get("").is_some_and(|&last| now < last + 60) {
                 return;
             }
@@ -125,7 +126,7 @@ impl ReplayCache {
             }
             return made.is_ok();
         }
-        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.seen.lock().held();
         map.retain(|_, &mut exp| exp + SERVICE_LEEWAY_SECS >= now);
         if map.contains_key(jti) {
             return false;
@@ -291,7 +292,7 @@ impl Mesh {
         self.services.insert(key.clone(), endpoints);
         self.rr_counters
             .lock()
-            .unwrap()
+            .held()
             .insert(key, Arc::new(AtomicUsize::new(0)));
     }
 
@@ -348,7 +349,7 @@ impl Mesh {
         }
 
         let start_idx = {
-            let counters = self.rr_counters.lock().unwrap();
+            let counters = self.rr_counters.lock().held();
             counters
                 .get(target_service)
                 .map(|c| c.fetch_add(1, Ordering::Relaxed) % nodes.len())

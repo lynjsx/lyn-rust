@@ -15,6 +15,7 @@ use crate::http::middleware::{verify_same_origin, RateLimiter};
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::json::Json;
+use crate::sync::Held;
 
 thread_local! {
     /// What the code of a request adds to its answer. `true`: whether it is `Secure` is settled already
@@ -279,7 +280,7 @@ impl ServerRegistry {
     }
 
     pub fn register(&self, spec: RpcSpec) {
-        self.specs.write().unwrap().insert(spec.name.clone(), spec);
+        self.specs.write().held().insert(spec.name.clone(), spec);
     }
 
     pub fn register_fn(
@@ -291,24 +292,24 @@ impl ServerRegistry {
     }
 
     pub fn set_guard(&self, guard: RpcGuardFn) {
-        *self.guard.write().unwrap() = Some(guard);
+        *self.guard.write().held() = Some(guard);
     }
 
     pub fn set_service_forwarder(&self, self_service: Option<String>, forwarder: ServiceForwardFn) {
-        *self.self_service.write().unwrap() = self_service;
-        *self.forwarder.write().unwrap() = Some(forwarder);
+        *self.self_service.write().held() = self_service;
+        *self.forwarder.write().held() = Some(forwarder);
     }
 
     pub fn has_service_forwarder(&self) -> bool {
-        self.forwarder.read().unwrap().is_some()
+        self.forwarder.read().held().is_some()
     }
 
     pub fn list_names(&self) -> Vec<String> {
-        self.specs.read().unwrap().keys().cloned().collect()
+        self.specs.read().held().keys().cloned().collect()
     }
 
     pub fn list_specs(&self) -> Vec<RpcSpec> {
-        self.specs.read().unwrap().values().cloned().collect()
+        self.specs.read().held().values().cloned().collect()
     }
 
     pub fn handle(&self, req: &Request) -> Response {
@@ -415,7 +416,7 @@ impl ServerRegistry {
         let spec = self
             .specs
             .read()
-            .unwrap()
+            .held()
             .get(fn_name)
             .cloned()
             .ok_or_else(|| RpcError::not_found(format!("Unknown server function '{}'", fn_name)))?;
@@ -438,7 +439,7 @@ impl ServerRegistry {
 
         // Fail-closed auth & permission guard checks (H-13)
         let needs_guard = spec.require_auth || spec.ability.is_some() || spec.permission.is_some();
-        let guard_opt = self.guard.read().unwrap().clone();
+        let guard_opt = self.guard.read().held().clone();
         if let Some(guard) = guard_opt {
             guard(req, &spec)?;
         } else if needs_guard {
@@ -450,9 +451,9 @@ impl ServerRegistry {
 
         // Transparent microservice forwarding if `#[service("...")]` targets another service
         if let Some(target_svc) = &spec.service {
-            let self_svc = self.self_service.read().unwrap().clone();
+            let self_svc = self.self_service.read().held().clone();
             if self_svc.as_deref() != Some(target_svc.as_str()) {
-                if let Some(fwd) = self.forwarder.read().unwrap().clone() {
+                if let Some(fwd) = self.forwarder.read().held().clone() {
                     return fwd(target_svc, &spec.name, &args, req);
                 }
             }

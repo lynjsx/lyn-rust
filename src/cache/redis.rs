@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::http::security::percent_decode;
 use crate::net::{self, Stream};
+use crate::sync::Held;
 
 /// What a command answers.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,7 +120,7 @@ impl RedisClient {
     /// Any command, with any answer. One that fails isn't sent again, as it may have been done.
     pub fn call(&self, args: &[&str]) -> Result<RedisReply, String> {
         let kept = {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = self.idle.lock().held();
             idle.retain(|(since, _)| since.elapsed() < KEEP);
             idle.pop()
         };
@@ -129,7 +130,7 @@ impl RedisClient {
         };
         let reply = ask(&mut line, args);
         if !matches!(reply, Err(Failed::Line(_))) {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = self.idle.lock().held();
             if idle.len() < MOST_IDLE {
                 idle.push((Instant::now(), line));
             }

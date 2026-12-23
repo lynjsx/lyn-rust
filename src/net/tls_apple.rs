@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::ptr::{null, null_mut};
 
 use super::{Bad, Host, Session, Wire, GOODBYE, ROOTS};
+use crate::sync::Held;
 
 type Ref = *const c_void;
 type OSStatus = i32;
@@ -194,7 +195,7 @@ impl Conn {
                 0 => {}
                 s => return Err(fail("judge the certificate", s)),
             }
-            let roots = ROOTS.read().unwrap();
+            let roots = ROOTS.read().held();
             if !roots.1.is_empty() {
                 let mut certs = Vec::new();
                 for der in &roots.1 {

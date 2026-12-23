@@ -25,6 +25,7 @@ use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, p
 use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
+use crate::sync::Held;
 
 /// What is known of a request that was answered. It has what the visitor sent as it is: Studio's Profiler takes the secrets
 /// out before it keeps any of it.
@@ -230,35 +231,35 @@ impl App {
     }
 
     pub fn mount_studio(&self, handler: RouteHandler) {
-        *self.studio_handler.write().unwrap() = Some(handler);
+        *self.studio_handler.write().held() = Some(handler);
     }
 
     pub fn mount_admin(&self, prefix: impl Into<String>, handler: RouteHandler) {
         let p = prefix.into();
         let clean = format!("/{}", p.trim_matches('/'));
-        *self.admin_handler.write().unwrap() = Some((clean, handler));
+        *self.admin_handler.write().held() = Some((clean, handler));
     }
 
     pub fn mount_hmr(&self, handler: RouteHandler) {
-        *self.hmr_handler.write().unwrap() = Some(handler);
+        *self.hmr_handler.write().held() = Some(handler);
     }
 
     pub fn mount_live(&self, handler: RouteHandler) {
-        *self.live_handler.write().unwrap() = Some(handler);
+        *self.live_handler.write().held() = Some(handler);
     }
 
     pub fn mount_events(&self, handler: RouteHandler) {
-        *self.events_handler.write().unwrap() = Some(handler);
+        *self.events_handler.write().held() = Some(handler);
     }
 
     pub fn set_not_found(&self, handler: RouteHandler) {
-        *self.not_found_handler.write().unwrap() = Some(handler);
+        *self.not_found_handler.write().held() = Some(handler);
     }
 
     /// Asked for each request that isn't for a file, unless a middleware has set `user_id`: guards, live channels and the
     /// app's own code all see the same user.
     pub fn set_identity(&self, f: IdentityFn) {
-        *self.identity.write().unwrap() = Some(f);
+        *self.identity.write().held() = Some(f);
     }
 
     /// Asked first, for every request but that for the app's health: Studio, the Admin Console and files come after it.
@@ -276,7 +277,7 @@ impl App {
 
     /// Who is asking, as `set_identity` says.
     pub(crate) fn user_of(&self, req: &Request) -> Option<String> {
-        let f = self.identity.read().unwrap().clone();
+        let f = self.identity.read().held().clone();
         f.and_then(|f| f(req))
     }
 
@@ -287,7 +288,7 @@ impl App {
     }
 
     pub fn set_profiler_hook(&self, hook: ProfilerHook) {
-        *self.profiler_hook.write().unwrap() = Some(hook);
+        *self.profiler_hook.write().held() = Some(hook);
     }
 
     pub fn get(&mut self, pattern: impl Into<String>, handler: impl Fn(&mut Request) -> Response + Send + Sync + 'static) {
@@ -306,7 +307,7 @@ impl App {
         let started = Instant::now();
         let path = req.path.clone();
         crate::db::watch_queries();
-        let watched = self.profiler_hook.read().unwrap().is_some();
+        let watched = self.profiler_hook.read().held().is_some();
         NOTES.with(|n| *n.borrow_mut() = watched.then(Notes::default));
         req.is_https = req.is_https_effective(&self.trusted_proxies);
         req.contexts = self.contexts.clone();
@@ -328,7 +329,7 @@ impl App {
                 let said = format!("Lyn Studio is restricted to localhost in development mode{}", passed_on_by(req));
                 return self.finalize(req, Response::json(403, &Json::from_pairs([("error", Json::from(said))])), started, false);
             }
-            let h = self.studio_handler.read().unwrap().clone();
+            let h = self.studio_handler.read().held().clone();
             let res = match h {
                 Some(handler) => handler(req),
                 None => Response::json_raw(404, r#"{"error":"Studio not mounted"}"#),
@@ -348,7 +349,7 @@ impl App {
                     false,
                 );
             }
-            let h = self.hmr_handler.read().unwrap().clone();
+            let h = self.hmr_handler.read().held().clone();
             let res = match h {
                 Some(handler) => handler(req),
                 None => Response::json_raw(404, r#"{"error":"HMR disabled"}"#),
@@ -357,7 +358,7 @@ impl App {
         }
 
         // Admin Console (strips CORS, enforces own Host/auth/CSRF security)
-        if let Some((prefix, handler)) = self.admin_handler.read().unwrap().clone() {
+        if let Some((prefix, handler)) = self.admin_handler.read().held().clone() {
             if path == prefix || path.starts_with(&format!("{}/", prefix)) {
                 let mut res = handler(req);
                 res.remove_header("Access-Control-Allow-Origin");
@@ -422,7 +423,7 @@ impl App {
         // Live realtime endpoint
         if req.path == "/_lyn/live" {
             self.identify(req);
-            if let Some(h) = self.live_handler.read().unwrap().clone() {
+            if let Some(h) = self.live_handler.read().held().clone() {
                 return h(req);
             }
             return Response::json_raw(404, r#"{"error":"Live hub not enabled"}"#);
@@ -431,7 +432,7 @@ impl App {
         // Broadcast SSE endpoint
         if req.path == "/_lyn/events" {
             self.identify(req);
-            if let Some(h) = self.events_handler.read().unwrap().clone() {
+            if let Some(h) = self.events_handler.read().held().clone() {
                 return h(req);
             }
             return Response::json_raw(404, r#"{"error":"Broadcast hub not enabled"}"#);
@@ -474,7 +475,7 @@ impl App {
         }
 
         // Custom NotFound page/handler or default 404
-        if let Some(nf) = self.not_found_handler.read().unwrap().clone() {
+        if let Some(nf) = self.not_found_handler.read().held().clone() {
             let mut r = nf(req);
             r.status = 404;
             return r;
@@ -489,7 +490,7 @@ impl App {
         let queries = crate::db::take_queries();
         let notes = NOTES.with(|n| n.borrow_mut().take());
         if let (true, Some(notes)) = (record_profile, notes) {
-            if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
+            if let Some(hook) = self.profiler_hook.read().held().clone() {
                 const MOST: usize = 256 * 1024;
                 let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let function = if req.path == self.rpc_path { called(req) } else { String::new() };

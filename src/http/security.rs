@@ -49,23 +49,30 @@ pub(crate) fn is_address_host(host: &str) -> bool {
 
 /// The first header that says that a request was made for somebody elsewhere. A tunnel or a proxy runs on this computer
 /// too, and connects from 127.0.0.1 for a visitor anywhere, so every address that it names has to be this computer's as
-/// well. A header only makes a visitor less local. `X_Forwarded_For` and `X.Forwarded.For` count as well: something
-/// between may have written them so, and a visitor's must not hide the one that a tunnel added.
+/// well. A header only makes a visitor less local. Every header counts whose name ends like one of an address
+/// (`X-Original-Forwarded-For`), and `X_Forwarded_For` and `X.Forwarded.For` as well: something between may have written
+/// them so, and a visitor's must not hide the one that a tunnel added.
 pub fn passed_on(req: &Request) -> Option<&str> {
-    const ADDRESSES: [&str; 8] = ["forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip", "x-client-ip", "x-cluster-client-ip", "fly-client-ip", "x-original-ip"];
+    const ADDRESSES: [&str; 5] = ["forwarded-for", "real-ip", "connecting-ip", "client-ip", "original-ip"];
     let host = req.header("host").map(|h| host_without_port(h).to_ascii_lowercase()).unwrap_or_default();
-    let elsewhere = |names: &str| names.split(',').map(unquoted).any(|n| !n.is_empty() && !is_loopback_host(n) && !host_without_port(n).eq_ignore_ascii_case(&host));
+    let elsewhere = |name: &str| {
+        let n = unquoted(name);
+        !n.is_empty() && !is_loopback_host(n) && !host_without_port(n).eq_ignore_ascii_case(&host)
+    };
     req.headers.iter().find_map(|(name, value)| {
         let known: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
         let told = match known.as_str() {
-            "forwarded" => value.split([',', ';']).any(|part| match part.split_once('=').map(|(k, v)| (k.trim().to_ascii_lowercase(), v)) {
-                Some((k, v)) if k == "for" => !is_own_address(v),
-                Some((k, v)) if k == "host" => elsewhere(v),
-                Some(_) => false,
-                None => !part.trim().is_empty(),
-            }),
+            "forwarded" => match forwarded(value) {
+                // (what the visitor sent could hide what the proxy added after it)
+                None => true,
+                Some(pairs) => pairs.iter().any(|(k, v)| match k.as_str() {
+                    "for" => unquoted(v).is_empty() || !is_own_address(v),
+                    "host" => elsewhere(v),
+                    _ => false,
+                }),
+            },
             // (the name that the visitor used, when a tunnel asks for localhost)
-            "x-forwarded-host" | "x-original-host" => elsewhere(value),
+            "x-forwarded-host" | "x-original-host" => value.split(',').any(elsewhere),
             _ if ADDRESSES.iter().any(|a| known.ends_with(a)) => !value.split(',').all(is_own_address),
             // Cloudflare's tunnel can be set to leave the address out, and still says these
             _ => known.starts_with("cf-"),
@@ -74,14 +81,58 @@ pub fn passed_on(req: &Request) -> Option<&str> {
     })
 }
 
+/// What a `Forwarded` header says (RFC 7239), as names and values without their quotes. None when it isn't one:
+/// `for=127.0.0.1 evil`, `proto=https for=192.0.2.1`, a quote that is left open.
+fn forwarded(value: &str) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ';', ',']);
+        if rest.is_empty() {
+            return Some(out);
+        }
+        let (name, after) = rest.split_once('=')?;
+        let name = name.trim_end_matches([' ', '\t']);
+        if !is_token(name) {
+            return None;
+        }
+        let after = after.trim_start_matches([' ', '\t']);
+        let (mut said, mut end) = (String::new(), None);
+        if let Some(inside) = after.strip_prefix('"') {
+            let mut chars = inside.char_indices();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        end = Some(i + 2);
+                        break;
+                    }
+                    '\\' => said.push(chars.next()?.1),
+                    c => said.push(c),
+                }
+            }
+        } else {
+            let long = after.find(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '"' | '\\')).unwrap_or(after.len());
+            said = after[..long].into();
+            end = (long > 0).then_some(long);
+        }
+        rest = after[end?..].trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with([';', ',']) {
+            return None;
+        }
+        out.push((name.to_ascii_lowercase(), said));
+    }
+}
+
 /// For a refusal: which header says that the request was made for somebody elsewhere, when one does.
 pub(crate) fn passed_on_by(req: &Request) -> String {
     let of = |name: &str| format!(". This request is from another computer, or came through a proxy or a tunnel ({}: {}): open it at localhost, on the port that `lynrs serve` shows", name, req.header(name).unwrap_or("").chars().take(100).collect::<String>());
     passed_on(req).map(of).unwrap_or_default()
 }
 
+/// Without the space around it and one pair of quotes. A quote without another stays: that is no address.
 fn unquoted(s: &str) -> &str {
-    s.trim_matches([' ', '\t', '"'])
+    let s = s.trim_matches([' ', '\t']);
+    s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map_or(s, |s| s.trim_matches([' ', '\t']))
 }
 
 /// Whether what a proxy says is an address of this computer: one address, maybe with a port. Anything more isn't: a quote
@@ -174,6 +225,12 @@ pub fn is_dev_request_allowed_as(req: &Request, names: &[String]) -> bool {
 /// The names of a list such as `LYN_STUDIO_HOSTS=my-app.test,app.lan`, without their ports.
 pub fn host_names(list: &str) -> Vec<String> {
     list.split(',').map(|h| host_without_port(h.trim()).to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+}
+
+/// Whether an address in a `Location` leads where it says. A browser drops spaces and control characters before an
+/// address, and tabs and line breaks anywhere in it: `/<tab>/other.example` is another site's.
+pub fn is_clean_address(location: &str) -> bool {
+    !location.starts_with(' ') && !location.chars().any(char::is_control)
 }
 
 /// Header value validation rejecting CR, LF, and NUL (H-08).
@@ -442,7 +499,7 @@ mod tests {
         const TUNNEL: &str = "abc.example-tunnel.dev";
         for name in [
             "X-Forwarded-For", "X_Forwarded_For", "X.Forwarded.For", "x-forwarded_for", "X-Real-IP", "X_REAL_IP", "CF-Connecting-IP", "True-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "Fly-Client-IP",
-            "X-AX-Forwarded-For", "X-Original-Forwarded-For", "X-Envoy-X-Real-IP",
+            "X-AX-Forwarded-For", "X-Original-Forwarded-For", "X-Envoy-X-Real-IP", "X-Original-IP", "Ali-CDN-Real-IP", "X-Edge-Connecting-IP", "X-Azure-ClientIP-Client-IP",
         ] {
             for value in [
                 "203.0.113.9", "203.0.113.9:4711", "127.0.0.1, 203.0.113.9", "203.0.113.9, 127.0.0.1", "2001:db8::7", "[2001:db8::7]:4711", "[2001:db8::7]", "::ffff:10.0.0.1", "0.0.0.0", "unknown", "_hidden", "localhost.evil.test",
@@ -465,8 +522,10 @@ mod tests {
         }
         for (value, told) in [
             ("for=203.0.113.9", true), ("For=\"203.0.113.9:4711\"", true), ("for = 203.0.113.9", true), ("for=\"[2001:db8::7]\"", true), ("for=127.0.0.1, for=203.0.113.9;proto=https", true), ("proto=https;for=unknown", true),
-            ("for=\"127.0.0.1:, for=\"203.0.113.9:4711\"", true), ("for=\"[::1], for=\"[2001:db8::7]:4711\"", true), ("for=\"127.0.0.1", false), ("203.0.113.9", true), ("host=abc.example-tunnel.dev", true),
-            ("for=127.0.0.1", false), ("for=\"[::1]:4711\";host=\"localhost:8080\";proto=http;by=203.0.113.43", false), ("for=127.0.0.1;", false), ("", false),
+            ("for=\"127.0.0.1:, for=\"203.0.113.9:4711\"", true), ("for=\"[::1], for=\"[2001:db8::7]:4711\"", true), ("for=\"127.0.0.1", true), ("203.0.113.9", true), ("host=abc.example-tunnel.dev", true),
+            ("for=127.0.0.1", false), ("for=\"[::1]:4711\";host=\"localhost:8080\";proto=http;by=203.0.113.43", false), ("for=127.0.0.1;", false), ("", false), ("proto=http", false), ("for=127.0.0.1,, for=\"::1\"", false), ("for=\"127.0.0.\\1\"", false), ("a=\"b,for=203.0.113.9\"", false),
+            ("for=", true), ("for=\"\"", true), ("for=\" \"", true), ("proto=https for=203.0.113.9", true), ("for=127.0.0.1 for=203.0.113.9", true), ("for=127.0.0.1 evil", true), ("for=\"127.0.0.1\"x", true), ("for=\"127.0.0.1\\", true),
+            ("=127.0.0.1", true), ("f or=127.0.0.1", true), ("for=127.0.0.1\"", true), ("proto=\u{fffd}", false), ("for=\u{fffd}", true), ("host=\"\"", false),
         ] {
             assert_eq!(asked("127.0.0.1", &[("Forwarded", value)]), told.then_some(DevRefusal::Proxied), "Forwarded: {value}");
         }

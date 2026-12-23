@@ -11,6 +11,7 @@ use crate::compiler::{Diagnostic, DiagnosticSeverity};
 use crate::compiler::project::LynConfig;
 use crate::config::Env;
 use crate::json::{Json, JsonError};
+use crate::sync::Held;
 
 const KEYS: &[&str] = &["name", "sources", "pages", "components", "public", "cache", "navigation", "bootstrap", "database", "migrations", "port", "rpc_path"];
 /// Without these an app would have no pages, or run without its sign-in and access rules: they stop it.
@@ -58,7 +59,7 @@ pub fn say_notices(config: &LynConfig, env: &Env) {
     let more = old_key.then(|| "APP_SECRET is now APP_KEY in .env (both work)".to_string());
     let wrong = config.problems.iter().map(|d| format!("{}:{}:{}: {} (the default is used)", d.file, d.line, d.col, d.message));
     let now: Vec<String> = wrong.chain(config.notices.iter().cloned()).chain(more).collect();
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = SAID.lock().held();
     for n in new_lines(&mut said, now) {
         eprintln!("[lyn] {}", n);
     }

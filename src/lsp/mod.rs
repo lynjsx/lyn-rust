@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::compiler::DiagnosticSeverity;
 use crate::json::Json;
+use crate::sync::Held;
 
 /// What Lyn adds to Rust, and what each is for.
 const LYN_WORDS: [(&str, &str); 12] = [
@@ -74,7 +75,7 @@ impl HostChecks {
 
     /// One more text of a file: the turn of it.
     fn changed(&self, uri: &str) -> u64 {
-        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turns = self.turns.lock().held();
         let n = turns.entry(uri.to_string()).or_insert(0);
         *n += 1;
         *n
@@ -92,7 +93,7 @@ fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: 
         }
         for (uri, job) in latest {
             let current = |turns: &BTreeMap<String, u64>| turns.get(&uri) == Some(&job.turn);
-            if !current(&turns.lock().unwrap_or_else(|e| e.into_inner())) {
+            if !current(&turns.lock().held()) {
                 continue;
             }
             let open: BTreeMap<PathBuf, String> = job.docs.iter().map(|(u, t)| (path_of(u), t.clone())).collect();
@@ -111,7 +112,7 @@ fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: 
             let text = job.docs.get(&uri).map_or("", String::as_str);
             let mut all = job.lyn;
             all.extend(found.iter().map(|e| rustc_diagnostic(text, e)));
-            let turns = turns.lock().unwrap_or_else(|e| e.into_inner());
+            let turns = turns.lock().held();
             if current(&turns) {
                 let _ = out.send(publish(&uri, all));
             }

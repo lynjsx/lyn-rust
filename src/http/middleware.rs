@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::crypto::sha256_hex;
 use crate::http::request::Request;
 use crate::http::response::Response;
+use crate::sync::Held;
 
 pub const MAX_MEMORY_BUCKETS: usize = 10_000;
 
@@ -216,7 +217,7 @@ impl RateLimiter {
         if let Some(dir) = &self.dir {
             return self.check_file(dir, key, max_attempts, decay_seconds, now);
         }
-        let mut map = self.buckets.lock().unwrap();
+        let mut map = self.buckets.lock().held();
         if let Some(b) = map.get_mut(key) {
             if now >= b.reset_at {
                 b.count = 1;
@@ -273,7 +274,7 @@ impl RateLimiter {
     }
 
     pub fn bucket_count(&self) -> usize {
-        self.buckets.lock().unwrap().len()
+        self.buckets.lock().held().len()
     }
 
     /// Whether something was counted for `key` that still counts.
@@ -281,7 +282,7 @@ impl RateLimiter {
         let now = now_unix();
         match &self.dir {
             Some(dir) => fs::read_to_string(bucket_file(dir, key)).ok().and_then(|t| t.trim().split_once(':')?.1.parse::<u64>().ok()).is_some_and(|until| now < until),
-            None => self.buckets.lock().unwrap().get(key).is_some_and(|b| now < b.reset_at),
+            None => self.buckets.lock().held().get(key).is_some_and(|b| now < b.reset_at),
         }
     }
 
@@ -289,7 +290,7 @@ impl RateLimiter {
     pub fn forget(&self, key: &str) {
         match &self.dir {
             Some(dir) => drop(fs::remove_file(bucket_file(dir, key))),
-            None => drop(self.buckets.lock().unwrap().remove(key)),
+            None => drop(self.buckets.lock().held().remove(key)),
         }
     }
 

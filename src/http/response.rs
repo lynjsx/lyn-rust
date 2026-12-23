@@ -1,7 +1,7 @@
 //! HTTP Response builder with header/cookie CR/LF/NUL validation (H-08), local-only redirects (H-09),
 //! Secure/HttpOnly/SameSite cookie defaults (H-11), and zero version disclosure (H-04).
 
-use crate::http::security::{is_local_redirect, is_safe_header_value, is_token};
+use crate::http::security::{is_clean_address, is_local_redirect, is_safe_header_value, is_token};
 use crate::json::Json;
 
 #[derive(Debug, Clone)]
@@ -87,10 +87,10 @@ impl Response {
         Ok(r)
     }
 
-    /// Explicit external redirect (still checks CR/LF/NUL and dangerous URL schemes).
+    /// Explicit external redirect (still refuses a space in front, control characters and dangerous URL schemes).
     pub fn redirect_external(location: &str, status: u16) -> Result<Self, String> {
-        if !is_safe_header_value(location) {
-            return Err("Redirect location contains forbidden CR/LF/NUL characters".to_string());
+        if !is_clean_address(location) {
+            return Err("The address of a redirect has no space in front and no control characters: a browser leaves them out, and goes elsewhere".to_string());
         }
         if crate::core::safe_url(location, "href") != location {
             return Err("Unsafe redirect URL scheme".to_string());
@@ -246,5 +246,17 @@ mod tests {
         assert!(Response::redirect("//evil.test", 302).is_err());
         assert!(Response::redirect("/login", 302).is_ok());
         assert!(Response::redirect_external("https://checkout.stripe.com/pay", 302).is_ok());
+        // What a browser leaves out makes another site's address of these
+        for c in ["\t", "\n", "\r", "\0", "\x01", "\x1f", "\x7f"] {
+            for to in [format!("{c}//evil.test"), format!("/{c}/evil.test"), format!("/a{c}"), format!("{c}/a"), format!("https://ok.test/{c}")] {
+                assert!(Response::redirect(&to, 302).is_err() && Response::redirect_external(&to, 302).is_err(), "{to:?}");
+            }
+        }
+        for to in [" //evil.test", " /inside", "", "\\\\evil.test", "/\\evil.test", "http:/evil.test", "http:evil.test", "evil.test", "?a=1"] {
+            assert!(Response::redirect(to, 302).is_err(), "{to:?}");
+        }
+        assert!(Response::redirect_external(" https://ok.test", 302).is_err() && Response::redirect_external("javascript:alert(1)", 302).is_err());
+        let sent = Response::redirect("/a b?next=//x.test&t=\u{e9}", 302).unwrap();
+        assert_eq!(sent.headers, [("Location".to_string(), "/a b?next=//x.test&t=\u{e9}".to_string())], "what was checked is what goes out");
     }
 }

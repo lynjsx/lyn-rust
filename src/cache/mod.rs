@@ -15,6 +15,7 @@ use crate::db::{Connection, SqlValue};
 use crate::http::middleware::now_unix;
 use crate::json::Json;
 use crate::native::rt::{FromJson, ToJson};
+use crate::sync::Held;
 
 /// What Studio shows of a cached value: its key, never the value itself, which may be what one visitor saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +60,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(store: impl CacheStore + 'static) -> Self {
         let store: Arc<dyn CacheStore> = Arc::new(store);
-        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&store));
+        *LATEST.lock().held() = Some(Arc::downgrade(&store));
         Self::over(store)
     }
     fn over(store: Arc<dyn CacheStore>) -> Self {
@@ -67,7 +68,7 @@ impl Cache {
     }
     /// The cache that this process made last, if it still has it.
     pub(crate) fn latest() -> Option<Self> {
-        LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.upgrade().map(Self::over)
+        LATEST.lock().held().as_ref()?.upgrade().map(Self::over)
     }
     /// In this process, with at most `max_entries`.
     pub fn memory(max_entries: usize) -> Self {
@@ -127,7 +128,7 @@ impl Cache {
             return Ok(v);
         }
         let n = crate::crypto::sha256(key.as_bytes())[0] as usize % self.making.len();
-        let _one = self.making[n].lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.making[n].lock().held();
         if let Some(v) = find() {
             return Ok(v);
         }
@@ -156,7 +157,7 @@ impl CacheStore for MemoryCache {
     }
     fn items(&self, limit: usize) -> Result<Option<Vec<CacheItem>>, String> {
         let now = now_unix();
-        let map = self.entries.read().unwrap();
+        let map = self.entries.read().held();
         let kept = map.iter().filter(|(_, e)| e.expires_at.is_none_or(|x| x > now)).take(limit);
         Ok(Some(kept.map(|(k, e)| CacheItem { key: k.clone(), bytes: e.value.len(), expires_at: e.expires_at }).collect()))
     }
@@ -404,7 +405,7 @@ impl MemoryCache {
 
     pub fn put(&self, key: &str, value: impl Into<String>, ttl_secs: Option<u64>) {
         let now = now_unix();
-        let mut map = self.entries.write().unwrap();
+        let mut map = self.entries.write().held();
         if map.len() >= self.max_entries && !map.contains_key(key) {
             map.retain(|_, e| e.expires_at.map(|ex| ex > now).unwrap_or(true));
             if map.len() >= self.max_entries {
@@ -424,13 +425,13 @@ impl MemoryCache {
 
     pub fn put_tagged(&self, tags: &[&str], key: &str, value: impl Into<String>, ttl_secs: Option<u64>) {
         self.put(key, value, ttl_secs);
-        let mut tmap = self.tags.write().unwrap();
+        let mut tmap = self.tags.write().held();
         for tag in tags {
             let keys = tmap.entry((*tag).to_string()).or_default();
             keys.insert(key.to_string());
             // (entries that are gone stay listed until there are many)
             if keys.len() > self.max_entries * 2 {
-                let map = self.entries.read().unwrap();
+                let map = self.entries.read().held();
                 keys.retain(|k| map.contains_key(k));
             }
         }
@@ -438,7 +439,7 @@ impl MemoryCache {
 
     pub fn get(&self, key: &str) -> Option<String> {
         let now = now_unix();
-        let mut map = self.entries.write().unwrap();
+        let mut map = self.entries.write().held();
         let entry = map.get(key)?;
         if let Some(exp) = entry.expires_at {
             if now >= exp {
@@ -450,12 +451,12 @@ impl MemoryCache {
     }
 
     pub fn forget(&self, key: &str) {
-        self.entries.write().unwrap().remove(key);
+        self.entries.write().held().remove(key);
     }
 
     pub fn flush_tag(&self, tag: &str) -> usize {
-        let keys = self.tags.write().unwrap().remove(tag).unwrap_or_default();
-        let mut map = self.entries.write().unwrap();
+        let keys = self.tags.write().held().remove(tag).unwrap_or_default();
+        let mut map = self.entries.write().held();
         let mut removed = 0;
         for k in keys {
             if map.remove(&k).is_some() {
@@ -466,8 +467,8 @@ impl MemoryCache {
     }
 
     pub fn clear(&self) {
-        self.entries.write().unwrap().clear();
-        self.tags.write().unwrap().clear();
+        self.entries.write().held().clear();
+        self.tags.write().held().clear();
     }
 }
 

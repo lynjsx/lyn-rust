@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const VOID_ELEMENTS: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
@@ -171,20 +172,19 @@ impl Node {
                     return;
                 }
                 // HTML has no value on these two: a select shows an option that says so, a textarea what is between its tags
-                let value = match attrs.iter().rev().find(|a| a.name == "value").map(|a| &a.value) {
-                    Some(AttrValue::Str(v)) if matches!(clean_tag.as_str(), "select" | "textarea") => Some(v),
-                    _ => None,
-                };
+                let value = attrs.iter().rev().find(|a| a.name == "value" && matches!(clean_tag.as_str(), "select" | "textarea")).map(|a| text_of_value(&a.value));
+                let value = value.as_deref();
                 let mut chosen = Vec::new();
                 let children = match value {
                     None => children,
                     Some(v) if clean_tag == "select" => {
-                        chosen.extend(children.iter().map(|c| choose(c, v)));
+                        let mut found = false;
+                        chosen.extend(children.iter().map(|c| choose(c, v, &mut found)));
                         &chosen
                     }
                     Some(v) => {
                         // (the browser leaves out a line break right after the tag)
-                        chosen.push(Node::Text(format!("{}{}", if v.starts_with('\n') { "\n" } else { "" }, v)));
+                        chosen.push(Node::Text(format!("{}{}", if v.starts_with(['\n', '\r']) { "\n" } else { "" }, v)));
                         &chosen
                     }
                 };
@@ -373,22 +373,33 @@ pub fn safe_url(url: &str, attr: &str) -> String {
     url.to_string()
 }
 
-/// The options of a select, with the one for `value` selected.
-fn choose(node: &Node, value: &str) -> Node {
+/// What an input shows for a value: `true` is 1, as in the browser, and `false` and nothing are empty.
+fn text_of_value(v: &AttrValue) -> std::borrow::Cow<'_, str> {
+    match v {
+        AttrValue::Str(s) => s.into(),
+        AttrValue::Bool(true) => "1".into(),
+        AttrValue::Bool(false) | AttrValue::Null => "".into(),
+    }
+}
+
+/// The options of a select, with the first one for `value` selected.
+fn choose(node: &Node, value: &str, found: &mut bool) -> Node {
     match node {
-        Node::Fragment(all) => Node::Fragment(all.iter().map(|n| choose(n, value)).collect()),
+        Node::Fragment(all) => Node::Fragment(all.iter().map(|n| choose(n, value, found)).collect()),
         Node::Element { tag, attrs, children } if tag == "option" => {
             let is = match attrs.iter().rev().find(|a| a.name == "value").map(|a| &a.value) {
-                Some(AttrValue::Str(v)) => v == value,
-                _ => text_of(children).split_whitespace().eq(value.split_whitespace()),
+                // (without the attribute, an option's value is its text)
+                None | Some(AttrValue::Null | AttrValue::Bool(false)) => text_of(children).split_whitespace().eq(value.split_whitespace()),
+                Some(v) => text_of_value(v) == value,
             };
             let mut attrs: Vec<Attr> = attrs.iter().filter(|a| a.name != "selected").cloned().collect();
-            if is {
+            if is && !*found {
+                *found = true;
                 attrs.push(Attr::boolean("selected", true));
             }
             Node::Element { tag: tag.clone(), attrs, children: children.clone() }
         }
-        Node::Element { tag, attrs, children } => Node::Element { tag: tag.clone(), attrs: attrs.clone(), children: children.iter().map(|n| choose(n, value)).collect() },
+        Node::Element { tag, attrs, children } => Node::Element { tag: tag.clone(), attrs: attrs.clone(), children: children.iter().map(|n| choose(n, value, found)).collect() },
         other => other.clone(),
     }
 }
@@ -519,10 +530,10 @@ impl Page {
         Ok(self)
     }
 
-    /// Explicit external redirect (still refuses CR/LF/NUL per H-08 and dangerous schemes per H-25).
+    /// Explicit external redirect (still refuses a space in front and control characters per H-08 and dangerous schemes per H-25).
     pub fn redirect_external(&mut self, url: &str, status: u16) -> Result<&mut Self, String> {
-        if !crate::http::security::is_safe_header_value(url) {
-            return Err("Redirect URL contains forbidden control characters".to_string());
+        if !crate::http::security::is_clean_address(url) {
+            return Err("Redirect URL starts with a space or contains forbidden control characters".to_string());
         }
         if safe_url(url, "href") != url {
             return Err("Refused unsafe redirect URL scheme".to_string());
@@ -594,7 +605,7 @@ impl ContextStore {
     }
 
     pub fn define(&self, name: impl Into<String>, initial: Json, policy: ContextPolicy) {
-        let mut map = self.entries.write().unwrap();
+        let mut map = self.entries.write().held();
         map.insert(
             name.into(),
             ContextEntry {
@@ -605,11 +616,11 @@ impl ContextStore {
     }
 
     pub fn get(&self, name: &str) -> Option<Json> {
-        self.entries.read().unwrap().get(name).map(|e| e.value.clone())
+        self.entries.read().held().get(name).map(|e| e.value.clone())
     }
 
     pub fn set(&self, name: &str, value: Json, actor: &str) -> Result<(), String> {
-        let mut map = self.entries.write().unwrap();
+        let mut map = self.entries.write().held();
         let Some(entry) = map.get_mut(name) else {
             return Err(format!("Undefined context '{}'", name));
         };
@@ -635,7 +646,7 @@ impl ContextStore {
 
     /// Exports only browser-visible context values (omitting `ServerOnly` entries).
     pub fn browser_snapshot(&self) -> Json {
-        let map = self.entries.read().unwrap();
+        let map = self.entries.read().held();
         let mut obj = Json::object();
         for (k, entry) in map.iter() {
             if !matches!(entry.policy, ContextPolicy::ServerOnly) {
@@ -676,6 +687,41 @@ mod tests {
         assert!(!html.contains("onclick"));
         assert!(!html.contains("permission="));
         assert!(html.contains("src=\"/safe\""));
+    }
+
+    #[test]
+    fn values_of_a_textarea_and_a_select() {
+        let area = |value: AttrValue| Node::el("textarea", vec![Attr { name: "value".into(), value }], vec![Node::Text("old".into())]).render();
+        for (value, shows) in [
+            (AttrValue::Str("a < b & </textarea>".into()), "a &lt; b &amp; &lt;/textarea&gt;"),
+            (AttrValue::Str("\nfirst".into()), "\n\nfirst"),
+            (AttrValue::Str("\r\nfirst".into()), "\n\r\nfirst"),
+            (AttrValue::Str(String::new()), ""),
+            (AttrValue::Bool(true), "1"),
+            (AttrValue::Bool(false), ""),
+            (AttrValue::Null, ""),
+        ] {
+            assert_eq!(area(value), format!("<textarea>{shows}</textarea>"));
+        }
+        assert_eq!(Node::el("textarea", vec![], vec![Node::Text("old".into())]).render(), "<textarea>old</textarea>");
+
+        let option = |attrs: Vec<Attr>, text: &str| Node::el("option", attrs, vec![Node::Text(text.into())]);
+        let select = |value: AttrValue| {
+            let options = vec![
+                option(vec![Attr::str("value", "")], "None"),
+                option(vec![Attr::str("value", "1"), Attr::boolean("selected", true)], "One"),
+                Node::el("optgroup", vec![], vec![Node::Fragment(vec![option(vec![], " Two  words "), option(vec![Attr::str("value", "1")], "One again")])]),
+            ];
+            Node::el("select", vec![Attr { name: "value".into(), value }], options).render()
+        };
+        let chosen = |html: String| html.split("<option").skip(1).enumerate().filter(|(_, o)| o.split('>').next().is_some_and(|t| t.contains("selected"))).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(chosen(select(AttrValue::Str("1".into()))), [1], "only the first one of a value");
+        assert_eq!(chosen(select(AttrValue::Bool(true))), [1]);
+        assert_eq!(chosen(select(AttrValue::Str("Two words".into()))), [2]);
+        assert_eq!(chosen(select(AttrValue::Bool(false))), [0]);
+        assert_eq!(chosen(select(AttrValue::Null)), [0]);
+        assert_eq!(chosen(select(AttrValue::Str("other".into()))), [0usize; 0]);
+        assert!(!select(AttrValue::Str("1".into())).contains("<select value"));
     }
 
     #[test]

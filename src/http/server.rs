@@ -6,6 +6,7 @@
 //! - Graceful stop handle (`ServerHandle`) for clean E2E tests and production shutdown.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -19,6 +20,8 @@ use crate::http::security::is_token;
 
 pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// How long the line with a chunk's size may be
+const MAX_CHUNK_LINE: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct ListenOptions {
@@ -116,16 +119,25 @@ fn serve_listener(listener: TcpListener, app: Arc<App>, opts: ListenOptions, sto
         }
 
         let app_c = Arc::clone(&app);
-        let active_c = Arc::clone(&active);
+        let place = Place(Arc::clone(&active));
         let read_to = Duration::from_secs(opts.read_timeout_secs);
         let write_to = Duration::from_secs(opts.write_timeout_secs);
 
         thread::spawn(move || {
+            let _place = place;
             let _ = stream.set_read_timeout(Some(read_to));
             let _ = stream.set_write_timeout(Some(write_to));
             handle_connection(stream, &app_c);
-            active_c.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+/// One of the connections that are served at once. It is given back however the connection ends, by a panic too.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -216,7 +228,8 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
         }
     }
 
-    let res = app.handle(&mut req);
+    // (a handler that panics is the error of its own request)
+    let res = catch_unwind(AssertUnwindSafe(|| app.handle(&mut req))).unwrap_or_else(|_| Response::text(500, "Internal Server Error"));
     let bytes = res.to_http1_bytes();
     // HEAD: everything about the answer, its length too, but not the answer
     let end = if req.method == "HEAD" { bytes.len() - res.body.len() } else { bytes.len() };
@@ -246,17 +259,18 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        if reader.read_line(&mut size_line).map_err(|_| 400u16)? == 0 {
+        reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut size_line).map_err(|_| 400u16)?;
+        if !size_line.ends_with('\n') {
             return Err(400);
         }
         let hex = size_line.trim().split(';').next().unwrap_or("");
         let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| 400u16)?;
         if chunk_len == 0 {
             let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            let _ = reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut trailer);
             break;
         }
-        if out.len() + chunk_len > max_bytes {
+        if chunk_len > max_bytes - out.len() {
             return Err(413);
         }
         let mut chunk = vec![0u8; chunk_len];
@@ -266,4 +280,47 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
         let _ = reader.read_exact(&mut crlf);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(at: SocketAddr, head: &str) -> String {
+        let mut s = TcpStream::connect(at).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    /// Whatever ends a connection gives its place back: otherwise the server says 503 for good after enough of them.
+    #[test]
+    fn a_place_is_given_back() {
+        let mut app = App::new();
+        app.get("/ok", |_| Response::text(200, "fine"));
+        app.get("/panics", |_| panic!("of this request alone"));
+        app.post("/ok", |r| Response::text(200, r.body.len().to_string()));
+        let server = spawn(Arc::new(app), ListenOptions { port: 0, max_connections: 2, ..Default::default() }).unwrap();
+        let ok = || (0..100).any(|_| {
+            let r = asked(server.addr, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            r.starts_with("HTTP/1.1 200") || { thread::sleep(Duration::from_millis(20)); false }
+        });
+        for _ in 0..4 {
+            assert!(ok());
+            let r = asked(server.addr, "GET /panics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(r.starts_with("HTTP/1.1 500") && !r.contains("alone"), "{r}");
+        }
+        // Sizes of chunks: more than there is room for, more than a number can say, none, and a line without an end
+        let chunked = |body: &str| asked(server.addr, &format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{body}"));
+        for (body, status) in [("1\r\na\r\nffffffffffffffff\r\n", 413), ("fffffffffffffffff\r\n", 400), ("-1\r\n", 400), (&"0".repeat(5000), 400)] {
+            for _ in 0..3 {
+                assert!(ok());
+                let r = chunked(body);
+                assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+            }
+        }
+        assert!(ok() && chunked("2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").ends_with("\r\n\r\n3"));
+    }
 }

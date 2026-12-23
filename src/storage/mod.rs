@@ -16,6 +16,7 @@ use crate::crypto::{base64url_encode, ct_eq, hex_encode, hmac_sha256, sha256_hex
 use crate::http::middleware::now_unix;
 use crate::http::outbound::{OutboundClient, OutboundRequest, OutboundResponse};
 use crate::http::security::{path_within_root, percent_encode_segment, require_secret};
+use crate::sync::Held;
 
 pub const STORAGE_URL_PURPOSE: &str = "lyn-storage-url";
 
@@ -62,31 +63,31 @@ impl MemoryDisk {
 impl Disk for MemoryDisk {
     fn put(&self, key: &str, data: &[u8]) -> Result<(), String> {
         let clean = validate_storage_key(key)?;
-        self.files.write().unwrap().insert(clean, data.to_vec());
+        self.files.write().held().insert(clean, data.to_vec());
         Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let clean = validate_storage_key(key)?;
-        Ok(self.files.read().unwrap().get(&clean).cloned())
+        Ok(self.files.read().held().get(&clean).cloned())
     }
 
     fn exists(&self, key: &str) -> bool {
         validate_storage_key(key)
-            .map(|c| self.files.read().unwrap().contains_key(&c))
+            .map(|c| self.files.read().held().contains_key(&c))
             .unwrap_or(false)
     }
 
     fn delete(&self, key: &str) -> Result<bool, String> {
         let clean = validate_storage_key(key)?;
-        Ok(self.files.write().unwrap().remove(&clean).is_some())
+        Ok(self.files.write().held().remove(&clean).is_some())
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
         Ok(self
             .files
             .read()
-            .unwrap()
+            .held()
             .keys()
             .filter(|k| k.starts_with(prefix))
             .cloned()
