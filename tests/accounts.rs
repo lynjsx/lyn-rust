@@ -272,11 +272,11 @@ fn a_split_app_says_what_is_missing() {
 #[test]
 fn a_taken_port_is_not_a_service() {
     let (dir, _) = common::program(APP);
-    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = other.local_addr().unwrap().port();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs")).current_dir(dir).args(["serve", "--no-hot", "--split", "--port", &(port - 1).to_string()]).env("APP_SECRET", SECRET).output().unwrap();
+    let port = common::free_ports(1);
+    let _other = std::net::TcpListener::bind(("127.0.0.1", port + 1)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs")).current_dir(dir).args(["serve", "--no-hot", "--split", "--port", &port.to_string()]).env("APP_SECRET", SECRET).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success() && said.contains(&format!("port {port} is taken")), "{said}");
+    assert!(!out.status.success() && said.contains(&format!("port {} is taken", port + 1)), "{said}");
 }
 
 /// `lynrs serve --split`: the app, and two processes for the service, all gone with `lynrs`.
@@ -287,7 +287,7 @@ fn serve_starts_the_services_too() {
     let path = format!("{}/serve.db", env!("CARGO_TARGET_TMPDIR"));
     // (three ports in a row, which another test may still take first)
     let (port, s) = (0..5).find_map(|_| {
-        let port = (0..50).map(|_| common::free_port()).find(|p| *p < 65000 && (1..3).all(|n| std::net::TcpListener::bind(("127.0.0.1", p + n)).is_ok())).unwrap();
+        let port = common::free_ports(2);
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_lynrs"));
         cmd.current_dir(dir).args(["serve", "--no-hot", "--split", "--replicas", "2", "--port", &port.to_string()]).envs([("APP_SECRET", SECRET), ("DB_PATH", path.as_str())]);
         for k in ["LYN_ENV", "APP_ENV", "INTERNAL_SERVICE_KEY"] {

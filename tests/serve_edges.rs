@@ -72,7 +72,7 @@ fn the_split_supervisor_starts_a_service_again() {
     let (dir, _) = common::program("tests/accounts_app");
     let env = format!("APP_SECRET=0123456789abcdef0123456789abcdef\nDB_PATH={}/split-edges.db\nINTERNAL_SERVICE_KEY=5b1d0c3e9a7f42e6b8d1c0a9f3e7b5d25b1d0c3e9a7f42e6b8d1c0a9f3e7b5d2\n", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(dir.join(".env"), &env).unwrap();
-    let port = (0..50).map(|_| common::free_port()).find(|p| *p < 65000 && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok()).unwrap();
+    let port = common::free_ports(1);
     let said = Said::default();
     let mut out = said.clone();
     let d = dir.clone();
@@ -130,7 +130,7 @@ fn a_service_that_ends_while_it_starts() {
     let (dir, _) = common::program("tests/accounts_app");
     // (a database that can't be opened: the service's process ends at once)
     std::fs::write(dir.join(".env"), "APP_SECRET=0123456789abcdef0123456789abcdef\nDB_PATH=/\n").unwrap();
-    let port = common::free_port();
+    let port = common::free_ports(1);
     let mut out = Vec::new();
     let r = run::serve(dir, &ServeOptions { host: "127.0.0.1".into(), port: Some(port.to_string()), hot: false, split: Some(1) }, &mut out);
     let _ = std::fs::remove_file(dir.join(".env"));

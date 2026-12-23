@@ -1,7 +1,9 @@
 //! An app of this repository as its users have it: built by `lynrs` and run.
 #![allow(dead_code)]
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -104,7 +106,14 @@ pub fn node(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
 }
 
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    free_ports(0)
+}
+
+/// A free port with `more` free ones after it. None of those that the system gives to whoever asks for any: on macOS it gives
+/// them one after the other, so another program that takes the next one too gets one that was just given to a test.
+pub fn free_ports(more: u16) -> u16 {
+    let random = || 10_000 + (RandomState::new().build_hasher().finish() % 20_000) as u16;
+    (0..500).map(|_| random()).find(|p| (0..=more).all(|n| TcpListener::bind(("127.0.0.1", p + n)).is_ok())).expect("free ports in a row")
 }
 
 pub struct Server {
@@ -166,7 +175,7 @@ impl Server {
                 return None;
             }
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return Some(s);
+                return s.runs().then_some(s); // (it could be another program that answers there)
             }
         }
         None
