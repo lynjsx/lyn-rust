@@ -217,6 +217,7 @@ impl Json {
 
     pub fn parse_with_depth(input: &str, max_depth: usize) -> Result<Json, JsonError> {
         let mut p = Parser {
+            text: input,
             bytes: input.as_bytes(),
             pos: 0,
             max_depth,
@@ -396,6 +397,7 @@ impl<T: Into<Json>> From<Option<T>> for Json {
 }
 
 struct Parser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
     max_depth: usize,
@@ -511,8 +513,14 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         self.pos += 1; // '"'
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        loop {
+            // All that is itself, at once: what ends it is ASCII, so these are whole characters
+            let start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                self.pos += 1;
+            }
+            out.push_str(&self.text[start..self.pos]);
+            let b = *self.bytes.get(self.pos).ok_or(JsonError::UnexpectedEof)?;
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
@@ -550,28 +558,19 @@ impl<'a> Parser<'a> {
                     }
                     _ => return Err(JsonError::InvalidEscape(self.pos)),
                 }
-            } else if b < 0x20 {
-                return Err(JsonError::UnexpectedChar(b as char, self.pos));
-            } else if b < 0x80 {
-                out.push(b as char);
-                self.pos += 1;
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| JsonError::InvalidUnicode(self.pos))?;
-                let ch = s.chars().next().ok_or(JsonError::UnexpectedEof)?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                return Err(JsonError::UnexpectedChar(b as char, self.pos));
             }
         }
-        Err(JsonError::UnexpectedEof)
     }
 
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
         if self.pos + 4 > self.bytes.len() {
             return Err(JsonError::UnexpectedEof);
         }
-        let slice = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| JsonError::InvalidUnicode(self.pos))?;
+        let digits = &self.bytes[self.pos..self.pos + 4];
+        // (a number may have a sign, this has none)
+        let slice = std::str::from_utf8(digits).ok().filter(|_| digits.iter().all(u8::is_ascii_hexdigit)).ok_or(JsonError::InvalidUnicode(self.pos))?;
         let val = u16::from_str_radix(slice, 16).map_err(|_| JsonError::InvalidUnicode(self.pos))?;
         self.pos += 4;
         Ok(val)
@@ -647,6 +646,24 @@ mod tests {
         let parsed = Json::parse(&script).unwrap();
         assert_eq!(parsed.get("count").and_then(|v| v.as_i64()), Some(42));
         assert_eq!(parsed.get("html").and_then(|v| v.as_str()), Some("</script><b>&'\u{2028}\u{2029}"));
+    }
+
+    /// A long text in another alphabet takes no longer than one in English.
+    #[test]
+    fn long_texts_of_any_alphabet() {
+        for (one, n) in [("é", 1_000_000), ("🫖", 500_000), ("a", 2_000_000), ("\\u00e9", 300_000), ("\\ud83e\\uded6", 150_000), ("日\\n", 400_000)] {
+            let start = std::time::Instant::now();
+            let j = Json::parse(&format!("[\"{}\",\"é\"]", one.repeat(n))).unwrap();
+            assert!(j[0].as_str().unwrap().chars().count() >= n && j[1].as_str() == Some("é"));
+            assert!(start.elapsed().as_secs() < 5, "{one}: {:?}", start.elapsed());
+        }
+        for (wrong, at) in [("\"é", None), ("\"é\n\"", Some(3)), ("\"é\u{0}\"", Some(3)), ("\"\\", None), ("\"é\\x\"", None), ("\"\\u+12f\"", None), ("\"\\u00é\"", None)] {
+            match (Json::parse(wrong), at) {
+                (Err(JsonError::UnexpectedChar(_, p)), Some(at)) => assert_eq!(p, at, "{wrong:?}"),
+                (Err(_), None) => {}
+                (r, _) => panic!("{wrong:?}: {r:?}"),
+            }
+        }
     }
 
     #[test]

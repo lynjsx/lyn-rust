@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -18,6 +19,8 @@ use crate::http::response::Response;
 
 pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// How long the line with a chunk's size may be
+const MAX_CHUNK_LINE: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct ListenOptions {
@@ -115,16 +118,25 @@ fn serve_listener(listener: TcpListener, app: Arc<App>, opts: ListenOptions, sto
         }
 
         let app_c = Arc::clone(&app);
-        let active_c = Arc::clone(&active);
+        let place = Place(Arc::clone(&active));
         let read_to = Duration::from_secs(opts.read_timeout_secs);
         let write_to = Duration::from_secs(opts.write_timeout_secs);
 
         thread::spawn(move || {
+            let _place = place;
             let _ = stream.set_read_timeout(Some(read_to));
             let _ = stream.set_write_timeout(Some(write_to));
             handle_connection(stream, &app_c);
-            active_c.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+/// One of the connections that are served at once. It is given back however the connection ends, by a panic too.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -138,9 +150,13 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
     let mut reader = BufReader::new(read_clone);
 
     let mut request_line = String::new();
-    match reader.read_line(&mut request_line) {
+    match reader.by_ref().take(MAX_HEADER_BYTES as u64 + 1).read_line(&mut request_line) {
         Ok(0) | Err(_) => return,
         Ok(_) => {}
+    }
+    if request_line.len() > MAX_HEADER_BYTES {
+        let _ = stream.write_all(&Response::text(431, "Request Header Fields Too Large").to_http1_bytes());
+        return;
     }
     let parts: Vec<&str> = request_line.trim_end_matches(&['\r', '\n'][..]).split_whitespace().collect();
     if parts.len() < 2 {
@@ -156,7 +172,8 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
     let mut header_bytes = request_line.len();
     loop {
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        // (one byte more than may come tells that it is too much)
+        match reader.by_ref().take((MAX_HEADER_BYTES - header_bytes) as u64 + 1).read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 header_bytes += n;
@@ -200,7 +217,8 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
             }
         }
     } else if let Some(cl_str) = req.header("content-length") {
-        let Ok(cl) = cl_str.trim().parse::<usize>() else {
+        // (digits alone: `parse` would take a sign too)
+        let Some(cl) = cl_str.parse::<usize>().ok().filter(|_| cl_str.bytes().all(|b| b.is_ascii_digit())) else {
             let _ = stream.write_all(&Response::text(400, "Invalid Content-Length").to_http1_bytes());
             return;
         };
@@ -218,7 +236,8 @@ fn handle_connection(mut stream: TcpStream, app: &App) {
         }
     }
 
-    let res = app.handle(&mut req);
+    // (a handler that panics is the error of its own request)
+    let res = catch_unwind(AssertUnwindSafe(|| app.handle(&mut req))).unwrap_or_else(|_| Response::text(500, "Internal Server Error"));
     let bytes = res.to_http1_bytes();
     // HEAD: everything about the answer, its length too, but not the answer
     let end = if req.method == "HEAD" { bytes.len() - res.body.len() } else { bytes.len() };
@@ -230,17 +249,18 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        if reader.read_line(&mut size_line).map_err(|_| 400u16)? == 0 {
+        reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut size_line).map_err(|_| 400u16)?;
+        if !size_line.ends_with('\n') {
             return Err(400);
         }
-        let hex = size_line.trim().split(';').next().unwrap_or("");
-        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| 400u16)?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|b| b.is_ascii_hexdigit())).ok_or(400u16)?;
         if chunk_len == 0 {
             let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            let _ = reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut trailer);
             break;
         }
-        if out.len() + chunk_len > max_bytes {
+        if chunk_len > max_bytes - out.len() {
             return Err(413);
         }
         let mut chunk = vec![0u8; chunk_len];
@@ -250,4 +270,62 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
         let _ = reader.read_exact(&mut crlf);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(at: SocketAddr, head: &str) -> String {
+        let mut s = TcpStream::connect(at).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    /// Whatever ends a connection gives its place back: otherwise the server says 503 for good after enough of them.
+    #[test]
+    fn a_place_is_given_back() {
+        let mut app = App::new();
+        app.get("/ok", |_| Response::text(200, "fine"));
+        app.get("/panics", |_| panic!("of this request alone"));
+        app.post("/ok", |r| Response::text(200, r.body.len().to_string()));
+        let server = spawn(Arc::new(app), ListenOptions { port: 0, max_connections: 2, ..Default::default() }).unwrap();
+        // A client may have its answer before the server has given the place back: then 503 for a moment, never for long
+        let asked = |head: &str| {
+            for _ in 0..250 {
+                let r = asked(server.addr, head);
+                if !r.starts_with("HTTP/1.1 503") { return r; }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the places weren't given back")
+        };
+        let ok = || asked("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 200");
+        for _ in 0..4 {
+            assert!(ok());
+            let r = asked("GET /panics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            assert!(r.starts_with("HTTP/1.1 500") && !r.contains("alone"), "{r}");
+        }
+        // Sizes of chunks: more than there is room for, more than a number can say, none, and a line without an end
+        let chunked = |body: &str| asked(&format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{body}"));
+        for (body, status) in [("1\r\na\r\nffffffffffffffff\r\n", 413), ("fffffffffffffffff\r\n", 400), ("-1\r\n", 400), ("+1\r\na\r\n0\r\n\r\n", 400), (&"0".repeat(5000), 400)] {
+            for _ in 0..3 {
+                assert!(ok());
+                let r = chunked(body);
+                assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+            }
+        }
+        for (length, status) in [("3", 200), ("+3", 400), ("-3", 400), ("0x3", 400), ("3.0", 400), ("", 400), ("99999999999999999999", 400), ("18446744073709551615", 413)] {
+            let r = asked(&format!("POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\nabc"));
+            assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{length}: {r}");
+        }
+        // A request line and a header longer than the head may be, and one that just fits
+        for (head, status) in [(format!("GET /ok?{} HTTP/1.1\r\n", "a".repeat(70_000)), 431), (format!("GET /ok HTTP/1.1\r\nX-A: {}\r\n", "a".repeat(70_000)), 431), (format!("GET /ok HTTP/1.1\r\nX-A: {}\r\n", "a".repeat(65_000)), 200)] {
+            let r = asked(&format!("{head}Host: localhost\r\n\r\n"));
+            assert!(r.is_empty() || r.starts_with(&format!("HTTP/1.1 {status}")), "{}", &r[..r.len().min(200)]);
+        }
+        assert!(ok() && chunked("2 ;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").ends_with("\r\n\r\n3"));
+    }
 }
