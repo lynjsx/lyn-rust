@@ -506,10 +506,14 @@ impl Studio {
             return Err(no(400, "Specify an account id or email to impersonate"));
         }
         let found = if id.is_empty() {
-            self.people.accounts(usize::MAX).into_iter().find(|p| p.email.eq_ignore_ascii_case(&email))
+            self.people.list(usize::MAX).map(|all| all.into_iter().find(|p| p.email.eq_ignore_ascii_case(&email)))
         } else {
-            self.people.find(&id)
+            self.people.look_up(&id)
         };
+        let found = found.map_err(|e| {
+            crate::sync::say_now_and_then(&format!("Studio: the app's accounts can't be read: {}", mask::message(&e)));
+            no(503, crate::admin::CLOSED)
+        })?;
         let target = match found {
             Some(p) => p.id,
             // (an app that doesn't list its accounts knows what the id is)

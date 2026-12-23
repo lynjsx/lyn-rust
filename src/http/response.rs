@@ -208,7 +208,7 @@ impl Response {
             503 => "Service Unavailable",
             504 => "Gateway Timeout",
             508 => "Loop Detected",
-            200..300 => "OK",
+            200..=299 => "OK",
             _ => "Unknown",
         }
     }

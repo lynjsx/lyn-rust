@@ -24,7 +24,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::auth::{AuthManager, Permissions};
 use crate::compiler::AdminPanelType;
-use crate::dev::people::People;
+use crate::dev::people::{none_without_table, People};
 use crate::dev::port;
 use crate::http::fields::Wrong;
 use crate::http::middleware::RateLimiter;
@@ -288,7 +288,7 @@ impl AdminPanel {
 
     fn has(&self, req: &Request, ability: &str) -> bool {
         let asks = self.own.read().held().asks.clone();
-        if asks.is_some_and(|f| f(req, ability)) {
+        if asks.is_some_and(|f| asked("answer to who may do what", || f(req, ability)).unwrap_or(false)) {
             return true;
         }
         let auth = self.people.read().held().auth.clone();
@@ -315,7 +315,7 @@ impl AdminPanel {
         }
         let who = self.own.read().held().who.clone();
         match who {
-            Some(f) => f(req),
+            Some(f) => asked("answer to who asks (s.user)", || f(req)).flatten(),
             None => copy(&self.people).auth?.user(req).map(|u| u.id),
         }
     }
@@ -439,7 +439,10 @@ impl AdminPanel {
             if !reads {
                 return only("GET, HEAD");
             }
-            return Response::html(200, self.login_page(req));
+            return match self.accounts_answer() {
+                Err(e) if !self.signs_in_without_accounts() => self.closed(false, &e),
+                _ => Response::html(200, self.login_page(req)),
+            };
         }
         if matches!(sub, "/api/login" | "/api/logout" | "/api/dev-login") {
             if let Err(e) = admin_call(req) {
@@ -452,14 +455,16 @@ impl AdminPanel {
             };
         }
         let api = sub.strip_prefix("/api/");
-        // (a database that doesn't answer lets nobody in, and signs nobody out either)
-        if let Err(e) = self.look_up_session(req) {
-            return self.failed(req, e);
-        }
         if let Err(why) = self.access(req) {
             let forbidden = |reason: &str| {
-                if api.is_some() { refused(403, "Forbidden") } else { Response::html(403, port::forbidden_page(prefix, &self.opts.title, reason)) }
+                if api.is_some() { refused(403, "Forbidden") } else { self.forbidden(reason) }
             };
+            // Whether they are somebody can't be told while the accounts can't be read. A password doesn't need them, so
+            // its sign-in page is there all the same
+            let page_signs_in = api.is_none() && self.signs_in_without_accounts();
+            if let Some(e) = self.unknown(req).filter(|_| !matches!(why, Denied::Guard) && !page_signs_in) {
+                return self.closed(api.is_some(), &e);
+            }
             return match why {
                 Denied::Guard => forbidden("Your request was rejected by the configured admin guard."),
                 Denied::Ability(a) => forbidden(&format!("Signed-in account lacks the required '{}' permission.", a)),
@@ -514,7 +519,7 @@ impl AdminPanel {
     fn access(&self, req: &Request) -> Result<(), Denied> {
         let own = self.own.read().held().clone();
         // The app's rule about the request
-        if self.opts.guard.iter().chain(&own.guard).any(|g| g(req)) {
+        if self.opts.guard.iter().chain(&own.guard).any(|g| asked("rule about who may use it (s.admins)", || g(req)).unwrap_or(false)) {
             return Ok(());
         }
         // Who signed in to the Console (H-11)
@@ -547,6 +552,33 @@ impl AdminPanel {
         !self.opts.production && may_read_errors(req, &self.hosts())
     }
 
+    /// Whether the app's accounts can be read.
+    fn accounts_answer(&self) -> Result<(), String> {
+        let auth = copy(&self.people).auth;
+        none_without_table(auth.map_or(Ok(None), |a| a.look_up("0"))).map(drop)
+    }
+
+    /// Whether somebody can sign in while the accounts can't be read.
+    fn signs_in_without_accounts(&self) -> bool {
+        self.has_password() || self.own.read().held().login.is_some()
+    }
+
+    /// Why it can't be told who asks, if it can't.
+    fn unknown(&self, req: &Request) -> Option<String> {
+        self.look_up_session(req).err().or_else(|| self.accounts_answer().err().filter(|_| !self.signs_in_without_accounts()))
+    }
+
+    fn forbidden(&self, reason: &str) -> Response {
+        Response::html(403, port::forbidden_page(self.opts.prefix.trim_end_matches('/'), &self.opts.title, reason))
+    }
+
+    /// The Console is closed to whoever needs an account, the developer too, while the accounts can't be read. The
+    /// terminal says why; who asks may be anybody.
+    fn closed(&self, api: bool, e: &str) -> Response {
+        crate::sync::say_now_and_then(&format!("Admin Console: the app's accounts can't be read: {}", crate::dev::mask::message(e)));
+        if api { refused(503, CLOSED) } else { self.forbidden(CLOSED) }
+    }
+
     /// What went wrong here, which people elsewhere aren't told.
     fn failed(&self, req: &Request, e: impl AsRef<str>) -> Response {
         let why = crate::dev::mask::message(e.as_ref());
@@ -563,6 +595,14 @@ impl AdminPanel {
         let session = self.let_in(req).map(|s| s.email).filter(|e| !e.is_empty());
         Some(session.or_else(|| req.user_email.clone()).unwrap_or_else(|| if self.local_only() { "dev-local-admin" } else { "admin" }.to_string()))
     }
+}
+
+/// What people read while the database doesn't say who they are.
+pub(crate) const CLOSED: &str = "The app's accounts can't be read, so Lyn can't check who you are. The app's terminal or log has the details.";
+
+/// What a function of the app says about a request. One that panics says nothing: it lets nobody in, and the terminal has why.
+fn asked<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| crate::sync::say_now_and_then(&format!("Admin Console: the app's {} panicked, so it lets nobody in", what))).ok()
 }
 
 /// An answer that something can't be done.

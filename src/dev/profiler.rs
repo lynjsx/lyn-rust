@@ -96,7 +96,7 @@ impl Profiler {
             ("timestamp", Json::Float(r.timestamp)),
             ("method", text(&r.method)),
             ("uri", Json::from(secrets.redact(&if r.query.is_empty() { r.path.clone() } else { format!("{}?{}", r.path, r.query) }))),
-            ("path", Json::from(secrets.forget(&r.path))),
+            ("path", Json::from(secrets.redact_value(&r.path))),
             ("ip", text(&r.remote_ip)),
             ("status", Json::Int(r.status as i64)),
             ("durationMs", Json::Float(hundredths(r.duration_ms))),
@@ -173,7 +173,7 @@ fn sanitize(v: &Json, depth: usize, secrets: &Secrets) -> Json {
             Json::Array(out)
         }
         Json::Str(s) => {
-            let s = secrets.forget(s);
+            let s = secrets.redact_value(s);
             Json::from(if s.len() > 1024 { format!("{}…", cut(&s, 1024)) } else { s })
         }
         other => other.clone(),

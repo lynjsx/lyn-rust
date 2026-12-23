@@ -143,9 +143,12 @@ pub(crate) fn watch(sources: &'static [Source], dir: &Path) {
     std::panic::set_hook(Box::new(move |info| {
         let what = said(info.payload());
         let at = info.location().and_then(Place::at).or_else(Place::of_caller);
+        // (what is in a terminal gets into logs, where an address's password has no place)
+        let shown = crate::dev::mask::whole(&what);
         match &at {
             // (a closed stderr is no reason to end the program)
-            Some(p) => drop(std::io::stderr().write_all(report(p, &what).as_bytes())),
+            Some(p) => drop(std::io::stderr().write_all(report(p, &shown).as_bytes())),
+            None if shown != what => drop(std::io::stderr().write_all(report(&info.location().map_or_else(|| "an unknown place".into(), ToString::to_string), &shown).as_bytes())),
             None => before(info),
         }
         remember(&what, at);
@@ -153,7 +156,7 @@ pub(crate) fn watch(sources: &'static [Source], dir: &Path) {
 }
 
 /// What the terminal says of a panic.
-fn report(at: &Place, what: &str) -> String {
+fn report(at: &impl std::fmt::Display, what: &str) -> String {
     if AHEAD.try_with(Cell::get).unwrap_or(false) {
         return format!("[lyn] {at}: this can't be computed for the browser, and the page as it is now doesn't need it: {what}\n");
     }

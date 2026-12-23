@@ -961,6 +961,12 @@ impl Connection {
 /// Opens a file for `InnerDb`, set up as every connection of Lyn is.
 #[cfg(feature = "sqlite")]
 fn open_file(path: &str, wal: bool, seen: &Arc<Mutex<Seen>>) -> Result<*mut ffi::Sqlite3, String> {
+    // (there may be several: which one it is helps more than what is wrong with it)
+    open_raw(path, wal, seen).map_err(|e| format!("The database {:?} can't be opened: {}", path, e))
+}
+
+#[cfg(feature = "sqlite")]
+fn open_raw(path: &str, wal: bool, seen: &Arc<Mutex<Seen>>) -> Result<*mut ffi::Sqlite3, String> {
     let cpath = CString::new(path).map_err(|_| "Database path contains NUL byte")?;
     let mut raw: *mut ffi::Sqlite3 = std::ptr::null_mut();
     let flags = ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_FULLMUTEX;
@@ -971,6 +977,13 @@ fn open_file(path: &str, wal: bool, seen: &Arc<Mutex<Seen>>) -> Result<*mut ffi:
     let run = |sql: &CStr| unsafe { ffi::sqlite3_exec(raw, sql.as_ptr(), None, std::ptr::null_mut(), std::ptr::null_mut()) };
     if rc == ffi::SQLITE_OK {
         rc = run(c"PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    }
+    if rc == ffi::SQLITE_OK {
+        // (only reading tells whether it is a database at all, or a damaged one. One that is busy is another matter)
+        rc = match run(c"PRAGMA schema_version") {
+            bad @ (11 | 14 | 26) => bad,
+            _ => rc,
+        };
     }
     if rc != ffi::SQLITE_OK {
         let why = unsafe { CStr::from_ptr(ffi::sqlite3_errmsg(raw)) }.to_string_lossy().into_owned();
@@ -1247,7 +1260,7 @@ mod tests {
         let make = |path: &std::path::Path, rows: i64| {
             let db = Connection::open_sqlite(path.to_str().unwrap(), true).unwrap();
             db.exec("CREATE TABLE t (n INTEGER)").unwrap();
-            (0..rows).for_each(|n| drop(db.execute("INSERT INTO t VALUES (?)", &[n.into()]).unwrap()));
+            (0..rows).for_each(|n| assert_eq!(db.execute("INSERT INTO t VALUES (?)", &[n.into()]).unwrap().0, 1));
             db
         };
         let db = make(&path, 3);

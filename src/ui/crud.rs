@@ -108,8 +108,21 @@ fn table_of(db: &Connection, resource: &str) -> Result<Option<String>, String> {
     Ok(names.iter().find_map(|n| tables.iter().find(|t| *t == n).or_else(|| tables.iter().find(|t| t.eq_ignore_ascii_case(n) || snake(t) == *n))).cloned())
 }
 
+/// Whether a column holds secrets, by its name: what Studio hides, and every other hash.
+fn is_secret(column: &str) -> bool {
+    crate::dev::redact::is_secret(column) || column.to_ascii_lowercase().contains("hash")
+}
+
+/// A table as a page has it.
+struct Columns {
+    key: Key,
+    fields: Vec<Field>,
+    /// Those that hold secrets: they are neither shown nor asked for. `true`: a new row needs a value
+    secret: Vec<(String, bool)>,
+}
+
 /// The primary key of a table and its other columns, but for those that nobody should see on a page.
-fn columns_of(db: &Connection, table: &str) -> Result<(Key, Vec<Field>), String> {
+fn columns_of(db: &Connection, table: &str) -> Result<Columns, String> {
     if !table.chars().all(|c| c.is_ascii_alphanumeric() || "_- ".contains(c)) || !table.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return Err(format!("there is no page for the table {:?}: its name may have only letters, digits, _, - and spaces, and starts with a letter", table));
     }
@@ -126,16 +139,23 @@ fn columns_of(db: &Connection, table: &str) -> Result<(Key, Vec<Field>), String>
         }
         _ => return Err(format!("the table {} needs a primary key that is one column with a whole number or a text", table)),
     };
-    let mut fields = Vec::new();
+    // (a page sends the key of each row to the browser)
+    if is_secret(&key.column) {
+        return Err(format!("the primary key {}.{} holds a secret by its name, so there is no page for it: write one yourself", table, key.column));
+    }
+    let (mut fields, mut secret) = (Vec::new(), Vec::new());
     for r in &rows {
         let (name, ty) = (of(r, "name"), of(r, "type").to_ascii_uppercase());
         if name == key.column {
             continue;
         }
         let bad = plain(&name).is_err() || key.text && name == "new_id";
-        let secret = ["password", "token", "secret", "hash"].iter().any(|w| name.to_ascii_lowercase().contains(w));
-        let left_out = secret || name.ends_with("_at") || ty.contains("BLOB") || bad;
+        let left_out = name.ends_with("_at") || ty.contains("BLOB") || bad;
         let needed = number(r, "notnull") == 1 && !r.get("dflt_value").is_some_and(|v| *v != crate::db::SqlValue::Null);
+        if is_secret(&name) {
+            secret.push((name, needed));
+            continue;
+        }
         if left_out && needed {
             let why = if bad { "can't be a name in Rust" } else { "is not for a page" };
             return Err(format!("{}.{} needs a value, and {}: write this page yourself", table, name, why));
@@ -152,9 +172,10 @@ fn columns_of(db: &Connection, table: &str) -> Result<(Key, Vec<Field>), String>
         fields.push(Field { name, kind, optional: !needed });
     }
     if fields.is_empty() {
-        return Err(format!("the table {} has no column for a page but its primary key", table));
+        let hidden = if secret.is_empty() { String::new() } else { format!(" (left out, as they hold secrets by their names: {})", secret.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(", ")) };
+        return Err(format!("the table {} has no column for a page but its primary key{}", table, hidden));
     }
-    Ok((key, fields))
+    Ok(Columns { key, fields, secret })
 }
 
 /// One and several, where the endings don't say it.
@@ -296,13 +317,14 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
     if let Some(old) = old.as_ref().filter(|_| new && !force) {
         return Err(format!("{} is there already, for the table {}: run it with lynrs migrate, or write over it with --force", old.display(), table));
     }
-    let (key, fields) = match there {
+    let Columns { key, fields, secret } = match there {
         Some(_) if !fields.is_empty() => return Err(format!("the table {} is there already: leave the fields out, and the page has its columns", table)),
         Some((f, _)) => f,
         None => {
             let title = ["title".to_string()];
             let fields = if fields.is_empty() { &title[..] } else { fields };
-            (Key { column: "id".into(), text: false, given: true }, fields.iter().map(|f| Field::read(f)).collect::<Result<Vec<_>, _>>()?)
+            // (what the developer names is taken as it is named)
+            Columns { key: Key { column: "id".into(), text: false, given: true }, fields: fields.iter().map(|f| Field::read(f)).collect::<Result<Vec<_>, _>>()?, secret: Vec::new() }
         }
     };
     if let Some(f) = fields.iter().enumerate().find_map(|(i, f)| fields[..i].iter().any(|x| x.name == f.name).then_some(f)) {
@@ -346,7 +368,7 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         let path = old.unwrap_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)));
         write.push((path, migration(&table, &fields)));
     }
-    let source = code(&name, &one, &table, &key, &fields, options);
+    let source = code(&name, &one, &table, &Columns { key, fields, secret }, options);
     fits(dir, &lyn, &page, &source)?;
     write.push((page.clone(), source));
 
@@ -405,7 +427,18 @@ fn migration(table: &str, fields: &[Field]) -> String {
     format!("-- {0}\nCREATE TABLE {1} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT{2}\n);\n\n-- down\nDROP TABLE {1};\n", table, sql_name(table), columns)
 }
 
-fn code(name: &str, one: &str, table: &str, key: &Key, fields: &[Field], options: &CrudOptions) -> String {
+fn code(name: &str, one: &str, table: &str, columns: &Columns, options: &CrudOptions) -> String {
+    let Columns { key, fields, secret } = columns;
+    let left_out = match secret.as_slice() {
+        [] => String::new(),
+        all => {
+            // (a name may have anything in it, the end of a line too)
+            let names = all.iter().map(|(n, needed)| format!("{}{}", n.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != ' ', "_"), if *needed { " (can't be empty)" } else { "" }));
+            let names = names.collect::<Vec<_>>().join(", ");
+            let more = if all.iter().any(|s| s.1) { format!("// A new row needs a value for what can't be empty: set it in save_{one}()\n") } else { String::new() };
+            format!("// Left out, as they hold secrets: {names}\n{more}")
+        }
+    };
     // In a text of the page's code: the table and its columns as SQL has them, and the table as a name in Rust
     let quoted = |n: &str| sql_name(n).replace('"', "\\\"");
     let (from_table, table) = (quoted(table), snake(table));
@@ -533,7 +566,7 @@ fn code(name: &str, one: &str, table: &str, key: &Key, fields: &[Field], options
         r#"// Written by lynrs make:crud, to change as you like
 use crate::bootstrap::db;
 
-#[derive(Clone)]
+{left_out}#[derive(Clone)]
 pub struct {ty} {{
     pub id: {id_type},
 {types}}}
@@ -681,6 +714,31 @@ mod tests {
         let sql = c.files.iter().find(|f| f.ends_with("_create_selects.sql")).unwrap();
         assert!(sql.contains("/sql/"), "{sql}");
         Migrator::from_dir(dir.join("sql")).unwrap().migrate(&Connection::open_memory().unwrap()).unwrap();
+    }
+
+    /// Columns that hold secrets are nowhere in the page but in a comment, and what the developer names is taken.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn columns_with_secrets() {
+        let dir = project("secrets");
+        let to = dir.join("database/migrations");
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("001_init.sql"), "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL, passwd TEXT NOT NULL DEFAULT '', remember_token TEXT, apiKey TEXT, \"pwd\n!\" TEXT, credentials BLOB NOT NULL, class_name TEXT, author TEXT);
+            CREATE TABLE visits (token TEXT PRIMARY KEY, page TEXT); CREATE TABLE keys (id INTEGER PRIMARY KEY, secret TEXT, api_key TEXT NOT NULL);\n").unwrap();
+        let c = generate(&dir, "user", &[], &CrudOptions::default()).unwrap();
+        let page = fs::read_to_string(&c.page).unwrap();
+        let (note, rest) = page.split_once("#[derive(Clone)]").unwrap();
+        assert!(note.contains("// Left out, as they hold secrets: password_hash (can't be empty), passwd, remember_token, apiKey, pwd__, credentials (can't be empty)\n// A new row needs a value for what can't be empty: set it in save_user()\n"), "{note}");
+        for secret in ["pass", "token", "apiKey", "pwd", "credentials", "SELECT *"] {
+            assert!(!rest.contains(secret), "{secret}: {rest}");
+        }
+        assert!(rest.contains("SELECT id, COALESCE(email, '') AS email, COALESCE(class_name, '') AS class_name, COALESCE(author, '') AS author FROM users"), "{rest}");
+        let no = |name: &str| generate(&dir, name, &[], &CrudOptions::default()).unwrap_err();
+        assert!(no("visit").contains("the primary key visits.token holds a secret"));
+        assert!(no("key").contains("but its primary key (left out, as they hold secrets by their names: secret, api_key)"));
+        let c = generate(&dir, "door", &["name".into(), "secret".into()], &CrudOptions::default()).unwrap();
+        let page = fs::read_to_string(&c.page).unwrap();
+        assert!(page.contains("pub secret: String") && page.contains("AS secret FROM doors") && !page.contains("Left out"), "{page}");
     }
 
     /// What the app's migrations make is there, also before they ran, and nobody's file is written over.

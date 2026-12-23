@@ -430,13 +430,39 @@ fn a_made_page_keeps_its_rows() {
     // A table that is there gives the fields, but not those that nobody should see
     let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     db.exec("CREATE TABLE members (id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, age INTEGER, api_token TEXT, created_at TEXT)").unwrap();
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL DEFAULT 'none', remember_token TEXT)").unwrap();
+    db.exec("INSERT INTO users VALUES (1, 'ann@example.com', '$2y$12$hash-of-ann', 'token-of-ann')").unwrap();
     db.exec("CREATE TABLE logins (id INTEGER PRIMARY KEY, name TEXT, password_hash TEXT NOT NULL)").unwrap();
     drop(db);
     assert!(says(&["make:crud", "member", "name"]).1.contains("is there already"));
-    assert!(says(&["make:crud", "login"]).1.contains("password_hash needs a value"));
+    for table in ["login", "user"] {
+        let (fine, said) = says(&["make:crud", table]);
+        assert!(fine, "{said}");
+    }
+    assert!(std::fs::read_to_string(dir.join("ui/pages/login.lynrs")).unwrap().contains("password_hash (can't be empty)"));
     let (fine, said) = says(&["make:crud", "member"]);
     let page = std::fs::read_to_string(dir.join("ui/pages/member.lynrs")).unwrap();
     assert!(fine && !said.contains(".sql") && page.contains("pub age: i64") && !page.contains("token") && !page.contains("created_at"), "{said}");
     let (fine, said) = says(&["check", "--full"]);
     assert!(fine, "{said}");
+    // The browser gets a page's own columns: not in the page, in its data, or in what its functions answer
+    let port = common::free_port();
+    let s = Server::wait_for(run(&["serve", "--no-hot", "--port", &port.to_string()]).current_dir(&dir), port).unwrap();
+    let answers = [
+        s.ask("GET", "/user", &[], ""),
+        s.ask("GET", "/user", &["Accept: application/json"], ""),
+        { let (status, said) = s.rpc("save_user", r#"[1,"ann@example.org"]"#, &[]); (status, String::new(), said) },
+        { let (status, said) = s.rpc("save_user", r#"[0,"bob@example.com"]"#, &[]); (status, String::new(), said) },
+        { let (status, said) = s.rpc("delete_user", "[2]", &[]); (status, String::new(), said) },
+    ];
+    for (i, (status, head, body)) in answers.iter().enumerate() {
+        assert!(*status == 200 && body.contains("ann@example."), "{i}: {status} {body}");
+        for secret in ["hash-of-ann", "token-of-ann", "password_hash", "remember_token"] {
+            assert!(!body.contains(secret) && !head.contains(secret), "{i}: {secret}: {body}");
+        }
+    }
+    drop(s);
+    let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
+    let ann = db.query("SELECT password_hash, remember_token FROM users WHERE id = 1", &[]).unwrap();
+    assert_eq!((ann[0].get("password_hash").unwrap().as_str(), ann[0].get("remember_token").unwrap().as_str()), (Some("$2y$12$hash-of-ann"), Some("token-of-ann")), "saving leaves them as they are");
 }

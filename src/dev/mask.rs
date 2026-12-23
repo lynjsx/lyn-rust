@@ -47,6 +47,11 @@ pub(crate) fn message(text: &str) -> String {
     cut(&secrets(&start(text, BYTES).0), CHARACTERS).into_owned()
 }
 
+/// The same with all of it that is looked at, for the terminal.
+pub(crate) fn whole(text: &str) -> String {
+    secrets(&start(text, BYTES).0)
+}
+
 /// `text` without the user and password of an address (also one that can't be parsed, or without a scheme), the values of
 /// `password=` and the like, and those of secret settings.
 pub(crate) fn secrets(text: &str) -> String {

@@ -45,6 +45,12 @@ pub struct People {
     pub(crate) permissions: Option<Permissions>,
 }
 
+/// What a database without the table of accounts says is that there are none. Any other error says nothing about them, and
+/// must not be taken for that.
+pub(crate) fn none_without_table<T: Default>(found: Result<T, String>) -> Result<T, String> {
+    found.or_else(|e| if e.contains("no such table") { Ok(T::default()) } else { Err(e) })
+}
+
 impl People {
     fn roles(&self, id: &str, own: &str) -> String {
         if !own.is_empty() {
@@ -68,7 +74,7 @@ impl People {
             return Ok(f().into_iter().take(limit).map(|u| Person { role: self.roles(&u.id, ""), id: u.id, name: u.name, email: u.email }).collect());
         }
         if let Some(a) = &self.auth {
-            return Ok(a.all_users()?.into_iter().take(limit).map(|u| self.of_account(u)).collect());
+            return Ok(none_without_table(a.all_users())?.into_iter().take(limit).map(|u| self.of_account(u)).collect());
         }
         self.db.as_ref().map_or(Ok(Vec::new()), |db| self.of_table(db, None, limit))
     }
@@ -76,7 +82,7 @@ impl People {
     pub(crate) fn look_up(&self, id: &str) -> Result<Option<Person>, String> {
         if self.list.is_none() {
             if let Some(a) = &self.auth {
-                return Ok(a.look_up(id)?.map(|u| self.of_account(u)));
+                return Ok(none_without_table(a.look_up(id))?.map(|u| self.of_account(u)));
             }
             if let Some(db) = &self.db {
                 return Ok(self.of_table(db, Some(id), 1)?.pop());

@@ -177,6 +177,8 @@ pub fn refund(id: i64, cents: i64) -> Result<String, String> {
 
 They work together: whoever one of them lets in is in.
 
+While the accounts can't be read, because the database is gone or damaged, the Console is closed to whoever needs one, you too: its pages answer 403 and its API 503, with that reason, and the terminal says what the database said. `s.admins(...)`, `s.admin_login(...)` and `LYN_ADMIN_PASSWORD` need no account and go on working, unless your rule reads the database itself. A rule that panics lets nobody in.
+
 ```rust
 // in setup()
 s.user(|req| req.cookie("who").map(str::to_string));    // your own check

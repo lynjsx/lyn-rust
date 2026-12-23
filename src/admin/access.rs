@@ -103,7 +103,7 @@ impl AdminPanel {
             (true, _) => return only("POST, DELETE"),
         }
         match what {
-            "rbac" => self.rbac_state(&perms, req),
+            "rbac" => self.rbac_state(&perms),
             "rbac/inspect" => self.inspect(&perms, req),
             _ => self.change_access(what, req, &perms, &limits).unwrap_or_else(|e| e),
         }
@@ -271,11 +271,11 @@ impl AdminPanel {
         objects.into_iter().map(|o| o.2).collect()
     }
 
-    fn rbac_state(&self, perms: &Permissions, req: &Request) -> Response {
+    fn rbac_state(&self, perms: &Permissions) -> Response {
         let (roles, groups) = (sorted(perms.roles(), |r| r.name.clone()), sorted(perms.user_groups(), |g| g.name.clone()));
         let users = match self.users(perms) {
             Ok(u) => u,
-            Err(e) => return self.failed(req, e),
+            Err(e) => return self.closed(true, &e),
         };
         let users = users.into_iter().map(|u| {
             let name = [&u.name, &u.email, &u.id].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_default();
@@ -301,7 +301,7 @@ impl AdminPanel {
         let direct = perms.roles_of(id);
         let people = self.people.read().held().clone();
         let person = match people.look_up(id) {
-            Err(e) => return self.failed(req, e),
+            Err(e) => return self.closed(true, &e),
             Ok(Some(p)) => p,
             // (somebody the app doesn't list, who was given something)
             Ok(None) if !groups.is_empty() || !direct.is_empty() => Person { id: id.into(), ..Default::default() },

@@ -13,7 +13,7 @@ use super::{only, refused, AdminPanel, ADMIN_ROLES};
 use crate::auth::AuthUser;
 use crate::crypto::{ct_eq, hex_encode, pbkdf2_hmac_sha256, random_hex, sha256_hex, verify_dummy_password, verify_password, DEFAULT_PBKDF2_ROUNDS};
 use crate::db::{Connection, Row, SqlValue};
-use crate::dev::people::Person;
+use crate::dev::people::{none_without_table, Person};
 use crate::dev::port;
 use crate::http::fields::Fields;
 use crate::http::middleware::now_unix;
@@ -168,7 +168,7 @@ impl AdminPanel {
         self.look_up_session(req).unwrap_or_default()
     }
 
-    /// The same, or why nobody can say: then nobody is let in, and the session is still there when the database is back.
+    /// The same, or why nobody can say: then it lets nobody in, and is still there when the database is back.
     pub(super) fn look_up_session(&self, req: &Request) -> Result<Option<AdminSession>, String> {
         let Some(token) = req.cookie(ADMIN_SESSION_COOKIE).filter(|t| !t.is_empty()) else { return Ok(None) };
         let Some(s) = self.sessions.get(token)? else { return Ok(None) };
@@ -189,7 +189,7 @@ impl AdminPanel {
             // (it has said itself that they may use the Console)
             How::App => self.own.read().held().login.is_some(),
             How::Account => {
-                let user = people.auth.as_ref().zip(s.user.as_ref()).map_or(Ok(None), |(a, id)| a.look_up(id))?;
+                let user = people.auth.as_ref().zip(s.user.as_ref()).map_or(Ok(None), |(a, id)| none_without_table(a.look_up(id)))?;
                 // (without the ability that the app asks for, they are told that: see `let_in`)
                 user.is_some_and(|u| ct_eq(s.mark.as_bytes(), account_mark(&u).as_bytes()) && (self.ability().is_some() || self.may_sign_in(&u, req)))
             }
@@ -203,7 +203,7 @@ impl AdminPanel {
 
     fn picked_mark(&self, id: &str) -> Result<String, String> {
         let auth = self.people.read().held().auth.clone();
-        let user = auth.map_or(Ok(None), |a| a.look_up(id))?;
+        let user = auth.map_or(Ok(None), |a| none_without_table(a.look_up(id)))?;
         Ok(format!("{}{}", ONE_CLICK, user.map(|u| account_mark(&u)).unwrap_or_default()))
     }
 
@@ -298,7 +298,14 @@ impl AdminPanel {
 
         let (own, people) = (self.own.read().held().login.clone(), self.people.read().held().clone());
         let mut found = None;
-        if let Some(id) = own.as_ref().and_then(|f| f(&name, &password)) {
+        let own_says = match &own {
+            None => None,
+            Some(f) => match super::asked("sign-in (s.admin_login)", || f(&name, &password)) {
+                Some(id) => id,
+                None => return refused(500, "The app's own sign-in failed. The app's terminal or log has the details."),
+            },
+        };
+        if let Some(id) = own_says {
             let p = people.find(&id).unwrap_or_default();
             let or = |a: String, b: &str| if a.is_empty() { b.to_string() } else { a };
             found = Some(AdminSession { name: or(p.name, &name), email: or(p.email, &name), role: or(p.role, "admin"), user: Some(id.clone()), id, how: How::App, mark: String::new(), expires_at: 0 });
@@ -315,9 +322,9 @@ impl AdminPanel {
         } else if own.is_some() {
             // (it has answered)
         } else if let Some(auth) = &people.auth {
-            if let Some(u) = match auth.check_password(&name, &password) {
+            if let Some(u) = match none_without_table(auth.check_password(&name, &password)) {
                 Ok(u) => u,
-                Err(e) => return self.failed(req, e),
+                Err(e) => return self.closed(true, &e),
             } {
                 if !self.may_sign_in(&u, req) {
                     return refused(403, match self.ability() {
@@ -355,8 +362,8 @@ impl AdminPanel {
             Err(e) => return e.into(),
         };
         let found = self.administrators().and_then(|all| all.into_iter().find(|p| p.id == id).map(|p| Ok((self.picked_mark(&p.id)?, p))).transpose());
-        match found.map_err(|e| self.failed(req, e)) {
-            Err(r) => r,
+        match found {
+            Err(e) => self.closed(true, &e),
             Ok(Some((mark, p))) => self.begin(req, AdminSession { user: Some(p.id.clone()), mark, id: p.id, name: p.name, email: p.email, role: p.role, how: How::Picked, expires_at: 0 }),
             Ok(None) => refused(403, "Admin account not found or does not have an admin role"),
         }

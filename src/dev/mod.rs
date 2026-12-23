@@ -29,7 +29,7 @@ mod placeholders;
 pub mod people;
 pub mod port;
 pub mod profiler;
-mod redact;
+pub(crate) mod redact;
 pub mod sqlguard;
 pub mod studio;
 pub(crate) mod taskruns;

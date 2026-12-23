@@ -259,8 +259,13 @@ impl AuthManager {
                 return Err(RpcError::new(429, format!("Too many tries. Please wait {} seconds", r.retry_after.max(1))));
             }
         }
-        let user = self.attempt(email.trim(), password).ok_or_else(|| RpcError::unauthorized("Wrong address or password"))?;
-        self.start_session(req, &user.id).map_err(RpcError::internal)?;
+        // (a right password isn't called wrong because the database can't say)
+        let later = |e: String| {
+            or_say::<()>(Err(e));
+            RpcError::new(503, "Signing in doesn't work at the moment. Please try again later")
+        };
+        let user = self.check_password(email.trim(), password).map_err(later)?.ok_or_else(|| RpcError::unauthorized("Wrong address or password"))?;
+        self.start_session(req, &user.id).map_err(later)?;
         Ok(user)
     }
 

@@ -443,7 +443,7 @@ fn sessions_of_the_database() {
     // Without the table it keeps them itself
     db.exec("DROP TABLE _lyn_admin_sessions; CREATE TABLE _lyn_admin_sessions (id TEXT)").unwrap();
     let (status, cookie) = sign_in(&one, "admin", "open sesame");
-    assert_eq!((status, with_cookie(&one, &cookie), with_cookie(&two, &cookie)), (200, 200, 500), "the other can't tell");
+    assert_eq!((status, with_cookie(&one, &cookie), with_cookie(&two, &cookie)), (200, 200, 503), "the other can't tell");
 }
 
 /// A database that doesn't answer lets nobody in, says so, and signs nobody out.
@@ -463,18 +463,61 @@ fn accounts_that_cant_be_asked() {
     p.attach_auth(auth.clone(), auth.permissions.clone());
     let (status, cookie) = sign_in(&p, "ada@example.com", "coffee and tea");
     assert_eq!((status, with_cookie(&p, &cookie)), (200, 200));
-    db.exec("ALTER TABLE users RENAME TO away").unwrap();
     let ada = r#"{"email":"ada@example.com","password":"coffee and tea"}"#;
-    let r = post(&p, "login", ada);
-    assert!(r.0 == 500 && said(&r).contains("no such table"), "{} {}", r.0, said(&r));
-    assert_eq!((with_cookie(&p, &cookie), with_cookie(&p, "")), (500, 401));
-    assert_eq!(post(&p, "dev-login", r#"{"id":"1"}"#).0, 500);
-    p.opts.production = true;
-    let r = post(&p, "login", ada);
-    assert_eq!((r.0, said(&r)), (500, "Internal Server Error"));
+    let page = |p: &AdminPanel, path: &str, cookie: &str| {
+        let mut r = request("GET", path, "");
+        r.set_header("Cookie", cookie);
+        let r = p.handle_http(&r);
+        (r.status, String::from_utf8(r.body).unwrap())
+    };
+    // (the table is there and can't be read: with no table at all there would be no accounts)
+    db.exec("ALTER TABLE users RENAME COLUMN email TO away").unwrap();
+    for production in [false, true] {
+        p.opts.production = production;
+        for (r, what) in [(post(&p, "login", ada), "login"), (get(&p, "schema"), "schema"), (get(&p, "rbac"), "rbac")] {
+            assert_eq!((r.0, said(&r)), (503, CLOSED), "{what}, production: {production}");
+        }
+        assert_eq!((with_cookie(&p, &cookie), with_cookie(&p, "")), (503, 503));
+        for (path, cookie) in [("", ""), ("", cookie.as_str()), ("/login", "")] {
+            let (status, html) = page(&p, path, cookie);
+            assert!(status == 403 && html.contains("accounts can&#039;t be read") | html.contains("accounts can&#39;t be read") | html.contains("accounts can't be read") && !html.contains("no such"), "{path}: {status} {html}");
+        }
+    }
     p.opts.production = false;
-    db.exec("ALTER TABLE away RENAME TO users").unwrap();
+    let r = post(&p, "dev-login", r#"{"id":"1"}"#);
+    assert_eq!((r.0, said(&r)), (503, CLOSED));
+    // What needs no account goes on: a rule about the request, with an old session too, and a password
+    let other = AdminPanel::new(AdminOptions { admin_password: Some("open sesame".into()), ..Default::default() });
+    other.use_database(&db);
+    other.attach_auth(auth.clone(), auth.permissions.clone());
+    other.register(AdminItem { ability: Some("teapots.fill".into()), ..AdminItem::new("fill", "action", |_, _| Ok(Json::Null)) });
+    other.register(AdminItem::new("open", "action", |_, _| Ok(Json::Null)));
+    other.set_guard(|r| r.header("x-boss").is_some());
+    let boss = |method: &str, path: &str, body: &str| {
+        let mut r = request(method, path, body);
+        r.set_header("X-Boss", "1");
+        r.set_header("Cookie", cookie.as_str());
+        answer(&other, &r)
+    };
+    let (status, s) = boss("GET", "/api/schema", "");
+    assert_eq!((status, s["items"].as_array().unwrap().len(), s["items"][0]["fn"].as_str()), (200, 1, Some("open")), "whoever needs a permission has none");
+    assert_eq!((boss("POST", "/api/invoke", r#"{"id":"fill"}"#).0, boss("POST", "/api/invoke", r#"{"id":"open"}"#).0), (403, 200));
+    let rule = AdminPanel::new(AdminOptions::default());
+    rule.attach_auth(auth.clone(), auth.permissions.clone());
+    rule.set_guard(|_| false);
+    let (status, html) = page(&rule, "", "");
+    assert!((status, get(&rule, "schema").0) == (403, 403) && html.contains("rejected by the configured admin guard"), "it is the rule that says no");
+    assert_eq!((page(&other, "", "").0, page(&other, "/login", "").0, page(&other, "", &cookie).0, get(&other, "schema").0), (200, 200, 200, 401), "the sign-in page");
+    let (status, with_password) = sign_in(&other, "admin", "open sesame");
+    assert_eq!((status, with_cookie(&other, &with_password)), (200, 200));
+    db.exec("ALTER TABLE users RENAME COLUMN away TO email").unwrap();
     assert_eq!(with_cookie(&p, &cookie), 200, "they are still signed in");
+    // Without the table there are no accounts, and a session of one is nobody's
+    db.exec("ALTER TABLE users RENAME TO away").unwrap();
+    assert_eq!((post(&p, "login", ada).0, get(&p, "schema").0, post(&p, "dev-login", r#"{"id":"1"}"#).0), (401, 401, 403));
+    assert_eq!(page(&p, "", "").0, 200);
+    db.exec("ALTER TABLE away RENAME TO users").unwrap();
+    let (_, cookie) = sign_in(&p, "ada@example.com", "coffee and tea");
     // An account that is gone, or no administrator's any more
     db.exec("UPDATE users SET roles = '[\"member\"]' WHERE id = 1").unwrap();
     assert_eq!(with_cookie(&p, &cookie), 401);
@@ -506,12 +549,12 @@ fn a_database_that_fails_meanwhile() {
     let r = ask("POST", "logout");
     assert!(r.0 == 500 && said(&r).contains("the disk is full"), "{} {}", r.0, said(&r));
     assert_eq!(ask("GET", "schema").0, 200, "they are signed in, as they were told");
-    db.exec("DROP TRIGGER stuck; ALTER TABLE users RENAME TO away").unwrap();
+    db.exec("DROP TRIGGER stuck; ALTER TABLE users RENAME COLUMN email TO away").unwrap();
     for what in ["rbac", "rbac/inspect?userId=1"] {
         let r = ask("GET", what);
-        assert!(r.0 == 500 && said(&r).contains("no such table"), "{what}: {} {}", r.0, said(&r));
+        assert_eq!((r.0, said(&r)), (503, CLOSED), "{what}");
     }
-    db.exec("ALTER TABLE away RENAME TO users").unwrap();
+    db.exec("ALTER TABLE users RENAME COLUMN away TO email").unwrap();
     assert_eq!((ask("POST", "logout").0, ask("GET", "schema").0), (200, 401));
 }
 
@@ -530,7 +573,7 @@ fn what_went_wrong_is_for_the_developer() {
     p.register_found(AdminItem::new("breaks", "action", |_, _| Ok(Json::Null)), ItemMore { found: "attribute", call: Some(Arc::new(|_, _| Err(RpcError::internal("no answer from redis://app:S3cr/et@1@cache.test")))), ..Default::default() });
     let role = auth.permissions.create_role("Clerk", "", "").unwrap();
     let (_, cookie) = sign_in(&p, "admin", "open sesame");
-    db.exec("CREATE TRIGGER stuck BEFORE DELETE ON lyn_roles BEGIN SELECT RAISE(ABORT, 'the disk is full'); END; ALTER TABLE users RENAME TO away").unwrap();
+    db.exec("CREATE TRIGGER stuck BEFORE DELETE ON lyn_roles BEGIN SELECT RAISE(ABORT, 'the disk is full'); END").unwrap();
     for (peer, forwarded, developer) in [("127.0.0.1", "", true), ("127.0.0.1", "127.0.0.1", true), ("192.0.2.7", "", false), ("127.0.0.1", "192.0.2.7", false)] {
         let ask = |method: &str, what: &str, body: &str| {
             let mut r = request(method, &format!("/api/{what}"), body);
@@ -544,14 +587,39 @@ fn what_went_wrong_is_for_the_developer() {
         assert_eq!(said(&ask("POST", "invoke", r#"{"id":"full"}"#)), "It is full");
         for (method, what, body, why) in [
             ("POST", "invoke", r#"{"id":"admin_rpc:breaks"}"#.to_string(), "no answer from redis://••••••••@cache.test"),
-            ("GET", "rbac", String::new(), "no such table: users"),
-            ("GET", "rbac/inspect?userId=1", String::new(), "no such table: users"),
             ("DELETE", "rbac/roles", format!(r#"{{"id":{}}}"#, role.id), "the disk is full"),
         ] {
             let r = ask(method, what, &body);
             assert_eq!((r.0, said(&r)), (500, if developer { why } else { "Internal Server Error" }), "{method} {what} from {peer} {forwarded}");
         }
     }
+}
+
+/// A rule of the app that panics lets nobody in, and is no error of the whole Console.
+#[test]
+fn a_rule_that_panics() {
+    let p = AdminPanel::new(AdminOptions { admin_password: Some("open sesame".into()), ..Default::default() });
+    p.set_guard(|r| r.header("x-boss").map(|b| b.parse::<u32>().unwrap() == 1).unwrap_or(false));
+    let ask = |boss: &str, path: &str| {
+        let mut r = request("GET", path, "");
+        r.set_header("X-Boss", boss);
+        p.handle_http(&r).status
+    };
+    assert_eq!((ask("1", "/api/schema"), ask("many", "/api/schema"), ask("many", "")), (200, 401, 200), "they may still sign in");
+    let mut p = AdminPanel::new(AdminOptions::default());
+    p.set_guard(|_| panic!("the rule"));
+    let r = p.handle_http(&request("GET", "", ""));
+    assert!(r.status == 403 && String::from_utf8_lossy(&r.body).contains("rejected by the configured admin guard"));
+    assert_eq!(get(&p, "schema").0, 403);
+    // The other questions that the app answers
+    p = AdminPanel::new(AdminOptions::default());
+    p.set_ability("console.open");
+    p.set_asks(|_, _| panic!("who may"));
+    p.set_who(|_| panic!("who asks"));
+    assert_eq!(get(&p, "schema").0, 401);
+    p.set_login(|_, _| panic!("the sign-in"));
+    let r = post(&p, "login", r#"{"email":"ann","password":"x"}"#);
+    assert_eq!((r.0, said(&r)), (500, "The app's own sign-in failed. The app's terminal or log has the details."));
 }
 
 // --- What it shows and runs --------------------------------------------------------------------------------------------
