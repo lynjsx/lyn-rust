@@ -354,7 +354,7 @@ mod tests {
             ("numeric", &["7", "1.5", r#""1.5""#, r#""-2e3 ""#], &[r#""x""#, "true", "null", "[1]", r#""NaN""#, r#""inf""#, r#""-Infinity""#, r#""1e999""#]),
             ("boolean", &["true", "0", "1", r#""false""#, r#""1""#], &["2", r#""yes""#, "null", "[]"]),
             ("array", &["[]", "[1]"], &["{}", r#""a""#]),
-            ("email", &[r#""ann@example.com""#, r#""zoë@bücher.example""#], &[r#""ann""#, r#""ann@local""#, r#""a b@example.com""#, "7", r#""@example.com""#, r#""ann@example..com""#, r#""ann@.com""#, r#""ann@example.""#, r#""ann@example.com,bob@example.com""#, r#""ann@example.com@example.net""#, r#""Ann <ann@example.com>""#, r#""ann\u0000@example.com""#, "null"]),
+            ("email", &[r#""ann@example.com""#, r#""zoë@bücher.example""#], &[r#""ann""#, r#""ann@local""#, r#""a b@example.com""#, "7", r#""@example.com""#, r#""ann@example..com""#, r#""ann@.com""#, r#""ann@example.""#, r#""ann@example.com,bob@example.com""#, r#""ann,bob@example.com""#, r#""ann@example.com@example.net""#, r#""Ann <ann@example.com>""#, r#""ann\u0000@example.com""#, "null"]),
             ("url", &[r#""https://lynjsx.com""#, r#""http://a""#, r#""https://bücher.example:8080/é?a=b%20c""#], &[r#""javascript:alert(1)""#, r#""ftp://a""#, r#""""#, "7", r#""https://""#, r#""https:///etc/passwd""#, r#""http://?x""#, r#""http://a b""#, r#""http://a\u0000""#, "null"]),
             ("min:2", &[r#""éé""#, "[1,2]", r#"{"a":1,"b":2}"#], &[r#""é""#, "[1]", "7"]),
             ("max:2", &[r#""éé""#, "[]", "7"], &[r#""abc""#, "[1,2,3]"]),

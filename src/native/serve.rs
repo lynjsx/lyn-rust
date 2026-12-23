@@ -1391,6 +1391,8 @@ mod tests {
         ("127.0.0.1", &[("Host", "localhost:8080"), ("Fly-Client-IP", "192.0.2.7")]),
         ("127.0.0.1", &[("Host", "other.example")]), // (its name leads here)
         ("127.0.0.1", &[("Host", "localhost:8080"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "no-cors")]),
+        // (a form of another site)
+        ("127.0.0.1", &[("Host", "localhost:8080"), ("Origin", "https://other.example"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate")]),
     ];
 
     fn ask(app: &App, (peer, headers): Who, method: &str, path: &str, body: &str) -> Response {

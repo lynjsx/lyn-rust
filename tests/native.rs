@@ -259,7 +259,7 @@ fn an_error_names_its_line() {
     let outside = |n: i64| format!("index out of bounds: the len is 1 but the index is {n}");
     let mut said = Vec::new();
     for (n, file, at, what) in [
-        (11, page, "off(at, 11)", outside(11)), (12, page, "off(at, 12)", "no entry found for key".into()), (13, page, "nothing is left of 13", "nothing is left of 13".into()),
+        (11, page, "off(at, 11)", outside(11)), (12, page, "off(at, 12)", "no entry found for key".into()), (22, page, "let sum: i64", "attempt to add with overflow".into()), (13, page, "nothing is left of 13", "nothing is left of 13".into()),
         (14, page, "stock_of(at, 14)", "no stock of 14".into()), (15, page, "off(at, 15)", outside(15)), (17, page, "off(at, 17)", outside(17)), (18, page, "the eighteenth", outside(18)),
         (21, page, "off(at, 21)", outside(21)), (20, own, "at == 20", outside(20)),
     ] {
@@ -274,7 +274,7 @@ fn an_error_names_its_line() {
         }
     }
     // The browser may never need these, so the page is fine
-    for (n, at) in [(16, "list[sixteenth]"), (19, "off(at, 19)")] {
+    for (n, at) in [(16, "list[sixteenth]"), (19, "off(at, 19)"), (23, "off(at, 23)")] {
         assert_eq!(s.get(&format!("/breaks?at={n}")).0, 200, "{n}");
         said.push(format!("[lyn] {}: this can't be computed for the browser, and the page as it is now doesn't need it: {}", place(page, at), outside(n)));
     }

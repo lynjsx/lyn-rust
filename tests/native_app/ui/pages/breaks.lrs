@@ -43,6 +43,11 @@ pub fn Count(at: i64) -> Node {
             {if n > 0 {
                 <b>{list[off(at, 19)]}</b>
             }}
+            {if n > 1 {
+                <i>{if list[off(at, 23)] == 1 {
+                    <u>one</u>
+                }}</i>
+            }}
         </p>
     );
 }
@@ -53,6 +58,8 @@ pub fn Breaks(req: &Request) -> Result<Node, RpcError> {
     let first = list[off(at, 11)];
     let prices: BTreeMap<&str, i64> = [("tea", 3)].into();
     let price = prices[if off(at, 12) > 0 { "coffee" } else { "tea" }];
+    let most = if at == 22 { i64::MAX } else { 1 };
+    let sum: i64 = [most, 1].iter().sum();
     if at == 13 {
         return Err(RpcError::internal("nothing is left of 13"));
     }
@@ -63,7 +70,7 @@ pub fn Breaks(req: &Request) -> Result<Node, RpcError> {
                 title="on
                     several lines"
             >
-                {first} {price} {stock}
+                {first} {price} {stock} {sum}
             </h1>
             <Row at={at} />
             <Count at={at} />
