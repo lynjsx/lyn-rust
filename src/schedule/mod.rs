@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use crate::db::Connection;
+use crate::sync::Held;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronTime {
@@ -50,6 +51,22 @@ impl CronExpression {
             && self.days.contains(&t.day)
             && self.months.contains(&t.month)
             && self.weekdays.contains(&(t.weekday % 7))
+    }
+
+    /// The next minute after `now` that it matches, in Unix seconds (UTC). None when there is none within four years (29 February).
+    pub fn next_run(&self, now: u64) -> Option<u64> {
+        let mut at = now.checked_sub(now % 60)?.checked_add(60)?;
+        let last = at.checked_add(4 * 366 * 86_400)?;
+        while at < last {
+            let t = unix_to_cron_time(at);
+            if self.matches(&t) {
+                return Some(at);
+            }
+            // (with the hour and minute that it has: only a day that can't match is skipped)
+            let of_day = self.minutes.first().zip(self.hours.first()).is_some_and(|(m, h)| self.matches(&CronTime { minute: *m, hour: *h, ..t }));
+            at += if of_day { 60 } else { 86_400 - at % 86_400 };
+        }
+        None
     }
 }
 
@@ -98,7 +115,8 @@ fn parse_field(spec: &str, min: u32, max: u32) -> Result<BTreeSet<u32>, String> 
         let mut cur = start;
         while cur <= end {
             out.insert(cur);
-            cur += step;
+            let Some(next) = cur.checked_add(step) else { break };
+            cur = next;
         }
     }
     Ok(out)
@@ -135,21 +153,28 @@ struct Lease {
 }
 
 impl Lease {
-    /// `None` when another process runs the task, or ran it for this minute already.
-    fn take(db: &Connection, name: &str, minute: &str) -> Result<Option<Lease>, String> {
+    /// `None` when another process runs the task, or ran it for this minute already. Without a minute it only asks for the
+    /// first of the two, and isn't that minute's run.
+    fn take(db: &Connection, name: &str, minute: Option<&str>, owner: &str) -> Result<Option<Lease>, String> {
         db.exec("CREATE TABLE IF NOT EXISTS _lyn_locks (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until INTEGER NOT NULL, ran TEXT NOT NULL)")?;
-        let owner = crate::crypto::random_hex(16).map_err(|e| e.to_string())?;
         let now = crate::http::middleware::now_unix() as i64;
-        // (one statement: of two processes at the same moment, one changes the row)
-        let (got, _) = db.execute(
-            "INSERT INTO _lyn_locks (name, owner, until, ran) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until, ran = excluded.ran WHERE until <= ? AND (ran <> excluded.ran OR until <= ?)",
-            // (the minute has no year: a task for New Year's Day ran in "the same minute" a year ago)
-            &[name.into(), owner.as_str().into(), (now + LEASE).into(), minute.into(), now.into(), (now - 86_400).into()],
-        )?;
+        let (until, a_day_ago) = (now + LEASE, now - 86_400);
+        // (one statement: of two processes at the same moment, one changes the row. The minute has no year: a task for New
+        // Year's Day ran in "the same minute" a year ago)
+        let (got, _) = match minute {
+            Some(minute) => db.execute(
+                "INSERT INTO _lyn_locks (name, owner, until, ran) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until, ran = excluded.ran WHERE until <= ? AND (ran <> excluded.ran OR until <= ?)",
+                &[name.into(), owner.into(), until.into(), minute.into(), now.into(), a_day_ago.into()],
+            ),
+            None => db.execute(
+                "INSERT INTO _lyn_locks (name, owner, until, ran) VALUES (?, ?, ?, '') ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, until = excluded.until, ran = CASE WHEN until <= ? THEN '' ELSE ran END WHERE until <= ?",
+                &[name.into(), owner.into(), until.into(), a_day_ago.into(), now.into()],
+            ),
+        }?;
         if got == 0 {
             return Ok(None);
         }
-        let mut lease = Lease { db: db.clone(), name: name.into(), owner, stop: None };
+        let mut lease = Lease { db: db.clone(), name: name.into(), owner: owner.into(), stop: None };
         let (db, name, owner) = (db.clone(), lease.name.clone(), lease.owner.clone());
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let renew = std::thread::spawn(move || {
@@ -163,14 +188,56 @@ impl Lease {
     }
 }
 
+/// Gives back the row of a run, and only its own.
+fn give_back(db: &Connection, name: &str, owner: &str) {
+    let now = crate::http::middleware::now_unix() as i64;
+    if let Err(e) = db.execute("UPDATE _lyn_locks SET until = ? WHERE name = ? AND owner = ? AND until > ?", &[now.into(), name.into(), owner.into(), now.into()]) {
+        eprintln!("[lyn] the task {} can't run again for {} seconds: {}", name, LEASE, e);
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some((tx, renew)) = self.stop.take() {
             drop(tx);
             let _ = renew.join();
         }
-        let _ = self.db.execute("UPDATE _lyn_locks SET until = ? WHERE name = ? AND owner = ?", &[(crate::http::middleware::now_unix() as i64).into(), self.name.as_str().into(), self.owner.as_str().into()]);
+        give_back(&self.db, &self.name, &self.owner);
     }
+}
+
+/// A task with `no_overlap` that this process runs.
+struct Busy(Arc<Mutex<bool>>);
+
+impl Busy {
+    fn take(running: &Arc<Mutex<bool>>) -> Option<Self> {
+        (!std::mem::replace(&mut *running.lock().held(), true)).then(|| Self(running.clone()))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *self.0.lock().held() = false;
+    }
+}
+
+/// How a run of a task ended.
+pub(crate) struct Ended {
+    pub result: Result<(), String>,
+    /// None when it never began
+    pub ms: Option<f64>,
+}
+
+/// What the lock of a task is called: its name, and which one of that name it is from the second on.
+fn lock_name(all: &[ScheduledTask], i: usize) -> String {
+    match all[..i].iter().filter(|t| t.name == all[i].name).count() {
+        0 => all[i].name.clone(),
+        n => format!("{}\n{}", all[i].name, n + 1),
+    }
+}
+
+pub(crate) fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
 }
 
 impl Scheduler {
@@ -182,7 +249,7 @@ impl Scheduler {
     /// this database: `schedule:run` each minute from cron, or `schedule:work` on two servers. Each then runs at most once
     /// for a minute. An app that has `s.open_db()` has this.
     pub fn use_database(&self, db: &Connection) {
-        *self.db.lock().unwrap() = Some(db.clone());
+        *self.db.lock().held() = Some(db.clone());
     }
 
     pub fn call(
@@ -193,7 +260,7 @@ impl Scheduler {
         action: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) -> Result<(), String> {
         let expression = CronExpression::parse(cron_expr)?;
-        self.tasks.lock().unwrap().push(ScheduledTask {
+        self.tasks.lock().held().push(ScheduledTask {
             name: name.into(),
             expression,
             no_overlap,
@@ -222,42 +289,76 @@ impl Scheduler {
     pub fn list(&self) -> Vec<(String, String, bool)> {
         self.tasks
             .lock()
-            .unwrap()
+            .held()
             .iter()
             .map(|t| (t.name.clone(), t.expression.raw.clone(), t.no_overlap))
             .collect()
     }
 
+    /// The tasks as they were registered.
+    pub(crate) fn tasks(&self) -> Vec<ScheduledTask> {
+        self.tasks.lock().held().clone()
+    }
+
+    /// Runs the task at a position now, whether or not it is due: `None` when it is running already. `owner` marks its lock,
+    /// so that it can be given back for this run when its process is gone (`forget`).
+    pub(crate) fn run_now(&self, i: usize, owner: &str) -> Option<Ended> {
+        self.run(&self.tasks(), i, None, owner)
+    }
+
+    /// Gives back what a run took whose process ended before it could.
+    pub(crate) fn forget(&self, i: usize, owner: &str) {
+        let (all, db) = (self.tasks(), self.db.lock().held().clone());
+        if let (Some(db), true) = (db, all.get(i).is_some_and(|t| t.no_overlap)) {
+            give_back(&db, &lock_name(&all, i), owner);
+        }
+    }
+
+    fn run(&self, all: &[ScheduledTask], i: usize, minute: Option<&str>, owner: &str) -> Option<Ended> {
+        let task = &all[i];
+        let _busy = if task.no_overlap { Some(Busy::take(&task.running)?) } else { None };
+        let db = self.db.lock().held().clone();
+        // (what is kept for Studio changes nothing here: all of it is silent)
+        let (store, keys) = (crate::dev::activity::keeping(), crate::dev::activity::task_keys(all.iter().map(|t| t.name.as_str())));
+        let started = || store.as_ref().and_then(|s| s.run_started(&keys[i]));
+        let ended = |run: Option<crate::dev::activity::Run>, e: &Ended| {
+            if let (Some(s), Some(run)) = (&store, run) {
+                s.run_ended(run, e.ms, e.result.as_ref().err().map(String::as_str), &keys);
+            }
+        };
+        let lease = match db.as_ref().filter(|_| task.no_overlap).map(|db| Lease::take(db, &lock_name(all, i), minute, owner)) {
+            None => None,
+            Some(Ok(None)) => return None, // another process has it
+            Some(Ok(lease)) => lease,
+            Some(Err(e)) => {
+                let e = Ended { result: Err(format!("it didn't run, as the table of running tasks can't be read: {}", e)), ms: None };
+                ended(started(), &e);
+                return Some(e);
+            }
+        };
+        let (run, at) = (started(), std::time::Instant::now());
+        let was_free = db.as_ref().is_some_and(|db| !db.is_left_open());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (task.action)()))
+            .unwrap_or_else(|e| Err(Some(panic_text(&*e)).filter(|m| !m.is_empty()).map_or_else(|| "it panicked".into(), |m| format!("it panicked: {}", m))));
+        let e = Ended { result, ms: Some(at.elapsed().as_secs_f64() * 1000.0) };
+        if let Some(db) = db.filter(|db| was_free && db.is_left_open()) {
+            let _ = db.exec("ROLLBACK"); // (a `BEGIN` of its own, which would keep everything else out)
+        }
+        ended(run, &e);
+        drop(lease);
+        Some(e)
+    }
+
     pub fn run_due(&self, now: &CronTime) -> Vec<(String, Result<(), String>)> {
-        let snapshot = self.tasks.lock().unwrap().clone();
+        let all = self.tasks();
+        let minute = format!("{:02}-{:02} {:02}:{:02}", now.month, now.day, now.hour, now.minute);
         let mut results = Vec::new();
-        for task in snapshot {
-            if !task.expression.matches(now) {
-                continue;
-            }
-            if task.no_overlap {
-                let mut r = task.running.lock().unwrap();
-                if *r {
-                    continue;
-                }
-                *r = true;
-            }
-            let db = self.db.lock().unwrap().clone().filter(|_| task.no_overlap);
-            let minute = format!("{:02}-{:02} {:02}:{:02}", now.month, now.day, now.hour, now.minute);
-            // `None`: another process has it
-            let lease = match db.map(|db| Lease::take(&db, &task.name, &minute)) {
-                None => Some(Ok(None)),
-                Some(Ok(None)) => None,
-                Some(Ok(Some(l))) => Some(Ok(Some(l))),
-                Some(Err(e)) => Some(Err(format!("it didn't run, as the table of running tasks can't be read: {}", e))),
+        for (i, task) in all.iter().enumerate().filter(|(_, t)| t.expression.matches(now)) {
+            let ended = match crate::crypto::random_hex(16) {
+                Ok(owner) => self.run(&all, i, Some(&minute), &owner),
+                Err(e) => Some(Ended { result: Err(e.to_string()), ms: None }),
             };
-            let res = lease.map(|l| l.and_then(|_lease| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (task.action)())).unwrap_or_else(|_| Err("it panicked".into()))));
-            if task.no_overlap {
-                *task.running.lock().unwrap() = false;
-            }
-            if let Some(res) = res {
-                results.push((task.name, res));
-            }
+            results.extend(ended.map(|e| (task.name.clone(), e.result)));
         }
         results
     }
@@ -306,6 +407,86 @@ mod tests {
         let out = sched.run_due(&CronTime { minute: 0, hour: 12, day: 1, month: 1, weekday: 1 });
         assert_eq!(out.len(), 1);
         assert!(out[0].1.is_ok());
+    }
+
+    #[test]
+    fn the_next_minute_that_matches() {
+        // 2027-01-01 00:00:30, a Friday
+        let now = 1_798_761_630;
+        let next = |e: &str| CronExpression::parse(e).unwrap().next_run(now).map(|n| (n as i64 - (now as i64 - 30)) / 60);
+        assert_eq!(next("* * * * *"), Some(1));
+        assert_eq!(next("0 0 * * *"), Some(1440), "not the minute that is going on");
+        assert_eq!(next("30 3 * * *"), Some(210));
+        assert_eq!(next("0 9 * * MON"), Some(3 * 1440 + 540));
+        assert_eq!(next("0 0 29 2 *"), Some(424 * 1440), "29 February 2028");
+        assert_eq!(next("0 0 31 2 *"), None);
+        let e = CronExpression::parse("59 23 31 12 *").unwrap();
+        assert_eq!(e.next_run(now).map(unix_to_cron_time), Some(CronTime { minute: 59, hour: 23, day: 31, month: 12, weekday: 5 }));
+        assert_eq!(e.next_run(u64::MAX), None);
+        // A step that is as large as a number can be
+        assert_eq!(CronExpression::parse("5/4294967295 * * * *").unwrap().next_run(now).map(|n| unix_to_cron_time(n).minute), Some(5));
+    }
+
+    #[test]
+    fn a_task_that_fails_leaves_the_others() {
+        let s = Scheduler::new();
+        s.every_minute("panics", || panic!("boom {}", 7));
+        s.every_minute("odd", || std::panic::panic_any(7));
+        s.every_minute("fails", || Err("no".into()));
+        let twice = Arc::new(Mutex::new(0));
+        for _ in 0..2 {
+            let n = twice.clone();
+            s.every_minute("same name", move || {
+                *n.lock().unwrap() += 1;
+                Ok(())
+            });
+        }
+        #[cfg(feature = "sqlite")]
+        s.use_database(&Connection::open_memory().unwrap());
+        let at = CronTime { minute: 0, hour: 12, day: 1, month: 1, weekday: 1 };
+        let got: Vec<_> = s.run_due(&at).into_iter().map(|r| r.1.err()).collect();
+        assert_eq!(got, [Some("it panicked: boom 7".into()), Some("it panicked".into()), Some("no".into()), None, None]);
+        assert_eq!(*twice.lock().unwrap(), 2, "each of two with one name");
+        // None is taken for running after that
+        assert!((0..5).all(|i| s.run_now(i, "me").is_some()));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn run_now_is_not_the_run_of_a_minute() {
+        let db = Connection::open_memory().unwrap();
+        let s = Scheduler::new();
+        s.use_database(&db);
+        s.every_minute("digest", || Ok(()));
+        let other = db.clone();
+        s.every_minute("leaves one open", move || other.exec("BEGIN; CREATE TABLE left (id INTEGER)"));
+        let at = |minute| CronTime { minute, hour: 12, day: 1, month: 1, weekday: 1 };
+        let due = |m| s.run_due(&at(m)).iter().filter(|r| r.0 == "digest").count();
+        assert!(s.run_now(0, "a").is_some());
+        assert_eq!((due(0), due(0)), (1, 0), "Run now before it doesn't count, and once it ran it isn't due again");
+        assert!(s.run_now(0, "b").is_some_and(|e| e.result.is_ok()), "Run now in that minute");
+        assert_eq!((due(0), due(1)), (0, 1), "nor does it make the minute forgotten");
+        assert!(!db.is_left_open() && !db.list_tables().unwrap().contains(&"left".to_string()), "its transaction was rolled back");
+
+        // Of a run whose process is gone, only its own lock is given back
+        let until = |owner: &str| db.execute("UPDATE _lyn_locks SET owner = ?, until = ? WHERE name = 'digest'", &[owner.into(), (crate::http::middleware::now_unix() as i64 + 60).into()]).unwrap();
+        until("gone");
+        assert!(s.run_now(0, "c").is_none());
+        s.forget(0, "another");
+        assert!(s.run_now(0, "c").is_none());
+        s.forget(0, "gone");
+        assert!(s.run_now(0, "c").is_some());
+        s.forget(9, "gone");
+
+        // The same minute of another year, with a Run now in between
+        db.execute("UPDATE _lyn_locks SET until = until - 100000", &[]).unwrap();
+        assert!(s.run_now(0, "d").is_some());
+        assert_eq!(due(1), 1);
+
+        // The table can't be read: that task failed, and says so
+        db.exec("DROP TABLE _lyn_locks; CREATE VIEW _lyn_locks AS SELECT 1 AS name").unwrap();
+        let e = s.run_now(0, "e").unwrap();
+        assert!(e.ms.is_none() && e.result.unwrap_err().starts_with("it didn't run, as the table of running tasks can't be read"));
     }
 
     #[test]

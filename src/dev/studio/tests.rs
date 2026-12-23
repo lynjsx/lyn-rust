@@ -86,7 +86,7 @@ fn an_app_with_nothing() {
         ("migrations", r#"{"connected":false,"migrations":[]}"#),
         ("queue", r#"{"connected":false,"initialized":false,"stats":null,"jobs":[],"failed":[],"progress":[]}"#),
         ("profiler", r#"{"entries":[]}"#),
-        ("diagnostics", r#"{"files":0,"problems":[]}"#),
+        ("diagnostics", r#"{"files":0,"checked":[],"problems":[]}"#),
     ] {
         let (status, j) = get(&s, action);
         assert_eq!((status, j.to_json_string().as_str()), (200, answer), "{action}");
@@ -122,7 +122,7 @@ fn the_database_of_lyn_json() {
     let q = get(&s, "queue").1;
     assert_eq!((q["connected"].as_bool(), q["initialized"].as_bool(), q["stats"]["pending"].as_i64()), (Some(true), Some(false), Some(0)));
     let a = post(&s, "queue/work", "{}");
-    assert!(a.0 == 400 && said(&a).contains("s.open_queue()"), "{}", said(&a));
+    assert_eq!((a.0, said(&a)), (400, "Database is not connected"), "that of the jobs");
     // No folder for migrations is no migration
     let m = get(&s, "migrations").1;
     assert_eq!((m["connected"].as_bool(), m["migrations"].to_json_string().as_str()), (Some(true), "[]"));
@@ -670,7 +670,7 @@ fn problems_of_the_project() {
         assert_eq!(get(&s, "diagnostics").1["problems"][0]["file"].as_str(), Some("lyn.json"), "{text}");
         for (action, body) in [("ui/add", r#"{"name":"Modal"}"#), ("ui/crud", r#"{"model":"tea","fields":"name"}"#)] {
             let a = post(&s, action, body);
-            assert!(a.0 == 500 && said(&a).contains("lyn.json:1:"), "{action} {text}: {}", said(&a));
+            assert!(a.0 == 422 && said(&a).contains("lyn.json:1:"), "{action} {text}: {}", said(&a));
         }
     }
     assert!(!dir.join("ui/components").exists() && !dir.join("app").exists(), "nothing goes by half of the settings");
@@ -694,13 +694,13 @@ fn components_are_added_once_and_only_here() {
         both.into_iter().map(|b| b.join().unwrap()).collect::<Vec<_>>()
     });
     both.sort_unstable();
-    assert_eq!(both, [200, 500]);
+    assert_eq!(both, [200, 422]);
     assert!(said(&post(&s, "ui/add", r#"{"name":"pagination"}"#)).contains("already there"));
     assert_eq!(post(&s, "ui/add", r#"{"name":"Pagination","force":"1"}"#).1["path"].as_str(), Some("ui/components/Pagination.lynrs"));
     assert!(get(&s, "ui/catalog").1["catalog"].as_array().unwrap().iter().any(|c| c["name"].as_str() == Some("Pagination") && c["installed"].as_bool() == Some(true)));
     for name in ["../Pagination", "/etc/passwd", "Pagination\\u0000", "é🫖"] {
         let a = post(&s, "ui/add", &format!(r#"{{"name":"{name}"}}"#));
-        assert!(a.0 == 500 && said(&a).contains("Unknown UI Kit component"), "{name}: {}", said(&a));
+        assert!(a.0 == 422 && said(&a).contains("Unknown UI Kit component"), "{name}: {}", said(&a));
     }
     // What isn't a file of the project's sources isn't given away
     fs::write(dir.join("secret.lynrs"), "pub fn Secret() -> Node { return (<p>x</p>); }").unwrap();
@@ -723,9 +723,9 @@ fn components_are_added_once_and_only_here() {
     let install = |b: &Json, force: bool| post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(b.to_json_string())), ("force", Json::Bool(force))]).to_json_string());
     assert_eq!(install(&b, false).1["path"].as_str(), Some("ui/components/Tea.lynrs"));
     assert!(fs::read_to_string(dir.join("ui/components/Tea.lynrs")).unwrap().contains("🫖</p>);\r\n"), "as it was");
-    assert_eq!((install(&b, false).0, install(&b, true).0), (500, 200));
+    assert_eq!((install(&b, false).0, install(&b, true).0), (422, 200));
     for bad in ["nope", "{}", "[]", r#"{"schema":"lyn-ui/v1"}"#, r#"{"schema":"lyn-ui/v1","name":"A"}"#] {
-        assert_eq!(post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(bad))]).to_json_string()).0, 500, "{bad}");
+        assert_eq!(post(&s, "ui/install", &Json::from_pairs([("bundle", Json::from(bad))]).to_json_string()).0, 422, "{bad}");
     }
     // Folders of lyn.json that aren't the project's
     for to in ["../elsewhere", "/tmp", "ui/../.."] {
@@ -742,7 +742,7 @@ fn a_project_that_cant_be_written() {
     use std::os::unix::fs::PermissionsExt;
     let dir = folder("read only");
     fs::create_dir_all(dir.join("ui/components")).unwrap();
-    fs::write(dir.join("lyn.json"), "{\"bootstrap\":\"app/boot.rs\"}").unwrap();
+    fs::write(dir.join("lyn.json"), "{}").unwrap();
     let mode = |m: u32| ["ui/components", "ui/pages", "ui", ""].iter().for_each(|d| fs::set_permissions(dir.join(d), fs::Permissions::from_mode(m)).unwrap());
     mode(0o555);
     if fs::write(dir.join("ui/components/x"), "").is_err() {
@@ -773,13 +773,13 @@ fn pages_for_tables() {
     assert!(page.contains("#[auth]") && page.contains(".take(50)") && page.contains("LIMIT 10000"), "{page}");
     assert_eq!(get(&s, "diagnostics").1["problems"].to_json_string(), "[]");
     assert!(fs::read_to_string(dir.join("lyn.json")).unwrap().contains("\"bootstrap\": \"app/boot.rs\"") && dir.join("app/boot.rs").is_file());
-    assert_eq!(post(&s, "ui/crud", r#"{"model":"order_item","fields":"title"}"#).0, 500, "it is there already");
+    assert_eq!(post(&s, "ui/crud", r#"{"model":"order_item","fields":"title"}"#).0, 422, "it is there already");
     let mut both = std::thread::scope(|t| {
         let both: Vec<_> = (0..2).map(|_| t.spawn(|| post(&s, "ui/crud", r#"{"model":"spoon","fields":"name"}"#).0)).collect();
         both.into_iter().map(|b| b.join().unwrap()).collect::<Vec<_>>()
     });
     both.sort_unstable();
-    assert_eq!((both, fs::read_dir(dir.join("database/migrations")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("spoons")).count()), (vec![200, 500], 1), "two clicks at once");
+    assert_eq!((both, fs::read_dir(dir.join("database/migrations")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("spoons")).count()), (vec![200, 422], 1), "two clicks at once");
     let many = |n: usize| Json::from_pairs([("model", Json::from("fork")), ("fields", Json::from((0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join("\n")))]).to_json_string();
     assert!(said(&post(&s, "ui/crud", &many(201))).contains("a page for 201 fields: 200 is the most"));
     assert_eq!(post(&s, "ui/crud", &many(200)).0, 200);
@@ -795,10 +795,10 @@ fn pages_for_tables() {
     // A setup that lyn.json doesn't name isn't written over
     fs::write(dir.join("lyn.json"), "{}").unwrap();
     let a = post(&s, "ui/crud", r#"{"model":"tea","fields":"name"}"#);
-    assert!(a.0 == 500 && said(&a).contains("app/boot.rs is there, and lyn.json doesn't name it") && !dir.join("ui/pages/tea.lynrs").exists(), "{}", said(&a));
+    assert!(a.0 == 422 && said(&a).contains("app/boot.rs is there, and lyn.json doesn't name it") && !dir.join("ui/pages/tea.lynrs").exists(), "{}", said(&a));
     for (model, fields) in [("../x", "a"), ("é", "a"), ("x y; DROP", "a"), ("tea", "a:image"), ("tea", "id"), ("tea", "a a"), ("tea", "é")] {
         let a = post(&s, "ui/crud", &Json::from_pairs([("model", Json::from(model)), ("fields", Json::from(fields))]).to_json_string());
-        assert!(a.0 == 500 && !said(&a).is_empty(), "{model} {fields}: {}", a.1.to_json_string());
+        assert!(a.0 == 422 && !said(&a).is_empty(), "{model} {fields}: {}", a.1.to_json_string());
     }
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -837,14 +837,14 @@ fn components_of_a_repository() {
     let p = get(&s, "ui/remote/preview?file=x/Card.lynrs&repo=ann/teas&branch=next").1;
     assert_eq!((p["kind"].as_str(), p["source"].as_str(), p["repo"].as_str(), p["branch"].as_str(), &p["bundle"]), (Some("lyn"), Some(CARD), Some("ann/teas"), Some("next"), &Json::Null));
     assert_eq!(get(&s, "ui/remote/preview?file=x/README.md").1["kind"].as_str(), Some("markdown"));
-    assert_eq!((get(&s, "ui/remote/preview").0, get(&s, "ui/remote/preview?file=../../x.lynrs").0, get(&s, "ui/remote?repo=a").0), (400, 500, 500));
+    assert_eq!((get(&s, "ui/remote/preview").0, get(&s, "ui/remote/preview?file=../../x.lynrs").0, get(&s, "ui/remote?repo=a").0), (400, 422, 422));
 
     let a = post(&s, "ui/remote/install", &format!(r#"{{"file":"x/Card.lynrs","commit":"{SHA}"}}"#));
     assert_eq!((a.0, a.1["path"].as_str(), a.1["commit"].as_str(), a.1["sha256"].as_str().map(str::len)), (200, Some("ui/components/Card.lynrs"), Some(SHA), Some(64)));
     assert_eq!(get(&s, "ui/remote?refresh=1").1["items"][0]["installed"].as_bool(), Some(true));
-    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 500, "it is there");
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 422, "it is there");
     assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs","force":true}"#).0, 200);
-    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/README.md"}"#).0, 500);
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/README.md"}"#).0, 422);
     let demo = |q: &str| s.handle_http(&request("GET", &format!("ui/remote/demo?{q}"), &[("Sec-Fetch-Site", "same-origin")], b""));
     assert_eq!((demo("file=x/Card.lynrs").status, demo("demo=x/Demo.lynrs").status, demo("file=x/gone.lynrs&demo=x/Card.lynrs").status), (400, 400, 500));
     let r = demo("file=x/Card.lynrs&demo=x/None.lynrs");
@@ -877,8 +877,386 @@ fn github_is_away_or_says_something_else() {
     github(&mut s, |u| Ok((200, if u.contains("/commits/") { format!(r#"{{"sha":"{SHA}"}}"#) } else { "[[[".into() })));
     let a = get(&s, "ui/remote?refresh=1");
     assert!(a.0 == 500 && said(&a).contains("can't be read"), "{}", said(&a));
-    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 500);
+    assert_eq!(post(&s, "ui/remote/install", r#"{"file":"x/Card.lynrs"}"#).0, 422);
     github(&mut s, |u| Ok(if u.contains("/commits/") { (200, format!(r#"{{"sha":"{SHA}"}}"#)) } else { (429, "".into()) }));
     assert!(said(&get(&s, "ui/remote?refresh=1")).contains("HTTP 429") && said(&get(&s, "ui/remote/preview?file=x/a.lynrs")).contains("HTTP 429"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- Activity ----------------------------------------------------------------------------------------------------------
+
+fn text_of(j: &Json) -> String {
+    j.as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn who_may_ask_for_activity() {
+    let dir = folder("activity guards");
+    let mut s = studio(&dir, Env::default());
+    // An app without them: the sections aren't listed, and their actions aren't known
+    for (action, body) in [("live", None), ("schedules", None), ("live/send", Some(r#"{"channel":"a"}"#)), ("schedules/run", Some(r#"{"id":"0:a"}"#))] {
+        let a = body.map_or_else(|| get(&s, action), |b| post(&s, action, b));
+        assert_eq!((a.0, said(&a)), (404, "Unknown studio endpoint"), "{action}");
+    }
+    let listed = |s: &Studio, f: &str| get(s, "overview").1["features"].as_array().unwrap().iter().any(|x| x.as_str() == Some(f));
+    assert!(!listed(&s, "activity.live") && !listed(&s, "activity.schedules") && listed(&s, "activity.mail") && listed(&s, "diagnostics.files"));
+    s.live = Some(LiveHub::new());
+    s.use_schedule(&crate::schedule::Scheduler::new());
+    assert!(listed(&s, "activity.live") && listed(&s, "activity.schedules"));
+    // (one that has no name for its connection, no workflows and no traces)
+    for f in ["db.connections", "activity.workflows", "activity.traces"] {
+        assert!(!listed(&s, f));
+    }
+    for action in ["db/connections", "workflows", "workflows/run?id=1", "traces", "traces/trace?id=1", "nothing"] {
+        assert_eq!(get(&s, action).0, 404, "{action}");
+    }
+
+    let ask = |method: &str, action: &str, headers: &[(&str, &str)]| s.handle_http(&request(method, action, headers, b"")).status;
+    for action in ["live", "mail", "mail/message?id=1"] {
+        assert_eq!(ask("GET", action, &[("X-Lyn-Studio", "")]), 403, "{action}");
+        assert_eq!(ask("GET", action, &[("Sec-Fetch-Site", "cross-site")]), 403, "{action}");
+    }
+    assert_eq!((ask("GET", "live", &[]), ask("GET", "mail", &[]), ask("GET", "mail/message?id=1", &[]), ask("GET", "schedules", &[("X-Lyn-Studio", "")])), (200, 200, 404, 200));
+    for action in ["live/send", "schedules/run", "mail/clear"] {
+        assert_eq!(ask("GET", action, &[]), 405, "{action}");
+        assert_eq!(ask("POST", action, &[("X-Lyn-Studio", "")]), 403, "{action}");
+        assert_eq!(ask("POST", action, &[("Sec-Fetch-Site", "same-site")]), 403, "{action}");
+    }
+    assert_eq!(ask("POST", "mail/clear", &[]), 200);
+    for (action, body, status, error) in [
+        ("live/send", "{}", 400, "A channel is required"),
+        ("live/send", r#"{"channel":" "}"#, 400, "A channel is required"),
+        ("live/send", r#"{"channel":["a"]}"#, 422, "\"channel\" must be text"),
+        ("live/send", r#"{"channel":"a","payload":{"a":1}}"#, 422, "\"payload\" must be text"),
+        ("schedules/run", "{}", 400, "An id is required"),
+        ("schedules/run", r#"{"id":[1]}"#, 422, "\"id\" must be an id: a whole number or text"),
+        ("schedules/run", r#"{"id":0}"#, 404, "No task has this id"),
+    ] {
+        let a = post(&s, action, body);
+        assert_eq!((a.0, said(&a)), (status, error), "{action} {body}");
+    }
+    let a = get(&s, "mail/message");
+    assert_eq!((a.0, said(&a)), (400, "An id is required"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn live_events_in_memory() {
+    let dir = folder("live");
+    let mut s = studio(&dir, Env::default());
+    let hub = LiveHub::new();
+    s.live = Some(hub.clone());
+    assert_eq!(get(&s, "live").1.to_json_string(), r#"{"transport":"memory","scope":"process","history":"all","payloads":true,"error":null,"channels":[],"events":[]}"#);
+    hub.channel("orders", |_, _| true);
+    hub.channel("job:*", |_, _| true);
+    hub.channel("orders", |_, _| false);
+    let send = |channel: &str, payload: &str| post(&s, "live/send", &Json::from_pairs([("channel", Json::from(channel)), ("payload", Json::from(payload))]).to_json_string());
+    let newest = || get(&s, "live").1["events"][0].clone();
+    assert_eq!(send(" job:17 ", " {\"n\": 9007199254740993, \"b\":\"</script>\\u0000\"}\n"), (200, Json::from_pairs([("ok", Json::Bool(true)), ("registered", Json::Bool(true))])));
+    assert_eq!((text_of(&newest()["channel"]), text_of(&newest()["payload"])), ("job:17".into(), "{\"n\":9007199254740993,\"b\":\"</script>\\u0000\"}".into()));
+    assert!(newest()["event"].is_null() && newest()["createdAt"].is_null());
+    assert_eq!(send("nobody", "").1["registered"].as_bool(), Some(false));
+    for empty in ["", " \r\n\t", "null"] {
+        send("orders", empty);
+        assert_eq!(text_of(&newest()["payload"]), "null");
+    }
+    assert_eq!(send("orders", "9223372036854775807").0, 200);
+    assert_eq!(text_of(&newest()["payload"]), "9223372036854775807");
+    let depth = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert_eq!(send("orders", &depth(50)).0, 200);
+    for bad in ["{", "nope", "1e400", "[1e999]", "{\"a\":-1e400}", "1 2", &depth(500)] {
+        let a = send("orders", bad);
+        assert_eq!((a.0, said(&a)), (422, "\"payload\" isn't valid JSON"), "{bad}");
+    }
+    // 64 KiB, and one byte more, which isn't even read
+    assert_eq!(send("orders", &format!("\"{}\"", "x".repeat(65_534))).0, 200);
+    let a = send("orders", &"{".repeat(65_537));
+    assert_eq!((a.0, said(&a)), (422, "\"payload\" is longer than 64 KiB"));
+    // 9 KiB are cut, at a whole letter
+    send("orders", &format!("\"{}\"", "é".repeat(4600)));
+    let shown = text_of(&newest()["payload"]);
+    assert!(shown.ends_with("é…") && (8190..=8195).contains(&shown.len()), "{}", shown.len());
+    for (channel, error) in [("job:*", "\"job:*\" stands for many channels: write the name of one".to_string()), ("*", "\"*\" stands for many channels: write the name of one".into())] {
+        let a = send(channel, "");
+        assert_eq!((a.0, said(&a)), (422, error.as_str()));
+    }
+    for i in 0..60 {
+        hub.publish(&format!("other:{i}"), Json::Int(i));
+    }
+    let l = get(&s, "live").1;
+    let of = |k: &str, f: &str| l[k].as_array().unwrap().iter().map(|e| text_of(&e[f])).collect::<Vec<_>>();
+    assert_eq!((of("events", "payload").len(), of("events", "payload")[0].as_str(), of("events", "payload")[49].as_str()), (50, "59", "10"));
+    let names = of("channels", "name");
+    assert_eq!(names[..4], ["orders", "job:*", "other:59", "other:58"], "as registered, then by the latest event");
+    assert!(names.contains(&"job:17".into()) && names.contains(&"nobody".into()) && names.len() == 2 + 60 + 2);
+    let patterns: Vec<bool> = l["channels"].as_array().unwrap().iter().map(|c| c["pattern"].as_bool().unwrap()).collect();
+    assert_eq!(patterns.iter().filter(|p| **p).count(), 1);
+    for i in 0..300 {
+        hub.publish(&format!("more:{i}"), Json::Null);
+    }
+    assert_eq!(get(&s, "live").1["channels"].as_array().unwrap().len(), 200);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn live_events_in_a_database() {
+    let dir = folder("live db");
+    let mut s = studio(&dir, Env::default());
+    let (db, hub) = (database(&dir, ""), LiveHub::new());
+    hub.use_database(&db).unwrap();
+    s.live = Some(hub);
+    assert_eq!(post(&s, "live/send", r#"{"channel":"a","payload":"{\"b\":1,\"a\":2}"}"#).0, 200);
+    db.execute("INSERT INTO _lyn_live (channel, payload) VALUES ('odd', 'not { JSON'), ('long', ?)", &[format!("\"{}\"", "é".repeat(9000)).into()]).unwrap();
+    let l = get(&s, "live").1;
+    assert_eq!((l["transport"].as_str(), l["scope"].as_str()), (Some("database"), Some("shared")));
+    assert!(text_of(&l["events"][0]["payload"]).ends_with('…') && text_of(&l["events"][0]["payload"]).len() <= 8195);
+    assert_eq!((text_of(&l["events"][1]["payload"]).as_str(), text_of(&l["events"][2]["payload"]).as_str()), ("not { JSON", r#"{"b":1,"a":2}"#), "its own text");
+    assert_eq!(l["channels"].as_array().unwrap().iter().map(|c| text_of(&c["name"])).collect::<Vec<_>>(), ["long", "odd", "a"]);
+    // No table: no events, and none is made. One that can't be read: a read says so, and sending fails
+    db.exec("DROP TABLE _lyn_live").unwrap();
+    assert_eq!(get(&s, "live").1["events"].to_json_string(), "[]");
+    assert!(!db.list_tables().unwrap().contains(&"_lyn_live".to_string()));
+    let a = post(&s, "live/send", r#"{"channel":"a"}"#);
+    assert!(a.0 == 500 && said(&a).contains("no such table"), "{}", said(&a));
+    db.exec("CREATE TABLE _lyn_live (id INTEGER PRIMARY KEY)").unwrap();
+    let a = get(&s, "live");
+    assert!(a.0 == 200 && a.1["events"].is_null() && text_of(&a.1["error"]).contains("channel"), "{}", a.1.to_json_string());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_store_of_live_events_that_is_down() {
+    let dir = folder("live down");
+    let mut s = studio(&dir, Env::default());
+    let hub = LiveHub::new();
+    hub.channel("orders", |_, _| true);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    hub.use_redis(crate::cache::RedisClient::new(format!("127.0.0.1:{closed}")));
+    s.live = Some(hub.clone());
+    let l = get(&s, "live");
+    assert_eq!((l.0, l.1["transport"].as_str(), l.1["events"].is_null(), l.1["channels"][0]["name"].as_str()), (200, Some("redis"), true, Some("orders")));
+    assert!(!text_of(&l.1["error"]).is_empty());
+    let a = post(&s, "live/send", r#"{"channel":"orders"}"#);
+    assert_eq!(a.0, 500);
+    assert!(![said(&a), &l.1.to_json_string()].iter().any(|t| t.contains("S3cr")));
+    // A hub that refuses, or is away: the app doesn't notice, and Studio says so
+    for (answer, says) in [(Ok(500), "the Mercure hub answered with the status 500"), (Err("no answer from hub:S3cr/et@1@hub.test"), "the Mercure hub: no answer from ••••••••@hub.test"), (Ok(200), "")] {
+        let to = OutboundClient::with_mock(move |_| answer.map(|status| OutboundResponse { status, headers: vec![], body: vec![] }).map_err(str::to_string));
+        hub.use_mercure("https://hub.test/", "jwt", to);
+        let a = post(&s, "live/send", r#"{"channel":"orders"}"#);
+        if says.is_empty() { assert_eq!(a.0, 200) } else { assert_eq!((a.0, said(&a)), (500, says)) }
+        assert!(hub.publish("orders", Json::Null) > 0);
+    }
+    let l = get(&s, "live").1;
+    assert_eq!((l["transport"].as_str(), l["scope"].as_str(), l["events"].as_array().unwrap().len()), (Some("mercure"), Some("process"), 6));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn tasks_and_mails_of_an_app() {
+    use crate::mail::Message;
+    let dir = folder("tasks");
+    let mut s = studio(&dir, Env::default());
+    let tasks = crate::schedule::Scheduler::new();
+    tasks.daily_at("clean-up", 3, 0, || Ok(()));
+    tasks.call("never", "0 0 31 2 *", false, || Err("no answer from redis://app:S3cr/et@1@host".into())).unwrap();
+    assert!(tasks.call("not a cron", "every day", false, || Ok(())).is_err());
+    s.use_schedule(&tasks);
+    let l = get(&s, "schedules").1;
+    assert_eq!((l["scope"].as_str(), l["tasks"].as_array().unwrap().len()), (Some("shared"), 2));
+    let t = &l["tasks"][0];
+    assert_eq!((t["id"].as_str(), t["name"].as_str(), t["expression"].as_str(), t["timezone"].as_str(), t["running"].as_bool()), (Some("0:clean-up"), Some("clean-up"), Some("0 3 * * *"), Some("UTC"), Some(false)));
+    let next = t["nextRun"].as_i64().unwrap();
+    assert!(next % 86_400 == 10_800 && (1..=86_400).contains(&(next - now_unix() as i64)), "{next}");
+    assert!(["description", "problem", "lastRun"].iter().all(|k| t[*k].is_null()) && l["tasks"][1]["nextRun"].is_null());
+    let run = |id: &str| post(&s, "schedules/run", &Json::from_pairs([("id", Json::from(id))]).to_json_string());
+    assert_eq!(run("0:clean-up").1["status"].as_str(), Some("ran"));
+    let a = run("1:never");
+    assert_eq!((a.0, a.1["status"].as_str(), said(&a)), (200, Some("failed"), "no answer from redis://••••••••@host"));
+    assert_eq!(run("1:clean-up").0, 404);
+
+    // Mail: what is kept is listed without its text, and shown one by one
+    assert_eq!(get(&s, "mail").1.to_json_string(), r#"{"scope":"shared","messages":[]}"#);
+    let mut m = Message::new("Shop <shop@lyn.test>", "Ann <ann@lyn.test>", "Your order").text("Hello").html("<p>Hi</p>").attach("a.txt", "text/plain", b"INSIDE".to_vec());
+    m.cc = vec!["bo@lyn.test".into()];
+    s.activity.add_mail(&m, "smtp", "sent", std::time::SystemTime::now(), None, &[("Date".into(), "x".into())]);
+    let l = get(&s, "mail").1;
+    let one = &l["messages"][0];
+    assert_eq!((one["subject"].as_str(), one["recipients"].as_i64(), one["to"][0].as_str(), one["status"].as_str(), one.get("text")), (Some("Your order"), Some(2), Some("Ann <ann@lyn.test>"), Some("sent"), None));
+    let id = text_of(&one["id"]);
+    let got = get(&s, &format!("mail/message?id={id}")).1;
+    assert_eq!((got["id"].as_str(), got["text"].as_str(), got["html"].as_str(), got["attachments"].to_json_string().as_str()), (Some(id.as_str()), Some("Hello"), Some("<p>Hi</p>"), r#"[{"name":"a.txt","type":"text/plain","bytes":6}]"#));
+    assert!(!got.to_json_string().contains("INSIDE"));
+    for other in ["../../.env", "0", "%2e%2e%2fon", &format!("{id}.json"), &format!("../mail/{id}")] {
+        let a = get(&s, &format!("mail/message?id={other}"));
+        assert_eq!((a.0, said(&a)), (404, "This mail is no longer kept"), "{other}");
+    }
+    assert_eq!(post(&s, "mail/clear", "").1.to_json_string(), r#"{"ok":true}"#);
+    assert_eq!(get(&s, &format!("mail/message?id={id}")).0, 404);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// --- The connection, and a database that can't be reached --------------------------------------------------------------
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn another_connection_than_the_one_there_is() {
+    let dir = folder("connections");
+    let mut s = studio(&dir, Env::default());
+    s.db = Some(database(&dir, "CREATE TABLE teas (id INTEGER)"));
+    let ask = |s: &Studio, action: &str, name: Json| match action {
+        "db/tables" | "db/rows" | "migrations" => get(s, &format!("{action}?table=teas&connection={}", crate::native::rt::url_encode(&name.to_string_value()))),
+        _ => post(s, action, &Json::from_pairs([("sql", Json::from("SELECT 1")), ("connection", name)]).to_json_string()),
+    };
+    let long = "é".repeat(150);
+    for action in ["db/tables", "db/rows", "db/query", "migrations", "migrations/run", "migrations/rollback"] {
+        for usual in [Json::Null, Json::from(""), Json::from("default")] {
+            assert_eq!(ask(&s, action, usual.clone()).0, 200, "{action} {usual:?}");
+        }
+        for other in ["reports", "Default", " default", "main", "<b>\"", &long] {
+            let a = ask(&s, action, Json::from(other));
+            assert_eq!((a.0, said(&a).to_string()), (404, format!("No connection is called \"{}\"", other.chars().take(100).collect::<String>())), "{action}");
+        }
+    }
+    for action in ["db/query", "migrations/run", "migrations/rollback"] {
+        for wrong in ["[\"default\"]", "{\"a\":1}", "true"] {
+            let a = post(&s, action, &format!("{{\"connection\":{wrong}}}"));
+            assert_eq!((a.0, said(&a)), (422, "\"connection\" must be text"), "{action} {wrong}");
+        }
+    }
+    // (a change doesn't look at the address, and a name that isn't there is said before anything else)
+    assert_eq!(s.handle_http(&request("POST", "db/query?connection=reports", &[], br#"{"sql":"SELECT 1"}"#)).status, 200);
+    let a = post(&s, "db/query", r#"{"connection":"reports"}"#);
+    assert_eq!(a.0, 404);
+    s.db = None;
+    assert_eq!(post(&s, "migrations/run", r#"{"connection":"reports"}"#).0, 404);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_database_that_cant_be_reached() {
+    let dir = folder("down");
+    let s = studio(&dir, Env::default());
+    fs::create_dir_all(dir.join("database")).unwrap();
+    let file = dir.join("database/app.sqlite");
+    fs::write(&file, "this isn't a database, however long it is looked at ".repeat(40)).unwrap();
+    let o = get(&s, "overview");
+    assert_eq!((o.0, o.1["dbConnected"].as_bool(), o.1["dbDriver"].as_str(), o.1["tablesCount"].as_i64()), (200, Some(false), Some("sqlite"), Some(0)));
+    for action in ["db/tables", "db/rows?table=teas", "migrations"] {
+        let a = get(&s, action);
+        assert!(a.0 == 500 && said(&a).contains("not a database"), "{action}: {}", a.1.to_json_string());
+    }
+    for (action, body) in [("db/query", r#"{"sql":"SELECT 1 FROM sqlite_master"}"#), ("migrations/run", ""), ("migrations/rollback", ""), ("ui/crud", r#"{"model":"tea","fields":"name"}"#)] {
+        let a = post(&s, action, body);
+        assert!(a.0 == 500 && said(&a).contains("not a database"), "{action}: {}", a.1.to_json_string());
+    }
+    let c = get(&s, "ui/catalog");
+    assert_eq!((c.0, c.1["tables"].to_json_string().as_str()), (200, "[]"));
+    // It is back: the next request finds it
+    fs::remove_file(&file).unwrap();
+    Connection::open_sqlite(&file.to_string_lossy(), true).unwrap().exec("CREATE TABLE teas (id INTEGER)").unwrap();
+    let o = get(&s, "overview").1;
+    assert_eq!((o["dbConnected"].as_bool(), o["tablesCount"].as_i64()), (Some(true), Some(1)));
+    assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT 1"}"#).0, 200);
+
+    // The app's own, whose jobs are gone while it runs
+    let mut s = studio(&dir, Env::default());
+    let db = Connection::open_sqlite(&file.to_string_lossy(), true).unwrap();
+    s.queue = Some(Queue::with_sqlite(db.clone()).unwrap());
+    s.db = Some(db.clone());
+    db.exec("DROP TABLE _lyn_jobs").unwrap();
+    assert_eq!(get(&s, "overview").0, 200);
+    for a in [get(&s, "queue"), post(&s, "queue/work", ""), post(&s, "queue/retry", r#"{"id":1}"#), post(&s, "queue/forget", r#"{"all":true}"#)] {
+        assert!(a.0 == 500 && said(&a).contains("_lyn_jobs"), "{}", a.1.to_json_string());
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Reading makes nothing: no table of migrations, jobs or locks.
+#[cfg(feature = "sqlite")]
+#[test]
+fn reading_changes_nothing() {
+    let dir = folder("reads");
+    fs::create_dir_all(dir.join("database/migrations")).unwrap();
+    fs::write(dir.join("database/migrations/001_teas.sql"), "CREATE TABLE teas (id INTEGER);\n-- down\nDROP TABLE teas;\n").unwrap();
+    let mut s = studio(&dir, Env::default());
+    // (as the app opened it: without a log next to it)
+    let db = Connection::open_sqlite(&dir.join("plain.sqlite").to_string_lossy(), false).unwrap();
+    db.exec("CREATE TABLE cups (id INTEGER)").unwrap();
+    let permissions = Permissions::new();
+    (s.db, s.live, s.permissions) = (Some(db.clone()), Some(LiveHub::new()), Some(permissions));
+    let tasks = crate::schedule::Scheduler::new();
+    tasks.use_database(&db);
+    tasks.hourly("t", || Ok(()));
+    s.use_schedule(&tasks);
+    let schema = || (db.query_json("SELECT * FROM sqlite_master", &[], 100, true).unwrap().0, db.scalar_string("PRAGMA journal_mode", &[]).unwrap());
+    let before = schema();
+    for action in ["overview", "routes", "graph", "services", "middlewares", "impersonation", "db/tables", "db/rows?table=cups", "migrations", "queue", "live", "schedules", "mail", "cache", "profiler", "ui/catalog", "diagnostics"] {
+        assert_eq!(get(&s, action).0, 200, "{action}");
+    }
+    assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT * FROM cups"}"#).0, 200);
+    assert_eq!(schema(), before);
+    let m = get(&s, "migrations").1;
+    assert_eq!((m["migrations"][0]["status"].as_str(), m["migrations"][0]["batch"].is_null()), (Some("pending"), true));
+    assert_eq!(post(&s, "migrations/run", "").1["applied"].to_json_string(), r#"["001_teas"]"#);
+    assert_eq!(get(&s, "migrations").1["migrations"][0]["status"].as_str(), Some("ran"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A long question of somebody in Studio doesn't hold up the app, which has one connection.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_slow_query_of_studio_leaves_the_app_alone() {
+    let dir = folder("slow");
+    let mut s = studio(&dir, Env::default());
+    let db = database(&dir, "CREATE TABLE teas (id INTEGER); INSERT INTO teas VALUES (1)");
+    s.db = Some(db.clone());
+    let slow = r#"{"sql":"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT COUNT(*) AS n FROM n"}"#;
+    std::thread::scope(|t| {
+        let asked = t.spawn(|| post(&s, "db/query", slow));
+        let mut meanwhile = 0;
+        while !asked.is_finished() {
+            db.execute("UPDATE teas SET id = id + 1", &[]).unwrap();
+            meanwhile += 1;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(asked.join().unwrap().1["rows"][0]["n"].as_i64(), Some(3_000_000));
+        assert!(meanwhile > 3, "{meanwhile}");
+    });
+    assert!(post(&s, "db/query", r#"{"sql":"SELECT id FROM teas"}"#).1["rows"][0]["id"].as_i64().unwrap() > 3, "and it sees what the app wrote");
+    // With another file attached, only the app's connection has all
+    assert!(db.aside().is_some());
+    db.exec("ATTACH ':memory:' AS more; CREATE TABLE more.cups (id INTEGER)").unwrap();
+    assert!(db.aside().is_none() && Connection::open_memory().unwrap().aside().is_none());
+    assert_eq!(post(&s, "db/query", r#"{"sql":"SELECT * FROM more.cups"}"#).0, 200);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// No message shows a password: of a refusal as well as of a failure, and of what jobs say.
+#[test]
+fn messages_without_secrets() {
+    let dir = folder("masks");
+    let mut s = studio(&dir, env("DB_PASSWORD=s3cr3t-of-env\n"));
+    let q = Queue::memory();
+    q.register("fails", |job, _| {
+        job.progress(10, "asking redis://app:S3cr/et@1@host", None);
+        Err("password=s3cr3t-of-env; and pgsql://app:S3cr/et@1@host is down".into())
+    });
+    q.dispatch("fails", Json::Null, DispatchOptions { max_attempts: 1, ..Default::default() }).unwrap();
+    q.work("default", 5);
+    s.queue = Some(q);
+    let j = get(&s, "queue").1;
+    assert!(j["failed"][0]["error_message"].as_str().is_some_and(|e| e.starts_with("password=••••••••") && e.ends_with("pgsql://••••••••@host is down")), "{}", j.to_json_string());
+    assert_eq!(j["progress"][0]["message"].as_str(), Some("Failed: password=••••••••; and pgsql://••••••••@host is down"));
+    for a in [post(&s, "ui/add", r#"{"name":"s3cr3t-of-env"}"#), post(&s, "impersonation/start", r#"{"email":"x:S3cr/et@1@host"}"#), get(&s, "ui/remote?repo=app:S3cr/et@1@host")] {
+        assert!(a.0 >= 400 && said(&a).contains("••••••••") && !said(&a).contains("s3cr3t-of-env"), "{}", said(&a));
+    }
+    let all = j.to_json_string();
+    assert!(!all.contains("S3cr") && !all.contains("s3cr3t") && !all.contains("et@1"), "{all}");
+    let a = post(&s, "ui/add", &Json::from_pairs([("name", Json::from("é".repeat(3000)))]).to_json_string());
+    assert_eq!(said(&a).chars().count(), 1001);
     fs::remove_dir_all(&dir).unwrap();
 }

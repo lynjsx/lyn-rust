@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::compiler::LynConfig;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub(crate) mod crud;
 pub mod remote;
@@ -57,7 +58,7 @@ impl ZIndex {
     pub fn next(&self, layer: &str) -> i32 {
         let key = layer.to_ascii_lowercase();
         let base = if Self::base_for(&key) == 0 && key != "base" { 500 } else { Self::base_for(&key) };
-        let mut stacks = self.stacks.lock().unwrap();
+        let mut stacks = self.stacks.lock().held();
         let cur = stacks.entry(key).or_insert(0);
         *cur += 1;
         base + *cur
@@ -66,14 +67,14 @@ impl ZIndex {
     pub fn current(&self, layer: &str) -> i32 {
         let key = layer.to_ascii_lowercase();
         let base = if Self::base_for(&key) == 0 && key != "base" { 500 } else { Self::base_for(&key) };
-        let stacks = self.stacks.lock().unwrap();
+        let stacks = self.stacks.lock().held();
         base + stacks.get(&key).copied().unwrap_or(0)
     }
 
     pub fn release(&self, layer: &str) -> i32 {
         let key = layer.to_ascii_lowercase();
         let base = if Self::base_for(&key) == 0 && key != "base" { 500 } else { Self::base_for(&key) };
-        let mut stacks = self.stacks.lock().unwrap();
+        let mut stacks = self.stacks.lock().held();
         let cur = stacks.entry(key).or_insert(0);
         if *cur > 0 {
             *cur -= 1;

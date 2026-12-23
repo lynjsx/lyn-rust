@@ -29,6 +29,7 @@ use crate::queue::Queue;
 use crate::service::Split;
 use crate::schedule::{unix_to_cron_time, Scheduler};
 use crate::runtime::{build_inline_extensions, runtime_version, script_url, FeatureFlags};
+use crate::sync::Held;
 
 pub type Render = fn(&mut Request) -> Result<Node, Response>;
 
@@ -291,7 +292,7 @@ pub struct Tools {
 static HUB: OnceLock<RwLock<Option<LiveHub>>> = OnceLock::new();
 
 pub(crate) fn hub() -> Option<LiveHub> {
-    HUB.get()?.read().unwrap().clone()
+    HUB.get()?.read().held().clone()
 }
 
 /// Everything a request needs.
@@ -664,6 +665,7 @@ fn build_failed(e: &str) -> Response {
 /// The app of `spec` for the project in `dir`.
 pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>, build_id: &str) -> Result<(App, Tools), String> {
     let env = Env::load_file(dir.join(".env"));
+    crate::dev::mask::know(&env);
     let production = env.is_production();
     if production {
         Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
@@ -676,7 +678,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     }
 
     let live = LiveHub::new();
-    *HUB.get_or_init(Default::default).write().unwrap() = Some(live.clone());
+    *HUB.get_or_init(Default::default).write().held() = Some(live.clone());
     let perms = Permissions::new();
     for (key, label, group, description, file) in spec.permissions {
         perms.define(key, label, group, description, file);
@@ -970,6 +972,9 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         studio.permissions = Some(perms);
         studio.split = Some(split);
         studio.everywhere = everywhere;
+        // (a program that has the commands runs a task in a process of its own)
+        let program = PROGRAM.get().map(|p| (p.clone(), dir.to_path_buf()));
+        studio.runs = Some(crate::dev::taskruns::TaskRuns::new(schedule.clone(), studio.activity.clone(), program));
         app.mount_studio(Arc::new(move |req| studio.handle_http(req)));
         if hot {
             let (s, id) = (sh, build_id.to_string());
@@ -1083,10 +1088,31 @@ fn hot_status(sh: &Shared, build_id: &str, public: &Path, req: &Request) -> Resp
     r
 }
 
+/// The app's program, when `main` runs it.
+static PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The program that runs now. On Linux by its process, as a new build may have taken its place meanwhile.
+fn this_program() -> Option<PathBuf> {
+    let own = Path::new("/proc/self/exe");
+    if own.exists() { Some(own.into()) } else { std::env::current_exe().ok() }
+}
+
+/// Where this app keeps for Studio what happened, if it does: not in production.
+fn activity_of(dir: &Path) -> Option<crate::dev::activity::ActivityStore> {
+    let production = Env::load_file(dir.join(".env")).is_production();
+    (!production).then(|| crate::dev::activity::ActivityStore::new(dir.join(LynConfig::load(dir).cache)))
+}
+
 /// `app queue:work`, `app schedule:run`...: the app's own jobs and tasks, which its setup registers.
 fn command(spec: &'static Spec, name: &str, args: &[String]) -> ExitCode {
     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let tools = match build(spec, &dir, false, None, "") {
+    crate::dev::activity::keep_in(activity_of(&dir));
+    let built = build(spec, &dir, false, None, "");
+    if let Some(file) = value(args, "--studio").filter(|_| name == "schedule:run") {
+        let ok = crate::dev::taskruns::run_for_studio(built.map(|(_, t)| t.schedule), Path::new(&file));
+        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    let tools = match built {
         Ok((_, t)) => t,
         Err(e) => {
             eprintln!("[lyn] {}", e);
@@ -1203,6 +1229,15 @@ pub fn main(spec: &'static Spec) -> ExitCode {
     if !args.iter().any(|a| a == "--supervised") {
         crate::native::settings::say_notices(&LynConfig::load(&dir), &env); // (`lynrs serve` has said it)
     }
+    if let Some(p) = this_program() {
+        let _ = PROGRAM.set(p);
+    }
+    let kept = activity_of(&dir);
+    if let Some(s) = &kept {
+        s.renew();
+        s.prune_mails();
+    }
+    crate::dev::activity::keep_in(kept);
     let app = match build(spec, &dir, hot, value(&args, "--status").map(PathBuf::from), &value(&args, "--build").unwrap_or_default()) {
         Ok((a, _)) => a,
         Err(e) => {

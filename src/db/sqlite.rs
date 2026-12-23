@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::json::Json;
+use crate::sync::Held;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlValue {
@@ -345,7 +346,7 @@ impl Connection {
     fn lock(&self) -> Result<MutexGuard<'_, InnerDb>, String> {
         let me = std::thread::current().id();
         let until = Instant::now() + BUSY_TIMEOUT;
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.lock().held();
         while g.tx_owner.is_some_and(|o| o != me) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -356,16 +357,31 @@ impl Connection {
         Ok(g)
     }
 
+    /// Another connection to the same file, for a long question: the app's own can answer nobody else meanwhile. None when
+    /// only the app's sees what it sees: a database in memory, or one with others attached.
+    pub(crate) fn aside(&self) -> Option<Self> {
+        let file = std::path::Path::new(&self.path).is_file() && self.query("PRAGMA database_list", &[]).is_ok_and(|l| l.iter().all(|r| matches!(r.get("name").and_then(SqlValue::as_str), Some("main" | "temp"))));
+        file.then(|| Self::open_sqlite(&self.path, false).ok()).flatten()
+    }
+
+    /// Whether a transaction is open that `transaction` didn't begin: somebody ran a `BEGIN`.
+    pub(crate) fn is_left_open(&self) -> bool {
+        #[cfg(feature = "sqlite")]
+        return self.lock().is_ok_and(|g| g.tx_depth == 0 && unsafe { ffi::sqlite3_get_autocommit(g.raw) } == 0);
+        #[cfg(not(feature = "sqlite"))]
+        false
+    }
+
     pub fn add_write_hook(&self, hook: WriteHook) {
-        self.inner.lock().unwrap().write_hooks.push(hook);
+        self.inner.lock().held().write_hooks.push(hook);
     }
 
     pub fn query_log(&self) -> Vec<QueryLogEntry> {
-        self.inner.lock().unwrap().query_log.clone()
+        self.inner.lock().held().query_log.clone()
     }
 
     pub fn clear_query_log(&self) {
-        self.inner.lock().unwrap().query_log.clear();
+        self.inner.lock().held().query_log.clear();
     }
 
     /// Executes one or more SQL statements without parameters (DDL / migrations / scripts).
@@ -494,7 +510,8 @@ impl Connection {
             }
         };
         if in_transaction() && !was_open {
-            query_locked(raw, "ROLLBACK", &[])?;
+            // (when it fails too, what went wrong before is still what to say)
+            let _ = query_locked(raw, "ROLLBACK", &[]);
             told.clear();
             result = Err(match result {
                 Ok(_) => "The transaction was still open at the end, so it was rolled back: write its COMMIT too".to_string(),
@@ -653,7 +670,7 @@ impl Connection {
     /// Leaves a transaction; after the outermost, other threads may go on. What to do when it was committed: the write hooks
     /// with their tables, and what waited for it.
     fn end_transaction(&self, depth: usize, committed: bool) -> (Vec<WriteHook>, Vec<String>, Vec<AfterCommit>) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.lock().held();
         g.tx_depth = depth;
         if committed {
             // (from here on it goes with the transaction around it)
@@ -725,10 +742,17 @@ fn record_log(guard: &mut InnerDb, sql: &str, params: &[SqlValue], duration_ms: 
         SqlValue::Blob(b) => Json::from(format!("({} bytes)", b.len())),
         v => v.to_json(),
     };
-    let entry = QueryLogEntry { sql: sql.to_string(), bindings: params.iter().map(shown).collect(), duration_ms, row_count, at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) };
+    // (of a longer one Studio shows the start, and only that one: 100,000 characters)
+    let mut end = sql.len().min(400_001);
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    let entry = QueryLogEntry { sql: sql[..end].to_string(), bindings: params.iter().map(shown).collect(), duration_ms, row_count, at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) };
     WATCHED.with(|w| {
-        if let Some(list) = w.borrow_mut().as_mut().filter(|l| l.len() < 200) {
-            list.push(entry.clone());
+        if let Some(list) = w.borrow_mut().as_mut() {
+            // (the others are only counted)
+            let shown = list.len() < crate::dev::profiler::MAX_QUERIES;
+            list.push(if shown { entry.clone() } else { QueryLogEntry { sql: String::new(), bindings: Vec::new(), ..entry.clone() } });
         }
     });
     guard.query_log.push(entry);
@@ -996,7 +1020,7 @@ mod tests {
         let fired = Arc::new(Mutex::new(Vec::<String>::new()));
         let f_clone = Arc::clone(&fired);
         db.add_write_hook(Arc::new(move |tbl| {
-            f_clone.lock().unwrap().push(tbl.to_string());
+            f_clone.lock().held().push(tbl.to_string());
         }));
 
         // Rolled back transaction must NOT fire hooks
@@ -1006,7 +1030,7 @@ mod tests {
         });
         assert!(res.is_err());
         assert_eq!(db.scalar_int("SELECT COUNT(*) FROM items", &[]).unwrap(), 0);
-        assert!(fired.lock().unwrap().is_empty());
+        assert!(fired.lock().held().is_empty());
 
         // Committed nested savepoint transaction fires hook once on outermost COMMIT
         db.transaction(true, |c| {
@@ -1019,7 +1043,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(db.scalar_int("SELECT COUNT(*) FROM items", &[]).unwrap(), 1);
-        assert_eq!(*fired.lock().unwrap(), vec!["items".to_string()]);
+        assert_eq!(*fired.lock().held(), vec!["items".to_string()]);
     }
 
     /// Studio's SQL runner: rows with their columns as written, and nothing that changes the database.
@@ -1049,13 +1073,13 @@ mod tests {
         let db = Connection::open_memory().unwrap();
         let told = Arc::new(Mutex::new(Vec::new()));
         let t = told.clone();
-        db.add_write_hook(Arc::new(move |table| t.lock().unwrap().push(table.to_string())));
+        db.add_write_hook(Arc::new(move |table| t.lock().held().push(table.to_string())));
         let count = || db.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap();
         // The number is that of the rows changed, also when the last statement changes none
         assert_eq!(db.run_script("CREATE TABLE t (n INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);\n -- ü; more\n INSERT INTO t VALUES (3); /* é */ CREATE TABLE u (a); UPDATE t SET n = 9 WHERE n = 8;\n-- end"), Ok(3));
         assert_eq!((count(), db.list_tables().unwrap()), (3, vec!["t".to_string(), "u".to_string()]));
         assert_eq!((db.run_script("CREATE TABLE v (a)"), db.run_script("SELECT 1; SELECT 2")), (Ok(0), Ok(0)));
-        assert_eq!(*told.lock().unwrap(), ["t", "t"]);
+        assert_eq!(*told.lock().held(), ["t", "t"]);
 
         // It stops at the first that fails, and says which one
         let e = db.run_script("INSERT INTO t VALUES (4); INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)").unwrap_err();
@@ -1069,14 +1093,14 @@ mod tests {
 
         // A transaction ends with the script
         assert_eq!((db.run_script("BEGIN; DELETE FROM t WHERE n = 1; COMMIT"), count()), (Ok(1), 3));
-        told.lock().unwrap().clear();
+        told.lock().held().clear();
         for open in ["BEGIN", "BEGIN; DELETE FROM t", "SAVEPOINT a; DELETE FROM t", "BEGIN; DELETE FROM t; DELETE FROM nowhere"] {
             let e = db.run_script(open).unwrap_err();
             assert!(e.contains("rolled back"), "{open}: {e}");
             assert_eq!(count(), 3, "{open}");
             db.transaction(true, |c| c.execute("UPDATE u SET a = 1", &[])).unwrap_or_else(|e| panic!("after {open}: {e}"));
         }
-        assert_eq!(*told.lock().unwrap(), ["u"; 4], "nobody is told of what was rolled back");
+        assert_eq!(*told.lock().held(), ["u"; 4], "nobody is told of what was rolled back");
         // (but one that the app itself had open is the app's)
         db.exec("BEGIN").unwrap();
         assert_eq!(db.run_script("DELETE FROM t"), Ok(3));
@@ -1116,7 +1140,7 @@ mod tests {
             c.after_commit(move || {
                 // (from another thread: it sees only what is committed)
                 let n = std::thread::spawn(move || c2.scalar_int("SELECT COUNT(*) FROM t", &[]).unwrap()).join().unwrap();
-                said.lock().unwrap().push((what, n));
+                said.lock().held().push((what, n));
             })
             .unwrap();
         };
@@ -1130,7 +1154,7 @@ mod tests {
             });
             assert!(undone.is_err());
             c.transaction(false, |c| Ok(say(c, "inner")))?;
-            assert_eq!(said.lock().unwrap().len(), 1);
+            assert_eq!(said.lock().held().len(), 1);
             Ok(())
         })
         .unwrap();
@@ -1141,6 +1165,6 @@ mod tests {
         assert!(gone.is_err());
         db.after_commit(|| panic!("in after_commit")).unwrap();
         db.transaction(true, |_| Ok(())).unwrap();
-        assert_eq!(*said.lock().unwrap(), [("at once", 0), ("outer", 1), ("inner", 1)]);
+        assert_eq!(*said.lock().held(), [("at once", 0), ("outer", 1), ("inner", 1)]);
     }
 }

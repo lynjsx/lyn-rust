@@ -81,7 +81,7 @@ db/rows = {
 db/query = {type: "select", rows: [{<column>: any}], count: number, durationMs: number}
          | {type: "statement", affected: number, durationMs: number}
 migrations = {
-  connected: bool, directory?: string,
+  connected: bool, directory?: string, runnable?: bool,
   migrations: [{migration: string, status: "ran"|"pending", batch: number|null, ran_at: string|null}]
 }
 migrations/run = {
@@ -171,7 +171,77 @@ ui/export = {
   }
 }
 ui/install = {ok: true, path: string, namespace: string}
-diagnostics = {files: number, problems: [{message: string, file: string, line: number, column: number}]}
+diagnostics = {
+  files: number, checked?: [{file: string, errors: number, warnings: number}],
+  problems: [{message: string, file: string, line: number, column: number, severity?: "error"|"warning"}]
+}
+
+live = {
+  transport: string, scope: "process"|"shared", history: "all"|"latest", payloads: bool, error: string|null,
+  channels: [{name: string, pattern: bool, subscribers: number|null}],
+  events: null|[{
+    id: number|string, channel: string, event: string|null, payload: string|null, createdAt: number|null
+  }]
+}
+live/send = {ok: true, registered: bool}
+schedules = {
+  scope: "process"|"shared",
+  tasks: [{
+    id: number|string, name: string, description: string|null, expression: string, timezone: string|null,
+    problem: string|null, nextRun: number|null, running: bool|null,
+    lastRun: null|{startedAt: number, status: "ran"|"failed", durationMs: number|null, error: string|null}
+  }]
+}
+schedules/run = {
+  ok: bool, status: "ran"|"failed"|"skipped"|"running", durationMs: number|null, error: string|null
+}
+mail = {
+  scope: "process"|"shared",
+  messages: [{
+    id: number|string, sentAt: number, to: [string], recipients: number, subject: string, transport: string,
+    status: "sent"|"logged"|"failed", error: string|null
+  }]
+}
+mail/message = {
+  id: number|string, sentAt: number, from: string|null, replyTo: string|null, to: [string], cc: [string],
+  bcc: [string], recipients: number, subject: string, transport: string, status: "sent"|"logged"|"failed",
+  error: string|null, text: string|null, html: string|null, cut: bool,
+  headers: [{name: string, value: string}],
+  attachments: [{name: string, type: string|null, bytes: number|null}]
+}
+mail/clear = {ok: true}
+workflows = {
+  scope: "process"|"shared",
+  runs: [{
+    id: number|string, name: string, status: "running"|"sleeping"|"waiting"|"completed"|"failed",
+    step: string|null, wakeAt: number|null, attempts: number|null, error: string|null, createdAt: number|null,
+    updatedAt: number|null
+  }]
+}
+workflows/run = {
+  id: number|string, name: string, status: "running"|"sleeping"|"waiting"|"completed"|"failed",
+  step: string|null, wakeAt: number|null, attempts: number|null, error: string|null, createdAt: number|null,
+  updatedAt: number|null, input: string|null, ordered: bool, cut: bool,
+  steps: [{
+    name: string, kind: "step"|"sleep"|"event", status: "running"|"waiting"|"completed"|"failed",
+    attempts: number|null, durationMs: number|null, result: string|null, error: string|null
+  }]
+}
+traces = {
+  scope: "process"|"shared",
+  traces: [{
+    id: string, name: string, startedAt: number, durationMs: number, spans: number, errors: number, partial: bool
+  }]
+}
+traces/trace = {
+  id: string, name: string, startedAt: number, durationMs: number, partial: bool, cut: bool,
+  spans: [{
+    id: string, parentId: string|null, depth: number, name: string, kind: string, offsetMs: number,
+    durationMs: number, status: "ok"|"error", error: string|null, attributes: {<name>: any}
+  }]
+}
+traces/clear = {ok: true}
+db/connections = {default: string|null, connections: [{name: string, driver: string|null}]}
 
 schema = {
   ok: true, title: string, prefix: string, rpcPath: string, studioUrl: string|null, phpVersion?: string,
@@ -196,7 +266,7 @@ schema = {
     title: string, description: string, icon: string, order: number, ability: string|null,
     method: string, path: string|null, fn: string, placeholders: [string], hasUpload: bool, columns: [string],
     attributes: [string], source: string, confirm: string|null, danger: bool, autoLoad: bool, submitLabel: string,
-    discovery: "attribute"|"registered"|"convention",
+    discovery: "attribute"|"registered"|"convention"|"all",
     params: [{
       name: string, label: string, phpType?: string, valueType: string, input: string,
       source: "query"|"path"|"body"|"file"|"arg", required: bool, nullable: bool, default: any,

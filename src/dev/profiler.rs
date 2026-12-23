@@ -9,15 +9,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
+use super::placeholders;
 use super::redact::{is_secret, Secrets, MASK};
 use crate::db::QueryLogEntry;
 use crate::http::app::RequestProfile;
 use crate::http::request::parse_urlencoded;
 use crate::json::Json;
+use crate::sync::Held;
 
 const MAX_ENTRIES: usize = 80;
 const MAX_BODY: usize = 4096;
-const MAX_QUERIES: usize = 50;
+pub(crate) const MAX_QUERIES: usize = 50;
 const HEADERS: [&str; 6] = ["cookie", "set-cookie", "authorization", "x-csrf-token", "x-api-key", "proxy-authorization"];
 
 type Who = Arc<dyn Fn(&str) -> Json + Send + Sync>;
@@ -38,28 +40,28 @@ impl Profiler {
 
     /// The parameters of a server function, by which its arguments are looked at.
     pub fn know_function(&self, name: &str, params: &[&str]) {
-        self.params.write().unwrap().insert(name.into(), params.iter().map(|p| p.to_string()).collect());
+        self.params.write().held().insert(name.into(), params.iter().map(|p| p.to_string()).collect());
     }
 
     /// What Studio shows of a user, by their id: an object with `id`, `name` and `email`.
     pub fn know_users(&self, f: impl Fn(&str) -> Json + Send + Sync + 'static) {
-        *self.who.write().unwrap() = Some(Arc::new(f));
+        *self.who.write().held() = Some(Arc::new(f));
     }
 
     pub fn record(&self, r: RequestProfile) {
         let entry = self.entry(r);
-        let mut list = self.entries.lock().unwrap();
+        let mut list = self.entries.lock().held();
         list.push_front(entry);
         list.truncate(MAX_ENTRIES);
     }
 
     /// The requests as Studio's `profiler` gives them, the newest first.
     pub fn entries(&self) -> Vec<Json> {
-        self.entries.lock().unwrap().iter().cloned().collect()
+        self.entries.lock().held().iter().cloned().collect()
     }
 
     pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries.lock().held().clear();
     }
 
     fn entry(&self, r: RequestProfile) -> Json {
@@ -79,7 +81,7 @@ impl Profiler {
         // (Referer and Location have addresses)
         let headers = |list: &[(String, String)]| Json::from_pairs(list.iter().map(|(k, v)| (k.as_str(), if HEADERS.contains(&k.to_ascii_lowercase().as_str()) || is_secret(k) { text(MASK) } else { Json::from(secrets.redact(v)) })));
         let user = if r.user.is_empty() { Json::Null } else {
-            let who = self.who.read().unwrap().clone();
+            let who = self.who.read().held().clone();
             who.map_or_else(|| Json::from_pairs([("id", text(&r.user))]), |f| f(&r.user))
         };
         let of = |name: &str| r.response_headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map_or("", |h| h.1.as_str());
@@ -129,7 +131,7 @@ impl Profiler {
             }
             return;
         }
-        let known = call.get("fn").and_then(Json::as_str).and_then(|f| self.params.read().unwrap().get(f).cloned());
+        let known = call.get("fn").and_then(Json::as_str).and_then(|f| self.params.read().held().get(f).cloned());
         let Some(Json::Array(args)) = call.get_mut("args") else { return };
         for (i, v) in args.iter_mut().enumerate() {
             // (of a function that isn't there, nothing is kept that could be a secret)
@@ -237,14 +239,15 @@ fn preview(body: &[u8], size: usize, kind: &str, secrets: &Secrets) -> Json {
 }
 
 fn query_json(q: &QueryLogEntry, secrets: &Secrets) -> Json {
-    let columns = columns_of(&q.sql);
-    let bindings = q.bindings.iter().enumerate().map(|(i, v)| {
-        if columns.get(i).is_some_and(|c| is_secret(c)) || secrets.has(v) { Json::from(MASK) } else { sanitize(v, 0, secrets) }
+    let belongs = placeholders::belongs(&q.sql, q.bindings.len());
+    let bindings = q.bindings.iter().zip(&belongs).map(|(v, to)| {
+        // (of a column that can't be told, a text could be a secret)
+        if to.secret || to.unsure && matches!(v, Json::Str(_)) || secrets.has(v) { Json::from(MASK) } else { sanitize(v, 0, secrets) }
     });
     Json::from_pairs([
         // (an app has one database, and no name for it)
         ("connection", Json::from("default")),
-        ("sql", Json::from(secrets.forget(&q.sql))),
+        ("sql", Json::from(statement(&secrets.forget(&q.sql)))),
         ("bindings", Json::Array(bindings.collect())),
         ("rows", Json::from(q.row_count)),
         ("durationMs", Json::Float((q.duration_ms * 1000.0).round() / 1000.0)),
@@ -252,62 +255,12 @@ fn query_json(q: &QueryLogEntry, secrets: &Secrets) -> Json {
     ])
 }
 
-/// The column that each `?` of `sql` is compared with or goes into ("" when it can't be told), in their order.
-fn columns_of(sql: &str) -> Vec<String> {
-    // Without what is in quotes, where a ? is only a letter
-    let mut plain = String::with_capacity(sql.len());
-    let mut inside = false;
-    for c in sql.chars() {
-        if c == '\'' {
-            inside = !inside;
-            plain.push(c);
-        } else if !inside {
-            plain.push(c);
-        }
+fn statement(sql: &str) -> String {
+    const MOST: usize = 100_000;
+    match sql.char_indices().nth(MOST) {
+        None => sql.into(),
+        Some((at, _)) => format!("{}… (cut at 100,000 characters)", &sql[..at]),
     }
-    let upper = plain.to_ascii_uppercase();
-    let name = |s: &str| s.trim().trim_matches(['"', '`', '[', ']']).trim().to_string();
-    // INSERT INTO t (a, b) VALUES (?, ?), (?, ?)
-    let values = upper.trim_start().starts_with("INSERT").then(|| upper.find("VALUES")).flatten().filter(|v| plain[..*v].contains('('));
-    let into: Vec<String> = values.map_or(vec![], |v| plain[plain.find('(').unwrap_or(0) + 1..v].trim_end().trim_end_matches(')').split(',').map(name).collect());
-    let end = values.and_then(|v| ["ON CONFLICT", "ON DUPLICATE", "RETURNING"].iter().filter_map(|w| upper[v..].find(w)).min().map(|n| v + n)).unwrap_or(plain.len());
-    let mut out = Vec::new();
-    for (at, _) in plain.match_indices('?') {
-        let before = &plain[..at];
-        out.push(match values {
-            Some(v) if at > v && at < end => {
-                let row = &before[before[v..].rfind('(').map_or(v, |n| v + n)..];
-                into.get(row.matches('?').count()).cloned().unwrap_or_default()
-            }
-            _ => compared(before),
-        });
-    }
-    out
-}
-
-/// The name before `= ?`, `LIKE ?`, `IN (?, ?`...
-fn compared(before: &str) -> String {
-    let mut s = before.trim_end();
-    // (the others of a list)
-    while let Some(rest) = s.strip_suffix(',').map(str::trim_end).and_then(|r| r.strip_suffix('?')) {
-        s = rest.trim_end();
-    }
-    let upper = s.to_ascii_uppercase();
-    if let Some(rest) = upper.strip_suffix('(').map(str::trim_end).and_then(|r| r.strip_suffix("IN")) {
-        s = &s[..rest.len()];
-    } else if upper.ends_with("LIKE") {
-        s = &s[..s.len() - 4];
-    } else {
-        let cut = s.trim_end_matches(['=', '<', '>', '!']);
-        if cut.len() == s.len() {
-            return String::new();
-        }
-        s = cut;
-    }
-    let s = s.trim_end();
-    let s = s.strip_suffix("NOT").or(s.strip_suffix("not")).unwrap_or(s).trim_end().trim_end_matches(['"', '`', ']']);
-    let start = s.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + s[i..].chars().next().map_or(1, char::len_utf8));
-    s[start..].to_string()
 }
 
 fn hundredths(n: f64) -> f64 {
@@ -513,6 +466,36 @@ mod tests {
     }
 
     #[test]
+    fn values_go_by_their_columns() {
+        let shown = |sql: &str, bindings: Vec<Json>| {
+            let q = QueryLogEntry { sql: sql.into(), bindings, duration_ms: 0.0, row_count: 0, at: 0.0 };
+            query_json(&q, &Secrets::default())
+        };
+        let text = |t: &str| Json::from(t);
+        // One secret column and a plain one; a number isn't a secret when nothing says so
+        for (sql, first, second) in [
+            ("UPDATE users SET token = ? WHERE name = ?", MASK, "b"),
+            ("INSERT INTO t (name, password) VALUES (?2, ?1)", MASK, "b"),
+            ("SELECT * FROM t WHERE data->>'token' = ? AND name = ?", MASK, "b"),
+            ("SELECT * FROM t WHERE (name, a) = (?, ?)", "a", "b"),
+            ("INSERT INTO t VALUES (?, ?)", MASK, MASK),
+            ("SELECT * FROM t WHERE name = ? AND 'open = ?", MASK, MASK),
+        ] {
+            let got = shown(sql, vec![text("a"), text("b")]);
+            assert_eq!(got["bindings"], Json::from(vec![first, second]), "{sql}");
+        }
+        assert_eq!(shown("INSERT INTO t VALUES (?)", vec![Json::Int(7)])["bindings"][0], Json::Int(7));
+        // The statement: 100,000 characters of it
+        let long = |n: usize| shown(&"é".repeat(n), vec![])["sql"].as_str().unwrap().to_string();
+        assert_eq!(long(100_000).chars().count(), 100_000);
+        assert_eq!(long(100_001), format!("{}… (cut at 100,000 characters)", "é".repeat(100_000)));
+        // A long secret that is kept without its end
+        let mut secrets = Secrets::default();
+        secrets.remember(&Json::from("x".repeat(3000)));
+        assert!(secrets.has(&Json::from(format!("{}…", "x".repeat(1000)))) && !secrets.has(&Json::from(format!("{}…", "y".repeat(1000)))) && !secrets.has(&Json::from("xx…")));
+    }
+
+    #[test]
     fn keeps_the_last_ones_and_cuts_what_is_long() {
         let p = Profiler::new();
         for i in 0..100 {
@@ -523,7 +506,6 @@ mod tests {
         assert!(p.entries().is_empty());
         assert_eq!(sanitize(&Json::from("é".repeat(900)), 0, &Secrets::default()).as_str().unwrap().len(), 1024 + "…".len());
         assert_eq!(sanitize(&Json::from(vec![1; 200]), 0, &Secrets::default()).as_array().unwrap().len(), 101);
-        assert_eq!(columns_of("SELECT a FROM b WHERE c LIKE ? OR [d] <> ? OR e NOT IN (?, ?) LIMIT ?"), ["c", "d", "e", "e", ""]);
         assert_eq!(clock(0).len(), 8);
         assert!(clock(1_797_000_059).ends_with(":59") && cfg!(not(any(target_os = "macos", target_os = "linux"))) | (peak_memory() > 1 << 20));
     }

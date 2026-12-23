@@ -26,6 +26,7 @@ use crate::http::middleware::now_unix;
 use crate::http::outbound::{OutboundClient, OutboundRequest};
 use crate::http::security::percent_encode_segment;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const DEFAULT_REPO: &str = "lynjsx/rust-components";
 pub const DEFAULT_BRANCH: &str = "main";
@@ -175,7 +176,7 @@ impl RemoteRegistry {
             return Ok(Some(branch.to_ascii_lowercase()));
         }
         let key = format!("{}@{}", repo, branch);
-        if let Some((sha, at)) = self.commits.lock().unwrap().get(&key) {
+        if let Some((sha, at)) = self.commits.lock().held().get(&key) {
             if now_unix().saturating_sub(*at) < COMMIT_SECS {
                 return Ok(Some(sha.clone()));
             }
@@ -189,7 +190,7 @@ impl RemoteRegistry {
         let sha = Json::parse(&body).ok().filter(|_| status == 200).and_then(|j| j.get("sha").and_then(Json::as_str).map(str::to_ascii_lowercase)).filter(|s| is_commit(s));
         // (without it nobody could say later which code was installed)
         let sha = sha.ok_or_else(|| format!("Could not resolve {}@{} to a commit (HTTP {})", repo, branch, status))?;
-        self.commits.lock().unwrap().insert(key, (sha.clone(), now_unix()));
+        self.commits.lock().held().insert(key, (sha.clone(), now_unix()));
         Ok(Some(sha))
     }
 
@@ -301,7 +302,7 @@ fn read_lock(file: &Path) -> Result<Json, String> {
 /// Adds an entry to the lock file as it is now: another install may have added its own since this one began.
 fn record(file: &Path, key: String, entry: Json) -> Result<(), String> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME.lock().held();
     let mut lock = read_lock(file)?;
     if let Some(Json::Object(all)) = lock.get_mut("components") {
         all.retain(|(k, _)| *k != key);

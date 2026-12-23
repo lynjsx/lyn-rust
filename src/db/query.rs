@@ -970,9 +970,11 @@ impl Migrator {
 
     /// The migrations of the folder, with when each ran.
     pub fn states(&self, db: &Connection) -> Result<Vec<MigrationState>, String> {
-        Self::ensure_table(db)?;
+        // (asking makes no table: without one, none ran)
+        let there = !db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_lyn_migrations'", &[])?.is_empty();
+        let ran = if there { db.query("SELECT name, batch, ran_at FROM _lyn_migrations", &[])? } else { Vec::new() };
         let mut applied = BTreeMap::new();
-        for r in db.query("SELECT name, batch, ran_at FROM _lyn_migrations", &[])? {
+        for r in ran {
             if let (Some(SqlValue::Text(n)), Some(SqlValue::Int(b))) = (r.get("name"), r.get("batch")) {
                 applied.insert(n.clone(), (*b, r.get("ran_at").and_then(SqlValue::as_i64)));
             }

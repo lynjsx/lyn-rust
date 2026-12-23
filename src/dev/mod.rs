@@ -16,14 +16,20 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::security::is_dev_request_allowed;
 use crate::json::Json;
+use crate::sync::Held;
 
 mod demo;
+pub(crate) mod activity;
+pub(crate) mod lock;
+pub(crate) mod mask;
+mod placeholders;
 pub mod people;
 pub mod port;
 pub mod profiler;
 mod redact;
 pub mod sqlguard;
 pub mod studio;
+pub(crate) mod taskruns;
 
 pub use people::{People, Person};
 pub use profiler::Profiler;
@@ -52,8 +58,8 @@ impl HmrHub {
 
     pub fn current_hash(&self) -> (u64, String) {
         let now_hash = compute_dir_hash(&self.watch_dir);
-        let mut lh = self.last_hash.lock().unwrap();
-        let mut ver = self.version.lock().unwrap();
+        let mut lh = self.last_hash.lock().held();
+        let mut ver = self.version.lock().held();
         if *lh != now_hash {
             *lh = now_hash.clone();
             *ver += 1;

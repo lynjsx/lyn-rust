@@ -56,7 +56,9 @@ impl Secrets {
     /// Whether this is one of the values, or a password's hash.
     pub fn has(&self, v: &Json) -> bool {
         let text = if matches!(v, Json::Array(_) | Json::Object(_)) { String::new() } else { v.to_string_value() };
-        is_hash(&text) || self.0.contains(&text)
+        // (what a statement was given is kept without its end when it is long)
+        let start = text.strip_suffix('…').filter(|t| t.len() >= 1000);
+        is_hash(&text) || self.0.contains(&text) || start.is_some_and(|t| self.0.iter().any(|s| s.starts_with(t)))
     }
 
     /// `text` without the values, as they are or as an address, JSON or HTML has them. (Not those so short that they are in
@@ -80,7 +82,7 @@ impl Secrets {
 
     /// `text`, which nothing could read, without the values and without what stands after a secret name.
     pub fn redact(&self, text: &str) -> String {
-        redact(&self.forget(text))
+        super::mask::secrets(&redact(&self.forget(text)))
     }
 }
 
@@ -215,7 +217,7 @@ mod tests {
             ("email=a%40x.test&user%5Bpassword%5D=hunter2&page=2", "email=a%40x.test&user%5Bpassword%5D=••••••••&page=2"),
             ("http://localhost/reset?token=hunter2#top", "http://localhost/reset?token=••••••••"),
             ("/next?access_token=hunter2", "/next?access_token=••••••••"),
-            ("connect to postgres://ann:hunter2@db.test:5432/x failed", "connect to postgres://ann:••••••••@db.test:5432/x failed"),
+            ("connect to postgres://ann:hunter2@db.test:5432/x failed", "connect to postgres://••••••••@db.test:5432/x failed"),
             ("https://lyn.test:8443/a?b=c http://[::1]:80 http://a:", "https://lyn.test:8443/a?b=c http://[::1]:80 http://a:"),
             ("Authorization: Bearer hunter2\nx: y", "Authorization: ••••••••\nx: y"),
             ("password: hunter2, name: Ann", "password: ••••••••, name: Ann"),

@@ -19,6 +19,7 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::security::percent_encode_segment;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const MAX_LIVE_CHANNELS: usize = 32;
 const MAX_HISTORY: usize = 512;
@@ -82,29 +83,29 @@ impl LiveHub {
     /// queue's worker, services. An event that is published in a transaction counts when that is committed.
     pub fn use_database(&self, db: &Connection) -> Result<(), String> {
         db.exec("CREATE TABLE IF NOT EXISTS _lyn_live (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload TEXT NOT NULL)")?;
-        self.inner.write().unwrap().db = Some(db.clone());
+        self.inner.write().held().db = Some(db.clone());
         Ok(())
     }
 
     /// Whether there is a rule for any channel.
     pub fn has_channels(&self) -> bool {
-        !self.inner.read().unwrap().channel_guards.is_empty()
+        !self.inner.read().held().channel_guards.is_empty()
     }
 
     /// Whether other processes get the events too.
     pub fn is_shared(&self) -> bool {
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         g.db.is_some() || matches!(g.transport, LiveTransport::Redis(_))
     }
 
     /// Keeps the events in Redis, for all servers of the app that use it. Each is also sent to the Redis channel
     /// `lyn:live:<channel>`, for other programs to listen to.
     pub fn use_redis(&self, client: RedisClient) {
-        self.inner.write().unwrap().transport = LiveTransport::Redis(client);
+        self.inner.write().held().transport = LiveTransport::Redis(client);
     }
 
     pub fn use_mercure(&self, hub_url: impl Into<String>, jwt: impl Into<String>, outbound: OutboundClient) {
-        self.inner.write().unwrap().transport = LiveTransport::Mercure {
+        self.inner.write().held().transport = LiveTransport::Mercure {
             hub_url: hub_url.into(),
             jwt: jwt.into(),
             outbound,
@@ -119,7 +120,7 @@ impl LiveHub {
     ) {
         self.inner
             .write()
-            .unwrap()
+            .held()
             .channel_guards
             .push((pattern.into(), Arc::new(guard)));
     }
@@ -128,7 +129,7 @@ impl LiveHub {
     pub fn watch(&self, db: &Connection, table: impl Into<String>, channel: impl Into<String>) {
         let tbl = table.into();
         let ch = channel.into();
-        self.inner.write().unwrap().watched_tables.insert(tbl.clone(), ch.clone());
+        self.inner.write().held().watched_tables.insert(tbl.clone(), ch.clone());
         let hub = self.clone();
         db.add_write_hook(Arc::new(move |mutated| {
             if mutated.eq_ignore_ascii_case(&tbl) {
@@ -142,15 +143,24 @@ impl LiveHub {
 
     /// Says that something happened on a channel: the number of the event, or 0 if it could not be noted.
     pub fn publish(&self, channel: &str, payload: Json) -> u64 {
+        let (seq, problem) = self.send(channel, payload);
+        if let Some(e) = problem {
+            eprintln!("[lyn] nobody hears of the live event on '{}': {}", channel, crate::dev::mask::message(&e));
+        }
+        seq
+    }
+
+    /// The same, and what went wrong.
+    pub(crate) fn send(&self, channel: &str, payload: Json) -> (u64, Option<String>) {
         let (db, transport) = {
-            let g = self.inner.read().unwrap();
+            let g = self.inner.read().held();
             (g.db.clone(), g.transport.clone())
         };
         let noted = match (&transport, &db) {
             (LiveTransport::Redis(client), _) => to_redis(client, channel, &payload),
             (_, Some(db)) => to_database(db, channel, &payload),
             _ => {
-                let mut g = self.inner.write().unwrap();
+                let mut g = self.inner.write().held();
                 let seq = g.next_seq;
                 g.next_seq += 1;
                 if g.events.len() >= MAX_HISTORY {
@@ -160,10 +170,10 @@ impl LiveHub {
                 Ok(seq)
             }
         };
-        let seq = noted.unwrap_or_else(|e| {
-            eprintln!("[lyn] nobody hears of the live event on '{}': {}", channel, e);
-            0
-        });
+        let (seq, mut problem) = match noted {
+            Ok(n) => (n, None),
+            Err(e) => (0, Some(e)),
+        };
 
         match transport {
             LiveTransport::Local | LiveTransport::Redis(_) => {}
@@ -181,16 +191,56 @@ impl LiveHub {
                     .header("Authorization", format!("Bearer {}", jwt))
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(body.into_bytes());
-                let _ = outbound.send(&req);
+                let refused = match outbound.send(&req) {
+                    Ok(res) if (200..300).contains(&res.status) => None,
+                    Ok(res) => Some(format!("the Mercure hub answered with the status {}", res.status)),
+                    Err(e) => Some(format!("the Mercure hub: {}", e)),
+                };
+                problem = problem.or(refused);
             }
         }
-        seq
+        (seq, problem)
+    }
+
+    /// What Studio shows of it: the newest events, and the channels.
+    pub(crate) fn listing(&self) -> Listing {
+        let (db, transport, mut channels) = {
+            let g = self.inner.read().held();
+            let names: Vec<String> = g.channel_guards.iter().map(|c| c.0.clone()).collect();
+            (g.db.clone(), g.transport.clone(), names)
+        };
+        let (transport, shared, found) = match (&transport, &db) {
+            (LiveTransport::Redis(c), _) => ("redis", true, newest_in_redis(c)),
+            (LiveTransport::Mercure { .. }, Some(db)) => ("mercure", true, newest_in_database(db)),
+            (_, Some(db)) => ("database", true, newest_in_database(db)),
+            (t, None) => {
+                let g = self.inner.read().held();
+                let events = g.events.iter().rev().take(EVENTS_SHOWN).map(|e| (e.seq as i64, e.channel.clone(), e.payload.to_json_string())).collect();
+                (if matches!(t, LiveTransport::Local) { "memory" } else { "mercure" }, false, Ok((events, g.events.iter().rev().map(|e| e.channel.clone()).collect())))
+            }
+        };
+        let (events, error) = match found {
+            Ok((events, more)) => {
+                channels.extend(more);
+                (Some(events), None)
+            }
+            Err(e) => (None, Some(e)),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        channels.retain(|c| seen.insert(c.clone()));
+        channels.truncate(CHANNELS_SHOWN);
+        Listing { transport, shared, error, channels, events }
+    }
+
+    /// Whether a rule says who may follow this channel.
+    pub(crate) fn is_registered(&self, channel: &str) -> bool {
+        self.inner.read().held().channel_guards.iter().any(|(pat, _)| pattern_matches(pat, channel))
     }
 
     /// The number of the newest event, and the events after `cursor`.
     fn after(&self, cursor: u64) -> Result<(u64, Vec<LiveEvent>), String> {
         let (db, redis) = {
-            let g = self.inner.read().unwrap();
+            let g = self.inner.read().held();
             let redis = if let LiveTransport::Redis(c) = &g.transport { Some(c.clone()) } else { None };
             if g.db.is_none() && redis.is_none() {
                 return Ok((g.next_seq.saturating_sub(1), g.events.iter().filter(|e| e.seq > cursor).cloned().collect()));
@@ -223,7 +273,7 @@ impl LiveHub {
 
     /// Evaluates channel authorization (deny-by-default — H-19).
     pub fn authorize(&self, req: &Request, channel: &str) -> bool {
-        let guards = self.inner.read().unwrap().channel_guards.clone();
+        let guards = self.inner.read().held().channel_guards.clone();
         for (pat, guard) in guards {
             if pattern_matches(&pat, channel) {
                 return guard(req, channel);
@@ -234,7 +284,7 @@ impl LiveHub {
 
     pub fn stats_json(&self) -> Json {
         let (newest, events) = self.after(0).unwrap_or_default();
-        let g = self.inner.read().unwrap();
+        let g = self.inner.read().held();
         let mut obj = Json::object();
         obj.insert("cursor", Json::Int(newest as i64));
         obj.insert("bufferedEvents", Json::Int(events.len() as i64));
@@ -320,6 +370,58 @@ impl LiveHub {
     }
 }
 
+/// Whether a name stands for many channels.
+pub(crate) fn is_pattern(name: &str) -> bool {
+    name.ends_with('*')
+}
+
+const EVENTS_SHOWN: usize = 50;
+const CHANNELS_SHOWN: usize = 200;
+
+/// The number, channel and payload (as JSON) of each event, newest first.
+type Kept = Vec<(i64, String, String)>;
+
+pub(crate) struct Listing {
+    pub transport: &'static str,
+    pub shared: bool,
+    pub error: Option<String>,
+    pub channels: Vec<String>,
+    pub events: Option<Kept>,
+}
+
+/// The newest events, and the channels of all that are kept.
+fn newest_in_database(db: &Connection) -> Result<(Kept, Vec<String>), String> {
+    // (reading makes no table)
+    if db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_lyn_live'", &[])?.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let text = |r: &crate::db::Row, k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    // (a character is a byte or more, so that is enough to see whether it is too long to show)
+    let events = db.query("SELECT id, channel, substr(payload, 1, 8193) AS payload FROM _lyn_live ORDER BY id DESC LIMIT ?", &[(EVENTS_SHOWN as i64).into()])?;
+    let channels = db.query("SELECT channel FROM (SELECT id, channel FROM _lyn_live ORDER BY id DESC LIMIT 1000) GROUP BY channel ORDER BY MAX(id) DESC", &[])?;
+    Ok((
+        events.iter().map(|r| (r.get("id").and_then(|v| v.as_i64()).unwrap_or(0), text(r, "channel"), text(r, "payload"))).collect(),
+        channels.iter().map(|r| text(r, "channel")).collect(),
+    ))
+}
+
+fn newest_in_redis(c: &RedisClient) -> Result<(Kept, Vec<String>), String> {
+    let RedisReply::List(all) = c.call(&["ZREVRANGE", REDIS_EVENTS, "0", &(MAX_HISTORY - 1).to_string()])? else {
+        return Err("Redis: ZREVRANGE didn't answer with a list".into());
+    };
+    let (mut events, mut channels) = (Vec::new(), Vec::new());
+    for e in all.iter().filter_map(|e| if let RedisReply::Text(t) = e { event(t).map(|e| (e, t)) } else { None }) {
+        let (event, text) = e;
+        if events.len() < EVENTS_SHOWN {
+            // (its own text: in the channel's name the quotes of this would be escaped)
+            let payload = text.split_once(",\"payload\":").and_then(|(_, p)| p.trim_end().strip_suffix('}')).map_or_else(|| event.payload.to_json_string(), str::to_string);
+            events.push((event.seq as i64, event.channel.clone(), payload));
+        }
+        channels.push(event.channel);
+    }
+    Ok((events, channels))
+}
+
 const REDIS_SEQ: &str = "lyn:live:seq";
 const REDIS_EVENTS: &str = "lyn:live:events";
 
@@ -373,7 +475,7 @@ impl EventBus {
     pub fn on(&self, event: impl Into<String>, listener: impl Fn(&str, &Json) + Send + Sync + 'static) {
         self.listeners
             .write()
-            .unwrap()
+            .held()
             .entry(event.into())
             .or_default()
             .push(Arc::new(listener));
@@ -381,7 +483,7 @@ impl EventBus {
 
     pub fn emit(&self, event: &str, payload: &Json) {
         let list = {
-            let g = self.listeners.read().unwrap();
+            let g = self.listeners.read().held();
             let mut all = g.get(event).cloned().unwrap_or_default();
             if let Some(wild) = g.get("*") {
                 all.extend(wild.iter().cloned());

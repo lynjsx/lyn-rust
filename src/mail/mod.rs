@@ -19,6 +19,7 @@ use crate::http::security::{is_loopback_host, is_safe_header_value, percent_enco
 use crate::json::Json;
 use crate::net::{self, Stream};
 use crate::queue::{DispatchOptions, Queue};
+use crate::sync::Held;
 
 #[derive(Debug, Clone)]
 pub struct Attachment {
@@ -192,6 +193,12 @@ impl Message {
     }
 }
 
+/// The headers at the top of a message, besides those that the message says itself.
+fn own_headers(mime: &str) -> Vec<(String, String)> {
+    let top = mime.split("\r\n\r\n").next().unwrap_or("").replace("\r\n ", " ");
+    top.split("\r\n").filter_map(|l| l.split_once(": ")).filter(|(k, _)| !["From", "To", "Cc", "Reply-To", "Subject"].contains(k)).map(|(k, v)| (k.to_string(), v.trim().to_string())).collect()
+}
+
 fn multipart(kind: &str, boundary: &str, parts: &[String]) -> String {
     let mut out = format!("Content-Type: multipart/{};\r\n boundary=\"{}\"\r\n\r\n", kind, boundary);
     for p in parts {
@@ -229,9 +236,31 @@ fn address(text: &str) -> Option<(&str, &str)> {
 fn address_header(text: &str) -> String {
     match address(text) {
         None | Some(("", _)) => address(text).map_or(String::new(), |a| a.1.to_string()),
-        Some((name, at)) if name.is_ascii() => format!("\"{}\" <{}>", name.replace('\\', "\\\\").replace('"', "\\\""), at),
-        Some((name, at)) => format!("{} <{}>", words(name), at),
+        Some((name, at)) if name.is_ascii() => format!("{} <{}>", quoted(&unescaped(name)), at),
+        Some((name, at)) => format!("{} <{}>", words(&unescaped(name)), at),
     }
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A name without the backslashes that a quoted one has: `Ann \"A\" Lee`.
+fn unescaped(name: &str) -> String {
+    let (mut out, mut chars) = (String::with_capacity(name.len()), name.chars());
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+    }
+    out
+}
+
+/// Addresses in one text with commas between them: a name with a comma of its own is quoted.
+fn listed(all: &[String]) -> String {
+    let one = |t: &String| match address(t) {
+        Some((name, at)) if name.contains([',', ';', ':', '<', '>', '@', '(', ')', '[', ']', '\\', '"']) => format!("{} <{}>", quoted(&unescaped(name)), at),
+        _ => t.clone(),
+    };
+    all.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 /// Text for a header: letters outside ASCII in encoded words, which with the name of the header fit in a line.
@@ -402,8 +431,8 @@ impl Mailer {
                 }
             }
             MailApiProvider::Postmark => {
-                all.extend([("From", text(&msg.from)), ("To", Json::from(msg.to.join(", "))), ("Subject", text(&msg.subject))]);
-                all.extend([("Cc", &msg.cc), ("Bcc", &msg.bcc)].into_iter().filter(|l| !l.1.is_empty()).map(|(k, l)| (k, Json::from(l.join(", ")))));
+                all.extend([("From", text(&msg.from)), ("To", Json::from(listed(&msg.to))), ("Subject", text(&msg.subject))]);
+                all.extend([("Cc", &msg.cc), ("Bcc", &msg.bcc)].into_iter().filter(|l| !l.1.is_empty()).map(|(k, l)| (k, Json::from(listed(l)))));
                 all.extend([("ReplyTo", &msg.reply_to), ("HtmlBody", &msg.html), ("TextBody", &msg.text)].into_iter().filter_map(|(k, v)| Some((k, text(v.as_ref()?)))));
                 if !msg.attachments.is_empty() {
                     let files = msg.attachments.iter().map(|a| {
@@ -439,9 +468,30 @@ impl Mailer {
 
     pub fn send(&self, msg: &Message) -> Result<(), String> {
         msg.validate()?;
+        let at = std::time::SystemTime::now();
+        let mut headers = Vec::new();
+        let done = self.hand_over(msg, &mut headers);
+        let name = match &self.transport {
+            MailTransport::Array(_) => return done, // (a test's)
+            MailTransport::Log(_) => "log",
+            MailTransport::Smtp { .. } => "smtp",
+            MailTransport::HttpApi { provider: MailApiProvider::Resend, .. } => "resend",
+            MailTransport::HttpApi { provider: MailApiProvider::Postmark, .. } => "postmark",
+            MailTransport::HttpApi { provider: MailApiProvider::Mailgun, .. } => "mailgun",
+        };
+        // (for Studio, in development: it changes nothing here)
+        if let Some(store) = crate::dev::activity::keeping() {
+            let status = if done.is_err() { "failed" } else if name == "log" { "logged" } else { "sent" };
+            store.add_mail(msg, name, status, at, done.as_ref().err().map(String::as_str), &headers);
+        }
+        done
+    }
+
+    /// Gives a message to the transport. `headers`: those of the message as it goes out, where it is made here.
+    fn hand_over(&self, msg: &Message, headers: &mut Vec<(String, String)>) -> Result<(), String> {
         match &self.transport {
             MailTransport::Array(store) => {
-                store.lock().unwrap().push(msg.clone());
+                store.lock().held().push(msg.clone());
                 Ok(())
             }
             MailTransport::Log(path) => {
@@ -454,12 +504,12 @@ impl Mailer {
                         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                     }
                 }
-                let mime = msg.to_mime()?;
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .map_err(|e| e.to_string())?;
+                let mime = msg.to_mime().inspect(|m| *headers = own_headers(m))?;
+                let mut how = OpenOptions::new();
+                how.create(true).append(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+                let mut f = how.open(path).map_err(|e| e.to_string())?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -478,7 +528,7 @@ impl Mailer {
                     (Some(u), p) => Some((u, p.unwrap_or(""))),
                     _ => None,
                 };
-                send_smtp(host, *port, login, *require_tls, msg)
+                send_smtp(host, *port, login, *require_tls, msg, headers)
             }
             MailTransport::HttpApi {
                 provider,
@@ -523,8 +573,8 @@ const SMTP_CONNECT: Duration = Duration::from_secs(10);
 /// (a server may look at a whole message before it takes it)
 const SMTP_WAIT: Duration = Duration::from_secs(60);
 
-fn send_smtp(host: &str, port: u16, login: Option<(&str, &str)>, require_tls: bool, msg: &Message) -> Result<(), String> {
-    let data = smtp_data_section(&msg.to_mime()?);
+fn send_smtp(host: &str, port: u16, login: Option<(&str, &str)>, require_tls: bool, msg: &Message, headers: &mut Vec<(String, String)>) -> Result<(), String> {
+    let data = smtp_data_section(&msg.to_mime().inspect(|m| *headers = own_headers(m))?);
     let (host, from_the_start) = match host.strip_prefix("smtps://") {
         Some(h) => (h, true),
         None => (host, port == 465),

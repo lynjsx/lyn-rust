@@ -8,6 +8,7 @@ use super::CrudOptions;
 use crate::compiler::LynConfig;
 use crate::config::Env;
 use crate::db::{Connection, Migrator};
+use crate::sync::Held;
 
 /// What was written.
 #[derive(Debug, Clone, Default)]
@@ -263,7 +264,7 @@ fn snake(name: &str) -> String {
 pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOptions) -> Result<Crud, String> {
     // (two clicks at once: the second one finds what the first one made)
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME.lock().held();
     let force = options.force;
     let lyn = crate::native::settings::load_or_say(dir)?;
     // A table that is there is the one to use, whatever it is called

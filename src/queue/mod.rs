@@ -16,6 +16,7 @@ use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::json::Json;
 use crate::live::LiveHub;
+use crate::sync::Held;
 
 #[derive(Debug, Clone)]
 pub struct JobRecord {
@@ -213,7 +214,7 @@ impl Queue {
     }
 
     pub fn attach_live(&self, live: LiveHub) {
-        *self.inner.live.write().unwrap() = Some(live);
+        *self.inner.live.write().held() = Some(live);
     }
 
     pub fn register(
@@ -221,11 +222,11 @@ impl Queue {
         job_name: impl Into<String>,
         handler: impl Fn(&JobContext, &Json) -> Result<Json, String> + Send + Sync + 'static,
     ) {
-        self.inner.handlers.write().unwrap().insert(job_name.into(), Arc::new(handler));
+        self.inner.handlers.write().held().insert(job_name.into(), Arc::new(handler));
     }
 
     fn jobs(&self) -> std::sync::MutexGuard<'_, Memory> {
-        self.inner.memory.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.memory.lock().held()
     }
 
     /// The jobs that `end` of a query on `_lyn_jobs` selects.
@@ -298,7 +299,7 @@ impl Queue {
         let mut processed = 0usize;
         while processed < max_jobs {
             let Some(job) = &self.claim_next(queue_name) else { break };
-            let handler = self.inner.handlers.read().unwrap().get(&job.name).cloned();
+            let handler = self.inner.handlers.read().held().get(&job.name).cloned();
             let ctx = JobContext { job_id: job.id, queue: self.clone() };
             let result = match handler {
                 None => Err(format!("No handler registered for job '{}'", job.name)),
@@ -429,7 +430,7 @@ impl Queue {
 
     /// Tells the pages that follow the job.
     fn tell(&self, id: i64) {
-        let live = self.inner.live.read().unwrap().clone();
+        let live = self.inner.live.read().held().clone();
         if let (Some(hub), Some(p)) = (live, self.job_progress(id)) {
             hub.publish(&format!("job.{}", id), p);
         }
@@ -553,6 +554,11 @@ impl Queue {
         }
     }
 
+    /// Why its jobs can't be reached now, if they can't. (The other questions answer with nothing then, and say it in the log.)
+    pub(crate) fn check(&self) -> Result<(), String> {
+        self.inner.db.as_ref().map_or(Ok(()), |db| db.query("SELECT 1 FROM _lyn_jobs LIMIT 1", &[]).map(drop))
+    }
+
     pub fn stats_json(&self) -> Json {
         let now = now_unix();
         let name = |status: &str, later: bool| if status == "pending" && later { "delayed" } else { status }.to_string();
@@ -664,7 +670,7 @@ mod tests {
         for q in [&app, &worker] {
             let ran = ran.clone();
             q.register("count", move |ctx, _| {
-                ran.lock().unwrap().push(ctx.job_id);
+                ran.lock().held().push(ctx.job_id);
                 Ok(Json::Null)
             });
         }
@@ -676,7 +682,7 @@ mod tests {
             let b = s.spawn(|| worker.work("default", 100));
             (a.join().unwrap(), b.join().unwrap())
         });
-        let mut ids = ran.lock().unwrap().clone();
+        let mut ids = ran.lock().held().clone();
         ids.sort();
         assert_eq!((a + b, ids), (40, (1..=40).collect()));
         assert_eq!(app.stats_json()["completed"].as_i64(), Some(40));

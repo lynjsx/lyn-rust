@@ -16,15 +16,16 @@ pub(crate) const FORBIDDEN_HTML: &str = include_str!("ui/admin-forbidden.html");
 const ADMIN_DOCS: &str = include_str!("admin-docs.json");
 
 /// Every section of Studio (tab.section); the page hides those a port leaves out.
-pub const STUDIO_FEATURES: [&str; 24] = [
+pub const STUDIO_FEATURES: [&str; 28] = [
     "overview.summary", "overview.env", "overview.cache",
     "routes.pages", "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
     "graph",
     "auth.impersonation", "auth.matrix", "auth.global", "auth.builtin",
     "db.tables", "db.sql", "db.migrations", "db.queue",
     "ui.catalog", "ui.remote", "ui.crud", "ui.export", "ui.install",
+    "activity.live", "activity.schedules", "activity.mail",
     "profiler",
-    "diagnostics",
+    "diagnostics", "diagnostics.files",
 ];
 
 /// Every feature of the Admin Console; the page hides the tabs of those a port leaves out.
@@ -131,6 +132,11 @@ pub fn studio_text() -> Json {
         ("dbNotConnected", "No database connected. Call <code>s.open_db()?</code> in app/boot.rs, or set <code>\"database\": \"database/app.sqlite\"</code> in lyn.json."),
         ("queueEmpty", "No active or delayed jobs in queue. Dispatch jobs with <code>queue.dispatch(\"send_email\", payload, lyn::queue::DispatchOptions::default())</code>."),
         ("queueProgressEmpty", "No tracked progress yet. Call <code>job.progress(40, \"Half way\", None)</code> inside a job handler."),
+        ("liveEmpty", "No channels. Pages may follow one after <code>s.live.channel(\"orders\", |req, _| req.user_id.is_some());</code> in app/boot.rs."),
+        ("liveEventsEmpty", "No events yet. The app sends one with <code>publish(\"orders\")</code>, and one with a value with <code>s.live.publish(\"orders\", json)</code>."),
+        ("schedulesEmpty", "No scheduled tasks. Add one with <code>s.schedule.daily_at(\"clean-up\", 3, 0, || clean_up());</code> in app/boot.rs."),
+        ("schedulesNote", "Due tasks run while <code>lynrs schedule:work</code> runs, or when cron calls <code>lynrs schedule:run</code> every minute. The dev server doesn't start them. Run now runs a task in a process of its own: only an app with a database (<code>s.open_db()</code>) keeps a task that mustn't overlap from running next to one of the scheduler's."),
+        ("mailEmpty", "No mail yet. Mail sent with <code>mailer.send(&amp;message)</code> shows here; queued mail does once <code>lynrs queue:work</code> has sent it."),
         ("crudAuthLabel", "Protect with <code>#[auth]</code>"),
         ("bundlePlaceholder", r#"{"schema":"lyn-ui/v1","name":"MyCard","source":"pub fn MyCard(title: &str) -> Node { ..."}"#),
     ])
@@ -221,7 +227,7 @@ mod tests {
     #[test]
     fn has_every_text_and_section_of_the_docs() {
         let has = |j: Json, keys: &[&str]| keys.iter().all(|k| j.get(k).and_then(Json::as_str).is_some_and(|s| !s.is_empty())) && j.as_object().unwrap().len() == keys.len();
-        assert!(has(studio_text(), &["envEmpty", "cacheEmpty", "servicesEmpty", "rpcPlaceholder", "middlewareEmpty", "accountsEmpty", "dbNotConnected", "queueEmpty", "queueProgressEmpty", "crudAuthLabel", "bundlePlaceholder"]));
+        assert!(has(studio_text(), &["envEmpty", "cacheEmpty", "servicesEmpty", "rpcPlaceholder", "middlewareEmpty", "accountsEmpty", "dbNotConnected", "queueEmpty", "queueProgressEmpty", "liveEmpty", "liveEventsEmpty", "schedulesEmpty", "schedulesNote", "mailEmpty", "crudAuthLabel", "bundlePlaceholder"]));
         assert!(has(admin_text(), &["emptyTitle", "emptyIntro", "emptyCode", "discoveryAttribute", "discoveryRegistered", "groupSnippet", "permissionAttr", "rbacDbWarn", "rbacNoPermissions"]));
         let docs = admin_docs();
         let ids: Vec<&str> = docs.as_array().unwrap().iter().filter_map(|s| s.get("id")?.as_str()).collect();
