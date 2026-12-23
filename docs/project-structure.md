@@ -170,7 +170,7 @@ Run `lynrs check` after the update. It finds the first three.
 - **Schedules.** A task whose time can't be read doesn't keep the app from starting: it never runs, and says why. `schedule.call(...)?` gives no error for it any more.
 - **Requests.** One that isn't there as a whole after 15 seconds (longer for a large body) gets a 408 or no answer. A body with `Transfer-Encoding` and `Content-Length`, or with a coding other than `chunked`, is refused.
 - **The Admin Console** is closed while the app's accounts can't be read (403, and 503 for its API). A rule of `s.admins(...)` that panics lets nobody in.
-- **Roles and permissions** that another process takes away are gone at the next request here. While they can't be read, nobody has any, and Access Control answers 503.
+- **Roles and permissions** that another process takes away are gone at the next request here. While they can't be read, nobody has any, and Access Control answers 503. `<meta name="lyn-permissions">` is only in pages whose browser code asks `is_allowed(...)`: JavaScript of your own that reads it needs an endpoint or a prop.
 - **A database file that was replaced** is opened again, with Lyn's tables and the migrations of `s.migrate()`: see [backups](database.md#backups). One that is gone is an error, no new empty file. After SQLite itself ended a transaction, the rest of it is an error too.
 - **Models.** `or_where` after `query()` doesn't bring soft-deleted rows back.
 - **Visitors.** Limits count an IPv6 network (`/64`) as one visitor. A visitor elsewhere reads that something went wrong, and no more, in development too: the details are for a browser on this computer, and in the terminal.

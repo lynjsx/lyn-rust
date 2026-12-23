@@ -135,6 +135,23 @@ thread_local! {
     static WATCHED: std::cell::RefCell<Option<Vec<QueryLogEntry>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(test, feature = "sqlite"))]
+thread_local! {
+    /// Every statement that this thread has given to SQLite, with those that are no question of the app
+    static ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) fn take_asked() -> Vec<String> {
+    ASKED.with(|a| std::mem::take(&mut *a.borrow_mut()))
+}
+
+/// Whether what this thread asks is kept, for Studio.
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) fn is_watched() -> bool {
+    WATCHED.with(|w| w.borrow().is_some())
+}
+
 pub(crate) fn watch_queries() {
     WATCHED.with(|w| *w.borrow_mut() = Some(Vec::new()));
 }
@@ -1132,6 +1149,8 @@ fn length(bytes: usize) -> Result<std::ffi::c_int, String> {
 fn run_locked(raw: *mut ffi::Sqlite3, sql: &CStr, params: &[SqlValue], read_only: bool, each: &mut dyn FnMut(&[String], Vec<SqlValue>)) -> Result<Option<usize>, String> {
     use std::ffi::{c_char, c_int, c_void};
 
+    #[cfg(test)]
+    ASKED.with(|a| a.borrow_mut().push(sql.to_string_lossy().into_owned()));
     let mut stmt: *mut ffi::Sqlite3Stmt = std::ptr::null_mut();
     let mut tail: *const c_char = std::ptr::null();
     // (-1: up to its zero byte. With a length, SQLite would copy all that is left of a script for each of its statements)

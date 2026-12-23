@@ -264,8 +264,8 @@ if db.scalar_int("SELECT COUNT(*) FROM lyn_roles WHERE slug = 'author'", &[])? =
 }
 ```
 
-In a component, `is_allowed("pages.edit")` asks for the visitor; it works in event handlers too. In an endpoint or a server function it is always `false`: use the attribute there. The
-visitor's permissions are in the page's source.
+In a component, `is_allowed("pages.edit")` asks for the visitor; it works in event handlers too. In an endpoint or a server function it is always `false`: use the attribute there. When a
+component's browser code asks, the visitor's permissions are in the page's source (`<meta name="lyn-permissions">`). A page that doesn't ask has no such list, and the roles aren't looked up for it.
 
 ## Rate limits
 

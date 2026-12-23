@@ -1,11 +1,12 @@
 //! What the Rust that `lynrs` writes for an app calls (`lyn::rt`), and what the app's own code has at hand without a
 //! `use` (`lyn::rt::prelude`).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::Location;
 use std::rc::Rc;
 
+use crate::auth::permissions::Permissions;
 use crate::core::{Attr, AttrValue, Node};
 use crate::http::{Request, Response, RpcError};
 use crate::json::Json;
@@ -767,10 +768,23 @@ pub(crate) struct Here {
     pub redirect: Option<String>,
     pub path: String,
     pub query: BTreeMap<String, String>,
-    pub grants: Vec<String>,
+    pub grants: Grants,
     pub slot: Option<Node>,
     pub given: Option<Rc<Given>>,
     pub live_from: Option<u64>,
+}
+
+/// What the visitor of a page may do. The roles are asked when something of the page wants to know, once for all of it.
+#[derive(Clone, Default)]
+pub(crate) struct Grants(Option<Rc<(Permissions, String, OnceCell<Vec<String>>)>>);
+
+impl Grants {
+    pub fn of(roles: &Permissions, user: Option<&str>) -> Grants {
+        Grants(user.map(|u| Rc::new((roles.clone(), u.to_string(), OnceCell::new()))))
+    }
+    pub fn list(&self) -> &[String] {
+        self.0.as_deref().map_or(&[], |(roles, user, known)| known.get_or_init(|| roles.effective_permissions(user)))
+    }
 }
 
 /// The contexts that the app's setup gives, for one request: each is asked once, so all components show the same.
@@ -889,7 +903,8 @@ query_float!(f32, f64);
 
 /// Whether the visitor has a permission ("tasks.edit").
 pub fn is_allowed(key: &str) -> bool {
-    HERE.with(|h| crate::auth::permissions::check_grants(&h.borrow().grants, key))
+    let grants = HERE.with(|h| h.borrow().grants.clone());
+    crate::auth::permissions::check_grants(grants.list(), key)
 }
 
 /// Where the layout has the page.

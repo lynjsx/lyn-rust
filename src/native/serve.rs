@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::auth::AuthManager;
-use super::{object, Comp, Given, Here, HERE, LIVE};
+use super::{object, Comp, Given, Grants, Here, HERE, LIVE};
 pub use crate::admin::AdminParam;
 use crate::admin::{AdminAnswer, AdminItem, AdminOptions, AdminPanel, ItemMore, PermissionSource};
 use crate::auth::Permissions;
@@ -548,7 +548,7 @@ fn rendered(req: &mut Request, production: bool, name: &str, render: Render) -> 
     Err(Response { status: r.status, ..error_page(req, production, &format!("{} failed", name), &message, at) })
 }
 
-fn begin(prefix: &'static str, req: &Request, grants: Vec<String>, slot: Option<Node>, given: Option<Rc<Given>>, live_from: Option<u64>) {
+fn begin(prefix: &'static str, req: &Request, grants: Grants, slot: Option<Node>, given: Option<Rc<Given>>, live_from: Option<u64>) {
     HERE.with(|h| *h.borrow_mut() = Here { prefix, path: req.path.clone(), query: req.query.clone(), grants, slot, given, live_from, ..Default::default() });
 }
 
@@ -560,8 +560,8 @@ fn page(sh: &Shared, req: &mut Request, render: Render, name: &str, status: u16,
     if let Some(e) = sh.build_error() {
         return build_failed(req, &e);
     }
-    let user = sh.user(req);
-    let grants = user.as_deref().map(|u| sh.perms.effective_permissions(u)).unwrap_or_default();
+    // (the app has said who asks before it looked for the page)
+    let grants = Grants::of(&sh.perms, req.user_id.as_deref());
     let given = Given::of(req);
     begin("i", req, grants.clone(), None, given.clone(), None);
     let body = rendered(req, sh.production, name, render);
@@ -647,7 +647,7 @@ fn script(js: &str) -> String {
 
 /// `outer`: what the layout of all pages needs; `inner`: each layout below it.
 #[allow(clippy::too_many_arguments)]
-fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, layouts: &[&str], grants: &[String], status: u16) -> Response {
+fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, layouts: &[&str], grants: &Grants, status: u16) -> Response {
     let mut flags = FeatureFlags::default();
     let mut helpers = BTreeSet::new();
     let layout_js = scripts_of(&outer.islands, &mut flags, &mut helpers);
@@ -658,6 +658,7 @@ fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, 
         }
     }
     let page_js = scripts_of(&below, &mut flags, &mut helpers);
+    let asks = helpers.contains("is_allowed");
     let body = tree.render();
     let mut scripts = String::new();
     if !layout_js.is_empty() || !page_js.is_empty() || sh.hot {
@@ -683,7 +684,10 @@ fn document(sh: &Shared, tree: Node, here: Here, inner: Vec<Here>, outer: Here, 
     let mut head = String::new();
     let mut meta = |name: &str, content: &str| head.push_str(&format!("<meta name=\"{}\" content=\"{}\">\n", name, escape_html(content)));
     meta("lyn-rpc", "/_lyn/rpc");
-    meta("lyn-permissions", &Json::Array(grants.iter().map(|g| Json::from(g.as_str())).collect()).to_json_string());
+    // Only the browser code of this page reads them
+    if asks {
+        meta("lyn-permissions", &Json::Array(grants.list().iter().map(|g| Json::from(g.as_str())).collect()).to_json_string());
+    }
     if sh.spa {
         meta("lyn-navigation", "spa");
         meta("lyn-version", runtime_version());
@@ -1449,6 +1453,95 @@ mod tests {
         let from = |peers: &[&'static str]| -> Vec<u16> { peers.iter().map(|p| ask(&app, (*p, &[("Host", "localhost:8080")]), "GET", "/limited", "").status).collect() };
         assert_eq!(from(&["192.0.2.1", "192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"]), [200, 200, 429, 200]);
         assert_eq!(from(&["2001:db8::1", "2001:db8::2", "2001:db8::ffff:1", "2001:db8:0:1::1"]), [200, 200, 429, 200]);
+    }
+
+    /// A visitor who is signed in asks for something that needs nothing of the database: in production, all that is asked is
+    /// who they are, as the app says it, and nothing is kept for Studio.
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn a_request_asks_only_what_it_needs() {
+        use crate::db::sqlite::{is_watched, take_asked};
+
+        const WHO: &str = "SELECT id FROM people WHERE cookie = ?";
+        const ROLES: &str = "PRAGMA data_version";
+        const fn comp(name: &'static str, helpers: &'static [&'static str]) -> crate::native::rt::Comp {
+            crate::native::rt::Comp { name, js: "window.__lyn;", helpers, features: 0, asks: &[], send: |_| {} }
+        }
+        static COUNTER: crate::native::rt::Comp = comp("Counter", &[]);
+        static BUTTON: crate::native::rt::Comp = comp("Button", &["is_allowed"]);
+        fn with(c: &'static crate::native::rt::Comp) -> Result<Node, Response> {
+            super::HERE.with(|h| h.borrow_mut().islands.push(c));
+            fine()
+        }
+        fn asking() -> Result<Node, Response> {
+            Ok(Node::Text([rt::is_allowed("tea.pour"), rt::is_allowed("tea.spill")].map(|b| b.to_string()).join(" ").into()))
+        }
+        static IDLE: Spec = Spec {
+            pages: &[
+                at("/plain", "Plain", |_| fine()),
+                Page { layouts: &[0], ..at("/within", "Within", |_| fine()) },
+                at("/counter", "CounterPage", |_| with(&COUNTER)),
+                at("/button", "ButtonPage", |_| with(&BUTTON)),
+                at("/asking", "Asking", |_| asking()),
+                Page { layouts: &[1], ..at("/both", "Both", |_| with(&BUTTON)) },
+                at("/watched", "Watched", |_| Ok(Node::Text(is_watched().to_string().into()))),
+            ],
+            endpoints: &[Endpoint { method: "GET", path: "/api/ping", name: "ping", file: "ui/api/x.lynrs", call: |_| Ok(Response::text(200, "pong")), guard: OPEN }],
+            rpcs: &[Rpc { name: "add", file: "ui/pages/index.lynrs", params: &[], call: |_, _| rt::reply_result(Ok::<i64, RpcError>(3)), service: "", guard: OPEN }],
+            layouts: &[
+                Layout { name: "Outer", file: "ui/pages/layout.lynrs", render: |_| Ok(rt::slot()) },
+                Layout { name: "Asks", file: "ui/pages/layout.lynrs", render: |_| asking() },
+            ],
+            not_found: None,
+            setup: Some(|s| {
+                let db = s.open_db()?;
+                db.exec("CREATE TABLE IF NOT EXISTS people (id TEXT, cookie TEXT); DELETE FROM people; INSERT INTO people VALUES ('7', 'ann')")?;
+                s.permissions.attach_db(db.clone())?;
+                if s.permissions.role_by_slug("waiter").is_none() {
+                    let waiter = s.permissions.create_role("Waiter", "waiter", "")?;
+                    s.permissions.set_role_permissions(waiter.id, vec!["tea.pour".into()])?;
+                    s.permissions.assign_role_to_user("7", waiter.id)?;
+                }
+                s.user(move |req| db.scalar_string(WHO, &[req.cookie("who")?.into()]).ok().flatten());
+                Ok(())
+            }),
+            ..SPEC
+        };
+
+        let dir = Temp::new("lyn idle");
+        std::fs::write(dir.join("lyn.json"), r#"{"database": "app.db"}"#).unwrap();
+        let app_as = |env: &str| {
+            std::fs::write(dir.join(".env"), format!("APP_KEY=0123456789abcdef0123456789abcdef\nAPP_ENV={env}\n")).unwrap();
+            build(&IDLE, &dir, false, None, "").unwrap().0
+        };
+        const ANN: Who = ("192.0.2.7", &[("Host", "shop.example"), ("Cookie", "who=ann")]);
+        const NOBODY: Who = ("192.0.2.7", &[("Host", "shop.example")]);
+        let asked = |app: &App, who: Who, path: &str| {
+            let get = || if path == "add" { ask(app, who, "POST", "/_lyn/rpc", r#"{"fn":"add"}"#) } else { ask(app, who, "GET", path, "") };
+            get(); // (the first one may make something that stays)
+            take_asked();
+            let r = get();
+            assert_eq!(r.status, 200, "{path}: {}", r.body_string());
+            (take_asked(), r.body_string())
+        };
+        let live = app_as("production");
+        for path in ["/plain", "/within", "/counter", "/api/ping", "add"] {
+            let (sent, body) = asked(&live, ANN, path);
+            assert_eq!(sent, [WHO], "{path}");
+            assert!(!body.contains("lyn-permissions"), "{path}: {body}");
+            assert_eq!(asked(&live, NOBODY, path).0, [""; 0], "{path}");
+        }
+        // Whatever of a page asks, the roles are looked at once
+        for (path, tells, says) in [("/button", true, "fine"), ("/asking", false, "true false"), ("/both", true, "true false")] {
+            let (sent, body) = asked(&live, ANN, path);
+            assert_eq!(sent, [WHO, ROLES], "{path}");
+            assert!(body.contains(says) && body.contains(r#"<meta name="lyn-permissions" content="[&quot;tea.pour&quot;]">"#) == tells, "{path}: {body}");
+            let (sent, body) = asked(&live, NOBODY, path);
+            assert!(sent.is_empty() && !body.contains("tea.pour") && body.contains(r#"<meta name="lyn-permissions" content="[]">"#) == tells, "{path}: {body}");
+        }
+        assert!(asked(&live, ANN, "/watched").1.contains("false"), "nobody reads what is kept");
+        drop(live);
+        assert!(asked(&app_as("development"), ANN, "/watched").1.contains("true"), "Studio shows it");
     }
 
     /// The plain page of a development server says where to look, and nothing of what went wrong.

@@ -97,6 +97,14 @@ fn guards_run() {
         assert!(page.contains("<h1>Team</h1>"));
         assert_eq!(page.contains("PAY"), there, "{who:?} {page}");
     }
+    // What the visitor may do is told to a page whose browser code asks, and to no other
+    for (who, list) in [(&[][..], "[]"), (&[bob], "[]"), (&[ann], "[&quot;notes.read&quot;]")] {
+        let page = s.ask("GET", "/m/asks", who, "").2;
+        assert!(page.contains(&format!("<meta name=\"lyn-permissions\" content=\"{list}\">")), "{who:?} {page}");
+        for path in ["/team", "/m/tabs"] {
+            assert!(!s.ask("GET", path, who, "").2.contains("lyn-permissions"), "{who:?} {path}");
+        }
+    }
     assert_eq!((s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0), (200, 200, 429));
 }
 

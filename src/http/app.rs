@@ -305,8 +305,11 @@ impl App {
     pub fn handle(&self, req: &mut Request) -> Response {
         let started = Instant::now();
         let path = req.path.clone();
-        crate::db::watch_queries();
+        // (in production nobody reads them, so nothing is kept)
         let watched = self.profiler_hook.read().held().is_some();
+        if watched {
+            crate::db::watch_queries();
+        }
         NOTES.with(|n| *n.borrow_mut() = watched.then(Notes::default));
         req.is_https = req.is_https_effective(&self.trusted_proxies);
         req.contexts = self.contexts.clone();
