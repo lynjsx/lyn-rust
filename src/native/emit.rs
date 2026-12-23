@@ -1735,6 +1735,10 @@ impl<'a> Emitter<'a> {
                 if n.starts_with(|c: char| c.is_ascii_digit()) { format!("{}[{}]", x, n) } else { format!("{}.{}", x, n) }
             }
             Kind::Index(x, i) => {
+                // The browser would make a map of the list, and its len() would be nothing
+                if matches!(self.sc.ty(x), Ty::List(_)) && self.sc.ty(i) == Ty::Str {
+                    self.err(i.span.start, "LYNRS012", "a list has numbers for its places, not a text key: a map (`BTreeMap<String, ...>`) has keys");
+                }
                 let x = self.place(x, d);
                 let i = self.js(i);
                 format!("{}[{}]", x, i)
