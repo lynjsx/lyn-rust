@@ -333,6 +333,10 @@ fn handle_connection(stream: &TcpStream, app: &App, read_to: Duration) {
         }
         match read_chunked_body(&mut reader, limit) {
             Ok(body) => req.body = body,
+            Err(408) => {
+                let _ = (&mut &*stream).write_all(&Response::text(408, "Request Timeout").to_http1_bytes());
+                return;
+            }
             Err(status) => return refuse(stream, status),
         }
     } else if let Some(cl_str) = req.header("content-length") {
@@ -396,10 +400,11 @@ fn head_line(reader: &mut impl BufRead, left: &mut usize) -> Option<String> {
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, u16> {
+    let late = |e: std::io::Error| if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) { 408u16 } else { 400 };
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut size_line).map_err(|_| 400u16)?;
+        reader.by_ref().take(MAX_CHUNK_LINE).read_line(&mut size_line).map_err(late)?;
         if !size_line.ends_with('\n') {
             return Err(400);
         }
@@ -421,10 +426,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
             return Err(413);
         }
         let mut chunk = vec![0u8; chunk_len];
-        reader.read_exact(&mut chunk).map_err(|_| 400u16)?;
+        reader.read_exact(&mut chunk).map_err(late)?;
         out.extend_from_slice(&chunk);
         let mut end = [0u8; 2];
-        if reader.read_exact(&mut end).is_err() || end != *b"\r\n" {
+        reader.read_exact(&mut end).map_err(late)?;
+        if end != *b"\r\n" {
             return Err(400);
         }
     }
@@ -613,6 +619,10 @@ mod tests {
         let head = "POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n";
         assert_eq!(slowly(head, "abc").0, "HTTP/1.1 408 Request Timeout", "it stops in the middle");
         assert!(["", "HTTP/1.1 408 Request Timeout"].contains(&slowly(head, "abcdefghij").0.as_str()), "each byte is in time, all of them aren't");
+        let chunked = head.replace("Content-Length: 10", "Transfer-Encoding: chunked");
+        for slow in ["", "5", "5\r\nab", "2\r\nab"] {
+            assert_eq!(slowly(&chunked, slow).0, "HTTP/1.1 408 Request Timeout", "{slow:?}");
+        }
         assert_eq!(slowly("POST /ok HT", "TP/1.1\r\n\r\n").0, "");
         assert_eq!(slowly(&head.replace("10", "2"), "ab").0, "HTTP/1.1 200 OK");
         // A long body has more time, by what came of it
