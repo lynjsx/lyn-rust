@@ -431,13 +431,13 @@ fn compile_own_file(file: &Path, dir: Option<&Path>, src: &str, args: &[String],
     let Some(i) = app.files.iter().position(|f| f.path == rel) else { return 1 };
     let names: Vec<&str> = app.files[i].funcs.iter().map(|f| f.name.as_str()).collect();
     let js: String = app.scripts.iter().filter(|s| names.contains(&s.0.as_str())).map(|s| s.1.as_str()).collect();
-    if let Some(to) = flag_value(args, "--out-rs") {
-        let _ = fs::write(to, &app.rust[i]);
-        let _ = writeln!(out, "Wrote compiled Rust -> {}", to);
-    }
-    if let Some(to) = flag_value(args, "--out-js") {
-        let _ = fs::write(to, &js);
-        let _ = writeln!(out, "Wrote compiled JS   -> {}", to);
+    for (flag, what, text) in [("--out-rs", "Rust", &app.rust[i]), ("--out-js", "JS  ", &js)] {
+        let Some(to) = flag_value(args, flag) else { continue };
+        if let Err(e) = fs::write(to, text) {
+            let _ = writeln!(out, "[lynrs] {}: {}", to, e);
+            return 1;
+        }
+        let _ = writeln!(out, "Wrote compiled {} -> {}", what, to);
     }
     if flag_value(args, "--out-rs").is_none() && flag_value(args, "--out-js").is_none() {
         let _ = writeln!(out, "=== Rust ===\n{}\n=== JavaScript ===\n{}", app.rust[i], if js.is_empty() { "(none: this file is static)" } else { &js });
