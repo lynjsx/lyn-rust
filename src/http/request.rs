@@ -504,4 +504,89 @@ mod tests {
         assert!(req.multipart_truncated);
         assert!(req.form.len() <= MAX_MULTIPART_PARTS);
     }
+
+    /// What an upload is follows from its bytes, and so does its name on the disk.
+    #[test]
+    fn what_a_file_is_and_where_it_goes() {
+        let kinds: [(&[u8], &str, &str); 11] = [
+            (b"\x89PNG\r\n\x1a\n", "image/png", "png"),
+            (b"\xff\xd8\xff\xe0", "image/jpeg", "jpg"),
+            (b"GIF89a..", "image/gif", "gif"),
+            (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp", "webp"),
+            (b"%PDF-1.7", "application/pdf", "pdf"),
+            (b"PK\x03\x04", "application/zip", "zip"),
+            (b"\x1f\x8b\x08", "application/gzip", "gz"),
+            ("Grüße 🫖\n".as_bytes(), "text/plain", "txt"),
+            (b"a\0b", "application/octet-stream", "bin"),
+            (b"\xff\xfe", "application/octet-stream", "bin"),
+            (b"", "application/octet-stream", "bin"),
+        ];
+        let temp = crate::temp::Temp::new("lyn_uploads");
+        for (bytes, mime, ext) in kinds {
+            let f = UploadedFile::fake("../x.php", bytes.to_vec());
+            assert_eq!((f.sniffed_mime.as_str(), f.safe_extension(), f.size(), f.original_name.as_str()), (mime, ext, bytes.len(), "x.php"));
+            let at = f.store(temp.join("in here")).unwrap();
+            assert_eq!(at, temp.join("in here").join(format!("{}.{}", &sha256_hex(bytes)[..24], ext)));
+            assert_eq!(fs::read(&at).unwrap(), bytes);
+        }
+        let f = UploadedFile::fake("list.csv", b"a,b".to_vec());
+        assert!(f.validate(3, &[]).is_ok() && f.validate(3, &["text/plain"]).is_ok());
+        assert_eq!(f.validate(2, &[]).unwrap_err(), "Upload 'list.csv' exceeds max size of 2 bytes");
+        assert_eq!(f.validate(3, &["image/png"]).unwrap_err(), "Upload MIME type 'text/plain' is not allowed");
+        assert_eq!(UploadedFile::safe_name(&"é".repeat(300)), "é".repeat(100), "cut between two characters");
+    }
+
+    #[test]
+    fn forms_and_files_of_a_body() {
+        let form = |kind: &str, body: String| {
+            let mut r = Request::new("POST", "/");
+            r.set_header("Content-Type", kind);
+            r.body = body.into_bytes();
+            r.parse_body_fields();
+            r
+        };
+        let r = form("application/x-www-form-urlencoded", "a=1&b=%C3%A9+x&c&=7&&d=%zz&e=1%3D2&a=3".into());
+        assert_eq!(r.form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("", "7"), ("a", "3"), ("b", "é x"), ("c", ""), ("d", "%zz"), ("e", "1=2")]);
+        let r = form("application/x-www-form-urlencoded", (0..1001).map(|i| format!("f{i}=1")).collect::<Vec<_>>().join("&"));
+        assert_eq!((r.form.len(), r.multipart_truncated), (MAX_MULTIPART_PARTS, true));
+
+        // Lines that end with a line feed alone, a boundary in quotes, a path of Windows, an empty line at the end of a file
+        let body = "--x y\nContent-Disposition: form-data; name=\"note\"\n\nGrüße\n--x y\nContent-Type: text/html\nContent-Disposition: form-data; name=\"f\"; filename=\"C:\\a\\é.txt\"\n\n<b>\r\n\n--x y\nX: y\n\nwithout a name\n--x y--\nafter";
+        let r = form("multipart/form-data; boundary=\"x y\"", body.into());
+        assert_eq!((r.form.len(), r.form["note"].as_str(), r.files.len(), r.multipart_truncated), (1, "Grüße", 1, false));
+        let f = &r.files[0];
+        assert_eq!((f.field_name.as_str(), f.original_name.as_str(), f.client_mime.as_str(), f.sniffed_mime.as_str(), f.bytes.as_slice()), ("f", "é.txt", "text/html", "text/plain", &b"<b>\r\n"[..]));
+        let file = "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\nx\r\n";
+        let r = form("multipart/form-data; BOUNDARY=B", file.repeat(101) + "--B--");
+        assert_eq!((r.files.len(), r.multipart_truncated), (MAX_MULTIPART_FILES, true));
+        // One that ends too soon has what came, and one that says no boundary nothing
+        assert_eq!((form("multipart/form-data; boundary=B", file.into()).files[0].bytes.as_slice(), form("multipart/form-data", file.into()).files.len()), (&b"x"[..], 0));
+    }
+
+    #[test]
+    fn who_sends_a_request() {
+        let mut r = Request::new("GET", "/tea?a=1");
+        r.params.insert("id".into(), "7".into());
+        r.remote_addr = "127.0.0.1".into();
+        assert_eq!((r.param("id"), r.param("a"), r.query_param("a"), r.is_loopback(), r.is_https_effective(&[])), (Some("7"), None, Some("1"), true, false));
+        r.set_header("X-Forwarded-Proto", "https");
+        assert_eq!((r.is_https_effective(&[]), r.is_https_effective(&["127.0.0.1".into()])), (false, true), "only a proxy that is trusted says so");
+        r.is_https = true;
+        assert!(r.is_https_effective(&[]));
+
+        let host = ("Host", "app.test:8080");
+        let of_another = |headers: &[(&str, &str)]| {
+            let mut r = Request::new("POST", "/");
+            for (k, v) in headers {
+                r.set_header(*k, *v);
+            }
+            r.is_cross_site()
+        };
+        for mine in [&[host][..], &[host, ("Origin", "http://APP.test:8080")], &[host, ("Sec-Fetch-Site", "same-origin")]] {
+            assert!(!of_another(mine), "{mine:?}");
+        }
+        for other in [("Origin", "https://evil.example"), ("Origin", "http://app.test"), ("Origin", "null"), ("Origin", "app.test:8080"), ("Sec-Fetch-Site", " Cross-Site ")] {
+            assert!(of_another(&[host, other]), "{other:?}");
+        }
+    }
 }

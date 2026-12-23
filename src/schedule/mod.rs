@@ -577,4 +577,18 @@ mod tests {
         until(-90_000); // (the same minute of another year)
         assert_eq!(b.run_due(&at(3)).len(), 1);
     }
+
+    /// A task that takes the table of locks away itself (it cleans up too much) ran all the same, and runs again.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_task_that_takes_its_own_lock_away() {
+        let db = Connection::open_memory().unwrap();
+        let s = Scheduler::new();
+        s.use_database(&db);
+        let d = db.clone();
+        s.call("clean up", "* * * * *", true, move || d.exec("DROP TABLE _lyn_locks")).unwrap();
+        for minute in 0..2 {
+            assert_eq!(s.run_due(&CronTime { minute, hour: 12, day: 1, month: 1, weekday: 1 }), [("clean up".to_string(), Ok(()))]);
+        }
+    }
 }

@@ -259,4 +259,23 @@ mod tests {
         let sent = Response::redirect("/a b?next=//x.test&t=\u{e9}", 302).unwrap();
         assert_eq!(sent.headers, [("Location".to_string(), "/a b?next=//x.test&t=\u{e9}".to_string())], "what was checked is what goes out");
     }
+
+    /// What would end a header, or a cookie's value, and begin another is refused.
+    #[test]
+    fn names_and_values_of_headers() {
+        let mut r = Response::json(200, &Json::Null);
+        for (name, value) in [("X Y", "1"), ("", "1"), ("X:Y", "1"), ("X", "a\r\nSet-Cookie: b=1"), ("X", "a\0"), ("X\r\nY", "1")] {
+            assert!(r.set_header(name, value).is_err() && r.append_header(name, value).is_err(), "{name:?} {value:?}");
+        }
+        r.set_header("X-Powered-By", "Lyn").unwrap();
+        let (usual, odd) = (CookieOptions::default(), |path: &str, site: &str| CookieOptions { path: path.into(), same_site: site.into(), ..Default::default() });
+        for (name, value, opts) in [("a b", "1", &usual), ("a;b", "1", &usual), ("a", "1; Path=/x", &usual), ("a", "1\n", &usual), ("a", "1", &odd("/\r\nX: 1", "Lax")), ("a", "1", &odd("/", "Lax\n"))] {
+            assert!(r.set_cookie(name, value, opts).is_err(), "{name:?} {value:?}");
+        }
+        assert_eq!(r.headers.len(), 1);
+        r.set_cookie("a", "1", &odd("/x", "")).unwrap().set_header("Connection", "keep-alive").unwrap().set_header("Content-Length", "4").unwrap();
+        r.remove_header("CONTENT-type");
+        assert_eq!(String::from_utf8(r.to_http1_bytes()).unwrap(), "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/x; HttpOnly\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nnull");
+        assert!(String::from_utf8(Response::new(308, "é").to_http1_bytes()).unwrap().starts_with("HTTP/1.1 308 Permanent Redirect\r\nContent-Length: 2\r\n"));
+    }
 }

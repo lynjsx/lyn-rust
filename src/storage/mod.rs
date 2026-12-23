@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::crypto::{base64url_encode, ct_eq, hex_encode, hmac_sha256, sha256_hex};
-use crate::http::middleware::now_unix;
+use crate::http::middleware::{in_secs, now_unix};
 use crate::http::outbound::{OutboundClient, OutboundRequest, OutboundResponse};
 use crate::http::security::{path_within_root, percent_encode_segment, require_secret};
 use crate::sync::Held;
@@ -140,7 +140,7 @@ impl LocalDisk {
             .ok_or_else(|| "LocalDisk signing_secret not configured".to_string())?;
         require_secret(secret)?;
         let clean = validate_storage_key(key)?;
-        let expires = now_unix() + ttl_secs;
+        let expires = in_secs(ttl_secs);
         let msg = format!("{}:GET:{}:{}", STORAGE_URL_PURPOSE, clean, expires);
         let sig = base64url_encode(&hmac_sha256(secret.as_bytes(), msg.as_bytes()));
         let encoded_key: String = clean
@@ -524,5 +524,47 @@ mod tests {
         assert_eq!(xml_texts("<a><Key>x&amp;lt;</Key><Key>y</Key></a>", "Key"), ["x&lt;", "y"]);
         let no = OutboundResponse { status: 403, headers: vec![], body: b"<Error><Code>AccessDenied</Code></Error>".to_vec() };
         assert_eq!(refused("GET", &no), "S3 GET failed with HTTP 403 (AccessDenied)");
+    }
+
+    /// The same of a disk in memory and of one with files.
+    #[test]
+    fn what_a_disk_does() {
+        let temp = crate::temp::Temp::new("lyn_disks");
+        let files = LocalDisk::new(temp.join("files"), None).unwrap();
+        let tea = "a/日 🫖.txt";
+        for disk in [&MemoryDisk::new() as &dyn Disk, &files] {
+            assert!(disk.list("").unwrap().is_empty());
+            for key in [tea, "a/b/c.txt", "z.txt"] {
+                disk.put(key, key.as_bytes()).unwrap();
+            }
+            disk.put("z.txt", b"").unwrap();
+            assert_eq!((disk.list("").unwrap(), disk.list("a/").unwrap().len()), (vec!["a/b/c.txt".to_string(), tea.into(), "z.txt".into()], 2));
+            assert_eq!((disk.get("z.txt").unwrap(), disk.get("a").unwrap(), disk.get("gone").unwrap()), (Some(vec![]), None, None));
+            assert!(disk.exists("a/b/c.txt") && !disk.exists("a") && !disk.exists("../z.txt"));
+            assert_eq!((disk.delete("a/b/c.txt").unwrap(), disk.delete("a/b/c.txt").unwrap(), disk.delete("a").unwrap()), (true, false, false));
+            for bad in ["", "/etc/passwd", "a/../z.txt", "./z.txt", "a//b", "a/", "a\\b", "a?b", "a#b", "a\nb", "a\0b"] {
+                assert!(disk.put(bad, b"x").is_err() && disk.get(bad).is_err() && disk.delete(bad).is_err() && !disk.exists(bad), "{bad:?}");
+            }
+            assert_eq!(disk.list("").unwrap(), [tea, "z.txt"]);
+        }
+        // A link in it leads nowhere
+        #[cfg(unix)]
+        {
+            let other = temp.join("elsewhere");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("secret"), "x").unwrap();
+            std::os::unix::fs::symlink(&other, temp.join("files/link")).unwrap();
+            assert!(files.put("link/new", b"x").is_err() && files.delete("link/secret").is_err() && !files.exists("link/secret"));
+            assert_eq!((files.list("").unwrap().len(), fs::read_dir(&other).unwrap().count()), (2, 1));
+        }
+
+        // A link for ever isn't over at once
+        let signed = LocalDisk::new(temp.join("files"), Some("0123456789abcdef0123456789abcdef".into())).unwrap();
+        let url = signed.temporary_url("/f/", tea, u64::MAX).unwrap();
+        let sig = url.strip_prefix("/f/a/%E6%97%A5%20%F0%9F%AB%96.txt?expires=9223372036854775807&signature=").unwrap_or_else(|| panic!("{url}"));
+        assert_eq!(signed.verify_temporary_url(tea, i64::MAX as u64, sig), Ok(()));
+        assert_eq!(signed.verify_temporary_url(tea, 1, sig).unwrap_err(), "Signed storage URL has expired");
+        assert_eq!(signed.verify_temporary_url(tea, i64::MAX as u64 - 1, sig).unwrap_err(), "Invalid storage URL signature");
+        assert!(files.temporary_url("/f", tea, 60).is_err() && files.verify_temporary_url(tea, 1, sig).is_err() && LocalDisk::new(temp.join("x"), Some("short".into())).is_err());
     }
 }

@@ -485,6 +485,36 @@ fn accounts_that_cant_be_asked() {
     assert_eq!(with_cookie(&p, &cookie), 401);
 }
 
+/// The database fails while somebody signs out, or looks at who may do what: that is said, and not that it went well.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_database_that_fails_meanwhile() {
+    use crate::db::Connection;
+    let db = Connection::open_memory().unwrap();
+    let auth = AuthManager::with_database("0123456789abcdef0123456789abcdef", false, &db).unwrap();
+    let p = AdminPanel::new(AdminOptions { admin_password: Some("open sesame".into()), ..Default::default() });
+    p.use_database(&db);
+    p.attach_auth(auth.clone(), auth.permissions.clone());
+    let (_, cookie) = sign_in(&p, "admin", "open sesame");
+    let ask = |method: &str, what: &str| {
+        let mut r = request(method, &format!("/api/{what}"), "");
+        r.set_header("Cookie", cookie.as_str());
+        answer(&p, &r)
+    };
+    assert_eq!((ask("GET", "rbac").0, ask("GET", "rbac/inspect?userId=1").0), (200, 404));
+    db.exec("CREATE TRIGGER stuck BEFORE DELETE ON _lyn_admin_sessions BEGIN SELECT RAISE(ABORT, 'the disk is full'); END").unwrap();
+    let r = ask("POST", "logout");
+    assert!(r.0 == 500 && said(&r).contains("the disk is full"), "{} {}", r.0, said(&r));
+    assert_eq!(ask("GET", "schema").0, 200, "they are signed in, as they were told");
+    db.exec("DROP TRIGGER stuck; ALTER TABLE users RENAME TO away").unwrap();
+    for what in ["rbac", "rbac/inspect?userId=1"] {
+        let r = ask("GET", what);
+        assert!(r.0 == 500 && said(&r).contains("no such table"), "{what}: {} {}", r.0, said(&r));
+    }
+    db.exec("ALTER TABLE away RENAME TO users").unwrap();
+    assert_eq!((ask("POST", "logout").0, ask("GET", "schema").0), (200, 401));
+}
+
 // --- What it shows and runs --------------------------------------------------------------------------------------------
 
 #[test]

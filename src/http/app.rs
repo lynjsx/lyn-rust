@@ -25,7 +25,7 @@ use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, p
 use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
-use crate::sync::Held;
+use crate::sync::{copy, Held};
 
 /// What is known of a request that was answered. It has what the visitor sent as it is: Studio's Profiler takes the secrets
 /// out before it keeps any of it.
@@ -277,8 +277,7 @@ impl App {
 
     /// Who is asking, as `set_identity` says.
     pub(crate) fn user_of(&self, req: &Request) -> Option<String> {
-        let f = self.identity.read().held().clone();
-        f.and_then(|f| f(req))
+        copy(&self.identity).and_then(|f| f(req))
     }
 
     fn identify(&self, req: &mut Request) {
@@ -329,8 +328,7 @@ impl App {
                 let said = format!("Lyn Studio is restricted to localhost in development mode{}", passed_on_by(req));
                 return self.finalize(req, Response::json(403, &Json::from_pairs([("error", Json::from(said))])), started, false);
             }
-            let h = self.studio_handler.read().held().clone();
-            let res = match h {
+            let res = match copy(&self.studio_handler) {
                 Some(handler) => handler(req),
                 None => Response::json_raw(404, r#"{"error":"Studio not mounted"}"#),
             };
@@ -349,8 +347,7 @@ impl App {
                     false,
                 );
             }
-            let h = self.hmr_handler.read().held().clone();
-            let res = match h {
+            let res = match copy(&self.hmr_handler) {
                 Some(handler) => handler(req),
                 None => Response::json_raw(404, r#"{"error":"HMR disabled"}"#),
             };
@@ -358,7 +355,7 @@ impl App {
         }
 
         // Admin Console (strips CORS, enforces own Host/auth/CSRF security)
-        if let Some((prefix, handler)) = self.admin_handler.read().held().clone() {
+        if let Some((prefix, handler)) = copy(&self.admin_handler) {
             if path == prefix || path.starts_with(&format!("{}/", prefix)) {
                 let mut res = handler(req);
                 res.remove_header("Access-Control-Allow-Origin");
@@ -423,7 +420,7 @@ impl App {
         // Live realtime endpoint
         if req.path == "/_lyn/live" {
             self.identify(req);
-            if let Some(h) = self.live_handler.read().held().clone() {
+            if let Some(h) = copy(&self.live_handler) {
                 return h(req);
             }
             return Response::json_raw(404, r#"{"error":"Live hub not enabled"}"#);
@@ -432,7 +429,7 @@ impl App {
         // Broadcast SSE endpoint
         if req.path == "/_lyn/events" {
             self.identify(req);
-            if let Some(h) = self.events_handler.read().held().clone() {
+            if let Some(h) = copy(&self.events_handler) {
                 return h(req);
             }
             return Response::json_raw(404, r#"{"error":"Broadcast hub not enabled"}"#);
@@ -475,7 +472,7 @@ impl App {
         }
 
         // Custom NotFound page/handler or default 404
-        if let Some(nf) = self.not_found_handler.read().held().clone() {
+        if let Some(nf) = copy(&self.not_found_handler) {
             let mut r = nf(req);
             r.status = 404;
             return r;
@@ -490,7 +487,7 @@ impl App {
         let queries = crate::db::take_queries();
         let notes = NOTES.with(|n| n.borrow_mut().take());
         if let (true, Some(notes)) = (record_profile, notes) {
-            if let Some(hook) = self.profiler_hook.read().held().clone() {
+            if let Some(hook) = copy(&self.profiler_hook) {
                 const MOST: usize = 256 * 1024;
                 let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let function = if req.path == self.rpc_path { called(req) } else { String::new() };
@@ -587,5 +584,122 @@ fn mime_for_ext(ext: &str) -> &'static str {
         "xml" => "application/xml; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: &str, path: &str) -> Request {
+        let mut r = Request::new(method, path);
+        r.set_header("Host", "localhost:8080");
+        r
+    }
+
+    fn ask(app: &App, method: &str, path: &str) -> Response {
+        app.handle(&mut request(method, path))
+    }
+
+    #[test]
+    fn what_isnt_mounted() {
+        let mut app = App::default();
+        for (path, said) in [("/_lyn/studio", "Studio not mounted"), ("/_lyn/hmr", "HMR disabled"), ("/_lyn/live", "Live hub not enabled"), ("/_lyn/events", "Broadcast hub not enabled"), ("/_lyn/admin", "Not Found"), ("/_lyn/x.js", "Not Found"), ("/", "Not Found")] {
+            let r = ask(&app, "GET", path);
+            assert!(r.status == 404 && r.body_string().contains(said), "{path}: {} {}", r.status, r.body_string());
+        }
+        app.set_not_found(Arc::new(|r| Response::text(200, format!("no {}", r.path))));
+        let r = ask(&app, "GET", "/x");
+        assert_eq!((r.status, r.body_string()), (404, "no /x".into()));
+        app.set_production(true);
+        assert_eq!((ask(&app, "GET", "/_lyn/studio").status, ask(&app, "GET", "/_lyn/hmr").status), (404, 404));
+        assert_eq!(ask(&app, "GET", "/_lyn/health").body_string(), r#"{"ok":true,"status":"healthy"}"#);
+    }
+
+    /// No lock is held while a handler runs: it may take long, and what is mounted can change meanwhile.
+    #[test]
+    fn handlers_run_without_a_lock() {
+        let app = App::new();
+        let a = app.clone();
+        let h: RouteHandler = Arc::new(move |_| {
+            let free = [a.studio_handler.try_write().is_ok(), a.admin_handler.try_write().is_ok(), a.hmr_handler.try_write().is_ok(), a.live_handler.try_write().is_ok(), a.events_handler.try_write().is_ok(), a.not_found_handler.try_write().is_ok()];
+            Response::text(200, format!("{}", free.iter().all(|f| *f)))
+        });
+        app.mount_studio(h.clone());
+        app.mount_admin("back/", h.clone());
+        app.mount_hmr(h.clone());
+        app.mount_live(h.clone());
+        app.mount_events(h.clone());
+        app.set_not_found(h);
+        for path in ["/_lyn/studio", "/_lyn/studio/api/x", "/_lyn/hmr", "/back", "/back/api", "/_lyn/live", "/_lyn/events", "/backwards"] {
+            assert_eq!(ask(&app, "GET", path).body_string(), "true", "{path}");
+        }
+    }
+
+    #[test]
+    fn answers_of_the_app_itself() {
+        let mut app = App::new();
+        app.get("/a", |_| Response::text(200, "a"));
+        app.post("/a", |r| Response::text(200, r.body.len().to_string()));
+        let from = |app: &App, method: &str, origin: &str, body: &str| {
+            let mut r = request(method, "/a");
+            r.set_header("Origin", origin);
+            r.body = body.into();
+            let res = app.handle(&mut r);
+            (res.status, res.header("Access-Control-Allow-Origin").unwrap_or("").to_string(), res.body_string())
+        };
+        let (shop, own) = ("https://shop.example", "http://localhost:8080");
+        assert_eq!((from(&app, "OPTIONS", shop, "").0, from(&app, "GET", shop, "")), (404, (200, String::new(), "a".into())));
+        assert_eq!((from(&app, "POST", shop, "").0, from(&app, "POST", own, "1234").2), (403, "4".into()));
+        app.max_upload_bytes = 3;
+        assert_eq!((from(&app, "POST", own, "1234").0, from(&app, "POST", own, "123").2), (413, "3".into()));
+        app.with_cors(Cors { allowed_origins: vec![shop.into()], ..Default::default() });
+        assert_eq!(from(&app, "OPTIONS", shop, ""), (204, shop.into(), String::new()));
+        assert_eq!((from(&app, "OPTIONS", "https://other.example", ""), from(&app, "GET", shop, "").1), ((204, String::new(), String::new()), shop.into()));
+
+        let header = |app: &App, name: &str| ask(app, "GET", "/a").header(name).map(str::to_string);
+        assert_eq!((header(&app, "X-Content-Type-Options").as_deref(), header(&app, "X-Frame-Options").as_deref()), (Some("nosniff"), Some("SAMEORIGIN")));
+        app.with_security_headers(SecurityHeaders::default().with_override("X-Frame-Options", "DENY"));
+        assert_eq!(header(&app, "X-Frame-Options").as_deref(), Some("DENY"));
+        app.without_security_headers();
+        assert_eq!((header(&app, "X-Content-Type-Options"), header(&app, "X-Frame-Options")), (None, None));
+    }
+
+    #[test]
+    fn contexts_and_scripts() {
+        let mut app = App::new();
+        app.provide_context("theme", true, Arc::new(|_| Json::from("dark")));
+        app.provide_context("secret", false, Arc::new(|r| Json::from(r.path.as_str())));
+        let all = app.contexts.clone().unwrap();
+        assert_eq!(format!("{all:?}"), r#"{"secret", "theme"}"#);
+        assert!(all.get("theme").is_some_and(|c| c.0) && all.get("secret").is_some_and(|c| !c.0 && c.1(&request("GET", "/x")).as_str() == Some("/x")) && all.get("x").is_none());
+
+        for name in ["lyn.js", "nav.js", "hmr.js"] {
+            let path = format!("/_lyn/{name}");
+            let r = ask(&app, "GET", &path);
+            assert!(r.status == 200 && r.header("Content-Type").is_some_and(|t| t.starts_with("application/javascript")) && !r.body.is_empty(), "{name}");
+            let mut again = request("GET", &path);
+            again.set_header("If-None-Match", r.header("ETag").unwrap());
+            let r = app.handle(&mut again);
+            assert!(r.status == 304 && r.body.is_empty() && r.header("Cache-Control").is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn files_and_their_types() {
+        let dir = crate::temp::Temp::new("lyn_public");
+        let mut app = App::new();
+        app.set_public_dir(&*dir);
+        for (name, kind) in [
+            ("a.css", "text/css; charset=utf-8"), ("a.js", "application/javascript; charset=utf-8"), ("a.MJS", "application/javascript; charset=utf-8"), ("a.json", "application/json; charset=utf-8"), ("a.svg", "image/svg+xml"),
+            ("a.png", "image/png"), ("a.jpg", "image/jpeg"), ("a.jpeg", "image/jpeg"), ("a.gif", "image/gif"), ("a.webp", "image/webp"), ("a.ico", "image/x-icon"), ("a.woff2", "font/woff2"), ("a.woff", "font/woff"),
+            ("a.txt", "text/plain; charset=utf-8"), ("a.xml", "application/xml; charset=utf-8"), ("a.html", "text/html; charset=utf-8"), ("a.htm", "text/html; charset=utf-8"), ("a.exe", "application/octet-stream"), ("none", "application/octet-stream"),
+        ] {
+            fs::write(dir.join(name), name).unwrap();
+            let r = ask(&app, "GET", &format!("/{name}"));
+            assert_eq!((r.status, r.header("Content-Type"), r.body_string()), (200, Some(kind), name.into()));
+        }
+        fs::write(dir.join("é b.txt"), "x").unwrap();
+        assert_eq!((ask(&app, "HEAD", "/%C3%A9%20b.txt").status, ask(&app, "POST", "/a.txt").status, ask(&app, "GET", "/").status), (200, 404, 404));
     }
 }

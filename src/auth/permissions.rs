@@ -420,7 +420,7 @@ impl Permissions {
             (Role { id: id.unwrap_or(0), name: name.into(), slug, description: description.into(), permissions }, g.next_role_id)
         };
         role.id = id.unwrap_or(next);
-        let saved = role.clone();
+        let (saved, mut got) = (role.clone(), role.id);
         self.change(
             |db| {
                 let values = [SqlValue::from(role.name.as_str()), SqlValue::from(role.slug.as_str()), SqlValue::from(role.description.as_str())];
@@ -440,12 +440,12 @@ impl Permissions {
                 Ok(id)
             },
             |g, made| {
-                let id = made.unwrap_or(saved.id);
-                g.next_role_id = g.next_role_id.max(id + 1);
-                g.roles.insert(id, Role { id, ..saved });
+                got = made.unwrap_or(got);
+                g.next_role_id = g.next_role_id.max(got + 1);
+                g.roles.insert(got, Role { id: got, ..saved });
             },
         )?;
-        Ok(id.unwrap_or_else(|| self.state().next_role_id - 1))
+        Ok(got)
     }
 
     pub fn delete_role(&self, role_id: i64) -> Result<(), String> {
@@ -517,7 +517,7 @@ impl Permissions {
                 members: members.map(|m| once(m.to_vec())).or(old.map(|x| x.members)).unwrap_or_default(),
             }
         };
-        let saved = group.clone();
+        let (saved, mut got) = (group.clone(), group.id);
         self.change(
             |db| {
                 let (name, about) = (SqlValue::from(group.name.as_str()), SqlValue::from(group.description.as_str()));
@@ -539,12 +539,12 @@ impl Permissions {
                 Ok(id)
             },
             |g, made| {
-                let id = made.unwrap_or(saved.id);
-                g.next_group_id = g.next_group_id.max(id + 1);
-                g.groups.insert(id, UserGroup { id, ..saved });
+                got = made.unwrap_or(got);
+                g.next_group_id = g.next_group_id.max(got + 1);
+                g.groups.insert(got, UserGroup { id: got, ..saved });
             },
         )?;
-        Ok(id.unwrap_or_else(|| self.state().next_group_id - 1))
+        Ok(got)
     }
 
     /// The roles of a group, instead of those it has.
@@ -854,5 +854,83 @@ mod tests {
         assert!(!q.check(Some("ann"), "z") && q.user_groups()[0].role_ids == [role] && q.known_users() == ["ann", "bo"]);
         let new = q.create_role("New", "", "").unwrap();
         assert!(new.id > role && !q.check(Some("dan"), "*"));
+    }
+
+    /// What the app's own code can change of roles and groups, with a database and without.
+    #[test]
+    fn what_the_app_changes() {
+        for db in [Some(Connection::open_memory().unwrap()), None] {
+            let p = Permissions::new();
+            if let Some(db) = &db {
+                // Made before the database was there: they aren't in it, and their numbers say nothing about its own
+                for name in ["a", "b", "c"] {
+                    p.create_role(name, "", "").unwrap();
+                    p.create_user_group(name, "", "").unwrap();
+                }
+                p.attach_db(db.clone()).unwrap();
+                assert!(p.roles().is_empty() && p.user_groups().is_empty());
+            }
+            let role = p.create_role("Desk", "", "At the door").unwrap();
+            assert_eq!((role.id, role.slug.as_str(), p.role_by_slug("desk").map(|r| r.id)), (1, "desk", Some(1)));
+            p.set_role_permissions(role.id, vec!["desk.*".into()]).unwrap();
+            let roles = || p.roles().iter().map(|r| format!("{} {} {:?} {}", r.name, r.slug, r.description, r.permissions.join(","))).collect::<Vec<_>>();
+            p.update_role(role.id, Some("Front"), None, None).unwrap();
+            assert_eq!(roles(), ["Front desk \"At the door\" desk.*"]);
+            p.update_role(role.id, None, Some("doors"), Some("")).unwrap();
+            assert_eq!(roles(), ["Front doors \"\" desk.*"]);
+
+            let group = p.create_user_group("Evening", "", "x").unwrap();
+            p.set_group_roles(group.id, &[role.id]).unwrap();
+            p.set_group_members(group.id, &["ann".into(), "bo".into(), "ann".into()]).unwrap();
+            assert!(p.check(Some("ann"), "desk.open") && p.check(Some("bo"), "desk.open"));
+            p.update_user_group(group.id, Some("Night"), None).unwrap();
+            for (group, who) in [(group.id, "bo"), (group.id, "nobody"), (99, "ann")] {
+                p.remove_user_from_group(group, who).unwrap();
+            }
+            let groups = || p.user_groups().iter().map(|g| format!("{} {} {} {:?} {:?} {}", g.id, g.name, g.slug, g.description, g.role_ids, g.members.join(","))).collect::<Vec<_>>();
+            assert_eq!(groups(), ["1 Night evening \"x\" [1] ann"]);
+            p.update_user_group(group.id, None, Some("")).unwrap();
+            assert_eq!(groups(), ["1 Night evening \"\" [1] ann"]);
+            assert!(p.check(Some("ann"), "desk.open") && !p.check(Some("bo"), "desk.open"));
+
+            assert_eq!(p.create_role(" ", "x", "").unwrap_err(), "A role needs a name");
+            assert_eq!(p.create_user_group("", "x", "").unwrap_err(), "A group needs a name");
+            for e in [p.update_role(99, None, None, None), p.set_role_permissions(99, vec![]), p.assign_role_to_group(group.id, 99)] {
+                assert_eq!(e.unwrap_err(), "Role #99 not found.");
+            }
+            for e in [p.update_user_group(99, None, None), p.set_group_roles(99, &[]), p.set_group_members(99, &[]), p.assign_role_to_group(99, role.id)] {
+                assert_eq!(e.unwrap_err(), "User group #99 not found.");
+            }
+            // The database has the same, and nothing is left there of what is deleted
+            let same = || {
+                let Some(db) = &db else { return };
+                let q = Permissions::new();
+                q.attach_db(db.clone()).unwrap();
+                assert_eq!(q.snapshot_json().to_json_string(), p.snapshot_json().to_json_string());
+            };
+            same();
+            p.assign_role_to_user("cy", role.id).unwrap();
+            p.delete_user_group(group.id).unwrap();
+            assert!(!p.check(Some("ann"), "desk.open") && p.check(Some("cy"), "desk.open"));
+            p.delete_role(role.id).unwrap();
+            assert!(!p.check(Some("cy"), "desk.open") && p.roles().is_empty() && p.user_groups().is_empty());
+            same();
+            for t in ["lyn_roles", "lyn_role_permissions", "lyn_user_groups", "lyn_user_group_members", "lyn_group_roles", "lyn_user_roles"] {
+                assert_eq!(db.as_ref().map_or(0, |db| db.scalar_int(&format!("SELECT COUNT(*) FROM {t}"), &[]).unwrap()), 0, "{t}");
+            }
+        }
+    }
+
+    /// What the code defines is there for this process, also when the database doesn't take it.
+    #[test]
+    fn a_permission_that_the_database_refuses() {
+        let db = Connection::open_memory().unwrap();
+        let p = Permissions::new();
+        p.attach_db(db.clone()).unwrap();
+        db.exec("CREATE TRIGGER full BEFORE INSERT ON lyn_permission_objects BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        p.define("stock.count", "", "", "", "index.lynrs");
+        assert_eq!(p.objects().iter().map(|o| (o.key.as_str(), o.label.as_str(), o.group.as_str())).collect::<Vec<_>>(), [("stock.count", "Stock — Count", "Stock")]);
+        assert!(p.save_object("stock.move", "", "", "", "").unwrap_err().contains("full"));
+        assert_eq!(p.objects().len(), 1);
     }
 }

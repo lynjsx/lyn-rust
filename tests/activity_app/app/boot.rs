@@ -2,7 +2,7 @@
 //! did is in `effects.txt`; one that waits does so until there is a file `go`.
 use std::io::Write;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lyn::db::Connection;
 use lyn::live::LiveHub;
@@ -25,9 +25,14 @@ pub fn did(what: &str) -> Result<(), String> {
     std::fs::File::options().create(true).append(true).open("effects.txt").and_then(|mut f| writeln!(f, "{what}")).map_err(|e| e.to_string())
 }
 
+/// (A minute at most, so that a run of the tests that was stopped leaves no program behind.)
 fn wait(which: &str) -> Result<(), String> {
     did(&format!("began{which}"))?;
+    let end = Instant::now() + Duration::from_secs(60);
     while !std::path::Path::new("go").exists() {
+        if Instant::now() > end {
+            return Err("nobody said go".into());
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     did(&format!("waited{which}"))

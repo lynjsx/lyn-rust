@@ -265,8 +265,10 @@ mod tests {
             let said = check(code).unwrap_err();
             assert_eq!(said, format!("a demo may not use {}", if why.ends_with('!') { format!("the macro {why}") } else if why.starts_with("#[") { format!("the attribute {why}") } else { why.to_string() }), "{code}");
         }
-        for code in ["\"no end", "/* no end", "r#\"no end\"", "'"] {
+        for code in ["\"no end", "/* no end", "r#\"no end\"", "'", "r##x", "br#x", "b\"no end\\\""] {
             assert_eq!(check(code), Err("its code can't be read".into()), "{code}");
         }
+        // (a `#` alone is rustc's to refuse)
+        assert_eq!((check("#[] fn f() {}"), check("fn f() { # }")), (Err("a demo may not use an attribute without a name".into()), Ok(())));
     }
 }

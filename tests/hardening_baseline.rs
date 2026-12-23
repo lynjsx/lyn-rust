@@ -128,6 +128,53 @@ fn studio_env_masks_the_middle_and_reveals_on_request() {
     page.post_json("/_lyn/studio/api/env/reveal", &key("")).assert_status(404);
 }
 
+/// A program written by hand gives Studio its tasks and events, and lets it keep the mails that are sent. Not in production.
+#[cfg(all(unix, feature = "sqlite"))]
+#[test]
+fn studio_of_a_program_written_by_hand() {
+    let dir = temp::Temp::new("lyn_by_hand");
+    let kept = || fs::read_dir(dir.join(".lyn-cache/studio/mail")).map_or(0, |d| d.count());
+    let send = |subject: &str| Mailer::log_to(dir.join("mail.log")).send(&Message::new("shop@lyn.test", "ann@lyn.test", subject).text("Hello")).unwrap();
+    let (tasks, hub) = (lyn::schedule::Scheduler::new(), LiveHub::new());
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = ran.clone();
+    tasks.every_minute("digest", move || {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    hub.channel("orders", |_, _| true);
+    let studio = |app: &App| {
+        let mut s = Studio::new(Arc::new(app.clone()), Profiler::new(), &*dir, Env::new());
+        s.use_schedule(&tasks);
+        s.live = Some(hub.clone());
+        s.keep_activity();
+        s
+    };
+    let mut live = App::new();
+    live.set_production(true);
+    studio(&live);
+    send("from production");
+    assert_eq!(kept(), 0);
+
+    let app = App::new();
+    let s = studio(&app);
+    app.mount_studio(Arc::new(move |req| s.handle_http(req)));
+    send("Your order");
+    let mut page = AppTester::new(&app).with_header("X-Lyn-Studio", "1");
+    let mails = page.get("/_lyn/studio/api/mail").assert_ok().json();
+    // (another test of this program may send one too)
+    let mine: Vec<&Json> = mails["messages"].as_array().unwrap().iter().filter(|m| m["to"][0].as_str() == Some("ann@lyn.test")).collect();
+    assert_eq!(mine.iter().map(|m| (m["subject"].as_str(), m["status"].as_str())).collect::<Vec<_>>(), [(Some("Your order"), Some("logged"))]);
+    let task = page.get("/_lyn/studio/api/schedules").assert_ok().json()["tasks"][0].clone();
+    assert!(task["name"].as_str() == Some("digest") && task["lastRun"].is_null(), "{}", task.to_json_string());
+    let done = page.post_json("/_lyn/studio/api/schedules/run", &Json::from_pairs([("id", task["id"].clone())])).assert_ok().json();
+    assert_eq!((ran.load(std::sync::atomic::Ordering::SeqCst), done["status"].as_str()), (1, Some("ran")), "{}", done.to_json_string());
+    assert_eq!(page.get("/_lyn/studio/api/schedules").json()["tasks"][0]["lastRun"]["status"].as_str(), Some("ran"));
+    page.post_json("/_lyn/studio/api/live/send", &Json::from_pairs([("channel", Json::from("orders")), ("payload", Json::from("7"))])).assert_ok();
+    assert_eq!(AppTester::new(&app).get("/_lyn/studio/api/overview").json()["features"].to_json_string().matches("activity.").count(), 3);
+    assert_eq!(page.get("/_lyn/studio/api/live").json()["events"][0]["payload"].as_str(), Some("7"));
+}
+
 #[test]
 fn h02_h03_production_and_secrets() {
     let mut env = Env::new();

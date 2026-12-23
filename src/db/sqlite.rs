@@ -1173,4 +1173,49 @@ mod tests {
         db.transaction(true, |_| Ok(())).unwrap();
         assert_eq!(*said.lock().held(), [("at once", 0), ("outer", 1), ("inner", 1)]);
     }
+
+    #[test]
+    fn values_and_their_types() {
+        let json = |t: &str| SqlValue::from_json(&Json::parse(t).unwrap());
+        let text = |t: &str| SqlValue::Text(t.into());
+        assert_eq!(["null", "true", "-7", "1.5", "\"é\"", "[1,{\"a\":null}]"].map(json), [SqlValue::Null, SqlValue::Int(1), SqlValue::Int(-7), SqlValue::Float(1.5), text("é"), text("[1,{\"a\":null}]")]);
+        assert_eq!([SqlValue::from(Some("x")), None::<i64>.into(), (&"y".to_string()).into(), 'z'.to_string().into(), i32::MIN.into()], [text("x"), SqlValue::Null, text("y"), text("z"), SqlValue::Int(-2147483648)]);
+        let numbers = |v: SqlValue| (v.as_i64(), v.as_f64());
+        assert_eq!(numbers(SqlValue::Int(7)), (Some(7), Some(7.0)));
+        assert_eq!(numbers(SqlValue::Float(-7.9)), (Some(-7), Some(-7.9)));
+        assert_eq!((numbers(text(" 7 ")), numbers(text("7.5")), numbers(text("x")), numbers(SqlValue::Null)), ((Some(7), Some(7.0)), (None, Some(7.5)), (None, None), (None, None)));
+
+        // What goes in comes out: the smallest number, a NUL inside a text, bytes that are no text
+        let db = Connection::open_memory().unwrap();
+        db.exec("CREATE TABLE t (a, b, c, d, e)").unwrap();
+        let row = [SqlValue::Null, SqlValue::Int(i64::MIN), SqlValue::Float(0.1), text("é\0🫖"), SqlValue::Blob(vec![0, 255])];
+        db.execute("INSERT INTO t VALUES (?, ?, ?, ?, ?)", &row).unwrap();
+        assert_eq!(db.query_one("SELECT * FROM t", &[]).unwrap().unwrap().into_values().collect::<Vec<_>>(), row);
+        let one = |c: &str| (db.scalar_int(&format!("SELECT {c} FROM t"), &[]).unwrap(), db.scalar_string(&format!("SELECT {c} FROM t"), &[]).unwrap());
+        assert_eq!([one("a"), one("b"), one("c"), one("'12'"), one("e")], [(0, None), (i64::MIN, Some(i64::MIN.to_string())), (0, Some("0.1".into())), (12, Some("12".into())), (0, None)]);
+        assert_eq!((db.scalar_int("SELECT a FROM t WHERE 0", &[]), db.scalar_string("SELECT a FROM t WHERE 0", &[])), (Ok(0), Ok(None)));
+        assert_eq!(db.select_one::<Json>("SELECT b, a FROM t", &[]).unwrap().map(|j| j.to_json_string()), Some(format!("{{\"a\":null,\"b\":{}}}", i64::MIN)));
+        assert_eq!(db.select_one::<Json>("SELECT b FROM t WHERE 0", &[]), Ok(None));
+        for e in [db.execute("DELETE FROM t\0", &[]).map(drop), db.query("SELECT 1\0", &[]).map(drop), db.exec("DELETE FROM t\0")] {
+            assert!(e.unwrap_err().contains("NUL"));
+        }
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM t", &[]), Ok(1));
+    }
+
+    /// Of a long statement the log has the start, cut between two characters.
+    #[test]
+    fn a_long_statement_in_the_log() {
+        let db = Connection::open_memory().unwrap();
+        for before in ["SELECT 1 -- ", "SELECT 1 --  "] {
+            db.clear_query_log();
+            db.query(&format!("{before}{}", "é".repeat(250_000)), &[]).unwrap();
+            let log = db.query_log();
+            assert!(log.len() == 1 && (399_999..=400_001).contains(&log[0].sql.len()) && log[0].sql.ends_with('é'), "{}", log[0].sql.len());
+        }
+        for i in 0..205 {
+            db.query("SELECT ?", &[SqlValue::Int(i)]).unwrap();
+        }
+        let log = db.query_log();
+        assert_eq!((log.len(), log[199].bindings[0].as_i64()), (200, Some(204)));
+    }
 }

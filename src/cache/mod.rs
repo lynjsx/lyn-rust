@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::crypto::{random_hex, sha256_hex};
 use crate::db::{Connection, SqlValue};
-use crate::http::middleware::now_unix;
+use crate::http::middleware::{in_secs, now_unix};
 use crate::json::Json;
 use crate::native::rt::{FromJson, ToJson};
 use crate::sync::Held;
@@ -418,7 +418,7 @@ impl MemoryCache {
             key.to_string(),
             CacheEntry {
                 value: value.into(),
-                expires_at: ttl_secs.map(|t| now + t),
+                expires_at: ttl_secs.map(in_secs),
             },
         );
     }
@@ -485,7 +485,7 @@ impl DatabaseCache {
     }
 
     pub fn put(&self, key: &str, value: &str, ttl_secs: Option<u64>) -> Result<(), String> {
-        let exp = ttl_secs.map(|t| SqlValue::Int((now_unix() + t) as i64)).unwrap_or(SqlValue::Null);
+        let exp = ttl_secs.map_or(SqlValue::Null, |t| SqlValue::Int(in_secs(t) as i64));
         self.db.execute(
             "INSERT INTO _lyn_cache (k, v, expires_at) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, expires_at = excluded.expires_at",
             &[SqlValue::from(key), SqlValue::from(value), exp],
@@ -630,5 +630,32 @@ mod tests {
         // A server that is away is said, not taken for an empty cache
         let away = Cache::redis_named(RedisClient::new("127.0.0.1:1"), "x:").unwrap();
         assert!(away.items(5).is_err() && away.flush().is_err() && away.get("x").is_err());
+    }
+
+    /// Of a full cache what is over goes first, and "for ever" isn't over at once.
+    #[test]
+    fn how_long_and_how_much_is_kept() {
+        let c = MemoryCache::new(3);
+        for (key, secs) in [("a", Some(u64::MAX)), ("b", Some(0)), ("c", None), ("d", Some(60))] {
+            c.put_tagged(&["all"], key, key, secs);
+        }
+        let there = || ["a", "b", "c", "d", "e"].iter().filter(|k| c.get(k).is_some()).copied().collect::<String>();
+        assert_eq!(there(), "acd");
+        c.put("d", "again", None);
+        assert_eq!(there(), "acd", "one that is there takes no other's place");
+        c.put("e", "e", None);
+        assert_eq!(there(), "cde");
+        // (what has a tag is forgotten with the entries)
+        for i in 0..20 {
+            c.put_tagged(&["many"], &format!("k{i}"), "x", None);
+        }
+        assert!(c.tags.read().held()["many"].len() <= 7);
+        assert!(c.flush_tag("many") <= 3 && c.flush_tag("many") == 0);
+        #[cfg(feature = "sqlite")]
+        {
+            let c = Cache::database(&Connection::open_memory().unwrap()).unwrap();
+            c.put("a", "1", Some(u64::MAX)).unwrap();
+            assert_eq!((c.get("a").unwrap().as_deref(), c.items(1).unwrap().unwrap()[0].expires_at), (Some("1"), Some(i64::MAX as u64)));
+        }
     }
 }

@@ -20,7 +20,7 @@ use crate::http::middleware::now_unix;
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::json::Json;
-use crate::sync::Held;
+use crate::sync::{copy, Held};
 
 pub const ADMIN_SESSION_COOKIE: &str = "lyn_admin_session";
 pub const ADMIN_SESSION_TTL_SECS: u64 = 8 * 3600;
@@ -402,7 +402,7 @@ impl AdminPanel {
         let mut res = Response::json_raw(200, r#"{"ok":true}"#);
         let _ = res.set_cookie(ADMIN_SESSION_COOKIE, "", &self.cookie(req, 0));
         // (the app's own session too: with an ability it may be what opens the Console)
-        if let Some(a) = self.people.read().held().auth.as_ref() {
+        if let Some(a) = copy(&self.people).auth {
             a.logout(req, &mut res);
         }
         res

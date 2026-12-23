@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::db::{Connection, Row, SqlValue};
-use crate::http::middleware::now_unix;
+use crate::http::middleware::{in_secs, now_unix};
 use crate::http::request::Request;
 use crate::json::Json;
 use crate::live::LiveHub;
@@ -247,7 +247,7 @@ impl Queue {
             status: "pending".to_string(),
             attempts: 0,
             max_attempts: opts.max_attempts.max(1),
-            available_at: now_unix() + opts.delay_secs,
+            available_at: in_secs(opts.delay_secs),
             reserved_until: 0,
             progress_pct: 0,
             progress_msg: "Queued".to_string(),
@@ -741,6 +741,19 @@ mod tests {
                     assert_eq!(q.find(id).unwrap().status, "completed");
                 }
             }
+        }
+    }
+
+    /// A job for later waits, and one for "never" isn't due at once.
+    #[test]
+    fn jobs_for_later() {
+        for q in [Queue::memory(), Queue::with_sqlite(Connection::open_memory().unwrap()).unwrap()] {
+            q.register("ok", |_, _| Ok(Json::Null));
+            for delay_secs in [3600, u64::MAX, 0] {
+                q.dispatch("ok", Json::Null, DispatchOptions { delay_secs, ..Default::default() }).unwrap();
+            }
+            assert_eq!((q.work("default", 9), q.waiting(9).len()), (1, 2));
+            assert_eq!(q.waiting(9).iter().map(|j| j.available_at).max(), Some(i64::MAX as u64));
         }
     }
 }

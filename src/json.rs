@@ -155,7 +155,7 @@ impl Json {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Json::Int(n) => Some(*n),
-            Json::Float(n) if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 => Some(*n as i64),
+            Json::Float(n) if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < i64::MAX as f64 => Some(*n as i64),
             _ => None,
         }
     }
@@ -688,5 +688,13 @@ mod tests {
     fn sanitizes_invalid_utf8() {
         let bad = b"hello\xffworld";
         assert_eq!(sanitize_utf8(bad), "hello\u{FFFD}world");
+    }
+
+    #[test]
+    fn whole_numbers_at_the_edges() {
+        let n = |s: &str| Json::parse(s).unwrap().as_i64();
+        assert_eq!((n("9223372036854775807"), n("-9223372036854775808"), n("7.0"), n("1e3")), (Some(i64::MAX), Some(i64::MIN), Some(7), Some(1000)));
+        // (the first is one more than there is)
+        assert_eq!((n("9223372036854775808"), n("1e300"), n("7.5"), n("\"7\"")), (None, None, None, None));
     }
 }

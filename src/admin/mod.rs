@@ -32,7 +32,7 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::security::{dev_request_refusal_as, host_without_port, is_address_host, is_dev_request_allowed, is_dev_request_allowed_as, is_loopback_host, passed_on_by, DevRefusal};
 use crate::json::Json;
-use crate::sync::Held;
+use crate::sync::{copy, Held};
 
 pub type AdminInvokeFn = Arc<dyn Fn(&Request, &Json) -> Result<Json, String> + Send + Sync>;
 pub type AdminGuardFn = Arc<dyn Fn(&Request) -> bool + Send + Sync>;
@@ -310,7 +310,7 @@ impl AdminPanel {
         let who = self.own.read().held().who.clone();
         match who {
             Some(f) => f(req),
-            None => self.people.read().held().auth.as_ref()?.user(req).map(|u| u.id),
+            None => copy(&self.people).auth?.user(req).map(|u| u.id),
         }
     }
 

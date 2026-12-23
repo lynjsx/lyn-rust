@@ -30,7 +30,7 @@ use crate::crypto::{
     password_needs_rehash, random_hex, verify_dummy_password, verify_password, DEFAULT_PBKDF2_ROUNDS,
 };
 use crate::db::{Connection, SqlValue};
-use crate::http::middleware::{now_unix, RateLimiter};
+use crate::http::middleware::{in_secs, now_unix, RateLimiter};
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::http::rpc::{add_cookie, RpcError};
@@ -260,7 +260,7 @@ impl AuthManager {
             self.sessions.remove(&old)?;
         }
         let session = self.new_session(user_id)?;
-        add_cookie(SESSION_COOKIE_NAME, &self.sign_session_id(&session.id), self.cookie_options(req.is_https, Some(self.session_ttl_secs as i64)));
+        add_cookie(SESSION_COOKIE_NAME, &self.sign_session_id(&session.id), self.cookie_options(req.is_https, Some(self.session_ttl_secs.min(i64::MAX as u64) as i64)));
         Ok(session)
     }
 
@@ -351,7 +351,7 @@ impl AuthManager {
             csrf_token: csrf,
             flash: BTreeMap::new(),
             data: BTreeMap::new(),
-            expires_at: now_unix() + self.session_ttl_secs,
+            expires_at: in_secs(self.session_ttl_secs),
         };
         self.sessions.save(&session)?;
         Ok(session)
@@ -361,7 +361,7 @@ impl AuthManager {
     pub fn login(&self, user_id: &str, req_is_https: bool, res: &mut Response) -> Result<SessionData, String> {
         let session = self.new_session(user_id)?;
         let signed = self.sign_session_id(&session.id);
-        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs as i64));
+        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs.min(i64::MAX as u64) as i64));
         res.set_cookie(SESSION_COOKIE_NAME, &signed, &opts)?;
         Ok(session)
     }
@@ -375,10 +375,10 @@ impl AuthManager {
         let new_csrf = random_hex(24).map_err(|e| e.to_string())?;
         sess.id = new_sid.clone();
         sess.csrf_token = new_csrf;
-        sess.expires_at = now_unix() + self.session_ttl_secs;
+        sess.expires_at = in_secs(self.session_ttl_secs);
         self.sessions.save(&sess)?;
         let signed = self.sign_session_id(&new_sid);
-        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs as i64));
+        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs.min(i64::MAX as u64) as i64));
         res.set_cookie(SESSION_COOKIE_NAME, &signed, &opts)?;
         Ok(sess)
     }
@@ -515,7 +515,9 @@ impl AuthManager {
     /// Fail-closed authorization check (H-13): denies guests, checks explicit gates, then Granular RBAC `Permissions`.
     pub fn can(&self, user: Option<&AuthUser>, ability: &str) -> bool {
         let Some(u) = user else { return false };
-        if let Some(gate) = self.gates.read().held().get(ability).cloned() {
+        // (a gate may ask the database: the lock isn't held meanwhile)
+        let gate = self.gates.read().held().get(ability).cloned();
+        if let Some(gate) = gate {
             return gate(u, ability);
         }
         self.permissions.check(Some(&u.id), ability)
@@ -744,5 +746,100 @@ mod tests {
         assert!(a.verify_token(&token(now - 90, -5)).is_err());
         a.token_leeway_secs = 0;
         assert!(a.verify_token(&token(now - 90, now - 10)).is_err());
+    }
+
+    /// A token that was ended stays so for a process that starts later, and one for something else is none.
+    #[test]
+    fn tokens_of_another_process_and_purpose() {
+        let temp = crate::temp::Temp::new("lyn_tokens");
+        let file = temp.join("tokens/ended.txt");
+        let make = || {
+            let mut a = AuthManager::new(SECRET, false).unwrap();
+            (a.password_rounds, a.revocations) = (1000, TokenRevocations::file(&file).unwrap());
+            a.create_user_with_password("1", "ann@lyn.test", "Ann", "correct horse", vec![]).unwrap();
+            a
+        };
+        let a = make();
+        let (token, jti) = a.issue_token("1", u64::MAX).unwrap();
+        let mut req = Request::new("GET", "/");
+        req.set_header("Authorization", format!("Bearer {token}"));
+        assert_eq!(format!("{:?}", a.user(&req).unwrap()), "AuthUser(1, ann@lyn.test)");
+        a.revocations.revoke(&jti);
+        a.revocations.revoke("another");
+        assert!(a.user(&req).is_none());
+        assert_eq!(make().verify_token(&token).unwrap_err(), "Token has been revoked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for (typ, aud, says) in [("lyn-storage-url", "lyn-app", "Invalid token purpose"), (AUTH_TOKEN_TYPE, "another-app", "Invalid token audience")] {
+            let claims = Json::from_pairs([("typ", Json::from(typ)), ("aud", Json::from(aud)), ("sub", Json::from("1")), ("exp", Json::Int(i64::MAX))]);
+            let text = base64url_encode(claims.to_json_string().as_bytes());
+            let signed = format!("{text}.{}", base64url_encode(&hmac_sha256(SECRET.as_bytes(), text.as_bytes())));
+            assert_eq!(a.verify_token(&signed).unwrap_err(), says);
+        }
+        assert_eq!(a.verify_token("nothing").unwrap_err(), "Malformed token");
+    }
+
+    fn sessions_change(mut a: AuthManager) {
+        a.password_rounds = 1000;
+        for (id, name) in [("1", "ann"), ("2", "bob")] {
+            a.create_user_with_password(id, &format!("{name}@lyn.test"), name, "correct horse", vec![]).unwrap();
+        }
+        let with = |res: &Response| {
+            let mut r = Request::new("GET", "/");
+            r.set_header("Cookie", res.header("Set-Cookie").unwrap().split(';').next().unwrap());
+            r
+        };
+        let mut res = Response::text(200, "");
+        let old = a.login("1", false, &mut res).unwrap();
+        let before = with(&res);
+        assert!(a.verify_csrf(&before, &old.csrf_token) && !a.verify_csrf(&before, "") && !a.verify_csrf(&Request::new("GET", "/"), &old.csrf_token));
+        // More rights, another id: who knew the old one has nothing
+        let mut res = Response::text(200, "");
+        let new = a.regenerate_session(&old.id, false, &mut res).unwrap();
+        let after = with(&res);
+        assert!(a.user(&before).is_none() && a.user(&after).is_some_and(|u| u.id == "1") && new.csrf_token != old.csrf_token);
+        assert_eq!(a.regenerate_session(&old.id, false, &mut res).err().as_deref(), Some("Session not found"));
+        a.end_sessions("1").unwrap();
+        assert!(a.user(&after).is_none());
+        // One without an end isn't over at once
+        a.session_ttl_secs = u64::MAX;
+        let mut res = Response::text(200, "");
+        a.login("2", false, &mut res).unwrap();
+        assert!(res.header("Set-Cookie").unwrap().contains("; Max-Age=9223372036854775807;") && a.user(&with(&res)).is_some_and(|u| u.id == "2"));
+        // A gate decides alone
+        a.define_gate("orders.own", |u, ability| u.id == "1" && ability == "orders.own");
+        let may = |id: &str| a.can(a.find_user(id).as_ref(), "orders.own");
+        assert_eq!((may("1"), may("2"), may("3")), (true, false, false));
+    }
+
+    #[test]
+    fn sessions_with_another_id_and_without_an_end() {
+        sessions_change(AuthManager::new(SECRET, false).unwrap());
+        #[cfg(feature = "sqlite")]
+        sessions_change(AuthManager::with_database(SECRET, false, &Connection::open_memory().unwrap()).unwrap());
+    }
+
+    /// A gate of the app's own decides before the roles do, and for nobody who isn't signed in.
+    #[test]
+    fn a_gate_decides_before_the_roles() {
+        let auth = AuthManager::new("0123456789abcdef0123456789abcdef", false).unwrap();
+        let role = auth.permissions.create_role("Desk", "", "").unwrap();
+        auth.permissions.set_role_permissions(role.id, vec!["desk.*".into()]).unwrap();
+        auth.permissions.assign_role_to_user("ann", role.id).unwrap();
+        let user = |id: &str| AuthUser { id: id.into(), email: format!("{id}@example.com"), name: id.into(), roles: Vec::new(), password_hash: String::new() };
+        let (ann, bo) = (user("ann"), user("bo"));
+        assert!(auth.can(Some(&ann), "desk.open") && !auth.can(Some(&bo), "desk.open") && !auth.can(None, "desk.open"));
+        let again = auth.clone();
+        auth.define_gate("desk.open", move |u, ability| {
+            // (no lock is held while it runs: it may define another, or take long)
+            again.define_gate("later", |_, _| true);
+            ability == "desk.open" && u.id == "bo"
+        });
+        assert!(!auth.can(Some(&ann), "desk.open") && auth.can(Some(&bo), "desk.open") && !auth.can(None, "desk.open"));
+        assert!(auth.can(Some(&ann), "desk.close") && !auth.can(Some(&bo), "desk.close"), "the others are the roles' still");
+        assert!(auth.can(Some(&bo), "later"));
     }
 }

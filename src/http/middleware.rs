@@ -221,7 +221,7 @@ impl RateLimiter {
         if let Some(b) = map.get_mut(key) {
             if now >= b.reset_at {
                 b.count = 1;
-                b.reset_at = now + decay_seconds;
+                b.reset_at = in_secs(decay_seconds);
                 return RateLimitResult {
                     allowed: true,
                     remaining: max_attempts.saturating_sub(1),
@@ -263,7 +263,7 @@ impl RateLimiter {
             key.to_string(),
             Bucket {
                 count: 1,
-                reset_at: now + decay_seconds,
+                reset_at: in_secs(decay_seconds),
             },
         );
         RateLimitResult {
@@ -306,7 +306,7 @@ impl RateLimiter {
         };
         if now >= reset_at {
             count = 0;
-            reset_at = now + decay_seconds;
+            reset_at = in_secs(decay_seconds);
         }
         if count >= max_attempts {
             return RateLimitResult {
@@ -379,6 +379,11 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// The time in so many seconds. "For ever" (`u64::MAX`) is the last one that a database can keep, not one long ago.
+pub(crate) fn in_secs(secs: u64) -> u64 {
+    now_unix().saturating_add(secs).min(i64::MAX as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +437,69 @@ mod tests {
         let mut res_https = Response::text(200, "ok");
         sh.apply(&mut res_https, true);
         assert!(res_https.header("Strict-Transport-Security").is_some());
+    }
+
+    /// "For ever" isn't over at once.
+    #[test]
+    fn a_time_without_an_end() {
+        assert_eq!(in_secs(u64::MAX), i64::MAX as u64);
+        assert!((60..=61).contains(&(in_secs(60) - now_unix())));
+        let temp = crate::temp::Temp::new("lyn_for_ever");
+        for rl in [RateLimiter::new(), RateLimiter::new().with_directory(temp.join("limits")).unwrap()] {
+            assert!(rl.check("a", 1, 0).allowed && rl.check("a", 1, u64::MAX).allowed);
+            let r = rl.check("a", 1, 60);
+            assert!(!r.allowed && r.retry_after > 1 << 60, "{}", r.retry_after);
+        }
+    }
+
+    /// Another site's page reads an answer only when the app names that site.
+    #[test]
+    fn sites_that_may_read_an_answer() {
+        let answer = |cors: &Cors, origin: Option<&str>| {
+            let mut req = Request::new("GET", "/");
+            if let Some(o) = origin {
+                req.set_header("Origin", o);
+            }
+            let mut res = Response::text(200, "ok");
+            cors.apply(&req, &mut res);
+            ["Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Vary"].map(|h| res.header(h).unwrap_or("").to_string())
+        };
+        let cors = |origins: &[&str], signed_in: bool| Cors { allowed_origins: origins.iter().map(|o| o.to_string()).collect(), allow_credentials: signed_in, ..Default::default() };
+        let (none, shop) = (["", "", ""], "https://shop.example");
+        assert_eq!(answer(&Cors::default(), Some(shop)), none);
+        assert_eq!(answer(&cors(&[shop], false), None), none);
+        for other in ["https://shop.example.evil.example", "http://shop.example", "https://shop.example:444", "null", ""] {
+            assert_eq!(answer(&cors(&[shop], true), Some(other)), none, "{other}");
+        }
+        assert_eq!(answer(&cors(&["https://a.example", shop], true), Some(shop)), [shop, "true", "Origin"]);
+        assert_eq!(answer(&cors(&["*"], false), Some(shop)), ["*", "", "Origin"]);
+        assert_eq!(answer(&cors(&["*"], true), Some(shop)), none, "every site, signed in as the visitor: never");
+    }
+
+    #[test]
+    fn a_change_comes_from_the_apps_own_pages() {
+        let ok = |headers: &[(&str, &str)]| {
+            let mut r = Request::new("POST", "/");
+            r.set_header("Host", "app.test:8080");
+            for (k, v) in headers {
+                r.set_header(*k, *v);
+            }
+            verify_same_origin(&r, &["https://admin.example".into()])
+        };
+        for mine in [&[][..], &[("Origin", "http://app.test:8080")], &[("Origin", " HTTP://APP.test:8080 "), ("Sec-Fetch-Site", "same-origin")], &[("Origin", "https://admin.example"), ("Sec-Fetch-Site", "cross-site")]] {
+            assert!(ok(mine), "{mine:?}");
+        }
+        for other in [("Origin", "null"), ("Origin", "http://app.test"), ("Origin", "http://app.test:8080.evil.example"), ("Origin", "app.test:8080"), ("Origin", "https://admin.example.evil.example"), ("Sec-Fetch-Site", " Cross-Site")] {
+            assert!(!ok(&[other]), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn headers_of_the_apps_own() {
+        let sh = SecurityHeaders::default().with_override("x-frame-options", "DENY").with_override("Permissions-Policy", "");
+        let mut res = Response::text(200, "ok");
+        res.set_header("Referrer-Policy", "no-referrer").unwrap();
+        sh.apply(&mut res, false);
+        assert_eq!(["X-Frame-Options", "Permissions-Policy", "Referrer-Policy"].map(|h| res.header(h)), [Some("DENY"), None, Some("no-referrer")]);
     }
 }

@@ -158,7 +158,8 @@ impl Node {
             Node::Raw(s) => out.push_str(s),
             Node::Comment(c) => {
                 out.push_str("<!--");
-                out.push_str(&c.replace("-->", "--&gt;"));
+                // (`>`, `->` and `--!>` end one too)
+                out.push_str(&c.replace('>', "&gt;"));
                 out.push_str("-->");
             }
             Node::Fragment(children) => {
@@ -734,5 +735,61 @@ mod tests {
         let snap = ctx.browser_snapshot();
         assert!(snap.get("db_secret").is_none());
         assert_eq!(snap.get("theme").and_then(Json::as_str), Some("dark"));
+    }
+
+    #[test]
+    fn a_page_of_every_kind_of_node() {
+        let attrs = vec![
+            Attr::boolean("draggable", false), Attr::boolean("aria-hidden", true), Attr::boolean("hidden", true), Attr::boolean("title", false), Attr::null("lang"),
+            Attr::str("disabled", "false"), Attr::str("checked", "yes"), Attr::str("bad name", "x"), Attr::str("className", "a"), Attr::str("htmlFor", "b"), Attr::str("key", "1"),
+        ];
+        let html = Node::fragment(vec![
+            Node::empty(),
+            Node::text("<b> & \"é\""),
+            Node::raw("<hr>"),
+            Node::el("p", attrs, vec![]),
+            Node::el("div", vec![Attr::str("html", "<i>own</i>")], vec![Node::text("not shown")]),
+            Node::el("<>", vec![], vec![Node::text("not shown")]),
+            Node::el("br", vec![], vec![Node::text("not shown")]),
+        ]);
+        assert_eq!(html.render(), r#"&lt;b&gt; &amp; &quot;é&quot;<hr><p draggable="false" aria-hidden="true" hidden checked class="a" for="b"></p><div data-pe-html=""><i>own</i></div><br>"#);
+        // Nothing in a comment ends it
+        for text in ["a --> <b>", "> <b>", "-> <b>", "--!> <b>"] {
+            let html = Node::comment(text).render();
+            assert_eq!((html.matches('>').count(), html.ends_with("-->")), (1, true), "{html}");
+        }
+        assert_eq!(css_escape("a;b{c}\\;d\\"), "a\\;b\\{c\\}\\;d\\");
+    }
+
+    #[test]
+    fn the_head_and_where_a_page_leads() {
+        let mut p = Page::new("/x");
+        p.title("A & B").meta("description", "\"x\"").meta("robots", "none").head("<link rel=\"icon\" href=\"/i.png\">").status(404);
+        assert_eq!((p.status, p.description.as_deref()), (404, Some("\"x\"")));
+        assert_eq!(p.render_head_tags(), "<title>A &amp; B</title>\n<meta name=\"description\" content=\"&quot;x&quot;\">\n<meta name=\"robots\" content=\"none\">\n<link rel=\"icon\" href=\"/i.png\">\n");
+        for bad in ["//other.example", "/\\other.example", "https://other.example", " //other.example", "/\t/other.example", "/\0/other.example", "\x01//other.example", "http:/other.example", "/a\r\nX: 1"] {
+            assert!(p.redirect(bad, 302).is_err(), "{bad:?}");
+        }
+        for bad in [" https://a.example", "\x01https://a.example", "https://a.example/\n", "javascript:alert(1)", "data:text/html,x"] {
+            assert!(p.redirect_external(bad, 302).is_err(), "{bad:?}");
+        }
+        assert!(p.redirect.is_none());
+        assert_eq!(p.redirect("/next?x=1#y", 303).unwrap().redirect, Some(("/next?x=1#y".into(), 303)));
+        assert_eq!(p.redirect_external("https://a.example/", 302).unwrap().redirect, Some(("https://a.example/".into(), 302)));
+    }
+
+    #[test]
+    fn who_may_change_a_context() {
+        let ctx = ContextStore::new();
+        ctx.define("cart", Json::Int(1), ContextPolicy::Guard(Arc::new(|who, v| who == "ann" && v.as_i64().is_some())));
+        ctx.define("size", Json::from("S"), ContextPolicy::Strict(Arc::new(|v| matches!(v.as_str(), Some("S" | "M")))));
+        assert_eq!(ctx.set("cart", Json::Int(2), "bob").unwrap_err(), "Context 'cart' write denied by guard");
+        assert_eq!(ctx.set("size", Json::from("XXL"), "ann").unwrap_err(), "Context 'size' value failed strict validation");
+        assert_eq!(ctx.set("gone", Json::Null, "ann").unwrap_err(), "Undefined context 'gone'");
+        assert_eq!((ctx.get("cart"), ctx.get("size"), ctx.get("gone")), (Some(Json::Int(1)), Some(Json::from("S")), None));
+        assert!(ctx.set("cart", Json::Int(2), "ann").is_ok() && ctx.set("size", Json::from("M"), "").is_ok());
+        assert_eq!(ctx.browser_snapshot().to_json_string(), r#"{"cart":2,"size":"M"}"#);
+        let named = [ContextPolicy::ServerOnly, ContextPolicy::Allow, ContextPolicy::Guard(Arc::new(|_, _| true)), ContextPolicy::Strict(Arc::new(|_| true))].map(|p| format!("{p:?}"));
+        assert_eq!(named, ["ServerOnly", "Allow", "Guard(..)", "Strict(..)"]);
     }
 }

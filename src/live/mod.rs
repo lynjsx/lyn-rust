@@ -642,4 +642,81 @@ mod tests {
         assert_eq!(res_sse.status, 200);
         assert!(res_sse.header("Content-Type").unwrap().contains("text/event-stream"));
     }
+
+    #[test]
+    fn listeners_of_the_same_process() {
+        let (bus, heard) = (EventBus::new(), Arc::new(std::sync::Mutex::new(Vec::new())));
+        for name in ["paid", "*", "paid"] {
+            let (heard, bus2) = (heard.clone(), bus.clone());
+            bus.on(name, move |event, payload| {
+                heard.lock().unwrap().push(format!("{name}: {event} {}", payload.to_json_string()));
+                if name == "*" && event == "paid" {
+                    bus2.on("later", |_, _| ()); // (one that listens may listen and tell too)
+                    bus2.emit("sent", &Json::Null);
+                }
+            });
+        }
+        bus.emit("paid", &Json::from(7));
+        bus.emit("other", &Json::array());
+        assert_eq!(*heard.lock().unwrap(), ["paid: paid 7", "paid: paid 7", "*: paid 7", "*: sent null", "*: other []"]);
+    }
+
+    #[test]
+    fn how_much_is_kept_and_asked_for() {
+        let hub = LiveHub::default();
+        assert!(!hub.has_channels() && !hub.is_shared());
+        hub.channel("*", |_, _| true);
+        for i in 0..600 {
+            assert_eq!(hub.publish("a", Json::Int(i)), i as u64 + 1);
+        }
+        assert_eq!(hub.stats_json().to_json_string(), r#"{"cursor":600,"bufferedEvents":512,"channels":1,"watchedTables":0}"#);
+        let ask = |channels: &str| hub.handle_http(&Request::new("GET", format!("/_lyn/live?channels={channels}&since=598").as_str()));
+        assert_eq!(ask("a").body_string(), r#"{"cursor":600,"events":[{"seq":599,"channel":"a","payload":598},{"seq":600,"channel":"a","payload":599}]}"#);
+        let names = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",");
+        assert_eq!((ask(&names(32)).status, ask(&names(33)).status, ask("%20,,%20").status), (200, 400, 400));
+        for since in ["-1", "x", "99999999999999999999", "18446744073709551615"] {
+            let r = hub.handle_http(&Request::new("GET", format!("/_lyn/live?channels=b&since={since}").as_str()));
+            assert_eq!((r.status, r.body_string()), (200, r#"{"cursor":600,"events":[]}"#.into()), "{since}");
+        }
+    }
+
+    /// The events go to the Mercure hub, and are kept here as well.
+    #[test]
+    fn what_a_mercure_hub_gets() {
+        use crate::http::outbound::OutboundResponse;
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let outbound = OutboundClient::with_mock(move |r| {
+            let body = String::from_utf8(r.body.clone()).unwrap();
+            let answer = match body.split('&').next() {
+                Some("topic=full") => Ok(401),
+                Some("topic=gone") => Err("no answer".to_string()),
+                _ => Ok(200),
+            };
+            let key = r.headers.iter().find(|h| h.0 == "Authorization").map_or("", |h| h.1.as_str());
+            seen.lock().unwrap().push(format!("{} {} {key} {body}", r.method, r.url));
+            answer.map(|status| OutboundResponse { status, headers: Vec::new(), body: Vec::new() })
+        });
+        let hub = LiveHub::new();
+        hub.use_mercure("https://hub.example/.well-known/mercure", "a.b.c", outbound);
+        assert_eq!(hub.send("rooms/1 é&x", Json::from("a+b=c")), (1, None));
+        assert_eq!(*got.lock().unwrap(), ["POST https://hub.example/.well-known/mercure Bearer a.b.c topic=rooms%2F1%20%C3%A9%26x&data=%22a%2Bb%3Dc%22"]);
+        assert_eq!(hub.send("full", Json::Null), (2, Some("the Mercure hub answered with the status 401".into())));
+        assert_eq!(hub.send("gone", Json::Null), (3, Some("the Mercure hub: no answer".into())));
+        assert_eq!(hub.publish("gone", Json::Null), 4, "whoever publishes goes on");
+        let of = |hub: &LiveHub| {
+            let l = hub.listing();
+            (l.transport, l.shared, l.events.map(|e| e.len()))
+        };
+        assert_eq!(of(&hub), ("mercure", false, Some(4)));
+        #[cfg(feature = "sqlite")]
+        {
+            let db = Connection::open_memory().unwrap();
+            hub.use_database(&db).unwrap();
+            assert_eq!((hub.send("a", Json::Null), of(&hub), hub.is_shared()), ((1, None), ("mercure", true, Some(1)), true));
+            db.exec("DROP TABLE _lyn_live").unwrap();
+            let (n, why) = hub.send("full", Json::Null);
+            assert!(n == 0 && why.is_some_and(|w| w.contains("no such table")), "what went wrong first");
+        }
+    }
 }
