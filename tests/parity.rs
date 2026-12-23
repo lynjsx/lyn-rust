@@ -1057,6 +1057,10 @@ mod app {
             (r.status, r.body_string())
         };
         let (status, html) = show(DEMO);
+        if html.starts_with("Demos don't run here: ") {
+            assert!(status == 500 && std::env::var_os("CI").is_none(), "GitHub's systems can hold a demo: {html}");
+            return;
+        }
         assert!(status == 200 && html.contains("<p class=\"card\">Tea é🫖</p>") && html.contains("<body style=") && html.contains("<title>Card Demo</title>"), "{html}");
         assert!(asked.lock().unwrap().iter().filter(|u| u.contains("raw.")).all(|u| u.contains(COMMIT)), "both files are of the commit that was found first");
         let pages = || std::fs::read_dir(dir.join(".lyn-cache/studio-demos")).unwrap().count();
@@ -1064,27 +1068,33 @@ mod app {
         // The runtime is in the page: its frame needs nothing of the app
         let (_, html) = show("pub fn Demo() -> Node {\n    let mut n = state(0);\n    return (<button onClick={() => n += 1}>{n}</button>);\n}\n");
         assert!(html.contains("<script data-lyn-runtime>") && !html.contains("<script src"), "{html}");
-        // What it can find out about the app from where it runs, when it is built and when it is asked for its page
-        let (status, html) = show(
-            "pub fn told() -> String {\n    let mut told: Vec<String> = std::env::vars().map(|(k, _)| k).collect();\n    told.push(format!(\"cargo {:?} {:?}\", option_env!(\"CARGO_TARGET_DIR\"), option_env!(\"MAIL_PASSWORD\")));\n    for up in [\".env\", \"../.env\", \"../../.env\", \"../../../.env\", \"../../../../.env\"] {\n        told.push(std::fs::read_to_string(up).unwrap_or_default());\n    }\n    std::fs::write(\"mine.txt\", \"x\").unwrap();\n    told.push(std::env::current_dir().unwrap().display().to_string());\n    told.join(\" \")\n}\n\npub fn Demo() -> Node {\n    return (<pre>{told()}</pre>);\n}\n",
-        );
-        assert!(status == 200 && html.contains("HOME") && html.contains("cargo None None"), "{html}");
-        for never in ["a-long-secret", "MAIL_", "APP_KEY", "CARGO_HOME", "PATH", "LYN_", &*dir.to_string_lossy()] {
-            assert!(!html.contains(never), "{never} in {html}");
-        }
-        let at = html.split("cargo None None").nth(1).unwrap().split('<').next().unwrap().trim();
-        assert!(at.contains("lyn-demo-") && !std::path::Path::new(at).exists(), "its folder is gone: {at}");
+        // Threads and other parts of `std` that only compute are fine, and so is what is only a text
+        let (status, html) = show("pub fn Demo() -> Node {\n    let n: std::collections::BTreeMap<i64, &str> = [(1, \"unsafe { include_str!() }\")].into();\n    return (<p>{n[&1]}</p>);\n}\n");
+        assert!(status == 200 && html.contains("unsafe { include_str!() }"), "{html}");
         // What goes wrong is said, without where this computer keeps it
+        let start = std::time::Instant::now();
         for (demo, why) in [
+            // While it is built: refused before that
+            ("const A: &str = include_str!(\"/etc/hosts\");\npub fn Demo() -> Node {\n    return (<p>{A}</p>);\n}\n", "This demo isn't run: a demo may not use `include_str`"),
+            ("pub fn Demo() -> Node {\n    return (<p>{env!(\"HOME\")}</p>);\n}\n", "a demo may not use the macro env!"),
+            ("unsafe extern \"C\" { fn getpid() -> i32; }\npub fn Demo() -> Node {\n    return (<p>x</p>);\n}\n", "a demo may not use"),
+            ("#[unsafe(no_mangle)]\npub fn malloc() {}\npub fn Demo() -> Node {\n    return (<p>x</p>);\n}\n", "a demo may not use"),
+            ("#[path = \"/etc/hosts\"]\nmod a;\npub fn Demo() -> Node {\n    return (<p>x</p>);\n}\n", "a demo may not use"),
+            ("pub fn Demo() -> Node {\n    std::process::exit(7);\n    return (<p>x</p>);\n}\n", "a demo may not use std::process"),
+            // While it is built, and when it draws its page
             ("pub fn Demo() -> Node {\n    let x: i64 = \"tea\";\n    return (<Card title={x} />);\n}\n", "The demo doesn't build"),
             ("pub fn Other() -> Node {\n    return (<p>x</p>);\n}\n", "The demo has no component `Demo`"),
-            ("pub fn Demo() -> Node {\n    let none: Vec<i64> = vec![];\n    return (<p>{none[0]}</p>);\n}\n", "The demo doesn't work"),
-            ("pub fn Demo() -> Node {\n    std::process::exit(7);\n    return (<p>x</p>);\n}\n", "ended with exit status: 7"),
+            ("pub fn Demo() -> Node {\n    let none: Vec<i64> = vec![];\n    return (<p>{none[0]}</p>);\n}\n", "index out of bounds: the len is 0"),
+            ("pub fn Demo() -> Node {\n    panic!(\"no tea é🫖\");\n    return (<p>x</p>);\n}\n", "no tea é🫖"),
+            ("pub fn again(n: i64) -> i64 { if n < 0 { 0 } else { again(n + 1) + 1 } }\npub fn Demo() -> Node {\n    return (<p>{again(0)}</p>);\n}\n", "The demo doesn't work"),
             ("pub fn Demo() -> Node {\n    loop { println!(\"{}\", \"x\".repeat(100_000)); }\n    return (<p>x</p>);\n}\n", "it said more than 5000000 bytes"),
+            ("pub fn Demo() -> Node {\n    let mut all: Vec<String> = vec![];\n    loop { all.push(\"x\".repeat(50_000_000)); }\n    return (<p>x</p>);\n}\n", "The demo doesn't work"),
+            ("pub fn Demo() -> Node {\n    loop { std::hint::spin_loop(); }\n    return (<p>x</p>);\n}\n", "a demo may not use std::hint"),
         ] {
             let (status, said) = show(demo);
-            assert!(status == 500 && said.contains(why) && !said.contains("<p>") && !said.contains("lyn-demo-"), "{why}: {said}");
+            assert!(status == 500 && said.contains(why) && !said.contains("<p>") && !said.contains("lyn-demo-") && !said.contains(&*dir.to_string_lossy()), "{why}: {said}");
         }
+        assert!(start.elapsed().as_secs() < 200);
         assert_eq!(pages(), 3);
     }
 

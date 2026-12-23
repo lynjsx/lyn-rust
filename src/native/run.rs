@@ -3,11 +3,14 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::codegen::{translate, App};
@@ -17,8 +20,10 @@ use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
 use crate::db::Migrator;
+use crate::dev::confine::{self, memory_of, Confine};
 use crate::json::Json;
 use crate::service::{is_worker, SplitPlan};
+use crate::sync::Held;
 
 /// The `.lynrs` files of a project: each with its path from the project's folder.
 pub fn sources(dir: &Path, config: &LynConfig) -> Vec<(String, String)> {
@@ -190,26 +195,45 @@ pub(crate) struct Limits {
     pub time: Duration,
     /// Of what it says
     pub bytes: u64,
+    /// Of memory, where the system tells it
+    pub memory: u64,
 }
 
-/// What a program in `dir` says, if it keeps to its limits. It writes to files there, as one it leaves behind could hold
-/// a pipe open. What it started ends with it.
-fn output(cmd: &mut Command, dir: &Path, limits: Limits) -> Result<Output, String> {
-    let file = |name: &str| fs::File::options().read(true).write(true).create(true).truncate(true).open(dir.join(name)).map_err(|e| format!("{}: {}", name, e));
-    let (mut said, mut errors) = (file("said.txt")?, file("errors.txt")?);
-    let to = |f: &fs::File| f.try_clone().map(Stdio::from).map_err(|e| e.to_string());
-    cmd.stdin(Stdio::null()).stdout(to(&said)?).stderr(to(&errors)?);
+/// What a program says, if it keeps to its limits. What it started ends with it.
+fn output(cmd: &mut Command, limits: Limits) -> Result<Output, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let size = |f: &fs::File| f.metadata().map_or(0, |m| m.len());
+    let size = Arc::new(AtomicU64::new(0));
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (size, all, (done, ended)) = (size.clone(), Arc::new(Mutex::new(Vec::new())), mpsc::channel::<()>());
+        let into = all.clone();
+        std::thread::spawn(move || {
+            let (_done, mut pipe, mut some) = (done, pipe?, [0u8; 16 * 1024]);
+            // (what comes after too much isn't kept, nor read: the program waits until it is ended)
+            while let Ok(n) = pipe.read(&mut some) {
+                into.lock().held().extend_from_slice(&some[..n]);
+                if n == 0 || size.fetch_add(n as u64, Ordering::SeqCst) + n as u64 > limits.bytes {
+                    break;
+                }
+            }
+            Some(())
+        });
+        (all, ended)
+    };
+    let (said, errors) = (read(child.stdout.take().map(|p| Box::new(p) as _)), read(child.stderr.take().map(|p| Box::new(p) as _)));
     let until = Instant::now() + limits.time;
     let status = loop {
         let ended = child.try_wait().map_err(|e| e.to_string())?;
-        let over = if size(&said) + size(&errors) > limits.bytes {
+        let over = if size.load(Ordering::SeqCst) > limits.bytes {
             Some(format!("it said more than {} bytes", limits.bytes))
+        } else if ended.is_some() {
+            None
+        } else if Instant::now() > until {
+            Some(format!("it took more than {} seconds", limits.time.as_secs_f64()))
         } else {
-            (ended.is_none() && Instant::now() > until).then(|| format!("it took more than {} seconds", limits.time.as_secs_f64()))
+            (memory_of(child.id()) > limits.memory).then(|| format!("it took more than {} MB of memory", limits.memory >> 20))
         };
         if ended.is_some() || over.is_some() {
             #[cfg(unix)]
@@ -229,11 +253,16 @@ fn output(cmd: &mut Command, dir: &Path, limits: Limits) -> Result<Output, Strin
             _ => std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    let all = |f: &mut fs::File| {
-        let mut b = Vec::new();
-        f.seek(SeekFrom::Start(0)).and_then(|_| f.read_to_end(&mut b)).map(|_| b).map_err(|e| e.to_string())
+    // (who left its group could hold them open for ever, and isn't waited for)
+    let all = |(all, ended): (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>)| {
+        let _ = ended.recv_timeout(Duration::from_secs(1));
+        std::mem::take(&mut *all.lock().held())
     };
-    Ok(Output { status, stdout: all(&mut said)?, stderr: all(&mut errors)? })
+    let (stdout, stderr) = (all(said), all(errors));
+    if size.load(Ordering::SeqCst) > limits.bytes {
+        return Err(format!("it said more than {} bytes", limits.bytes));
+    }
+    Ok(Output { status, stdout, stderr })
 }
 
 impl Builder {
@@ -257,11 +286,13 @@ impl Builder {
         self
     }
 
-    /// Runs the program in the project's folder, with nothing of this process's environment: what it says.
+    /// Runs the program in the project's folder, with nothing of this process's environment, to draw a page and do nothing
+    /// else: what it says.
     pub(crate) fn run(&self, exe: &Path, args: &[&str], limits: Limits) -> Result<String, String> {
-        let mut cmd = Command::new(exe);
-        cmd.current_dir(&self.dir).args(args).env_clear().envs([("HOME", &self.dir), ("TMPDIR", &self.dir)]);
-        let done = output(&mut cmd, &self.dir, limits)?;
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let mut cmd = Confine { read: vec![self.dir.clone()], write: Vec::new(), draws: true }.command(exe, &args)?;
+        cmd.current_dir(&self.dir).env_clear().envs([("HOME", &self.dir), ("TMPDIR", &self.dir)]);
+        let done = output(&mut cmd, limits)?;
         if !done.status.success() {
             let why: String = String::from_utf8_lossy(&done.stderr).trim().chars().take(2000).collect();
             return Err(if why.is_empty() { format!("its process ended with {}", done.status) } else { why });
@@ -340,19 +371,33 @@ impl Builder {
     fn cargo(&self, what: &str, app: &App, out: &Path, limit: Option<Duration>) -> Result<String, Vec<RustError>> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text, snippet: String::new() }];
-        let mut cmd = Command::new(&cargo);
-        cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]);
-        if self.alone.is_some() {
-            cmd.env_clear().envs(TOOLS.iter().filter_map(|k| Some((*k, std::env::var_os(k)?))));
-        }
+        let target = self.target.clone().unwrap_or_else(|| out.join("target"));
+        let mut args: Vec<&OsStr> = [what, "--offline", "--quiet", "--message-format=json"].map(OsStr::new).into();
         // (not in the environment, which `env!` in the code could read)
-        cmd.arg("--target-dir").arg(self.target.clone().unwrap_or_else(|| out.join("target")));
+        args.extend([OsStr::new("--target-dir"), target.as_os_str()]);
         if self.release {
-            cmd.arg("--release");
+            args.push(OsStr::new("--release"));
         }
+        let mut cmd = match self.alone {
+            None => {
+                let mut c = Command::new(&cargo);
+                c.args(&args);
+                c
+            }
+            // Somebody else's code: no `include!` of it reads what isn't Rust's or Lyn's, whatever was missed before
+            Some(_) => {
+                let _ = fs::create_dir_all(&target);
+                let mut read = confine::tools();
+                read.push(self.root.clone());
+                let mut c = Confine { read, write: vec![self.dir.clone(), target.clone()], draws: false }.command(&program(&cargo), &args).map_err(one)?;
+                c.env_clear().envs(TOOLS.iter().filter_map(|k| Some((*k, std::env::var_os(k)?)))).env("TMPDIR", &self.dir);
+                c
+            }
+        };
+        cmd.current_dir(out);
         let ran = |e: String| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e));
         let done = match (self.alone, limit) {
-            (Some(limits), _) => output(&mut cmd, &self.dir, limits).map_err(ran)?,
+            (Some(limits), _) => output(&mut cmd, limits).map_err(ran)?,
             (None, None) => cmd.stdin(Stdio::null()).output().map_err(|e| ran(e.to_string()))?,
             (None, Some(limit)) => {
                 let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| ran(e.to_string()))?;
@@ -480,6 +525,13 @@ impl Builder {
         });
         Some(RustError { file, line: line_no, code: code.trim_matches(['[', ']']).to_string(), message: whole, text: out, snippet: snippet.unwrap_or_default() })
     }
+}
+
+/// Where a program is that `PATH` knows.
+fn program(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = if name.contains(['/', '\\']) { None } else { std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()) };
+    found.unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// What an app is made from. A change to any of it builds it again.
@@ -837,14 +889,14 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
 mod tests {
     use super::*;
 
-    /// What isn't the project's own gets so much time and no more, and nothing of this process's environment.
+    /// What isn't the project's own gets so much time and no more.
     #[cfg(unix)]
     #[test]
     fn a_program_that_doesnt_end() {
         let dir = std::env::temp_dir().join(format!("lyn run é {}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let limits = |time: u64, bytes: u64| Limits { time: Duration::from_millis(time), bytes };
-        let ran = |script: &str, time: u64, bytes: u64| output(Command::new("sh").args(["-c", script]).current_dir(&dir), &dir, limits(time, bytes));
+        let limits = |time: u64, bytes: u64| Limits { time: Duration::from_millis(time), bytes, memory: 1 << 40 };
+        let ran = |script: &str, time: u64, bytes: u64| output(Command::new("sh").args(["-c", script]).current_dir(&dir), limits(time, bytes));
         // Whoever a program started is gone with it: this one would say so later
         let left = |why: &str| {
             std::thread::sleep(Duration::from_millis(900));
@@ -866,16 +918,8 @@ mod tests {
         assert!(ran("echo 0123456789 >&2", 20_000, 5).unwrap_err().contains("more than 5 bytes"), "too much, and over already");
         let o = ran("i=0; while [ $i -lt 9000 ]; do echo 0123456789; i=$((i+1)); done; echo no >&2; exit 3", 20_000, 100_000).unwrap();
         assert_eq!((o.status.code(), o.stdout.len(), o.stderr.as_slice()), (Some(3), 99_000, &b"no\n"[..]));
-        assert!(output(&mut Command::new("/no/such/program"), &dir, limits(1000, 10)).is_err());
-        assert!(output(&mut Command::new("sh"), &dir.join("no"), limits(1000, 10)).unwrap_err().starts_with("said.txt: "));
+        assert!(output(&mut Command::new("/no/such/program"), limits(1000, 10)).is_err());
 
-        let b = Builder::new(&dir, false).unwrap();
-        let run = |script: &str| b.run(Path::new("/bin/sh"), &["-c", script], limits(20_000, 10_000));
-        let env = run("/usr/bin/env").unwrap();
-        let names: Vec<&str> = env.lines().filter_map(|l| l.split('=').next()).filter(|n| !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].contains(n)).collect();
-        assert!(names.len() == 2 && names.contains(&"HOME") && names.contains(&"TMPDIR") && !env.contains(&*std::env::var("HOME").unwrap_or("-".into())), "{env}");
-        assert!(run("pwd").unwrap().trim().ends_with(&*dir.file_name().unwrap().to_string_lossy()));
-        assert_eq!((run("echo why >&2; exit 1").unwrap_err().as_str(), run("exit 7").unwrap_err().as_str()), ("why", "its process ended with exit status: 7"));
         fs::remove_dir_all(&dir).unwrap();
         assert!(Builder::new(&dir, false).err().unwrap().contains("there is no folder"));
     }

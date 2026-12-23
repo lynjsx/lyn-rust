@@ -1,25 +1,31 @@
 //! The page of a demo in Studio's Online Explorer: the component and its example, from a repository, become an app of
 //! their own. That is somebody else's code, so nothing of it runs in this process, or is part of the project:
 //!
-//! - it is built and run in a folder of its own among the temporary ones, which is removed afterwards;
+//! - its code is made of what a component needs, and of nothing that reads a file or runs while it is built
+//!   (`demo_rules`);
+//! - it is built and run in a folder of its own among the temporary ones, which is removed afterwards, with one command
+//!   for all, and with no other package than Lyn's own;
 //! - Cargo gets only what it needs of the environment, and the program nothing: no `.env`, no keys, no tokens;
-//! - both have limits of time and output, and everything that they started ends with them;
+//! - the system keeps both from other files and from the network, and the program from writing any and from starting
+//!   another (`confine`). Where no system does, no demo is made;
+//! - both have limits of time, output and memory, and everything that they started ends with them;
 //! - one is made at a time.
 //!
-//! This is no container: the code runs as the same user, and could read that user's files. So Studio asks before it runs
-//! what isn't of the default repository, and the browser shows the page in a frame of its own origin (`HEADERS`).
+//! These are layers, and no container. So Studio asks before it runs what isn't of the default repository, and the browser
+//! shows the page in a frame of its own origin (`HEADERS`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::{confine, demo_rules};
 use crate::compiler::LynConfig;
 use crate::crypto::sha256_hex;
 use crate::native::run::{Builder, Limits};
 use crate::runtime::{script_url, LYN_JS};
 
-const BUILD: Limits = Limits { time: Duration::from_secs(240), bytes: 20_000_000 };
-const RENDER: Limits = Limits { time: Duration::from_secs(10), bytes: 5_000_000 };
+const BUILD: Limits = Limits { time: Duration::from_secs(240), bytes: 20_000_000, memory: 8 << 30 };
+const RENDER: Limits = Limits { time: Duration::from_secs(10), bytes: 5_000_000, memory: 1 << 30 };
 /// How many pages stay in the cache folder
 const KEPT: usize = 20;
 /// The program's name, which must be another than the app's: both are built in one folder
@@ -68,6 +74,11 @@ impl Drop for Folder {
     }
 }
 
+/// Why no demo runs here, if none does.
+fn held(works: Result<(), String>) -> Result<(), String> {
+    works.map_err(|why| format!("Demos don't run here: {}, and a demo is only run where the system keeps it from files and connections. Read its code, or install the component.", why))
+}
+
 /// The HTML of the example's component `Demo`.
 pub(crate) fn page(project_dir: &Path, component: &str, example: &str, title: &str) -> Result<String, String> {
     let config = LynConfig::load(project_dir);
@@ -81,6 +92,7 @@ pub(crate) fn page(project_dir: &Path, component: &str, example: &str, title: &s
     if !crate::ui::components_of("demo.lynrs", example).iter().any(|c| c == "Demo") {
         return Err("The demo has no component `Demo`".into());
     }
+    held(confine::works())?;
     let dir = Folder::new(&project)?;
     let html = render(&dir.0, &cache.join("app/target"), component, example, title).map_err(|e| {
         // (what a program says of itself names its folder)
@@ -102,7 +114,12 @@ fn render(dir: &Path, target: &Path, component: &str, example: &str, title: &str
     save(&dir.join("ui/components/demo.lynrs"), example)?;
     save(&dir.join("ui/pages/index.lynrs"), PAGE)?;
     let builder = Builder::new(dir, false)?.package(PACKAGE).target(target.to_path_buf()).alone(BUILD);
-    let exe = builder.build(&LynConfig::load(dir)).map_err(|e| format!("The demo doesn't build:\n{}", e))?;
+    let config = LynConfig::load(dir);
+    let (made, _) = builder.write(&config).map_err(|e| format!("The demo doesn't build:\n{}", e))?;
+    for code in &made.rust {
+        demo_rules::check(code).map_err(|e| format!("This demo isn't run: {}. Read its code, or install the component.", e))?;
+    }
+    let exe = builder.build(&config).map_err(|e| format!("The demo doesn't build:\n{}", e))?;
     let html = builder.run(&exe, &["--render", "/"], RENDER).map_err(|e| format!("The demo doesn't work: {}", e))?;
     // The runtime comes with the page: its frame has another origin, and needs nothing of the app
     let linked = format!("<script src=\"{}\" data-lyn-runtime></script>", script_url("lyn.js"));
@@ -138,6 +155,13 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), KEPT);
         assert!(!dir.join("2.html").exists() && dir.join("3.html").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn where_no_demo_runs() {
+        assert_eq!(held(Ok(())), Ok(()));
+        let why = held(Err("this Linux has no Landlock".into())).unwrap_err();
+        assert!(why.starts_with("Demos don't run here: this Linux has no Landlock, and a demo is only run where"), "{why}");
     }
 
     /// One at a time, in a folder that nobody else can look into, and that is gone afterwards.

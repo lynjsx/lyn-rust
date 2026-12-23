@@ -18,7 +18,9 @@ use crate::http::security::is_dev_request_allowed;
 use crate::json::Json;
 use crate::sync::Held;
 
+pub(crate) mod confine;
 mod demo;
+mod demo_rules;
 pub(crate) mod activity;
 pub(crate) mod lock;
 pub(crate) mod mask;
