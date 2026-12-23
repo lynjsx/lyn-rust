@@ -50,6 +50,7 @@ impl Folder {
         // (always the same one for a project: Cargo keeps what it built for each folder)
         let dir = std::env::temp_dir().join(format!("lyn-demo-{}", &sha256_hex(project.to_string_lossy().as_bytes())[..16]));
         let make = || {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut b = fs::DirBuilder::new();
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);

@@ -215,8 +215,9 @@ mod system {
         None
     }
 
-    fn rules(program: &Path, read: &[PathBuf], write: &[PathBuf], draws: bool) -> Io<OwnedFd> {
-        let all = if version() >= 3 { ALL | TRUNCATE } else { ALL };
+    /// `version`: of Landlock, for which it is an error to be asked for a right that it doesn't know.
+    pub fn rules(program: &Path, read: &[PathBuf], write: &[PathBuf], draws: bool, version: i64) -> Io<OwnedFd> {
+        let all = if version >= 3 { ALL | TRUNCATE } else { ALL };
         // SAFETY: a number of 64 bits, as long as the call says
         let set = unsafe { syscall(CREATE, &all as *const u64, 8usize, 0u32) };
         if set < 0 {
@@ -227,7 +228,7 @@ mod system {
         let add = |path: &Path, may: u64| -> Io<()> {
             const O_PATH: i32 = 0o10000000;
             let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(O_PATH).open(path) else { return Ok(()) };
-            let may = if f.metadata()?.is_dir() { may } else { may & (EXECUTE | 1 << 1 | READ_FILE | TRUNCATE) };
+            let may = may & all & if f.metadata()?.is_dir() { all } else { EXECUTE | 1 << 1 | READ_FILE | TRUNCATE };
             let mut one = [0u8; 12];
             one[..8].copy_from_slice(&may.to_ne_bytes());
             one[8..].copy_from_slice(&f.as_raw_fd().to_ne_bytes());
@@ -292,8 +293,9 @@ mod system {
         pub const FCNTL: u32 = 72;
         /// `clone` and `clone3`, which make a thread
         pub const THREAD: &[u32] = &[56, 435];
-        /// Of a compiler: `socket`, `ptrace`, `process_vm_readv` and `writev`, `io_uring_setup`
-        pub const NEVER: &[u32] = &[41, 101, 310, 311, 425];
+        /// Of a compiler: `socket`, `ptrace`, `process_vm_readv` and `writev`, `io_uring_setup`, and `truncate`, of which
+        /// Landlock knows only since its third version
+        pub const NEVER: &[u32] = &[41, 101, 310, 311, 425, 76];
     }
     #[cfg(target_arch = "aarch64")]
     mod calls {
@@ -307,7 +309,7 @@ mod system {
         pub const TGKILL: u32 = 131;
         pub const FCNTL: u32 = 25;
         pub const THREAD: &[u32] = &[220, 435];
-        pub const NEVER: &[u32] = &[198, 117, 270, 271, 425];
+        pub const NEVER: &[u32] = &[198, 117, 270, 271, 425, 45];
     }
 
     pub fn filter(draws: bool) -> Vec<Rule> {
@@ -345,7 +347,7 @@ mod system {
 
     pub fn command(program: &Path, args: &[&OsStr], read: &[PathBuf], write: &[PathBuf], draws: bool) -> Result<Command, String> {
         works()?;
-        let set = rules(program, read, write, draws).map_err(|e| format!("Landlock: {}", e))?;
+        let set = rules(program, read, write, draws, version()).map_err(|e| format!("Landlock: {}", e))?;
         let filter = filter(draws);
         let mut cmd = Command::new(program);
         cmd.args(args);
@@ -434,9 +436,12 @@ mod tests {
         say("asks for a name", std::net::ToSocketAddrs::to_socket_addrs("example.com:80").is_ok());
         say("starts a program", Command::new("/bin/sh").args(["-c", "true"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success()));
         unsafe extern "C" {
+            fn truncate(path: *const std::ffi::c_char, size: i64) -> i32;
             fn kill(pid: i32, signal: i32) -> i32;
             fn getppid() -> i32;
         }
+        // SAFETY: a text with its end, and a number
+        say("cuts the app's", unsafe { truncate(c"../secret.txt".as_ptr(), 0) } == 0);
         // SAFETY: signal 0 only asks whether it could
         say("reaches others", unsafe { kill(getppid(), 0) } == 0);
     }
@@ -473,7 +478,7 @@ mod tests {
         let mut free = Command::new(&exe);
         free.args(inside_alone());
         let can = could(free, &dir);
-        for what in ["reads the app's", "reads the app's by a link", "reads the accounts", "writes", "empties", "connects", "listens", "starts a program", "reaches others"] {
+        for what in ["reads the app's", "reads the app's by a link", "reads the accounts", "writes", "empties", "connects", "listens", "starts a program", "cuts the app's", "reaches others"] {
             assert!(can.iter().any(|c| c == what), "{what}: {can:?}");
         }
         let _ = fs::remove_file("/tmp/lyn-confine-test");
@@ -504,7 +509,7 @@ mod tests {
         let can = could(held.command(&compiler, &inside_alone()).unwrap(), &dir);
         for (what, may) in [
             ("reads its own", true), ("writes", true), ("removes", true), ("starts a program", true), ("reads the app's", false), ("reads the app's by a link", false),
-            ("lists the app", false), ("writes elsewhere", false), ("connects", false), ("listens", false), ("listens to a file", false), ("asks for a name", false),
+            ("lists the app", false), ("writes elsewhere", false), ("cuts the app's", false), ("connects", false), ("listens", false), ("listens to a file", false), ("asks for a name", false),
         ] {
             assert_eq!(can.iter().any(|c| c == what), may, "{what}: {can:?}");
         }
@@ -516,6 +521,19 @@ mod tests {
         let p = system::profile(Path::new("/a\"b"), &[PathBuf::from("/x\\\")(allow default)")], &[], true).unwrap();
         assert!(p.contains(r#"(literal "/a\"b")"#) && p.contains(r#"(subpath "/x\\\")(allow default)")"#), "{p}");
         assert!(system::profile(Path::new("/a\nb"), &[], &[], true).is_err());
+    }
+
+    /// A Landlock of the second version (Linux 5.19 to 6.1) is asked for nothing that it doesn't know.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn an_older_landlock() {
+        if works().is_err() {
+            return;
+        }
+        let dir = Temp::new("lyn older");
+        for draws in [true, false] {
+            system::rules(Path::new("/bin/sh"), &real(&tools()), &real(&[dir.to_path_buf()]), draws, 2).unwrap();
+        }
     }
 
     /// A list of calls whose jumps lead nowhere is one that the kernel refuses.

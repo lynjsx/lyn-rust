@@ -1016,6 +1016,8 @@ fn a_store_of_live_events_that_is_down() {
     let a = post(&s, "live/send", r#"{"channel":"orders"}"#);
     assert_eq!(a.0, 500);
     assert!(![said(&a), &l.1.to_json_string()].iter().any(|t| t.contains("S3cr")));
+    // (a page asks again from where it was)
+    assert_eq!(hub.handle_http(&crate::Request::new("GET", "/_lyn/live?channels=orders&since=7")).body_string(), r#"{"cursor":7,"events":[]}"#);
     // A hub that refuses, or is away: the app doesn't notice, and Studio says so
     for (answer, says) in [(Ok(500), "the Mercure hub answered with the status 500"), (Err("no answer from hub:S3cr/et@1@hub.test"), "the Mercure hub: no answer from ••••••••@hub.test"), (Ok(200), "")] {
         let to = OutboundClient::with_mock(move |_| answer.map(|status| OutboundResponse { status, headers: vec![], body: vec![] }).map_err(str::to_string));

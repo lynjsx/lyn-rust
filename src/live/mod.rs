@@ -341,7 +341,7 @@ impl LiveHub {
 
         let News { newest: latest_cursor, unknown, events: mut matching } = self.after(cursor).unwrap_or_else(|e| {
             // (the browser asks again from where it was)
-            eprintln!("[lyn] live events can't be read: {}", e);
+            eprintln!("[lyn] live events can't be read: {}", crate::dev::mask::message(&e));
             News { newest: cursor, ..Default::default() }
         });
         matching.retain(|e| requested.iter().any(|ch| *ch == e.channel));
