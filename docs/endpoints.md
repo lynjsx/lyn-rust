@@ -109,9 +109,9 @@ pub fn buy(id: i64) -> Result<Response, String> {
 | | |
 | --- | --- |
 | `Response::json(201, &value)`, `text(200, "...")`, `html(200, "...")`, `bytes(200, "image/png", data)`, `new(204, vec![])` | A body with its status |
-| `Response::redirect("/path", 303)` | Within the app. Another address is an `Err`, so a `?next=` from a link can't send visitors away |
+| `Response::redirect("/path", 303)` | Within the app. Another address is an `Err`, so a `?next=` from a link can't send visitors away. Characters outside ASCII go out percent-encoded, in every redirect: `/č` is `Location: /%C4%8D` |
 | `Response::redirect_external("https://...", 302)` | To another site |
-| `res.set_header(name, value)`, `res.append_header(name, value)` | `Err` for a line break in the value |
+| `res.set_header(name, value)`, `res.append_header(name, value)` | `Err` for a line break in the value. Other characters are sent as UTF-8; percent-encode what a program reads that expects ASCII |
 | `res.set_cookie(name, value, &options)` | [Cookies](auth-and-middleware.md#cookies) |
 
 A response is sent in one piece. Streams and server-sent events aren't possible.
@@ -214,7 +214,7 @@ s.app.with_cors(Cors {
 s.app.trusted_origins = vec!["https://shop.example.com".into()]; // may also send POST and the like
 ```
 
-`"*"` allows every site to read, and doesn't work together with `allow_credentials`.
+`"*"` allows every site to read, and doesn't work together with `allow_credentials`. Every answer says so then, also one to a request without an `Origin`, so a cache can keep one for all.
 
 ## Calling other services
 

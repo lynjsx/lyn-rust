@@ -1,7 +1,7 @@
 //! HTTP Response builder with header/cookie CR/LF/NUL validation (H-08), local-only redirects (H-09),
 //! Secure/HttpOnly/SameSite cookie defaults (H-11), and zero version disclosure (H-04).
 
-use crate::http::security::{is_clean_address, is_local_redirect, is_safe_header_value, is_token};
+use crate::http::security::{ascii_address, is_clean_address, is_local_redirect, is_safe_header_value, is_token};
 use crate::json::Json;
 
 #[derive(Debug, Clone)]
@@ -210,6 +210,10 @@ impl Response {
         let mut has_cl = false;
         let mut has_conn = false;
         for (k, v) in &self.headers {
+            // (a line break in what the app put into `headers` itself would begin another header)
+            if !is_token(k) || !is_safe_header_value(v) {
+                continue;
+            }
             if k.eq_ignore_ascii_case("content-length") {
                 has_cl = true;
             }
@@ -218,7 +222,11 @@ impl Response {
             }
             head.push_str(k);
             head.push_str(": ");
-            head.push_str(v);
+            if k.eq_ignore_ascii_case("location") {
+                head.push_str(&ascii_address(v));
+            } else {
+                head.push_str(v);
+            }
             head.push_str("\r\n");
         }
         if !has_cl {
@@ -257,7 +265,7 @@ mod tests {
         }
         assert!(Response::redirect_external(" https://ok.test", 302).is_err() && Response::redirect_external("javascript:alert(1)", 302).is_err());
         let sent = Response::redirect("/a b?next=//x.test&t=\u{e9}", 302).unwrap();
-        assert_eq!(sent.headers, [("Location".to_string(), "/a b?next=//x.test&t=\u{e9}".to_string())], "what was checked is what goes out");
+        assert_eq!(sent.headers, [("Location".to_string(), "/a b?next=//x.test&t=\u{e9}".to_string())], "what was checked is kept");
     }
 
     /// What would end a header, or a cookie's value, and begin another is refused.

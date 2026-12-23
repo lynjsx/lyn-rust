@@ -763,6 +763,8 @@ mod tests {
             (r#""Lee, Ann" <ann@lyn.test>"#, "\"Lee, Ann\" <ann@lyn.test>"),
             (r#""Ann \"A\" Lee" <ann@lyn.test>"#, r#""Ann \"A\" Lee" <ann@lyn.test>"#),
             (r#"Ann \\ Lee <ann@lyn.test>"#, r#""Ann \\ Lee" <ann@lyn.test>"#),
+            (r#""Jo <x@y.test>" <ann@lyn.test>"#, r#""Jo <x@y.test>" <ann@lyn.test>"#),
+            (r#"Jo <x@y.test>, Bo <ann@lyn.test>"#, r#""Jo <x@y.test>, Bo" <ann@lyn.test>"#),
         ] {
             let m = Message::new("a@lyn.test", given, "Hi").text("x");
             let mime = m.to_mime().unwrap();

@@ -10,7 +10,7 @@ pub fn Reports() -> Node { return (<h1>The report</h1>); }
 
 #[route("GET", "/go")]
 pub fn Go() -> Node {
-    Page::redirect("/item/1");
+    Page::redirect(Page::query("next", "/item/1"));
     return (<p>never</p>);
 }
 

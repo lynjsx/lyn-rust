@@ -274,6 +274,20 @@ pub fn is_local_redirect(location: &str) -> bool {
         .any(|b| b < 0x20 || b == 0x7f || b == b'\\')
 }
 
+/// An address as a `Location` says it: what isn't ASCII goes out percent-encoded, as a browser writes it. A header has no
+/// encoding of its own, and a reader that takes one byte of a character finds other signs there: a line break in `\u{10a}`.
+pub(crate) fn ascii_address(to: &str) -> String {
+    let mut out = String::with_capacity(to.len());
+    for b in to.bytes() {
+        if b.is_ascii() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Resolves client IP from `X-Forwarded-For` right-to-left ONLY when `peer` is a configured trusted proxy (H-12).
 pub fn client_ip_from_forwarded<'a>(peer: &'a str, xff: Option<&'a str>, trusted_proxies: &[String]) -> &'a str {
     if !is_trusted_proxy(peer, trusted_proxies) {

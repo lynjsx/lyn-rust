@@ -25,8 +25,8 @@ What Lyn Rust does by itself, and what you must do.
 | --- | --- |
 | Server functions | Only those that a handler calls. Only `POST` with `Content-Type: application/json` and `X-Lyn-Rpc: 1`, from the same origin. At most 1 MB, 64 levels of JSON, 100 calls in a batch. Arguments are checked against their types, and more of them than the function has are refused |
 | Endpoints | `POST`, `PUT`, `PATCH` and `DELETE` from other sites are refused: [Requests from other sites](endpoints.md#requests-from-other-sites). At most 10 MB, 1000 parts and 100 files in a form |
-| Redirects | `Page::redirect` and `Response::redirect` stay on the site |
-| Headers and cookies | Line breaks in names or values are an error |
+| Redirects | `Page::redirect` and `Response::redirect` stay on the site. The address goes out in ASCII, percent-encoded |
+| Headers and cookies | Line breaks in names or values are an error. A header put into `Response::headers` directly with one isn't sent |
 | Static files | Only files really inside `public/`, also through links. Names that start with a dot are hidden, except `.well-known` |
 | Connections | 512 at a time, 15 seconds for reading, 64 KB of headers. A line among them that isn't a header, a second `Host` or `Content-Length`, and headers that end too early are refused |
 

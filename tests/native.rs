@@ -55,6 +55,13 @@ fn runs_the_apps_own_rust() {
     let (status, head, _) = s.ask("GET", "/go", &[], "");
     assert_eq!(status, 302);
     assert!(head.contains("Location: /item/1"));
+    // (a `next` of a link: one line in ASCII, on this site)
+    for (next, to) in [("/%C4%AF/other.example", Some("/%C4%AF/other.example")), ("/%C4%8D%C4%8AX-Injected:1", Some("/%C4%8D%C4%8AX-Injected:1")), ("%C4%8D%C4%8A", None), ("//other.example", None)] {
+        let (status, head, _) = s.ask("GET", &format!("/go?next={next}"), &[], "");
+        let sent: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("Location: ")).collect();
+        assert_eq!((status, sent), (if to.is_some() { 302 } else { 500 }, to.into_iter().collect()), "{next}: {head}");
+        assert!(!head.contains("\nX-Injected"), "{head}");
+    }
     assert_eq!(s.get("/panics").0, 500);
     assert_eq!(s.get("/api/health"), (200, "ok".into()));
     assert_eq!(s.get("/api/tasks/2"), (200, "\"Docs\"".into()));

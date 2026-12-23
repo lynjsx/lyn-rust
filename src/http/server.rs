@@ -296,6 +296,44 @@ mod tests {
         out
     }
 
+    /// A `next` of a link stays on this site however it is read: in every kind of redirect it goes out in ASCII, as one line.
+    #[test]
+    fn redirects_are_ascii() {
+        let mut app = App::new();
+        app.get("/sign-in", |r| Response::redirect(r.query_param("next").unwrap_or("/"), 303).unwrap_or_else(|_| Response::text(400, "elsewhere")));
+        app.get("/away", |r| Response::redirect_external(&format!("https://pay.test{}", r.query_param("next").unwrap_or("/")), 302).unwrap());
+        app.get("/by-hand", |r| {
+            let mut res = Response::new(302, "");
+            res.headers.push(("location".into(), r.query_param("next").unwrap_or("/").into()));
+            res.headers.push(("X-Line\r\nX-More".into(), "1".into()));
+            res.set_header("X-Name", "Zo\u{eb} \u{10a}\u{12f}").unwrap();
+            res
+        });
+        let server = spawn(Arc::new(app), ListenOptions { port: 0, ..Default::default() }).unwrap();
+        let locations = |path: &str| {
+            let r = asked(server.addr, &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            let (head, body) = r.split_once("\r\n\r\n").unwrap();
+            assert!(body.is_empty() || body == "elsewhere", "{r}");
+            assert!(!head.contains("\nX-More") && !head.contains("\nX-Injected"), "{r}");
+            head.lines().filter_map(|l| l.split_once(": ")).filter(|l| l.0.eq_ignore_ascii_case("location")).map(|l| l.1.to_string()).collect::<Vec<_>>()
+        };
+        for next in ["/%C4%8D", "/%C4%AF/other.example", "/%C4%8D%C4%8AX-Injected:%201", "/%C4%8D%C4%8A%C4%8D%C4%8Abody", "/%F0%9F%8D%B5?q=%C3%A9"] {
+            let sent = next.replace("%20", " ");
+            let next = next.replace('?', "%3F");
+            assert_eq!(locations(&format!("/sign-in?next={next}")), [sent.clone()]);
+            assert_eq!(locations(&format!("/away?next={next}")), [format!("https://pay.test{sent}")]);
+            assert_eq!(locations(&format!("/by-hand?next={next}")), [sent]);
+        }
+        for next in ["%C4%8D%C4%8A", "%C4%AF/other.example", "%C4%AF%C4%AFother.example", "/%0D%0AX-Injected:%201"] {
+            assert!(locations(&format!("/sign-in?next={next}")).is_empty(), "{next}");
+        }
+        assert!(locations("/by-hand?next=/a%0D%0AX-Injected:%201").is_empty());
+        // Another header has its characters whole, in UTF-8: none of their bytes is a sign of its own
+        let named = asked(server.addr, "GET /by-hand HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(named.contains("\r\nX-Name: Zo\u{eb} \u{10a}\u{12f}\r\n"), "{named}");
+        assert!("\u{10a}\u{12f}".bytes().all(|b| b >= 0x80));
+    }
+
     /// Whatever ends a connection gives its place back: otherwise the server says 503 for good after enough of them.
     #[test]
     fn a_place_is_given_back() {

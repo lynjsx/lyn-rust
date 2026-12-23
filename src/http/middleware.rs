@@ -108,16 +108,12 @@ impl Cors {
         if !everyone && self.allowed_origins.iter().all(|o| o == "*") {
             return; // (nobody)
         }
-        vary_by_origin(res);
-        let Some(origin) = req.header("origin") else {
-            return;
-        };
+        // What every site may read is the same answer for all of them, and for whoever names none: a cache gives it to the next
         let allow_origin = if everyone {
             Some("*".to_string())
-        } else if self.allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
-            Some(origin.to_string())
         } else {
-            None
+            vary_by_origin(res);
+            req.header("origin").filter(|origin| self.allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(origin))).map(String::from)
         };
         if let Some(ao) = allow_origin {
             let _ = res.set_header("Access-Control-Allow-Origin", &ao);
@@ -482,12 +478,13 @@ mod tests {
         let (none, no, shop) = (["", "", ""], ["", "", "Origin"], "https://shop.example");
         assert_eq!([answer(&Cors::default(), Some(shop)), answer(&Cors::default(), None)], [none; 2]);
         // (a cache must not give this answer, which allows nobody, to the shop's page)
-        assert_eq!([answer(&cors(&[shop], false), None), answer(&cors(&["*"], false), None)], [no; 2]);
+        assert_eq!(answer(&cors(&[shop], false), None), no);
         for other in ["https://shop.example.evil.example", "http://shop.example", "https://shop.example:444", "null", ""] {
             assert_eq!(answer(&cors(&[shop], true), Some(other)), no, "{other}");
         }
         assert_eq!(answer(&cors(&["https://a.example", shop], true), Some(shop)), [shop, "true", "Origin"]);
-        assert_eq!(answer(&cors(&["*"], false), Some(shop)), ["*", "", "Origin"]);
+        // (one answer for all, also for a request that names no site: a cache may keep it for everybody)
+        assert_eq!([answer(&cors(&["*"], false), Some(shop)), answer(&cors(&["*"], false), None)], [["*", "", ""]; 2]);
         assert_eq!(answer(&cors(&["*"], true), Some(shop)), none, "every site, signed in as the visitor: never");
         // What the app says that its answer depends on stays
         for (said, all) in [(&["Accept-Language"][..], "Accept-Language, Origin"), (&["Accept, origin"], "Accept, origin"), (&["*"], "*"), (&["Cookie", "Accept , "], "Cookie, Accept, Origin"), (&[""], "Origin")] {
