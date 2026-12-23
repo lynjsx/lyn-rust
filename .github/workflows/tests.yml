@@ -94,11 +94,16 @@ jobs:
           rustup default stable
           rustc --version
 
-      - name: Install SQLite
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Install SQLite and Redis
+        run: |
+          sudo apt-get update && sudo apt-get install -y libsqlite3-dev redis-server
+          timeout 30 sh -c 'until redis-cli ping; do sleep 1; done'
 
-      # Fails below the minimum that the script has. (With the tests that cargo test leaves out: a release build)
+      # Fails below the minimum that the script has. (With the tests that cargo test leaves out: a release build. The script
+      # that numbers live events runs in this Redis; elsewhere the tests have a stand-in)
       - name: The tests run enough of src/, also inside the apps that they start
+        env:
+          LYN_TEST_REDIS: 127.0.0.1:6379
         run: node tests/coverage.mjs -- --include-ignored
 
       - name: The lines of the language server's files that no test runs

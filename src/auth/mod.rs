@@ -834,7 +834,8 @@ mod tests {
         assert!(auth.can(Some(&ann), "desk.open") && !auth.can(Some(&bo), "desk.open") && !auth.can(None, "desk.open"));
         let again = auth.clone();
         auth.define_gate("desk.open", move |u, ability| {
-            // (no lock is held while it runs: it may define another, or take long)
+            // No lock is held while it runs: it may take long, or define another
+            assert!(again.gates.try_write().is_ok());
             again.define_gate("later", |_, _| true);
             ability == "desk.open" && u.id == "bo"
         });

@@ -9,6 +9,7 @@
 //!   and scale-out Redis RESP2 & Mercure (`OutboundClient`) publish transports.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::cache::{RedisClient, RedisReply};
@@ -47,7 +48,10 @@ pub enum LiveTransport {
 struct LiveInner {
     /// Where the events are, when other processes of the app have them too. (Those of Redis are in Redis.)
     db: Option<Connection>,
-    next_seq: u64,
+    /// The number of the newest event
+    last: u64,
+    /// Nobody knows any more what happened up to this number: before this process began, or longer ago than `events` goes back
+    before: u64,
     events: Vec<LiveEvent>,
     channel_guards: Vec<(String, ChannelGuard)>, // (pattern, guard)
     watched_tables: BTreeMap<String, String>,    // table -> channel
@@ -57,6 +61,8 @@ struct LiveInner {
 #[derive(Clone)]
 pub struct LiveHub {
     inner: Arc<RwLock<LiveInner>>,
+    /// How many events went to the database
+    stored: Arc<AtomicU64>,
 }
 
 impl Default for LiveHub {
@@ -67,15 +73,18 @@ impl Default for LiveHub {
 
 impl LiveHub {
     pub fn new() -> Self {
+        let now = clock();
         Self {
             inner: Arc::new(RwLock::new(LiveInner {
                 db: None,
-                next_seq: 1,
+                last: now,
+                before: now,
                 events: Vec::new(),
                 channel_guards: Vec::new(),
                 watched_tables: BTreeMap::new(),
                 transport: LiveTransport::Local,
             })),
+            stored: Arc::default(),
         }
     }
 
@@ -158,13 +167,13 @@ impl LiveHub {
         };
         let noted = match (&transport, &db) {
             (LiveTransport::Redis(client), _) => to_redis(client, channel, &payload),
-            (_, Some(db)) => to_database(db, channel, &payload),
+            (_, Some(db)) => to_database(db, channel, &payload, self.stored.fetch_add(1, Ordering::Relaxed) % 64 == 0),
             _ => {
                 let mut g = self.inner.write().held();
-                let seq = g.next_seq;
-                g.next_seq += 1;
+                let seq = clock().max(g.last + 1);
+                g.last = seq;
                 if g.events.len() >= MAX_HISTORY {
-                    g.events.remove(0);
+                    g.before = g.events.remove(0).seq;
                 }
                 g.events.push(LiveEvent { seq, channel: channel.to_string(), payload: payload.clone() });
                 Ok(seq)
@@ -237,15 +246,21 @@ impl LiveHub {
         self.inner.read().held().channel_guards.iter().any(|(pat, _)| pattern_matches(pat, channel))
     }
 
-    /// The number of the newest event, and the events after `cursor`.
-    fn after(&self, cursor: u64) -> Result<(u64, Vec<LiveEvent>), String> {
+    /// What happened after `cursor`.
+    fn after(&self, cursor: u64) -> Result<News, String> {
         let (db, redis) = {
             let g = self.inner.read().held();
             let redis = if let LiveTransport::Redis(c) = &g.transport { Some(c.clone()) } else { None };
             if g.db.is_none() && redis.is_none() {
-                return Ok((g.next_seq.saturating_sub(1), g.events.iter().filter(|e| e.seq > cursor).cloned().collect()));
+                return Ok(News { newest: g.last, unknown: (cursor < g.before).then_some(g.before), events: g.events.iter().filter(|e| e.seq > cursor).cloned().collect() });
             }
             (g.db.clone(), redis)
+        };
+        let news = |newest: u64, events: Vec<LiveEvent>| News {
+            newest: events.last().map_or(newest, |e| e.seq.max(newest)),
+            // (as many as are kept: there may have been more)
+            unknown: events.first().filter(|_| events.len() >= MAX_HISTORY).map(|e| e.seq - 1),
+            events,
         };
         let since = i64::try_from(cursor).unwrap_or(i64::MAX);
         // (the newest first: an event that comes in between is then in the list, and not passed over)
@@ -254,13 +269,12 @@ impl LiveHub {
             let RedisReply::List(list) = c.call(&["ZRANGEBYSCORE", REDIS_EVENTS, &format!("({}", since), "+inf"])? else {
                 return Err("Redis: ZRANGEBYSCORE didn't answer with a list".into());
             };
-            let events: Vec<LiveEvent> = list.iter().filter_map(|e| if let RedisReply::Text(t) = e { event(t) } else { None }).collect();
-            return Ok((events.last().map_or(newest, |e| e.seq.max(newest)), events));
+            return Ok(news(newest, list.iter().filter_map(|e| if let RedisReply::Text(t) = e { event(t) } else { None }).collect()));
         }
         let Some(db) = db else { return Err("there is nowhere to look".into()) };
         let number = |r: &crate::db::Row, k: &str| r.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as u64;
         let newest = db.query("SELECT MAX(id) AS n FROM _lyn_live", &[])?.first().map_or(0, |r| number(r, "n"));
-        let events: Vec<LiveEvent> = db
+        let events = db
             .query("SELECT id, channel, payload FROM _lyn_live WHERE id > ? ORDER BY id", &[since.into()])?
             .iter()
             .map(|r| {
@@ -268,7 +282,7 @@ impl LiveHub {
                 LiveEvent { seq: number(r, "id"), channel: text("channel").into(), payload: Json::parse(text("payload")).unwrap_or(Json::Null) }
             })
             .collect();
-        Ok((events.last().map_or(newest, |e| e.seq.max(newest)), events))
+        Ok(news(newest, events))
     }
 
     /// Evaluates channel authorization (deny-by-default — H-19).
@@ -283,11 +297,11 @@ impl LiveHub {
     }
 
     pub fn stats_json(&self) -> Json {
-        let (newest, events) = self.after(0).unwrap_or_default();
+        let all = self.after(0).unwrap_or_default();
         let g = self.inner.read().held();
         let mut obj = Json::object();
-        obj.insert("cursor", Json::Int(newest as i64));
-        obj.insert("bufferedEvents", Json::Int(events.len() as i64));
+        obj.insert("cursor", Json::Int(all.newest as i64));
+        obj.insert("bufferedEvents", Json::Int(all.events.len() as i64));
         obj.insert("channels", Json::Int(g.channel_guards.len() as i64));
         obj.insert("watchedTables", Json::Int(g.watched_tables.len() as i64));
         obj
@@ -325,12 +339,17 @@ impl LiveHub {
             .unwrap_or(0);
         let is_stream = req.query_param("stream").map(|v| v == "1" || v == "true").unwrap_or(false);
 
-        let (latest_cursor, mut matching) = self.after(cursor).unwrap_or_else(|e| {
+        let News { newest: latest_cursor, unknown, events: mut matching } = self.after(cursor).unwrap_or_else(|e| {
             // (the browser asks again from where it was)
             eprintln!("[lyn] live events can't be read: {}", e);
-            (cursor, Vec::new())
+            News { newest: cursor, ..Default::default() }
         });
         matching.retain(|e| requested.iter().any(|ch| *ch == e.channel));
+        // Something may have happened that nobody can tell any more. A page that was open then hears once that each of its
+        // channels has news. (`null` gives no value a new one: the browser calls the function of the channel again)
+        if let Some(seq) = unknown.filter(|_| cursor > 0) {
+            matching.splice(0..0, requested.iter().map(|c| LiveEvent { seq, channel: c.to_string(), payload: Json::Null }));
+        }
 
         let mut ev_arr = Vec::with_capacity(matching.len());
         for e in &matching {
@@ -368,6 +387,21 @@ impl LiveHub {
         let _ = res.set_header("Cache-Control", "no-store");
         res
     }
+}
+
+/// What happened after a number that somebody asks with.
+#[derive(Default)]
+struct News {
+    newest: u64,
+    /// Up to this number there may have been events that aren't kept any more
+    unknown: Option<u64>,
+    events: Vec<LiveEvent>,
+}
+
+/// The clock's milliseconds. No event gets a number below them, so the numbers never start over: not with a new process, nor
+/// when a database or Redis lost what it had. An open page asks for what came after the last number that it saw.
+fn clock() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Whether a name stands for many channels.
@@ -427,8 +461,13 @@ const REDIS_EVENTS: &str = "lyn:live:events";
 
 /// Numbers the event and puts it where the others are, in one step: nobody sees a number whose event isn't there yet.
 const REDIS_PUBLISH: &str = "local n = redis.call('INCR', KEYS[1]) \
-local e = '{\"seq\":' .. n .. ',' .. string.sub(ARGV[1], 2) \
-redis.call('ZADD', KEYS[2], n, e) \
+if n < tonumber(ARGV[4]) then \
+n = tonumber(ARGV[4]) \
+redis.call('SET', KEYS[1], string.format('%.0f', n)) \
+end \
+local id = string.format('%.0f', n) \
+local e = '{\"seq\":' .. id .. ',' .. string.sub(ARGV[1], 2) \
+redis.call('ZADD', KEYS[2], id, e) \
 redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[2]) + 1)) \
 redis.call('PUBLISH', ARGV[3], e) \
 return n";
@@ -438,19 +477,23 @@ fn to_redis(client: &RedisClient, channel: &str, payload: &Json) -> Result<u64, 
     e.insert("channel", Json::from(channel));
     e.insert("payload", payload.clone());
     let to = format!("lyn:live:{}", channel);
-    match client.call(&["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, &e.to_json_string(), &MAX_HISTORY.to_string(), &to])? {
+    match client.call(&["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, &e.to_json_string(), &MAX_HISTORY.to_string(), &to, &clock().to_string()])? {
         RedisReply::Int(n) => Ok(n as u64),
         _ => Err("Redis: EVAL didn't answer with a number".into()),
     }
 }
 
-fn to_database(db: &Connection, channel: &str, payload: &Json) -> Result<u64, String> {
-    let id = db.query("INSERT INTO _lyn_live (channel, payload) VALUES (?, ?) RETURNING id", &[channel.into(), payload.to_json_string().into()])?;
-    let id = id.first().and_then(|r| r.get("id")).and_then(|v| v.as_i64()).unwrap_or(0);
-    if id % 64 == 0 {
-        db.execute("DELETE FROM _lyn_live WHERE id <= ?", &[(id - MAX_HISTORY as i64).into()])?;
+/// `tidy`: now and then the old ones go.
+fn to_database(db: &Connection, channel: &str, payload: &Json, tidy: bool) -> Result<u64, String> {
+    // (`sqlite_sequence` has the highest number that there ever was, also of a row that is gone)
+    let id = db.query(
+        "INSERT INTO _lyn_live (id, channel, payload) VALUES (MAX(?, 1 + COALESCE((SELECT seq FROM sqlite_sequence WHERE name = '_lyn_live'), 0)), ?, ?) RETURNING id",
+        &[(clock() as i64).into(), channel.into(), payload.to_json_string().into()],
+    )?;
+    if tidy {
+        db.execute("DELETE FROM _lyn_live WHERE id <= (SELECT id FROM _lyn_live ORDER BY id DESC LIMIT 1 OFFSET ?)", &[(MAX_HISTORY as i64).into()])?;
     }
-    Ok(id as u64)
+    Ok(id.first().and_then(|r| r.get("id")).and_then(|v| v.as_i64()).unwrap_or(0) as u64)
 }
 
 /// An event as it is in Redis.
@@ -520,8 +563,8 @@ mod tests {
         let address = server(move |args| {
             let mut all = all.lock().unwrap();
             match args[..] {
-                ["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, e, "512", to] => {
-                    assert!(to.starts_with("lyn:live:"));
+                ["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, e, "512", to, now] => {
+                    assert!(to.starts_with("lyn:live:") && clock().abs_diff(now.parse().unwrap()) < 60_000);
                     let n = all.len() + 1;
                     all.push(format!("{{\"seq\":{},{}", n, &e[1..]));
                     format!(":{n}\r\n")
@@ -580,30 +623,29 @@ mod tests {
             let said: Vec<i64> = j["events"].as_array().unwrap().iter().map(|e| e["payload"].as_i64().unwrap()).collect();
             (j["cursor"].as_i64().unwrap() as u64, said)
         };
-        a.publish("orders", Json::Int(1));
+        let first = a.publish("orders", Json::Int(1));
         b.publish("orders", Json::Int(2));
-        a.publish("other", Json::Int(3));
-        assert_eq!((ask(&a, 0), ask(&b, 1)), ((3, vec![1, 2]), (3, vec![2])));
-        assert_eq!(ask(&b, 3), (3, vec![]));
+        let third = a.publish("other", Json::Int(3));
+        assert_eq!((ask(&a, 0), ask(&b, first)), ((third, vec![1, 2]), (third, vec![2])));
+        assert_eq!(ask(&b, third), (third, vec![]));
         // What is rolled back never happened
         let _ = db.transaction(true, |_| -> Result<(), String> {
             a.publish("orders", Json::Int(4));
             Err("no".into())
         });
-        assert_eq!(ask(&b, 3), (3, vec![]));
+        assert_eq!(ask(&b, third), (third, vec![]));
         // A watched table, through either
         a.watch(&db, "things", "orders");
         db.exec("CREATE TABLE things (id INTEGER PRIMARY KEY)").unwrap();
         db.execute("INSERT INTO things DEFAULT VALUES", &[]).unwrap();
-        let raw = b.handle_http(&Request::new("GET", "/_lyn/live?channels=orders&since=3")).body_string();
+        let raw = b.handle_http(&Request::new("GET", format!("/_lyn/live?channels=orders&since={third}").as_str())).body_string();
         assert!(raw.contains("things"), "{raw}");
         // Old events go, the numbers go on
-        for n in 0..700 {
-            a.publish("orders", Json::Int(n));
-        }
-        let kept = db.query("SELECT COUNT(*) AS n FROM _lyn_live", &[]).unwrap()[0]["n"].as_i64().unwrap();
-        assert!((512..=576).contains(&kept), "{kept}");
-        assert_eq!(ask(&b, 703).0, 704);
+        let numbers: Vec<u64> = (0..700).map(|n| if n % 3 == 0 { &a } else { &b }.publish("orders", Json::Int(n))).collect();
+        assert!(third < numbers[0] && numbers.windows(2).all(|n| n[0] < n[1]));
+        let kept = db.scalar_int("SELECT COUNT(*) FROM _lyn_live", &[]).unwrap();
+        assert!((512..=640).contains(&kept), "{kept}");
+        assert_eq!(ask(&b, numbers[698]), (numbers[699], vec![699]));
     }
 
     #[test]
@@ -630,7 +672,8 @@ mod tests {
         assert!(res1.body_string().contains("updated"));
         let etag = res1.header("ETag").unwrap().to_string();
 
-        let mut req_304 = Request::new("GET", "/_lyn/live?channels=orders.1&cursor=1");
+        let cursor = &Json::parse(&res1.body_string()).unwrap()["cursor"];
+        let mut req_304 = Request::new("GET", format!("/_lyn/live?channels=orders.1&cursor={}", cursor.to_json_string()).as_str());
         req_304.user_id = Some("u1".into());
         req_304.set_header("If-None-Match", etag);
         assert_eq!(hub.handle_http(&req_304).status, 304);
@@ -666,17 +709,17 @@ mod tests {
         let hub = LiveHub::default();
         assert!(!hub.has_channels() && !hub.is_shared());
         hub.channel("*", |_, _| true);
-        for i in 0..600 {
-            assert_eq!(hub.publish("a", Json::Int(i)), i as u64 + 1);
-        }
-        assert_eq!(hub.stats_json().to_json_string(), r#"{"cursor":600,"bufferedEvents":512,"channels":1,"watchedTables":0}"#);
-        let ask = |channels: &str| hub.handle_http(&Request::new("GET", format!("/_lyn/live?channels={channels}&since=598").as_str()));
-        assert_eq!(ask("a").body_string(), r#"{"cursor":600,"events":[{"seq":599,"channel":"a","payload":598},{"seq":600,"channel":"a","payload":599}]}"#);
+        let numbers: Vec<u64> = (0..600).map(|i| hub.publish("a", Json::Int(i))).collect();
+        assert!(numbers.windows(2).all(|n| n[0] < n[1]), "{numbers:?}");
+        let [.., before, first, last] = numbers[..] else { panic!() };
+        assert_eq!(hub.stats_json().to_json_string(), format!(r#"{{"cursor":{last},"bufferedEvents":512,"channels":1,"watchedTables":0}}"#));
+        let ask = |channels: &str| hub.handle_http(&Request::new("GET", format!("/_lyn/live?channels={channels}&since={before}").as_str()));
+        assert_eq!(ask("a").body_string(), format!(r#"{{"cursor":{last},"events":[{{"seq":{first},"channel":"a","payload":598}},{{"seq":{last},"channel":"a","payload":599}}]}}"#));
         let names = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",");
         assert_eq!((ask(&names(32)).status, ask(&names(33)).status, ask("%20,,%20").status), (200, 400, 400));
         for since in ["-1", "x", "99999999999999999999", "18446744073709551615"] {
             let r = hub.handle_http(&Request::new("GET", format!("/_lyn/live?channels=b&since={since}").as_str()));
-            assert_eq!((r.status, r.body_string()), (200, r#"{"cursor":600,"events":[]}"#.into()), "{since}");
+            assert_eq!((r.status, r.body_string()), (200, format!(r#"{{"cursor":{last},"events":[]}}"#)), "{since}");
         }
     }
 
@@ -699,11 +742,12 @@ mod tests {
         });
         let hub = LiveHub::new();
         hub.use_mercure("https://hub.example/.well-known/mercure", "a.b.c", outbound);
-        assert_eq!(hub.send("rooms/1 é&x", Json::from("a+b=c")), (1, None));
+        let send = |channel: &str, payload: Json| hub.send(channel, payload).1;
+        assert_eq!(send("rooms/1 é&x", Json::from("a+b=c")), None);
         assert_eq!(*got.lock().unwrap(), ["POST https://hub.example/.well-known/mercure Bearer a.b.c topic=rooms%2F1%20%C3%A9%26x&data=%22a%2Bb%3Dc%22"]);
-        assert_eq!(hub.send("full", Json::Null), (2, Some("the Mercure hub answered with the status 401".into())));
-        assert_eq!(hub.send("gone", Json::Null), (3, Some("the Mercure hub: no answer".into())));
-        assert_eq!(hub.publish("gone", Json::Null), 4, "whoever publishes goes on");
+        assert_eq!(send("full", Json::Null).as_deref(), Some("the Mercure hub answered with the status 401"));
+        assert_eq!(send("gone", Json::Null).as_deref(), Some("the Mercure hub: no answer"));
+        assert!(hub.publish("gone", Json::Null) > 0, "whoever publishes goes on");
         let of = |hub: &LiveHub| {
             let l = hub.listing();
             (l.transport, l.shared, l.events.map(|e| e.len()))
@@ -713,10 +757,132 @@ mod tests {
         {
             let db = Connection::open_memory().unwrap();
             hub.use_database(&db).unwrap();
-            assert_eq!((hub.send("a", Json::Null), of(&hub), hub.is_shared()), ((1, None), ("mercure", true, Some(1)), true));
+            assert_eq!((send("a", Json::Null), of(&hub), hub.is_shared()), (None, ("mercure", true, Some(1)), true));
             db.exec("DROP TABLE _lyn_live").unwrap();
             let (n, why) = hub.send("full", Json::Null);
             assert!(n == 0 && why.is_some_and(|w| w.contains("no such table")), "what went wrong first");
+        }
+    }
+
+    /// A place for events, as the hub of a process that starts finds it, and how it loses what it has.
+    type Place = (&'static str, Box<dyn Fn() -> LiveHub>, Box<dyn Fn()>);
+
+    /// One test at a time has them: a real Redis is there once.
+    fn places() -> (std::sync::MutexGuard<'static, ()>, Vec<Place>) {
+        use crate::cache::redis::stand_in::{server, text};
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().held();
+        let mut all: Vec<Place> = vec![("memory", Box::new(LiveHub::new), Box::new(|| ()))];
+        #[cfg(feature = "sqlite")]
+        {
+            let db = Connection::open_memory().unwrap();
+            let same = db.clone();
+            let open = move || {
+                let h = LiveHub::new();
+                h.use_database(&same).unwrap();
+                h
+            };
+            all.push(("a database", Box::new(open), Box::new(move || db.exec("DROP TABLE _lyn_live").unwrap())));
+        }
+        // One that does what REDIS_PUBLISH says, and a real one that runs it: `LYN_TEST_REDIS=127.0.0.1:6379`, as in CI
+        let kept: std::sync::Mutex<(u64, Vec<(u64, String)>)> = Default::default();
+        let small = server(move |args| {
+            let mut g = kept.lock().unwrap();
+            match args[..] {
+                ["EVAL", REDIS_PUBLISH, "2", REDIS_SEQ, REDIS_EVENTS, e, "512", _, now] => {
+                    g.0 = now.parse::<u64>().unwrap().max(g.0 + 1);
+                    let n = g.0;
+                    g.1.push((n, format!("{{\"seq\":{n},{}", &e[1..])));
+                    let over = g.1.len().saturating_sub(512);
+                    g.1.drain(..over);
+                    format!(":{n}\r\n")
+                }
+                ["GET", REDIS_SEQ] => if g.0 > 0 { text(&g.0.to_string()) } else { "$-1\r\n".into() },
+                ["ZRANGEBYSCORE", REDIS_EVENTS, from, "+inf"] => {
+                    let found: Vec<String> = g.1.iter().filter(|e| e.0 > from[1..].parse().unwrap()).map(|e| text(&e.1)).collect();
+                    format!("*{}\r\n{}", found.len(), found.concat())
+                }
+                ["ZREVRANGE", REDIS_EVENTS, "0", "511"] => format!("*{}\r\n{}", g.1.len(), g.1.iter().rev().map(|e| text(&e.1)).collect::<String>()),
+                ["DEL", REDIS_SEQ, REDIS_EVENTS] => {
+                    *g = Default::default();
+                    ":2\r\n".into()
+                }
+                _ => format!("-ERR unknown command '{}'\r\n", args[0]),
+            }
+        });
+        for (name, address) in [("Redis' stand-in", Some(small)), ("Redis", std::env::var("LYN_TEST_REDIS").ok())] {
+            let Some(client) = address.map(RedisClient::new) else { continue };
+            let same = client.clone();
+            let open = move || {
+                let h = LiveHub::new();
+                h.use_redis(same.clone());
+                h
+            };
+            let empty = move || drop(client.call(&["DEL", REDIS_SEQ, REDIS_EVENTS]).unwrap());
+            empty();
+            all.push((name, Box::new(open), Box::new(empty)));
+        }
+        (one, all)
+    }
+
+    fn follows(h: &LiveHub, since: u64) -> (u64, Vec<String>) {
+        let r = h.handle_http(&Request::new("GET", format!("/_lyn/live?channels=a,b&since={since}").as_str()));
+        let j = Json::parse(&r.body_string()).unwrap();
+        let said = j["events"].as_array().unwrap().iter().map(|e| format!("{} {}", e["channel"].as_str().unwrap(), e["payload"].to_json_string())).collect();
+        (j["cursor"].as_i64().unwrap() as u64, said)
+    }
+
+    /// A page that stays open while the server starts again, or while the database or Redis loses what it had, hears of what
+    /// happens then: it asks for what came after the last number that it saw.
+    #[test]
+    fn numbers_never_start_over() {
+        let (_one, places) = places();
+        for (name, start, lose) in places {
+            let hub = || {
+                let h = start();
+                h.channel("*", |_, _| true);
+                h
+            };
+            let old = hub();
+            let numbers: Vec<u64> = (0..5).map(|i| old.publish("a", Json::Int(i))).collect();
+            assert!(numbers[0] > 0 && numbers.windows(2).all(|n| n[0] < n[1]), "{name}: {numbers:?}");
+            let (seen, events) = follows(&old, 0);
+            assert_eq!((seen, events.len()), (numbers[4], 5), "{name}");
+            let listed = old.listing().events.unwrap();
+            assert_eq!((listed.len(), &listed[0]), (5, &(seen as i64, "a".into(), "4".into())), "{name}");
+            lose();
+            while clock() <= seen {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let new = hub();
+            new.publish("b", Json::from("news"));
+            let (next, events) = follows(&new, seen);
+            assert!(next > seen, "{name}: {next} after {seen}");
+            // (a new process doesn't know what the old one's last events were: both channels may have news)
+            assert_eq!(events, if name == "memory" { vec!["a null", "b null", "b \"news\""] } else { vec!["b \"news\""] }, "{name}");
+            assert_eq!(follows(&new, next), (next, vec![]), "{name}: that is said once");
+            lose();
+        }
+    }
+
+    /// A page that was away for longer than the events are kept hears once of each of its channels.
+    #[test]
+    fn what_isnt_kept_any_more() {
+        let (_one, places) = places();
+        for (name, start, lose) in places {
+            let h = start();
+            h.channel("*", |_, _| true);
+            let seen = h.publish("a", Json::Null);
+            for i in 0..600 {
+                h.publish("a", Json::Int(i));
+            }
+            let (next, events) = follows(&h, seen);
+            assert!((514..=642).contains(&events.len()) && events[..2] == ["a null", "b null"] && events.last().unwrap() == "a 599", "{name}: {} {:?}", events.len(), &events[..3]);
+            assert_eq!(follows(&h, next), (next, vec![]), "{name}");
+            // One that begins has what is there, and nothing to make up for
+            let all = follows(&h, 0).1;
+            assert!((512..=640).contains(&all.len()) && !all.contains(&"b null".to_string()), "{name}: {:?}", &all[..3]);
+            lose();
         }
     }
 }

@@ -124,8 +124,12 @@ s.live.channel("room:*", |req, channel| req.user_id.is_some() && channel != "roo
 `s.live.publish("team.1", json)` sends a value along, for programs that ask for it. Names that no component and no such rule has are closed. `GET /_lyn/live?channels=team.1&since=0` gives the events, for a program that asks:
 
 ```json
-{"cursor":4,"events":[{"seq":4,"channel":"team.1","payload":{"text":"hello"}}]}
+{"cursor":1798761600123,"events":[{"seq":1798761600123,"channel":"team.1","payload":{"text":"hello"}}]}
 ```
+
+It asks again with the `cursor` as `since`. The number of an event is higher than that of the one before, and at least the clock's milliseconds. So the numbers go on when the server starts again, and pages that are open then hear of
+what happens next. When something may have been missed (more happened than the 512 events that are kept, or they were in the memory of a process that has ended), the answer begins with an event for each of the channels whose
+payload is `null`: pages load their values again.
 
 ## Several processes
 
@@ -140,7 +144,7 @@ use lyn::cache::RedisClient;
 s.live.use_redis(RedisClient::new(s.env.get_or("REDIS_URL", "redis://127.0.0.1:6379")));
 ```
 
-Each event is also sent to the Redis channel `lyn:live:<name>`, for other programs. Without a database and Redis, events are in the memory of the process. When the database or Redis can't be reached, pages hear nothing until it is back; the output says why.
+Each event is also sent to the Redis channel `lyn:live:<name>`, for other programs. A script numbers, stores and sends it in one step: a Redis user whose rights are limited needs `+eval`. Without a database and Redis, events are in the memory of the process. When the database or Redis can't be reached, pages hear nothing until it is back; the output says why.
 
 While you develop, [Studio](studio.md#activity) shows the channels and the last events with what they carry, and publishes one to try a page with.
 
