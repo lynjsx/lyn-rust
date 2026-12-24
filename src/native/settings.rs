@@ -140,8 +140,9 @@ fn set(config: &mut LynConfig, key: &str, value: &Json) -> Result<(), &'static s
         "cache" => {
             let wants = "a folder of its own in quotes";
             let folder = text(wants)?;
-            // (what is in it is deleted: never the project itself)
+            // (the app is written there: it can't be the project itself)
             if !Path::new(&folder).components().any(|c| matches!(c, Component::Normal(_))) {
+                config.cache_given = Some(folder);
                 return Err(wants);
             }
             config.cache = folder;

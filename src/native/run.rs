@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::codegen::{translate, App};
 use super::place::number_of;
 use super::settings;
-use crate::compiler::Diagnostic;
+use crate::compiler::{cache_folder, Diagnostic};
 use crate::compiler::project::{collect_sources, CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
@@ -332,20 +332,22 @@ impl Builder {
                 (format!("#[path = {:?}]\nmod bootstrap;", p.to_string_lossy()), "Some(bootstrap::setup)")
             }
         };
+        // (first the file that says whose folder it is)
+        cache_folder::may_write(out)?;
+        let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
+        write(
+            &out.join("Cargo.toml"),
+            &format!(
+                "{}[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
+                cache_folder::WRITTEN, self.package, self.root.to_string_lossy(), features
+            ),
+        )?;
         write(&out.join("src/main.rs"), &app.main.replace("/*BOOTSTRAP*/", &module).replace("setup: SETUP", &format!("setup: {}", setup)))?;
         let mut changed = 0;
         for (i, text) in app.rust.iter().enumerate() {
             changed += usize::from(write(&out.join(format!("src/file{}.rs", i)), text)?);
         }
         self.changed.set(changed);
-        let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
-        write(
-            &out.join("Cargo.toml"),
-            &format!(
-                "# Written by lynrs\n[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
-                self.package, self.root.to_string_lossy(), features
-            ),
-        )?;
         Ok(())
     }
 

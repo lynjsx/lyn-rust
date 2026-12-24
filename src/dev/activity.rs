@@ -20,6 +20,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{lock, mask};
+use crate::compiler::cache_folder::matches;
 use crate::http::middleware::now_unix;
 use crate::json::Json;
 use crate::mail::Message;
@@ -198,7 +199,7 @@ impl ActivityStore {
     }
 
     pub fn clear_mails(&self) {
-        for file in files(&self.dir.join("mail"), "").iter().filter(|f| ends(f, ".json") || ends(f, ".tmp")) {
+        for file in files(&self.dir.join("mail"), "").iter().filter(|f| is_ours(f)) {
             let _ = fs::remove_file(file);
         }
     }
@@ -206,7 +207,7 @@ impl ActivityStore {
     /// The files that stay, newest first.
     pub fn prune_mails(&self) -> Vec<PathBuf> {
         let dir = self.dir.join("mail");
-        for file in files(&dir, ".tmp") {
+        for file in files(&dir, ".tmp").into_iter().filter(|f| is_ours(f)) {
             // (of a process that died while it wrote)
             if age(&file).is_some_and(|a| a > Duration::from_secs(60)) {
                 let _ = fs::remove_file(file);
@@ -214,7 +215,7 @@ impl ActivityStore {
         }
         let oldest = format!("{:016}", micros(SystemTime::now()).saturating_sub(u128::from(SECONDS) * 1_000_000));
         let (mut keep, mut bytes) = (Vec::new(), 0);
-        for file in files(&dir, ".json").into_iter().rev() {
+        for file in files(&dir, ".json").into_iter().filter(|f| is_ours(f)).rev() {
             bytes += fs::metadata(&file).map_or(0, |m| m.len());
             if keep.len() >= MAILS || bytes > MAIL_BYTES || file.file_name().is_none_or(|n| *n.to_string_lossy() < *oldest) {
                 let _ = fs::remove_file(&file);
@@ -361,6 +362,11 @@ pub(super) fn age(file: &Path) -> Option<Duration> {
     fs::metadata(file).ok()?.modified().ok()?.elapsed().ok()
 }
 
+/// Whether this is a file of `mail` that a Store wrote: the cache folder can be one that others use too.
+fn is_ours(file: &Path) -> bool {
+    file.file_name().is_some_and(|n| ["%-#.json", "#.tmp"].iter().any(|p| matches(p, &n.to_string_lossy())))
+}
+
 fn ends(file: &Path, end: &str) -> bool {
     file.file_name().is_some_and(|n| n.to_string_lossy().ends_with(end))
 }
@@ -474,10 +480,10 @@ mod tests {
         s.clear_mails();
         let folder = dir.join("studio/mail");
         fs::write(folder.join(format!("{}.json", stamp(at(0)).unwrap())), "{\"subject\":1}").unwrap();
-        fs::write(folder.join("left.tmp"), "half").unwrap();
-        fs::write(folder.join("new.tmp"), "half").unwrap();
-        File::options().write(true).open(folder.join("left.tmp")).unwrap().set_modified(at(61)).unwrap();
-        assert!(s.mails().is_empty() && !folder.join("left.tmp").exists() && folder.join("new.tmp").exists());
+        fs::write(folder.join("0123456789ab.tmp"), "half").unwrap();
+        fs::write(folder.join("ba9876543210.tmp"), "half").unwrap();
+        File::options().write(true).open(folder.join("0123456789ab.tmp")).unwrap().set_modified(at(61)).unwrap();
+        assert!(s.mails().is_empty() && !folder.join("0123456789ab.tmp").exists() && folder.join("ba9876543210.tmp").exists());
     }
 
     #[test]

@@ -57,7 +57,7 @@ Every key may be left out; the default is used then. `lynrs new` writes them all
 | `components` | The components folder: where `lynrs make`, `lynrs ui:add`, Studio's UI kit and the generators put components | `ui/components` |
 | `extension` | `"lynrs"` or `"lrs"`: what the generators name new source files. Both are read, whatever stands here: [File extensions](#file-extensions) | `"lynrs"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | The Rust made of your files, and its builds. Don't commit it | `.lyn-cache` |
+| `cache` | The Rust made of your files, and its builds. Don't commit it. Give it a folder of its own: [`lynrs clear`](cli.md#compile-cache-and-clear) refuses one that holds the app's files | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page. See [Navigation](pages.md#navigation) | `"spa"` |
 | `bootstrap` | The code that runs before the app serves: the database, users, jobs, middleware. A Rust file with `pub fn setup(...)`: [The setup file](getting-started.md#the-setup-file) | none |
 | `database` | The SQLite database that `s.open_db()` opens, and that `lynrs migrate` and Studio use. `DB_PATH` in the environment or `.env` can name another one | `database/app.sqlite` |

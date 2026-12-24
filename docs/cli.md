@@ -120,6 +120,9 @@ static)`.
 
 The whole app is in `.lyn-cache/app`, as a normal Cargo package, after `serve`, `build` or `cache`. Its files have the line numbers of yours.
 
+`clear` deletes `.lyn-cache`. Of a [`cache`](project-structure.md) folder with another name only what Lyn made there goes. When that folder is the app's, or
+holds one of the app's own (`"cache": "ui"`), nothing is deleted, and the command says why and exits with 1.
+
 ## make
 
 Run these in the app's folder. A file that is already there stays as it is, unless you add `--force`.

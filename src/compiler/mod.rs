@@ -1,5 +1,6 @@
 //! What a project is: its `lyn.json`, its files, and the `#[...]` that are Lyn's. `native` compiles it.
 
+pub(crate) mod cache_folder;
 pub mod diagnostics;
 pub mod directives;
 pub mod project;

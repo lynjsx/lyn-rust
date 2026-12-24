@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::compiler::{CompiledProject, LynConfig, source_file};
+use crate::compiler::{CompiledProject, LynConfig, cache_folder, source_file};
 use crate::native::{run as native_run, settings};
 use crate::crypto::random_hex;
 use crate::json::Json;
@@ -445,19 +445,19 @@ fn compile_own_file(file: &Path, dir: Option<&Path>, src: &str, args: &[String],
     if wrong.is_empty() { 0 } else { 1 }
 }
 
+/// `lynrs clear`: deletes what lynrs made in the cache folder, never anything of the app.
 fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
     let target = Path::new(first_positional(args, "."));
-    // (of another "cache" in lyn.json only what lynrs makes there: it may be a folder with more in it)
-    let config = LynConfig::load(target);
-    let cache = if config.cache == ".lyn-cache" { target.join(".lyn-cache") } else { target.join(&config.cache).join("app") };
-    if cache.exists() {
-        if let Err(e) = fs::remove_dir_all(&cache) {
-            let _ = writeln!(out, "[lynrs] {}: {}", cache.display(), e);
-            return 1;
+    match cache_folder::clear(target, &LynConfig::load(target)) {
+        Ok(cache) => {
+            let _ = writeln!(out, "Cleared {}", cache.display());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "[lynrs] {}", e);
+            1
         }
     }
-    let _ = writeln!(out, "Cleared {}", cache.display());
-    0
 }
 
 fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
