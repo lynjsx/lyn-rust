@@ -149,7 +149,7 @@ With `--ext=lrs`, the source files end in `.lrs` instead: [File extensions](#fil
 
 ## Upgrading an existing project
 
-### After v0.5.0
+### From v0.5.0
 
 - **A program of `lynrs build` runs as in production** when neither `LYN_ENV` nor `APP_ENV` is set, there or in `.env`, and so needs an `APP_KEY`. It ran in development mode, with Studio open to programs on the same machine. `APP_ENV=development` brings that back for a trial.
 - `lynrs` and built programs refuse options and commands that they don't have. Before, they were ignored: look at your scripts.

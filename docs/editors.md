@@ -78,5 +78,5 @@ Larger pieces of Rust are easier to write in `.rs` files for this reason.
 printf 'Content-Length: 58\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | lynrs lsp
 # Content-Length: 291
 #
-# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.5.0"}}}
+# {"jsonrpc":"2.0","id":1,"result":{"capabilities":{…},"serverInfo":{"name":"lynrs-lsp","version":"0.6.0"}}}
 ```

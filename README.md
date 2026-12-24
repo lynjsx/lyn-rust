@@ -5,7 +5,7 @@ a server function makes the HTTP request for you. An app becomes one native prog
 
 **[Lyn Rust on lynjsx.com](https://lynjsx.com/rust)** · [Guides](https://lynjsx.com/rust/docs) · [Live demos](https://lynjsx.com/rust/demo)
 
-**Version 0.5.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+**Version 0.6.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
 
 Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
 

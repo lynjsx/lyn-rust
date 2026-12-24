@@ -18,7 +18,7 @@ Security fixes are made on the latest release line only.
 
 | Version | Supported |
 |---------|-----------|
-| 0.5.x   | Yes       |
+| 0.6.x   | Yes       |
 
 ## Scope
 
