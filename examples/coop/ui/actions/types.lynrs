@@ -1,6 +1,11 @@
 // What the pages of BayaniCoop work with. Amounts are pesos.
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct SampleAccount {
+    pub name: String, pub role: String, pub email: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Member {
     pub id: i64, pub member_code: String, pub name: String, pub email: String, pub phone: String,
     pub department: String, pub address: String, pub status: String, pub is_employee: bool, pub staff_role: String,

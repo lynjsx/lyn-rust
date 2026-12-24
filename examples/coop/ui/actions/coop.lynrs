@@ -1,4 +1,5 @@
 // The functions that BayaniCoop's pages and the browser call. The data itself is in app/store.rs.
+use crate::bootstrap::store::SAMPLE_PASSWORD;
 use crate::bootstrap::{store, typed};
 
 // Who is asking
@@ -17,8 +18,30 @@ pub fn turned_away(req: &Request) -> Option<&'static str> {
     match me(req) { None => Some("/login"), Some(m) if m.status != "active" => Some("/pending"), _ => None }
 }
 
+/// Whether visitors may use the members that the demo starts with: not in production, but with DEMO_LOGIN=on.
 pub fn demo() -> bool {
-    store().session.demo
+    store().samples
+}
+
+/// What the sign-in page offers.
+pub fn sample_accounts() -> Vec<SampleAccount> {
+    if !demo() {
+        return vec![];
+    }
+    let sample = |name: &str, role: &str, email: &str| SampleAccount { name: name.into(), role: role.into(), email: email.into() };
+    vec![
+        sample("Elena Santos", "Board Chairperson", "elena@coop.local"),
+        sample("Marco Reyes", "Employee · Loan Officer", "marco@coop.local"),
+        sample("Carla Mendoza", "Regular Member", "carla@coop.local"),
+        sample("Sofia Cruz", "Store Clerk & Petty Cash", "sofia@coop.local"),
+        sample("David Lim", "Board Treasurer & Accountant", "david@coop.local"),
+        sample("Ramon Torres", "Board Director", "ramon@coop.local"),
+    ]
+}
+
+/// Their password, and nothing where it opens nothing.
+pub fn sample_password() -> &'static str {
+    if demo() { SAMPLE_PASSWORD } else { "" }
 }
 
 pub fn switch_demo(email: &str) -> Result<String, RpcError> {

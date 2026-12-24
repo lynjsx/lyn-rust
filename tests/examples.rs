@@ -263,6 +263,42 @@ fn coop() {
     assert!(status == 200 && body.contains("Juan Cruz") && !body.contains("password"), "{body}");
 }
 
+/// The password of the coop's first members is in this repository. In production it opens nothing and nobody is offered it, but
+/// with DEMO_LOGIN=on: for a public demo.
+#[cfg(feature = "sqlite")]
+#[test]
+fn coop_has_no_sample_accounts_in_production() {
+    let key = "APP_KEY=a-key-for-this-test-of-32-characters\n";
+    let sample = r#"["elena@coop.local","coop1234"]"#;
+    let start = |folder: &str, env: &str| {
+        let (dir, exe) = common::app_in("examples/coop", folder, &format!("{key}LYN_ENV=production\n{env}"));
+        // (that of the other test came along)
+        for e in std::fs::read_dir(dir.join("database")).unwrap().flatten().filter(|e| e.path().is_file()) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        Server::start_in(&dir, exe, &[])
+    };
+    for (folder, env) in [("coop-production", ""), ("coop-production-off", "DEMO_LOGIN=off\n")] {
+        let s = start(folder, env);
+        let page = s.has("/login", &["Password", "Apply for Coop Membership"]);
+        for word in ["coop1234", "Demo Accounts", "@coop.local", "Elena"] {
+            assert!(!page.contains(word), "the sign-in page says {word}: {page}");
+        }
+        assert_eq!(s.rpc("sign_in", sample, &[]).0, 401);
+        assert_eq!(s.rpc("switch_demo", r#"["elena@coop.local"]"#, &[]).0, 403);
+    }
+
+    let s = start("coop-public-demo", "DEMO_LOGIN=on\n");
+    s.has("/login", &["Quick Demo Accounts", "coop1234", "Ramon Torres"]);
+    assert_eq!(s.ask("GET", "/", &[], "").0, 302, "nobody is signed in at first");
+    assert_eq!(s.rpc("sign_in", r#"["elena@coop.local","coop12345"]"#, &[]).0, 401);
+    assert_eq!(s.rpc("sign_in", sample, &[]).0, 200);
+    assert_eq!(s.rpc("switch_demo", r#"["marco@coop.local"]"#, &[]).0, 200);
+    // Whoever signs up there has an account of their own, which only their password opens
+    assert_eq!(s.rpc("sign_up", r#"["Juan Cruz","juan@coop.local","","","",5000,"secret9"]"#, &[]).0, 200);
+    assert_eq!(s.rpc("switch_demo", r#"["juan@coop.local"]"#, &[]).0, 404);
+}
+
 /// A cached runtime script of another version breaks the page that links it: pages link it with its version, and only
 /// that address is cached without asking.
 #[test]
