@@ -431,7 +431,7 @@ mod tests {
     /// What a visitor is sent away with: to the provider's own page, with what it needs and nothing that is secret.
     #[test]
     fn the_way_to_each_provider() {
-        let at = |make: fn(&str, &str, &str) -> OAuthProviderConfig| make("my id", "shh", "https://app.test/cb?a=1");
+        let at = |make: fn(&str, &str, &str) -> OAuthProviderConfig| make("my id", "the-secret-of-the-app", "https://app.test/cb?a=1");
         for (p, page, scope) in [
             (at(OAuthProviderConfig::github), "https://github.com/login/oauth/authorize?", "read%3Auser%20user%3Aemail"),
             (at(OAuthProviderConfig::google), "https://accounts.google.com/o/oauth2/v2/auth?", "openid%20email%20profile"),
@@ -452,7 +452,7 @@ mod tests {
                 req.set_header("Cookie", cookie.split(';').next().unwrap());
                 let state = to.split("&state=").nth(1).unwrap().split('&').next().unwrap();
                 let verifier = oauth.verify_state_cookie(&req, &p.name, state).unwrap();
-                assert!(to.contains(&format!("code_challenge={}&", pkce_s256_challenge(&verifier))) && !to.contains(&verifier) && !to.contains("shh"));
+                assert!(to.contains(&format!("code_challenge={}&", pkce_s256_challenge(&verifier))) && !to.contains(&verifier) && !to.contains("the-secret-of-the-app"));
                 let mut gone = Response::text(200, "");
                 oauth.clear_state_cookie(&mut gone);
                 assert!(gone.header("set-cookie").unwrap().starts_with("lyn_oauth_state=;") && gone.header("set-cookie").unwrap().contains("Max-Age=0"));
