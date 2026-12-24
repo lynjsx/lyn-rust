@@ -1,6 +1,6 @@
 # Documentation
 
-The guides for Lyn Rust 0.4.2. New here? Read [Getting Started](getting-started.md), then [Components](components.md) and [Pages](pages.md), and keep [Limits](limits.md) at hand: this is a
+The guides for Lyn Rust 0.5.0. New here? Read [Getting Started](getting-started.md), then [Components](components.md) and [Pages](pages.md), and keep [Limits](limits.md) at hand: this is a
 preview.
 
 ## Start
