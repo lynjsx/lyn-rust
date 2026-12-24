@@ -355,7 +355,7 @@ fn a_made_page_keeps_what_was_there() {
         cmd.args(args);
         cmd
     };
-    assert!(run(&["new", dir.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(run(&["new", dir.to_str().unwrap(), "--api"]).output().unwrap().status.success());
     std::fs::create_dir_all(dir.join("database")).unwrap();
     let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     db.exec(
@@ -442,7 +442,7 @@ fn a_made_page_keeps_its_rows() {
         let out = run(args).current_dir(&dir).output().unwrap();
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    assert!(run(&["new", dir.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(run(&["new", dir.to_str().unwrap(), "--api"]).output().unwrap().status.success());
     for (fields, no) in [("type", "no word of Rust"), ("price:money", "there is no type"), ("a-b", "can't be a name"), ("x:int?", "can be empty"), ("x x:int", "two fields x")] {
         let mut args = vec!["make:crud", "product"];
         args.extend(fields.split(' '));

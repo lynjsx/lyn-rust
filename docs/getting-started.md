@@ -6,10 +6,19 @@ becomes one native program.
 
 ## Requirements
 
-- **Rust 1.85 or newer**, with Cargo.
-- **SQLite 3** to link with. macOS has it; on Debian and Ubuntu install `libsqlite3-dev`. An app without a database can
-  [do without it](building-and-deploying.md#without-sqlite).
-- **Node.js** only to work on Lyn Rust itself. Apps don't need it.
+You need **Rust 1.85 or newer**, a linker, and SQLite's files for programs:
+
+```bash
+# Ubuntu, Debian (their own Rust may be older than 1.85, so it comes from rustup)
+sudo apt install -y git curl build-essential libsqlite3-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+
+# macOS, which has SQLite
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+```
+
+An app without a database can [do without SQLite](building-and-deploying.md#without-sqlite). Node.js is only for work on Lyn Rust itself. Apps don't need it.
 
 ## Install
 
@@ -19,7 +28,7 @@ The crate isn't on crates.io. Clone the repository and install its command, `lyn
 git clone https://github.com/lynjsx/lyn-rust
 cargo install --path lyn-rust
 lynrs version
-# lynrs v0.5.0 (Lyn-Rust)
+# lynrs v0.6.0 (Lyn-Rust)
 ```
 
 Keep the clone: `lynrs` compiles your app together with the framework's sources. It looks for them where it was built. When you move the
@@ -33,6 +42,11 @@ lynrs new hello
 # Created Hello (fullstack) in hello:
 #   + lyn.json
 #   + .env ...
+#
+# Next:
+#   cd hello
+#   lynrs serve
+# Then open http://127.0.0.1:8080, and Studio at http://127.0.0.1:8080/_lyn/studio
 cd hello
 lynrs serve
 # [lynrs] building . (the first build compiles lyn-rust too)
@@ -43,6 +57,9 @@ lynrs serve
 
 The first build takes ten seconds or more. Later ones compile your app only, and take a second or two. Leave `lynrs serve` running: it
 builds again when you save a file, and the open page updates itself ([Hot Reloading](hot-reloading.md)).
+
+The app has `/register`, `/login` and, for who is signed in, `/dashboard`: they are pages in `ui/pages`, to change as you like. `lynrs new hello --minimal` leaves
+accounts and the database out; `--api` and `--saas` are the [other starters](project-structure.md#what-lynrs-new-writes).
 
 To serve another folder, or on another port: `lynrs serve ../shop --port 3000`.
 
@@ -85,6 +102,9 @@ Save it and look at the page again. What happens here:
   waits for the answer. There is no `await` to write.
 - `Add one` makes no request at all.
 
+A page for a table of the database, with a form, is one command: `lynrs make:crud Tea --fields=name:string,price:float`, and then `lynrs migrate`. It says
+[who may open it](cli.md#make), and how to get in.
+
 The `{` `}` around markup values, the parentheses around markup and `onClick` are Lyn's. Everything else is Rust, compiled by `rustc`, and
 you need no `use` for `Node`, `state`, `Page` and [the rest of the prelude](#names-you-have-without-use).
 
@@ -99,7 +119,7 @@ ui/pages/index.lynrs:17:41: [LYNRS012] error: `count` is a whole number, and thi
 ```text
 ui/pages/index.lynrs:3: error[E0425]: cannot find value `nam` in this scope
     let name = nam.trim();
-  help: a local variable with a similar name exists
+  help: a local variable with a similar name exists: name
 ```
 
 Codes that start with `LYNRS` come from Lyn and are listed in [Components](components.md#error-codes). Others are `rustc`'s own:
@@ -131,7 +151,7 @@ file's own.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `name` | none | The app's name, for the [Admin Console](admin.md) and pages without a title |
+| `name` | none | The app's name, for the [Admin Console](admin.md) and pages without a title. Without it `APP_NAME` counts, and then the folder's name |
 | `sources` | `{"ui": ""}` | Folders with `.lynrs` or `.lrs` files. Only the names on the left count |
 | `pages`, `components` | `ui/pages`, `ui/components` | The folder whose files are pages; the one where new components go |
 | `extension` | `lynrs` | How new source files end: `lynrs` or `lrs`. [Both work](project-structure.md#file-extensions) |
@@ -150,7 +170,8 @@ built app doesn't start with one either. Without a `lyn.json`, the defaults coun
 
 ## The setup file
 
-Connections, users, jobs and middleware are set up in one Rust file, which runs before the first request:
+Connections, users, jobs and middleware are set up in one Rust file, which runs before the first request. The one that `lynrs new` wrote opens the database, runs the migrations and has `auth()`, which the
+sign-in pages use: keep that, and add what you need. A small one of its own looks like this:
 
 ```rust
 // app/boot.rs
@@ -254,7 +275,7 @@ An app doesn't start with a `.env` that is there and can't be read (`.env: can't
 
 | Variable | Used for |
 | --- | --- |
-| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes); `development`, `dev`, `local`, `test` and `testing` are development. Any other name, such as `staging`, counts as production, and the terminal says so. Without one, or with an empty one, it is development |
+| `APP_ENV` (or `LYN_ENV`, which counts first) | `production` or `prod` turns on [production mode](building-and-deploying.md#what-production-mode-changes); `development`, `dev`, `local`, `test` and `testing` are development. Any other name, such as `staging`, counts as production, and the terminal says so. Without one, or with an empty one, it is development with `lynrs`, and production in a program that `lynrs build` made |
 | `APP_KEY` | Must be there in production, with at least 32 bytes. `lynrs new` makes one. Your code signs sessions, tokens and links with it. Its older name `APP_SECRET` works too |
 | `APP_NAME` | The same as `name` in `lyn.json`, which counts first |
 | `APP_HOST`, `APP_PORT` | Where a built app listens. `lynrs serve` uses `APP_PORT` too. It counts before `port` in `lyn.json` |

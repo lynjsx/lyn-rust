@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::codegen::{translate, App};
 use super::place::number_of;
 use super::settings;
-use crate::compiler::Diagnostic;
+use crate::compiler::{cache_folder, Diagnostic};
 use crate::compiler::project::{collect_sources, CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
@@ -332,20 +332,22 @@ impl Builder {
                 (format!("#[path = {:?}]\nmod bootstrap;", p.to_string_lossy()), "Some(bootstrap::setup)")
             }
         };
+        // (first the file that says whose folder it is)
+        cache_folder::may_write(out)?;
+        let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
+        write(
+            &out.join("Cargo.toml"),
+            &format!(
+                "{}[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
+                cache_folder::WRITTEN, self.package, self.root.to_string_lossy(), features
+            ),
+        )?;
         write(&out.join("src/main.rs"), &app.main.replace("/*BOOTSTRAP*/", &module).replace("setup: SETUP", &format!("setup: {}", setup)))?;
         let mut changed = 0;
         for (i, text) in app.rust.iter().enumerate() {
             changed += usize::from(write(&out.join(format!("src/file{}.rs", i)), text)?);
         }
         self.changed.set(changed);
-        let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
-        write(
-            &out.join("Cargo.toml"),
-            &format!(
-                "# Written by lynrs\n[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
-                self.package, self.root.to_string_lossy(), features
-            ),
-        )?;
         Ok(())
     }
 
@@ -511,7 +513,10 @@ impl Builder {
         for c in m.get("children").and_then(Json::as_array).unwrap_or(&[]) {
             if let (Some(l), Some(t)) = (c.get("level").and_then(Json::as_str), c.get("message").and_then(Json::as_str)) {
                 if matches!(l, "help" | "note") && !t.starts_with("the following other types") && t.len() < 400 {
-                    out.push_str(&format!("\n  {}: {}", l, t));
+                    // (`a local variable with a similar name exists`: which one)
+                    let better = c.get("spans").and_then(Json::as_array).filter(|s| s.len() == 1).and_then(|s| s[0].get("suggested_replacement")?.as_str());
+                    let better = better.map(str::trim).filter(|b| !b.is_empty() && b.len() < 80 && !b.contains('\n') && !t.contains(&format!("`{}`", b)));
+                    out.push_str(&format!("\n  {}: {}{}", l, t, better.map_or(String::new(), |b| format!(": {}", b))));
                 }
             }
         }
@@ -861,7 +866,7 @@ pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let target = to.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let _ = fs::remove_file(&target);
     fs::copy(&exe, &target).map_err(|e| format!("{}: {}", target.display(), e))?;
-    let _ = writeln!(out, "Built {}. Run it in the project's folder: it reads .env and serves {}/", target.display(), config.public);
+    let _ = writeln!(out, "Built {}. Run it in the project's folder: it reads .env and serves {}/. It runs as in production unless LYN_ENV or APP_ENV says something else", target.display(), config.public);
     Ok(0)
 }
 

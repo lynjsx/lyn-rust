@@ -29,6 +29,8 @@ pub struct LynConfig {
     /// The folder with the `.sql` files of `lynrs migrate`
     pub migrations: String,
     pub port: Option<u16>,
+    /// `cache` as lyn.json has it, when that can't be used: `lynrs clear` says so
+    pub(crate) cache_given: Option<String>,
     /// A line for each old name that this project still uses, which says the new one, and for each key that isn't one
     pub notices: Vec<String>,
     /// What is wrong in lyn.json, when the defaults can stand in for it: `lynrs check` fails until it is right
@@ -58,6 +60,7 @@ impl Default for LynConfig {
             database: None,
             migrations: "database/migrations".to_string(),
             port: None,
+            cache_given: None,
             notices: Vec::new(),
             problems: Vec::new(),
         }
@@ -261,6 +264,19 @@ pub fn infer_route_from_file(rel: &str, pages_prefix: &str) -> String {
     } else {
         format!("/{}", segs.join("/"))
     }
+}
+
+/// `my-shop` as "My Shop".
+pub(crate) fn app_title(folder: &str) -> String {
+    let words: Vec<String> = folder
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+        })
+        .collect();
+    if words.is_empty() { "Lyn App".into() } else { words.join(" ") }
 }
 
 #[cfg(test)]

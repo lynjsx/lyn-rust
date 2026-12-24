@@ -2,34 +2,66 @@
 //! Commands: new, serve, check, list, compile, build, cache, clear, test, migrate*,
 //! queue:*, schedule:*, split:plan, service:keygen, lsp, make*, ui:*, version, help.
 
+pub(crate) mod command_line;
 mod scaffold;
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::compiler::{CompiledProject, LynConfig, source_file};
+use crate::compiler::{CompiledProject, LynConfig, cache_folder, source_file};
+use crate::db::migration_files;
 use crate::native::{run as native_run, settings};
 use crate::crypto::random_hex;
 use crate::json::Json;
 use crate::lsp::LspServer;
 use crate::service::SplitPlan;
-use crate::ui::{inside, UiKit, BUILTIN_COMPONENTS};
+use crate::ui::{crud, inside, CrudOptions, UiKit, BUILTIN_COMPONENTS};
+use command_line::{app_folder, command_of, no_app, problem_with, takes_value};
 
 pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
     if args.len() < 2 {
         let _ = print_help(out);
         return 0;
     }
-    let cmd = args[1].as_str();
-    let rest = &args[2..];
+    let cmd = command_of(&args[1]);
+    let mut rest = args[2..].to_vec();
+    if cmd == "help" || rest.iter().any(|a| a == "--help" || a == "-h") {
+        let _ = print_help(out);
+        return 0;
+    }
+    if let Some(problem) = problem_with(&args[1], &rest) {
+        let _ = writeln!(out, "{}", problem);
+        return 1;
+    }
 
+    // The app that the command is about: in the folder that it names, or in the one where it is typed, or above it
+    let named = cmd.starts_with("make:") || matches!(cmd, "ui:add" | "ui:export" | "ui:install");
+    let mut root = PathBuf::from(".");
+    if named || !matches!(cmd, "new" | "version" | "lsp" | "ui:list" | "service:keygen") {
+        let asked = if named { "." } else { first_positional(&rest, ".") }.to_string();
+        // (`check` and `compile` take a file too)
+        if named || !Path::new(&asked).is_file() {
+            let Some(folder) = app_folder(Path::new(&asked)) else {
+                let _ = writeln!(out, "{}", no_app(Path::new(&asked)));
+                return 1;
+            };
+            root = folder;
+            if !named && root != Path::new(&asked) {
+                match rest.iter_mut().find(|a| **a == asked) {
+                    Some(a) => *a = root.to_string_lossy().into_owned(),
+                    None => rest.insert(0, root.to_string_lossy().into_owned()),
+                }
+            }
+        }
+    }
+    let rest = rest.as_slice();
     let project = match cmd {
-        "list" | "compile" | "cache" | "build" | "split:plan" => Some(first_positional(rest, ".")),
-        "make" | "make:migration" | "make:crud" | "ui:add" | "ui:install" => Some("."),
+        "list" | "compile" | "cache" | "build" | "split:plan" => Some(first_positional(rest, ".").to_string()),
+        _ if named && cmd != "ui:export" => Some(root.to_string_lossy().into_owned()),
         _ => None,
     };
-    if let Some((dir, read)) = project.and_then(settings_of) {
+    if let Some((dir, read)) = project.and_then(|p| settings_of(&p)) {
         let wrong = match read {
             Err(d) => vec![d],
             // (what goes to a server isn't made with half of the settings)
@@ -48,11 +80,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
     }
 
     match cmd {
-        "help" | "--help" | "-h" => {
-            let _ = print_help(out);
-            0
-        }
-        "version" | "--version" | "-v" => {
+        "version" => {
             let _ = writeln!(out, "lynrs v{} (Lyn-Rust)", env!("CARGO_PKG_VERSION"));
             0
         }
@@ -67,20 +95,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         "service:keygen" => cmd_service_keygen(out),
         "lsp" => cmd_lsp(),
         "ui:list" => cmd_ui_list(out),
-        "ui:add" => cmd_ui_add(rest, out),
-        "ui:export" => cmd_ui_export(rest, out),
-        "ui:install" => cmd_ui_install(rest, out),
-        "make" | "make:migration" | "make:crud" => {
-            cmd_make(cmd, rest, out)
-        }
+        "ui:add" => cmd_ui_add(&root, rest, out),
+        "ui:export" => cmd_ui_export(&root, rest, out),
+        "ui:install" => cmd_ui_install(&root, rest, out),
+        "make:page" | "make:component" | "make:migration" | "make:crud" => cmd_make(&root, cmd, rest, out),
         "migrate" | "migrate:status" | "migrate:rollback" => cmd_migrate(cmd, rest, out),
         "queue:work" | "queue:status" | "queue:failed" | "queue:retry" | "schedule:list"
         | "schedule:run" | "schedule:work" => cmd_app(cmd, rest, out),
-        "test" => cmd_test(rest, out),
-        other => {
-            let _ = writeln!(out, "Unknown command: {}\nRun `lynrs help` for usage.", other);
-            1
-        }
+        _ => cmd_test(rest, out),
     }
 }
 
@@ -93,12 +115,13 @@ Usage:
   lynrs <command> [target] [options]
 
 Commands:
-  new <dir> [--minimal|--api] [--ext=lynrs|lrs] [--force]
-                                                 Scaffold a new Lyn-Rust application; --ext=lrs names its source
-                                                 files .lrs instead of .lynrs (both work, side by side too)
+  new <dir> [--minimal|--api|--saas] [--ext=lynrs|lrs] [--force]
+                                                 Make a new app: pages, sign-up and sign-in, a dashboard; or only
+                                                 pages (--minimal), an API (--api), or projects and settings (--saas).
+                                                 --ext=lrs names its source files .lrs instead of .lynrs
   serve [target] [--host 127.0.0.1] [--port N] [--no-hot] [--split [--replicas 1]]
                                                  Build the project's app, run it, and build it again when a file
-                                                 changes; with Studio (/_lyn/studio) and Admin (/_lyn/admin).
+                                                 changes (dev is another name); with Studio (/_lyn/studio) and Admin (/_lyn/admin).
                                                  With --no-hot, and in production, it builds and runs it once
                                                  (without --port: APP_PORT, "port" in lyn.json, or 8080)
   check [target] [--full] [--format=text|github|json]
@@ -116,11 +139,16 @@ Commands:
                                                  Print microservice worker commands & LYN_SPLIT_SERVICES
   service:keygen                                 Generate a 256-bit INTERNAL_SERVICE_KEY / APP_KEY
   lsp                                            Start built-in LSP 3.17 stdio Language Server
-  make <Name> [--island] [--force]               Write a component: ui/components/<Name>.lynrs ("components" and
-                                                 "extension" in lyn.json); make <folder/Name> writes it in ui/<folder>
-  make:migration <name> [--force]                Write a migration
-  make:crud <name> [title price:float ...]       Write a page that lists, adds, changes and deletes, and its table
-  ui:list|add|export|install [--force]           Manage built-in & shareable .lyn-ui.json UI Kit components
+  make:page <folder/name> [--island] [--force]   Write a page: ui/pages/<folder/name>.lynrs
+  make:component <Folder/Name> [--island] [--force]
+                                                 Write a component: ui/components/<Folder/Name>.lynrs ("components" and
+                                                 "extension" in lyn.json); make is another name
+  make:migration <create_notes> [title price:float ...] [--force]
+                                                 Write a migration
+  make:crud <name> [title price:float ...] [--fields=title,price:float] [--public] [--auth] [--virtual] [--force]
+                                                 Write a page that lists, adds, changes and deletes, and its table
+  ui:list / ui:add <Name>|--all [--force]        List the components of the UI Kit; add one of them to the app, or all
+  ui:export <Name> <file> / ui:install <file>    Share components as .lyn-ui.json files
                                                  (files that are there already stay, unless you say --force)
   version / help                                 Print version or help
 "#
@@ -159,24 +187,7 @@ fn first_positional<'a>(args: &'a [String], default_val: &'a str) -> &'a str {
             continue;
         }
         if a.starts_with("--") {
-            if !a.contains('=')
-                && matches!(
-                    a.as_str(),
-                    "--host"
-                        | "--port"
-                        | "--replicas"
-                        | "--service"
-                        | "--format"
-                        | "--out"
-                        | "--out-rs"
-                        | "--out-js"
-                        | "--queue"
-                        | "--max"
-                        | "--ext"
-                )
-            {
-                skip = true;
-            }
+            skip = takes_value(a);
             continue;
         }
         return a.as_str();
@@ -445,19 +456,19 @@ fn compile_own_file(file: &Path, dir: Option<&Path>, src: &str, args: &[String],
     if wrong.is_empty() { 0 } else { 1 }
 }
 
+/// `lynrs clear`: deletes what lynrs made in the cache folder, never anything of the app.
 fn cmd_clear(args: &[String], out: &mut dyn Write) -> u8 {
     let target = Path::new(first_positional(args, "."));
-    // (of another "cache" in lyn.json only what lynrs makes there: it may be a folder with more in it)
-    let config = LynConfig::load(target);
-    let cache = if config.cache == ".lyn-cache" { target.join(".lyn-cache") } else { target.join(&config.cache).join("app") };
-    if cache.exists() {
-        if let Err(e) = fs::remove_dir_all(&cache) {
-            let _ = writeln!(out, "[lynrs] {}: {}", cache.display(), e);
-            return 1;
+    match cache_folder::clear(target, &LynConfig::load(target)) {
+        Ok(cache) => {
+            let _ = writeln!(out, "Cleared {}", cache.display());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(out, "[lynrs] {}", e);
+            1
         }
     }
-    let _ = writeln!(out, "Cleared {}", cache.display());
-    0
 }
 
 fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
@@ -472,6 +483,10 @@ fn cmd_build(args: &[String], out: &mut dyn Write) -> u8 {
 fn cmd_serve(args: &[String], out: &mut dyn Write) -> u8 {
     let target = PathBuf::from(first_positional(args, "."));
     let host = flag_value(args, "--host").unwrap_or("127.0.0.1").to_string();
+    if let Some(port) = flag_value(args, "--port").filter(|p| p.parse::<u16>().is_err()) {
+        let _ = writeln!(out, "[lynrs] --port needs a number from 1 to 65535, and {:?} isn't one", port);
+        return 1;
+    }
     let split = match replicas(args) {
         Ok(n) => has_flag(args, "--split").then_some(n),
         Err(e) => {
@@ -554,13 +569,31 @@ fn cmd_ui_list(out: &mut dyn Write) -> u8 {
     0
 }
 
-fn cmd_ui_add(args: &[String], out: &mut dyn Write) -> u8 {
+fn cmd_ui_add(root: &Path, args: &[String], out: &mut dyn Write) -> u8 {
     let name = first_positional(args, "");
-    if name.is_empty() {
-        let _ = writeln!(out, "Usage: lynrs ui:add <ComponentName> [--force]");
+    let force = has_flag(args, "--force");
+    if has_flag(args, "--all") && name.is_empty() {
+        for c in BUILTIN_COMPONENTS {
+            let to = UiKit::place(root, c.name);
+            if to.exists() && !force {
+                let _ = writeln!(out, "  = {} (kept)", to.display());
+                continue;
+            }
+            match UiKit::add_to_project(root, c.name, force) {
+                Ok(dest) => drop(writeln!(out, "  + {}", dest)),
+                Err(e) => {
+                    let _ = writeln!(out, "Error: {}", e);
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if name.is_empty() || has_flag(args, "--all") {
+        let _ = writeln!(out, "Usage: lynrs ui:add <ComponentName>|--all [--force]");
         return 1;
     }
-    match UiKit::add_to_project(Path::new("."), name, has_flag(args, "--force")) {
+    match UiKit::add_to_project(root, name, force) {
         Ok(dest) => {
             let _ = writeln!(out, "Added UI Kit component -> {}", dest);
             0
@@ -572,12 +605,12 @@ fn cmd_ui_add(args: &[String], out: &mut dyn Write) -> u8 {
     }
 }
 
-fn cmd_ui_export(args: &[String], out: &mut dyn Write) -> u8 {
+fn cmd_ui_export(root: &Path, args: &[String], out: &mut dyn Write) -> u8 {
     if args.len() < 2 {
         let _ = writeln!(out, "Usage: lynrs ui:export <Component or its file> <out.lyn-ui.json>");
         return 1;
     }
-    match UiKit::export_bundle(Path::new("."), &args[0], Path::new(&args[1])) {
+    match UiKit::export_bundle(root, &args[0], Path::new(&args[1])) {
         Ok(_) => {
             let _ = writeln!(out, "Exported bundle -> {}", args[1]);
             0
@@ -589,13 +622,13 @@ fn cmd_ui_export(args: &[String], out: &mut dyn Write) -> u8 {
     }
 }
 
-fn cmd_ui_install(args: &[String], out: &mut dyn Write) -> u8 {
+fn cmd_ui_install(root: &Path, args: &[String], out: &mut dyn Write) -> u8 {
     let bundle = first_positional(args, "");
     if bundle.is_empty() {
         let _ = writeln!(out, "Usage: lynrs ui:install <bundle.lyn-ui.json>");
         return 1;
     }
-    match UiKit::install_bundle(Path::new("."), Path::new(bundle), has_flag(args, "--force")) {
+    match UiKit::install_bundle(root, Path::new(bundle), has_flag(args, "--force")) {
         Ok(dest) => {
             let _ = writeln!(out, "Installed component -> {}", dest);
             0
@@ -607,53 +640,116 @@ fn cmd_ui_install(args: &[String], out: &mut dyn Write) -> u8 {
     }
 }
 
-fn cmd_make(cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
+fn cmd_make(root: &Path, cmd: &str, args: &[String], out: &mut dyn Write) -> u8 {
     let name = first_positional(args, "");
     if name.is_empty() {
         let _ = writeln!(out, "Usage: lynrs {} <Name> [--force]", cmd);
         return 1;
     }
     let force = has_flag(args, "--force");
-    let config = LynConfig::load(Path::new("."));
+    let config = LynConfig::load(root);
     match cmd {
-        "make:crud" => match UiKit::generate_crud_with(Path::new("."), name, &args.iter().filter(|a| !a.starts_with("--")).skip(1).cloned().collect::<Vec<_>>(), force) {
-            Ok(files) => {
-                for f in files {
-                    let _ = writeln!(out, "Wrote {}", f);
+        "make:crud" => {
+            if has_flag(args, "--public") && has_flag(args, "--auth") {
+                let _ = writeln!(out, "[lynrs] choose one of --public (everybody may open it) and --auth");
+                return 1;
+            }
+            let options = CrudOptions { force, auth: has_flag(args, "--auth"), virtual_list: has_flag(args, "--virtual"), public: has_flag(args, "--public") };
+            match UiKit::crud(root, name, &fields_of(args), &options) {
+                Ok(made) => {
+                    for f in &made.files {
+                        let _ = writeln!(out, "Wrote {}", f);
+                    }
+                    let _ = write!(out, "{}", crud::next_steps(root, &made, &options));
+                    0
                 }
-                0
+                Err(e) => {
+                    let _ = writeln!(out, "Error: {}", e);
+                    1
+                }
             }
-            Err(e) => {
-                let _ = writeln!(out, "Error: {}", e);
-                1
-            }
-        },
+        }
         "make:migration" => {
-            let table = name.to_ascii_lowercase();
-            let r = plain(&table).and_then(|_| {
-                let path = inside("migrations", &config.migrations)?.join(format!("{}_{}.sql", crate::http::middleware::now_unix(), table));
-                let text = format!("-- {0}\nCREATE TABLE {0} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT\n);\n\n-- down\nDROP TABLE {0};\n", table);
+            let name = name.to_ascii_lowercase();
+            let r = plain(&name).and_then(|_| {
+                let folder = root.join(inside("migrations", &config.migrations)?);
+                let path = folder.join(format!("{}_{}.sql", migration_files::next(&folder), name));
+                let table = name.strip_prefix("create_").map_or(name.as_str(), |t| t.strip_suffix("_table").unwrap_or(t));
+                let fields = fields_of(args);
+                let text = if fields.is_empty() && ["add_", "alter_", "change_", "drop_", "remove_", "rename_", "update_"].iter().any(|v| name.starts_with(v)) {
+                    format!("-- {}: write its SQL here\n\n-- down\n-- and here what undoes it\n", name)
+                } else {
+                    crud::table_sql(table, &fields)?
+                };
                 write_new(&path, &text, force).map(|_| path)
             });
             made("migration", r, out)
         }
+        "make:page" => {
+            let r = name.split('/').try_for_each(plain).and_then(|_| {
+                let folder = root.join(inside("pages", &native_run::pages_dir(&config))?);
+                let path = source_file::target(&folder, name, config.extension);
+                let called = name.split(['/', '_']).filter(|w| !w.is_empty()).map(capital).collect::<Vec<_>>();
+                let text = component(&format!("{}Page", called.concat()), "h1", &called.join(" "), has_flag(args, "--island"));
+                if path.exists() && !force {
+                    return Err(format!("{} is already there (--force writes over it)", path.display()));
+                }
+                crud::fits(root, &config, &path, &text)?;
+                write_new(&path, &text, force).map(|_| path)
+            });
+            let code = made("page", r, out);
+            if code == 0 {
+                let route = name.strip_suffix("/index").unwrap_or(if name == "index" { "" } else { name });
+                let _ = writeln!(out, "With lynrs serve it is http://127.0.0.1:{}/{}", config.port.unwrap_or(8080), route);
+            }
+            code
+        }
         _ => {
             let r = name.split('/').try_for_each(plain).and_then(|_| {
                 let ui = config.sources.keys().next().map_or("ui", String::as_str);
-                let folder = if name.contains('/') { inside("sources", ui)? } else { inside("components", &config.components)? };
+                let components = root.join(inside("components", &config.components)?);
+                // (a team's folder that is there beside the components, such as ui/billing, gets its own)
+                let team = name.split_once('/').filter(|(f, _)| {
+                    let beside = root.join(ui).join(f);
+                    beside == components || beside.is_dir() && !components.join(f).is_dir()
+                });
+                let folder = if team.is_some() { root.join(inside("sources", ui)?) } else { components };
                 let path = source_file::target(&folder, name, config.extension);
-                let last = name.rsplit('/').next().unwrap_or("");
-                let comp = format!("{}{}", last[..1].to_ascii_uppercase(), &last[1..]);
-                let text = if has_flag(args, "--island") {
-                    format!("pub fn {0}() -> Node {{\n    let mut count = state(0);\n    return (<section><h2>{0}</h2><button onClick={{|| count += 1}}>{{count}}</button></section>);\n}}\n", comp)
-                } else {
-                    format!("pub fn {0}() -> Node {{\n    return (<section><h2>{0}</h2></section>);\n}}\n", comp)
-                };
-                write_new(&path, &text, force).map(|_| path)
+                let last = capital(name.rsplit('/').next().unwrap_or(""));
+                write_new(&path, &component(&last, "h2", &last, has_flag(args, "--island")), force).map(|_| path)
             });
             made("component", r, out)
         }
     }
+}
+
+/// The fields that a command names, one by one and with `--fields=title,price:float`.
+fn fields_of(args: &[String]) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if a.starts_with("--") {
+            skip = takes_value(a);
+        } else {
+            all.push(a.clone());
+        }
+    }
+    let list = flag_value(args, "--fields").unwrap_or("");
+    all.into_iter().skip(1).chain(list.split([',', ' ']).map(String::from)).filter(|f| !f.is_empty()).collect()
+}
+
+fn capital(word: &str) -> String {
+    format!("{}{}", word[..1].to_ascii_uppercase(), &word[1..])
+}
+
+/// A page, whose heading is an `h1`, or another component.
+fn component(name: &str, heading: &str, title: &str, island: bool) -> String {
+    let own_title = if heading == "h1" { format!("    Page::title({:?});\n", title) } else { String::new() };
+    let (state, button) = if island { ("    let mut count = state(0);\n", "<button onClick={|| count += 1}>{count}</button>") } else { ("", "") };
+    format!("pub fn {name}() -> Node {{\n{own_title}{state}    return (<section><{heading}>{title}</{heading}>{button}</section>);\n}}\n")
 }
 
 /// Whether a name can be one of a file, a table and a function: a letter, then letters, digits and _.
@@ -663,6 +759,23 @@ fn plain(name: &str) -> Result<(), String> {
     } else {
         Err(format!("{:?} can't be a name: use letters, digits and _", name))
     }
+}
+
+/// Writes a file that only its owner may read, from its first byte on.
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {}", path.display(), e);
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).map_err(failed)?;
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+        _ => {}
+    }
+    open.open(path).and_then(|mut f| f.write_all(text.as_bytes())).map_err(failed)
 }
 
 /// Writes a file that isn't there yet, with the folders it is in.

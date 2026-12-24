@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{confine, demo_rules};
-use crate::compiler::LynConfig;
+use crate::compiler::{cache_folder::matches, LynConfig};
 use crate::crypto::sha256_hex;
 use crate::native::run::{Builder, Limits};
 use crate::runtime::{script_url, LYN_JS};
@@ -131,7 +131,7 @@ fn render(dir: &Path, target: &Path, component: &str, example: &str, title: &str
 /// Keeps the pages that were made last. Another one is made again when somebody looks at it.
 fn forget_old(demos: &Path) {
     let made = |d: &fs::DirEntry| fs::metadata(d.path()).and_then(|m| m.modified()).ok();
-    let mut all: Vec<_> = fs::read_dir(demos).into_iter().flatten().flatten().filter_map(|d| Some((made(&d)?, d.path()))).collect();
+    let mut all: Vec<_> = fs::read_dir(demos).into_iter().flatten().flatten().filter(|d| matches("#.html", &d.file_name().to_string_lossy())).filter_map(|d| Some((made(&d)?, d.path()))).collect();
     all.sort();
     for (_, old) in all.iter().rev().skip(KEPT) {
         let _ = fs::remove_file(old);
@@ -146,14 +146,14 @@ mod tests {
     fn keeps_the_latest_demos() {
         let dir = crate::temp::Temp::new("lyn_demos");
         for i in 0..KEPT + 3 {
-            let page = dir.join(format!("{}.html", i));
+            let page = dir.join(format!("{:016}.html", i));
             save(&page, "").unwrap();
             let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64);
             fs::File::options().write(true).open(page).unwrap().set_modified(then).unwrap();
         }
         forget_old(&dir);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), KEPT);
-        assert!(!dir.join("2.html").exists() && dir.join("3.html").exists());
+        assert!(!dir.join("0000000000000002.html").exists() && dir.join("0000000000000003.html").exists());
     }
 
     #[test]

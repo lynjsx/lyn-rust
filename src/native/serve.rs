@@ -339,6 +339,8 @@ struct Shared {
     limits: RateLimiter,
     middlewares: BTreeMap<String, MiddlewareFn>,
     everywhere: Vec<(String, MiddlewareFn)>,
+    /// The app's own page for signing in, where who isn't signed in goes when a page has no `redirect`
+    sign_in: Option<&'static str>,
     /// Whether this process answers the calls of another one, which has checked who asks
     inner: bool,
     /// Where `lynrs serve` says how the last build went
@@ -739,7 +741,8 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     mask::know(&env);
     let production = env.is_production();
     if production {
-        Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
+        let why = if env.is_production_by_itself() { ". (A built app runs as in production unless LYN_ENV or APP_ENV says something else: APP_ENV=development is for your own computer)" } else { "" };
+        Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}{}", e, why))?;
     }
     let config = load_or_say(dir)?;
     // An authority of the app's own network, for its connections to other servers
@@ -777,6 +780,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         app.studio_key = key.or_else(|| crate::crypto::random_hex(32).ok().map(String::into_bytes)).map(Arc::new);
     }
     let name = config.name.clone().or_else(|| env.get("APP_NAME")).filter(|n| !n.trim().is_empty());
+    let folder = || std::fs::canonicalize(dir).ok().and_then(|d| Some(crate::compiler::app_title(&d.file_name()?.to_string_lossy())));
 
     let admin = AdminPanel::new(AdminOptions {
         title: name.as_ref().map_or("Lyn Admin".into(), |n| format!("{} Admin", n)),
@@ -841,7 +845,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
     let css = ["site.css", "style.css", "app.css"].iter().find(|c| public.join(c).is_file()).map(|c| format!("/{}", c));
     let sh = Arc::new(Shared {
         spec,
-        name: name.unwrap_or_else(|| "Lyn".into()),
+        name: name.or_else(folder).unwrap_or_else(|| "Lyn App".into()),
         production,
         hot: hot && !production,
         spa: config.is_spa(),
@@ -854,6 +858,7 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
         limits: RateLimiter::new(),
         middlewares,
         everywhere,
+        sign_in: spec.pages.iter().find(|p| p.path == "/login" && p.method == "GET" && !p.guard.admin && !p.guard.auth && p.guard.permissions.is_empty()).map(|p| p.path),
         inner: split.service().is_some(),
         status,
     });
@@ -933,7 +938,15 @@ pub fn build(spec: &'static Spec, dir: &Path, hot: bool, status: Option<PathBuf>
                     let show = |req: &mut Request| page(&s, req, p.render, p.name, 200, p.layouts);
                     s.around(&p.guard, p.name, req, &show).unwrap_or_else(|| show(req))
                 }
-                Err(r) => refuse(r, p.guard.redirect, true),
+                Err(r) => {
+                    let missing = p.guard.permissions.iter().find(|_| r.status == 403 && req.may_read_errors());
+                    let mut res = refuse(r, p.guard.redirect.or(s.sign_in), true);
+                    if let Some(p) = missing {
+                        let to = format!("<p>This account doesn't have the permission <code>{}</code>. The Admin Console (/_lyn/admin, Access Control) gives it a role that has it. (Only who develops on this computer reads this.)</p>", escape_html(p));
+                        res.body.extend_from_slice(to.as_bytes());
+                    }
+                    res
+                }
             }),
         });
     }
@@ -1268,8 +1281,37 @@ fn render(spec: &'static Spec, path: &str) -> ExitCode {
     }
 }
 
+/// What is wrong with the words after the program's name, if anything is.
+fn unknown(args: &[String]) -> Option<String> {
+    let mut args = args.iter();
+    if let Some(c) = args.clone().next().filter(|a| !a.starts_with('-')) {
+        let there = ["queue:work", "queue:status", "queue:failed", "queue:retry", "schedule:list", "schedule:run", "schedule:work"];
+        // (such a command says what it takes)
+        return (!there.contains(&c.as_str())).then(|| format!("Unknown command: {}. Without one this program serves the app; there are {}", c, there.join(", ")));
+    }
+    while let Some(a) = args.next() {
+        let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
+        match name {
+            "--host" | "--port" | "--status" | "--build" | "--render" => {
+                if value.is_none() {
+                    args.next();
+                }
+            }
+            "--hot" | "--supervised" => {}
+            _ => return Some(format!("Unknown option {}. There are --host and --port (or APP_HOST and APP_PORT)", a)),
+        }
+    }
+    None
+}
+
 pub fn main(spec: &'static Spec) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // (`lynrs serve` builds with debug assertions, `lynrs build` without)
+    crate::config::BUILT.store(!cfg!(debug_assertions), std::sync::atomic::Ordering::Relaxed);
+    if let Some(wrong) = unknown(&args) {
+        eprintln!("{}", wrong);
+        return ExitCode::FAILURE;
+    }
     place::watch(spec.sources, &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     if let Some(c) = args.first().filter(|a| a.starts_with("queue:") || a.starts_with("schedule:")) {
         return command(spec, c, &args[1..]);

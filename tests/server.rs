@@ -306,6 +306,7 @@ fn run_in(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (i32, S
 #[test]
 fn commands_keep_the_files_that_are_there() {
     let dir = folder("makes");
+    std::fs::write(dir.join("lyn.json"), "{}").unwrap();
     let run = |args: &[&str]| run_in(&dir, args, &[]);
     assert_eq!(run(&["ui:export", "Modal", "modal.lyn-ui.json"]).0, 0);
     for (args, file) in [
@@ -335,6 +336,8 @@ fn commands_keep_the_files_that_are_there() {
 fn check_wants_something_to_check() {
     let dir = folder("nothing");
     assert!(matches!(run_in(&dir, &["check", "nowhere"], &[]), (1, s) if s.contains("there is no nowhere")));
+    assert!(matches!(run_in(&dir, &["check"], &[]), (1, s) if s.contains("There is no lyn.json in")));
+    std::fs::write(dir.join("lyn.json"), "{}").unwrap();
     assert!(matches!(run_in(&dir, &["check"], &[]), (1, s) if s.contains("there are no .lynrs or .lrs files")));
 }
 

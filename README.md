@@ -3,7 +3,9 @@
 Write a web app in Rust: pages, the parts that react in the browser, and server functions, together in `.lynrs` files. The server renders HTML. Event handlers are translated to JavaScript, and a handler that calls
 a server function makes the HTTP request for you. An app becomes one native program, with no crates besides Lyn and no Node.js.
 
-**Version 0.5.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+**[Lyn Rust on lynjsx.com](https://lynjsx.com/rust)** · [Guides](https://lynjsx.com/rust/docs) · [Live demos](https://lynjsx.com/rust/demo)
+
+**Version 0.6.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
 
 Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
 
@@ -89,16 +91,36 @@ pub fn Index() -> Node {
 
 ## Quickstart
 
-You need Rust 1.85 or newer, and SQLite's library (`libsqlite3-dev` on Debian and Ubuntu).
+You need **Rust 1.85 or newer**, a linker, and SQLite's files for programs:
+
+```bash
+# Ubuntu, Debian (their own Rust may be older than 1.85, so it comes from rustup)
+sudo apt install -y git curl build-essential libsqlite3-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+
+# macOS, which has SQLite
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+```
 
 ```bash
 git clone https://github.com/lynjsx/lyn-rust
 cargo install --path lyn-rust      # the command lynrs; keep the clone, apps are compiled with it
 
-lynrs new hello && cd hello
+lynrs new hello                    # pages, sign-up and sign-in, a database
+cd hello
 lynrs serve                        # http://127.0.0.1:8080, built again when you save
+```
+
+Then, in the app's folder:
+
+```bash
+lynrs make:crud Tea --fields=name:string,price:float
+lynrs migrate                      # the page is /tea; the command says who may open it, and how
 lynrs build                        # one optimized program: dist/app
 ```
+
+`--minimal` makes an app without accounts and database, `--api` one with JSON endpoints, and `--saas` one with projects and settings for each account.
 
 [Getting Started](docs/getting-started.md) goes on from here.
 

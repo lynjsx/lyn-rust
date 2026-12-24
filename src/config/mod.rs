@@ -4,10 +4,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::json::Json;
 
 pub const MIN_SECRET_LEN: usize = 32;
+
+/// Whether this is a program that `lynrs build` made.
+pub(crate) static BUILT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default)]
 pub struct Env {
@@ -96,12 +100,15 @@ impl Env {
     /// Explicit production detection (H-02): what `LYN_ENV` says, or else `APP_ENV`. `development`, `dev`, `local`, `test`
     /// and `testing` are development, and every other name is production, as is a `.env` that can't be read. Nothing at
     /// all is development.
+    ///
+    /// In a program that `lynrs build` made, nothing at all is production: it runs on a server, and the way in to Studio and
+    /// the Admin Console stands open in development.
     pub fn is_production(&self) -> bool {
         self.is_production_beside(of_process)
     }
 
     fn is_production_beside(&self, process: impl Fn(&str) -> Option<String>) -> bool {
-        self.unreadable.is_some() || self.mode(process).is_some_and(|(_, v)| is_production_value(&v))
+        self.unreadable.is_some() || self.mode(process).map_or_else(|| BUILT.load(Ordering::Relaxed), |(_, v)| is_production_value(&v))
     }
 
     /// The variable that says where the app runs, with its value.
@@ -119,6 +126,11 @@ impl Env {
         let (key, v) = self.mode(of_process)?;
         let v = v.trim();
         (is_production_value(v) && !is_one_of(v, PRODUCTION)).then(|| format!("{key}={v:?} is no environment that Lyn knows, so it counts as production. Development is: {}", DEVELOPMENT.join(", ")))
+    }
+
+    /// Whether it is production only as this is a built program.
+    pub(crate) fn is_production_by_itself(&self) -> bool {
+        self.is_production() && self.unreadable.is_none() && self.mode(of_process).is_none()
     }
 
     /// Checks process environment only for production mode (H-02).
