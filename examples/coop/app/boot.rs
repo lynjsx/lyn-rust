@@ -21,7 +21,10 @@ pub fn setup(s: &mut Setup) -> Result<(), String> {
     let db = s.open_db()?;
     s.migrate()?;
     let session = Session::new("bayanicoop_session", s.env, s.production)?;
-    let store = Store::open(db, s.live.clone(), session)?;
+    // The members that a new database starts with share a password that everybody can read in this repository. In production it
+    // opens nothing, but with DEMO_LOGIN=on: for a public demo with nothing real in it
+    let samples = !s.production || s.env.get("DEMO_LOGIN").as_deref() == Some("on");
+    let store = Store::open(db, s.live.clone(), session, samples)?;
     let store = STORE.get_or_init(|| store);
 
     // Members are known by their email, once they are members: an application that waits is nobody yet

@@ -7,6 +7,7 @@ pub fn Index(req: &Request) -> Node {
     let mut data: DashboardData = live("coop", load_dashboard(req));
     let fmt_php = |pesos: f64| number_format(pesos, 2);
     let mut busy = state(false);
+    let switcher = demo();
     let mut msg = state("");
 
     let member = &data.member;
@@ -73,22 +74,24 @@ pub fn Index(req: &Request) -> Node {
                         </div>
                     </div>
 
-                    <div class="card">
-                        <div class="card-header">
-                            <div>
-                                <h2 class="card-title">Quick Role Switcher (Demo)</h2>
-                                <div class="card-sub">Switch perspectives across Member, Loan Officer, Store Clerk, Treasurer, and Board Chair</div>
+                    {if switcher {
+                        <div class="card">
+                            <div class="card-header">
+                                <div>
+                                    <h2 class="card-title">Quick Role Switcher (Demo)</h2>
+                                    <div class="card-sub">Switch perspectives across Member, Loan Officer, Store Clerk, Treasurer, and Board Chair</div>
+                                </div>
+                            </div>
+                            <div class="row-actions">
+                                <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("elena@coop.local")}>Elena (Board Chair)</button>
+                                <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("marco@coop.local")}>Marco (Loan Officer)</button>
+                                <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("carla@coop.local")}>Carla (Member)</button>
+                                <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("sofia@coop.local")}>Sofia (Store &amp; Petty Cash)</button>
+                                <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("david@coop.local")}>David (Treasurer)</button>
+                                <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("ramon@coop.local")}>Ramon (Director)</button>
                             </div>
                         </div>
-                        <div class="row-actions">
-                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("elena@coop.local")}>Elena (Board Chair)</button>
-                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("marco@coop.local")}>Marco (Loan Officer)</button>
-                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("carla@coop.local")}>Carla (Member)</button>
-                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("sofia@coop.local")}>Sofia (Store &amp; Petty Cash)</button>
-                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("david@coop.local")}>David (Treasurer)</button>
-                            <button class="btn btn-sm" type="button" disabled={busy} onClick={|| do_switch("ramon@coop.local")}>Ramon (Director)</button>
-                        </div>
-                    </div>
+                    }}
 
                     <div class="grid grid-2">
                         <div class="card">

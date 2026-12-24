@@ -19,7 +19,12 @@ pub struct Store {
     db: Connection,
     live: LiveHub,
     pub session: Session,
+    /// Whether visitors may use the members that the demo starts with.
+    pub samples: bool,
 }
+
+/// The password of the members that the demo starts with.
+pub const SAMPLE_PASSWORD: &str = "coop1234";
 
 pub struct Coop {
     next_ids: BTreeMap<String, i64>,
@@ -1455,13 +1460,13 @@ impl Coop {
 }
 
 impl Store {
-    pub fn open(db: Connection, live: LiveHub, session: Session) -> Result<Self, String> {
+    pub fn open(db: Connection, live: LiveHub, session: Session, samples: bool) -> Result<Self, String> {
         let kept = db.scalar_string("SELECT data FROM coop_store WHERE id = 1", &[])?;
         let state = match kept {
             Some(text) => Coop::from_json(&Json::parse(&text).map_err(|e| e.to_string())?).ok_or("coop_store isn't what this app wrote")?,
             None => Coop::seed(),
         };
-        let store = Self { state: Arc::new(Mutex::new(state)), db, live, session };
+        let store = Self { state: Arc::new(Mutex::new(state)), db, live, session, samples };
         store.persist();
         Ok(store)
     }
@@ -1502,12 +1507,14 @@ impl Store {
     }
 
     pub fn switch_demo(&self, email: &str) -> Result<Json, RpcError> {
-        if !self.session.demo {
+        if !self.samples {
             return Err(RpcError::forbidden("Only in the demo"));
         }
         let email = email.trim().to_lowercase();
         let st = self.state.lock().map_err(|_| RpcError::internal("Lock poisoned"))?;
-        let mem = st.members.iter().find(|m| j_str(m, "email").eq_ignore_ascii_case(&email)).ok_or_else(|| RpcError::not_found("Demo account not found."))?;
+        // (whoever signed up has a password of their own)
+        let sample = |m: &&Json| j_str(m, "email").eq_ignore_ascii_case(&email) && m.get("password_hash").and_then(Json::as_str).is_none();
+        let mem = st.members.iter().find(sample).ok_or_else(|| RpcError::not_found("Demo account not found."))?;
         let id = j_i64(mem, "id");
         self.session.sign_in(id)?;
         Ok(Json::from(if j_str(mem, "status") == "active" { "/" } else { "/pending" }))
@@ -1518,10 +1525,10 @@ impl Store {
         let st = self.state.lock().map_err(|_| RpcError::internal("Lock poisoned"))?;
         let mem =
             st.members.iter().find(|m| j_str(m, "email").eq_ignore_ascii_case(&email)).ok_or_else(|| RpcError::unauthorized("Invalid email or password."))?;
-        // (the members the demo starts with have one password, which is none in production)
+        // (the members the demo starts with have one password, which is none in production without DEMO_LOGIN=on)
         let right = match mem.get("password_hash").and_then(Json::as_str) {
             Some(hash) => verify_password(pw, hash),
-            None => self.session.demo && pw == "coop1234",
+            None => self.samples && pw == SAMPLE_PASSWORD,
         };
         if !right {
             return Err(RpcError::unauthorized("Invalid email or password."));
