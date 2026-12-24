@@ -41,6 +41,7 @@ impl Said {
 }
 
 /// The tests that write the .env of tests/accounts_app, one at a time; and those that serve examples/site.
+#[cfg(feature = "sqlite")]
 static ACCOUNTS: Mutex<()> = Mutex::new(());
 static SITE: Mutex<()> = Mutex::new(());
 
@@ -72,7 +73,7 @@ fn the_split_supervisor_starts_a_service_again() {
     let (dir, _) = common::program("tests/accounts_app");
     let env = format!("APP_SECRET=0123456789abcdef0123456789abcdef\nDB_PATH={}/split-edges.db\nINTERNAL_SERVICE_KEY=5b1d0c3e9a7f42e6b8d1c0a9f3e7b5d25b1d0c3e9a7f42e6b8d1c0a9f3e7b5d2\n", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(dir.join(".env"), &env).unwrap();
-    let port = (0..50).map(|_| common::free_port()).find(|p| *p < 65000 && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok()).unwrap();
+    let port = common::free_ports(1);
     let said = Said::default();
     let mut out = said.clone();
     let d = dir.clone();
@@ -101,8 +102,10 @@ fn the_split_supervisor_starts_a_service_again() {
     }
     // ... and when its program can't be started again, that is said, and the rest goes on
     let restarted = serving(port + 1);
-    let program = Path::new(dir).join(".lyn-cache/app/target/debug").join(format!("app-running{}", std::env::consts::EXE_SUFFIX));
-    let kept = program.with_extension("kept");
+    let named = format!("app-running-{}-", std::process::id());
+    let mut all = std::fs::read_dir(Path::new(dir).join(".lyn-cache/app/target/debug")).unwrap().flatten().map(|e| e.path());
+    let program = all.find(|p| p.file_name().unwrap().to_string_lossy().starts_with(&named)).expect("the copy that runs");
+    let kept = program.with_file_name("kept");
     std::fs::rename(&program, &kept).unwrap();
     assert!(Command::new("kill").args(["-9", &restarted[0]]).status().unwrap().success());
     said.wait_for("[lynrs] could not start", 30);
@@ -130,7 +133,7 @@ fn a_service_that_ends_while_it_starts() {
     let (dir, _) = common::program("tests/accounts_app");
     // (a database that can't be opened: the service's process ends at once)
     std::fs::write(dir.join(".env"), "APP_SECRET=0123456789abcdef0123456789abcdef\nDB_PATH=/\n").unwrap();
-    let port = common::free_port();
+    let port = common::free_ports(1);
     let mut out = Vec::new();
     let r = run::serve(dir, &ServeOptions { host: "127.0.0.1".into(), port: Some(port.to_string()), hot: false, split: Some(1) }, &mut out);
     let _ = std::fs::remove_file(dir.join(".env"));
@@ -176,7 +179,7 @@ fn serve_build_and_migrate_say_what_is_wrong() {
     let dir = project("edges-empty", &[("lyn.json", "{}")]);
     let mut out = Vec::new();
     assert_eq!(run::build(&dir, Path::new("dist"), &mut out), Ok(1));
-    assert!(String::from_utf8_lossy(&out).contains("there are no .lynrs files"));
+    assert!(String::from_utf8_lossy(&out).contains("there are no .lynrs or .lrs files"));
     let dir = project("edges-setup", &[("lyn.json", r#"{ "bootstrap": "setup.rs" }"#), page]);
     let mut out = Vec::new();
     assert_eq!(run::build(&dir, Path::new("dist"), &mut out), Ok(1));
@@ -208,6 +211,17 @@ fn serve_build_and_migrate_say_what_is_wrong() {
     }
 }
 
+/// A page of the server on `port`, or nothing while it starts.
+fn get(port: u16, path: &str) -> String {
+    use std::io::Read;
+    let mut text = Vec::new();
+    if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+        let _ = c.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = write!(c, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").and_then(|_| c.read_to_end(&mut text));
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// `lynrs serve` with hot reload: a change that doesn't build is said, and the app that runs goes on; when the app ends
 /// with an error, so does `lynrs serve`.
 #[test]
@@ -224,17 +238,27 @@ fn hot_serve_keeps_the_app_while_a_change_doesnt_build() {
         assert!(Instant::now() < until && !serve.is_finished(), "the app doesn't answer:\n{}", said.text());
         std::thread::sleep(Duration::from_millis(50));
     }
-    let page = dir.join("ui/pages/about.lynrs");
-    let before = std::fs::read_to_string(&page).unwrap();
+    // The other extension: the page keeps its address, and a change to it is seen
+    let (old, page) = (dir.join("ui/pages/about.lynrs"), dir.join("ui/pages/about.lrs"));
+    let before = std::fs::read_to_string(&old).unwrap();
+    assert!(before.contains("<h1>"));
+    std::fs::rename(&old, &page).unwrap();
+    std::fs::write(&page, before.replacen("<h1>", "<h1>Renamed ", 1)).unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    while !get(port, "/about").contains("<h1>Renamed ") {
+        assert!(Instant::now() < until && !serve.is_finished(), "{}\n{}", get(port, "/about"), said.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
     std::fs::write(&page, format!("{before}\npub fn Broken() -> Node {{\n    return (<div html={{x}}><span>bad</span></div>);\n}}\n")).unwrap();
-    said.wait_for("not rebuilt: the app's pages show this until it is fixed", 60);
+    assert!(said.wait_for("not rebuilt: the app's pages show this until it is fixed", 60).contains("ui/pages/about.lrs:"));
     assert!(answers(port));
     // (killed while the change is still there, so that nothing is built again in between)
     let app = serving(port);
     assert_eq!(app.len(), 1, "{app:?}");
     assert!(Command::new("kill").args(["-9", &app[0]]).status().unwrap().success());
     let ended = serve.join().unwrap();
-    std::fs::write(&page, &before).unwrap();
+    std::fs::remove_file(&page).unwrap();
+    std::fs::write(&old, &before).unwrap();
     assert_eq!(ended, Ok(1), "{}", said.text());
 }
 

@@ -255,3 +255,40 @@ impl BrowserSession {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::response::CookieOptions;
+
+    /// What the tester sends is what an app gets: fields and files of a form, cookies that it keeps between two requests
+    /// as a browser does, and who is signed in.
+    #[test]
+    fn sends_forms_and_keeps_cookies() {
+        let mut app = App::new();
+        app.post("/form", |req| {
+            let files: Vec<Json> = req.files.iter().map(|f| Json::from(format!("{} {} {}", f.field_name, f.original_name, f.bytes.len()))).collect();
+            Response::json(200, &Json::from_pairs([("title", Json::from(req.form.get("title").cloned().unwrap_or_default())), ("files", Json::Array(files))]))
+        });
+        app.get("/visit", |req| {
+            let mut res = Response::text(200, format!("{} {} {}", req.header("cookie").unwrap_or("none"), req.user_id.as_deref().unwrap_or("nobody"), req.user_email.as_deref().unwrap_or("-")));
+            res.set_cookie("seen", "yes", &CookieOptions::default()).unwrap();
+            res
+        });
+        app.get("/forget", |_| {
+            let mut res = Response::text(200, "bye");
+            res.set_cookie("seen", "", &CookieOptions { max_age: Some(0), ..Default::default() }).unwrap();
+            res
+        });
+        let mut t = AppTester::new(&app).with_cookie("theme", "dark").acting_as("7", "ann@example.com");
+        let r = t.post_multipart("/form", &[("title", "Tea & \"cups\" 🫖")], &[("photo", "a b.png", b"\x89PNG\r\n--x"), ("photo", "../../etc/passwd", b"")]);
+        assert_eq!(r.status(), 200);
+        r.assert_contains("🫖").assert_contains(r#"["photo a b.png 9","photo passwd 0"]"#);
+        t.get("/visit").assert_ok().assert_contains("theme=dark 7 ann@example.com");
+        t.get("/visit").assert_contains("seen=yes; theme=dark");
+        t.get("/forget");
+        t.get("/visit").assert_contains("theme=dark 7");
+        assert_eq!(t.get("/visit").text().matches("seen").count(), 1);
+        assert_eq!(t.live(&["news", "team"], 3).status(), 404, "an app without a live hub");
+    }
+}

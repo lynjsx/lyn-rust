@@ -4,7 +4,7 @@ Lyn Rust has a driver for SQLite, a query builder, migrations and simple models.
 Open the database in the [setup file](getting-started.md#the-setup-file) and keep it in a static:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 use lyn::Setup;
@@ -97,7 +97,7 @@ With `Result<_, RpcError>`, an error of the database is for you: `?` logs it, an
 
 | | |
 | --- | --- |
-| `s.open_db()` | The app's database, in the setup: the file that `DB_PATH` names in the environment or `.env`, or `app.db` in the app's folder. `lynrs migrate` and [Studio](studio.md) use the same one |
+| `s.open_db()` | The app's database, in the setup: the file that `DB_PATH` names in the environment or `.env`, or `"database"` in [lyn.json](project-structure.md#lynjson), or `database/app.sqlite`. `lynrs migrate` and [Studio](studio.md) use the same one |
 | `Connection::open_sqlite("data.db", true)` | Another file. It is made if needed. `true` turns on write-ahead logging, which you want for an app |
 | `Connection::open_memory()` | A database in memory, for tests |
 
@@ -216,7 +216,8 @@ assert_eq!(moved, 200);
 An `Err` or a panic rolls back. `true` takes the write lock at the start: use it when you read first and write after. A transaction inside another one is a
 savepoint.
 
-What others should hear of only when it is saved goes in `after_commit`. It never happens after a rollback:
+What others should hear of only when it is saved goes in `after_commit`. It never happens after a rollback. A transaction that you begin with `db.exec("BEGIN")` counts too, but it stays open
+after an error or a `return` in between, so prefer `transaction`:
 
 ```rust
 // in setup()
@@ -277,6 +278,18 @@ Schema::drop_if_exists(&db, "old_products")?;
 
 There are also `float`, `decimal(name, digits, after_point)`, `date`, `json` and `blob`. `create` leaves a table that is there as it is. SQLite keeps a `decimal` as a float, so count money in cents. A `ModelRepo` with
 `with_timestamps()` keeps `updated_at`.
+
+## Backups
+
+`VACUUM INTO` writes a copy of the database into a new file, also while the app runs:
+
+```bash
+sqlite3 database/app.sqlite "VACUUM INTO 'backup.sqlite'"
+```
+
+To go back to one, stop the app, delete `app.sqlite-wal` and `app.sqlite-shm` beside the database, put the backup in its place, and start the app. While the app runs, use `mv` from a folder of the same disk, never `cp`: `cp` writes
+into the file that the app has open. The app then opens the new file with its next question, makes the tables of Lyn's that aren't there (accounts, sessions, jobs, roles), and runs the migrations if the setup has `s.migrate()`.
+What else the setup saves, such as roles that it creates, comes with the next start.
 
 ## Models
 

@@ -1,6 +1,6 @@
-# Lyn Rust (.lynrs · v0.4.2)
+# Lyn Rust (.lynrs · v0.5.0)
 
-> Version: v0.4.2 (preview) · Repository: https://github.com/lynjsx/lyn-rust
+> Version: v0.5.0 (preview) · Repository: https://github.com/lynjsx/lyn-rust
 > Full-stack web framework for Rust 1.85+, without crates. A `.lynrs` file is Rust with markup. A function that starts with a capital and returns `Node` is a component; others are plain Rust on the server. The server renders HTML; event handlers, derived values and changing markup are translated to JavaScript. A handler that calls a function of a `.lynrs` file calls it on the server (`POST /_lyn/rpc`), without `await`. The app is compiled to one native program.
 
 ## Commands
@@ -18,7 +18,7 @@ lynrs build                        # dist/app; run it in the folder with lyn.jso
 lynrs cache && cargo test --manifest-path .lyn-cache/app/Cargo.toml   # tests in #[cfg(test)] modules of .lynrs files
 ```
 
-`lyn.json`: `{"navigation": "spa", "bootstrap": "setup.rs"}`. `setup.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: `let db = s.open_db()?` (`DB_PATH`, or app.db), `s.migrate()?`, `s.open_queue()?`, `s.schedule`, `s.open_auth()?` (users and sessions in the database), `s.user(|req| ...)`, `s.admins(|req| ...)`, roles (`s.permissions`), `s.context("theme", |req| ...)`, middleware (`s.middleware("name", |req, next| ...)`, `s.middleware_everywhere`). Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
+`lyn.json`: `{"name": "My App", "navigation": "spa", "bootstrap": "app/boot.rs", "database": "database/app.sqlite", "port": 8080}`; `"extension"` (`"lynrs"` or `"lrs"`) says how generated source files end, and both are read; the layout is `ui/pages`, `ui/components`, `public`, `database/migrations`, `app` ([docs/project-structure.md](docs/project-structure.md)). `app/boot.rs` has `pub fn setup(s: &mut lyn::Setup) -> Result<(), String>`: `let db = s.open_db()?` (`DB_PATH`, or `"database"`, or database/app.sqlite), `s.migrate()?`, `s.open_queue()?`, `s.schedule`, `s.open_auth()?` (users and sessions in the database), `s.user(|req| ...)`, `s.admins(|req| ...)`, roles (`s.permissions`), `s.context("theme", |req| ...)`, middleware (`s.middleware("name", |req, next| ...)`, `s.middleware_everywhere`). Keep connections in statics there; `.lynrs` files read them with `use crate::bootstrap::db;`.
 
 ## A page
 

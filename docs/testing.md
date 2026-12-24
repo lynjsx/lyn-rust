@@ -56,7 +56,7 @@ mod tests {
 `AppTester` sends requests to the app without a network:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::{Mutex, OnceLock};
 use lyn::db::Connection;
 use lyn::mail::{Mailer, Message};
@@ -186,12 +186,12 @@ Things to know:
 
 - Cargo runs tests in threads. They share the app and its database, so don't count on an empty table.
 - A path without a folder, such as `shop.db`, is in `.lyn-cache/app` during tests.
-- `lyn.json`, `public/` and `.env` are those of the app. When `.env` says `LYN_ENV=production`, so do the tests.
+- `lyn.json`, `public/` and `.env` are those of the app. When `.env` says `APP_ENV=production`, so do the tests.
 - `crate::SPEC` is what `lynrs` writes about the app: its pages, endpoints and functions.
 
 ## Mail
 
-`Mailer::fake()` gives a mailer that sends nothing and the list of what it would have sent, as above.
+`Mailer::fake()` gives a mailer that sends nothing and the list of what it would have sent, as above. Nothing of a test is kept for [Studio](studio.md#what-is-kept-for-these-pages).
 
 ## Other services
 

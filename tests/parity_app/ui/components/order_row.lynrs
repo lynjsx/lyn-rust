@@ -1,0 +1,8 @@
+pub fn OrderRow(title: &str, total: f64) -> Node {
+    return (
+        <li>
+            {title}: {total}
+            <button permission="orders.refund">Refund</button>
+        </li>
+    );
+}

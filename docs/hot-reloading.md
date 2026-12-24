@@ -4,7 +4,7 @@ With `lynrs serve` running, save a file and look at the browser: the open page s
 
 | You change | What happens |
 | --- | --- |
-| A `.lynrs` file, `lyn.json`, `.env`, the setup file or another `.rs` file beside it, or a migration | The app is built again and restarted, and then the page is fetched and swapped in place. What was in `state()`, the scroll position and the fields stay |
+| A `.lynrs` or `.lrs` file, `lyn.json`, `.env`, the setup file or another `.rs` file beside it, or a migration | The app is built again and restarted, and then the page is fetched and swapped in place. What was in `state()`, the scroll position and the fields stay |
 | A `.css` file directly in `public/` | The stylesheets load again, within a second, without a build |
 | Another file in `public/` | Nothing. Reload the page |
 | The sources of Lyn Rust | Nothing. Stop `lynrs serve` and start it again |
@@ -23,7 +23,9 @@ ui/pages/index.lynrs:11: error[E0425]: cannot find value `zero` in this scope
 Save the fix: the page updates by itself.
 ```
 
-A page that you open meanwhile shows the errors too. The terminal has the same text.
+A page that you open meanwhile shows the errors too. The terminal has the same text. Only a browser on this computer gets it: others read that something went wrong.
+
+A page that compiles and then fails shows its message, file and line in the same way: [Errors in a page](pages.md#errors-in-a-page).
 
 ## What starts over
 

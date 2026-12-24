@@ -3,7 +3,7 @@
 Keep the result of slow work for a while. Make the cache in the [setup file](getting-started.md#the-setup-file):
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::LazyLock;
 use lyn::cache::Cache;
 

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::compiler::DiagnosticSeverity;
 use crate::json::Json;
+use crate::sync::Held;
 
 /// What Lyn adds to Rust, and what each is for.
 const LYN_WORDS: [(&str, &str); 12] = [
@@ -74,7 +75,7 @@ impl HostChecks {
 
     /// One more text of a file: the turn of it.
     fn changed(&self, uri: &str) -> u64 {
-        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turns = self.turns.lock().held();
         let n = turns.entry(uri.to_string()).or_insert(0);
         *n += 1;
         *n
@@ -92,7 +93,7 @@ fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: 
         }
         for (uri, job) in latest {
             let current = |turns: &BTreeMap<String, u64>| turns.get(&uri) == Some(&job.turn);
-            if !current(&turns.lock().unwrap_or_else(|e| e.into_inner())) {
+            if !current(&turns.lock().held()) {
                 continue;
             }
             let open: BTreeMap<PathBuf, String> = job.docs.iter().map(|(u, t)| (path_of(u), t.clone())).collect();
@@ -111,7 +112,7 @@ fn host_thread(todo: &Receiver<Job>, turns: &Mutex<BTreeMap<String, u64>>, out: 
             let text = job.docs.get(&uri).map_or("", String::as_str);
             let mut all = job.lyn;
             all.extend(found.iter().map(|e| rustc_diagnostic(text, e)));
-            let turns = turns.lock().unwrap_or_else(|e| e.into_inner());
+            let turns = turns.lock().held();
             if current(&turns) {
                 let _ = out.send(publish(&uri, all));
             }
@@ -637,6 +638,7 @@ fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
 
     #[test]
     fn lsp_handles_initialize_diagnostics_and_symbols() {
@@ -666,7 +668,7 @@ mod tests {
 
     #[test]
     fn rustc_says_what_lyn_does_not() {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp rustc {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = Temp::new("lyn lsp rustc");
         std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
         std::fs::write(dir.join("lyn.json"), "{}").unwrap();
         let clean = "pub fn Index() -> Node {\n    let mut n = state(0);\n    let total = n * 2;\n    return (<div><p>{total}</p><button onClick={|| n += 1}>add</button></div>);\n}\n";
@@ -715,12 +717,11 @@ mod tests {
         open(&mut srv, clean);
         assert!(inbox.recv_timeout(QUIET * 10).is_err());
         drop(srv);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn lsp_says_what_a_name_is_and_where_it_comes_from() {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = Temp::new("lyn lsp");
         std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
         std::fs::write(dir.join("lyn.json"), "{}").unwrap();
         std::fs::write(dir.join("ui/shop.lynrs"), "#[derive(Clone)]\npub struct Tea {\n    pub id: i64,\n}\n\n// What is in stock\n#[auth]\npub fn teas(most: i64) -> Vec<Tea> { vec![] }\n\nfn secret() -> i64 { 1 }\n").unwrap();
@@ -747,12 +748,35 @@ mod tests {
         let there = ask("textDocument/definition", 2, "teas");
         assert_eq!((there[0]["uri"].as_str().unwrap(), there[0]["range"]["start"]["line"].as_i64()), (uri("ui/shop.lynrs").as_str(), Some(7)));
         assert_eq!(ask("textDocument/definition", 4, "n}")[0]["range"]["start"]["line"].as_i64(), Some(3));
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files of both extensions know each other, and a mistake is shown in either.
+    #[test]
+    fn lsp_reads_both_extensions() {
+        let (dir, _, page) = project("both", "pub fn Index() -> Node {\n    return (<Tag />);\n}\n");
+        std::fs::create_dir_all(dir.join("ui/components")).unwrap();
+        let tag = dir.join("ui/components/tag.lrs");
+        std::fs::write(&tag, "// A label\npub fn Tag() -> Node {\n    return (<i>x</i>);\n}\n").unwrap();
+        let mut srv = LspServer::new();
+        let open = |srv: &mut LspServer, uri: &str, text: &str| {
+            let out = srv.handle_message(&message("textDocument/didOpen", Json::from_pairs([("textDocument", Json::from_pairs([("uri", Json::from(uri)), ("text", Json::from(text))]))])));
+            out[0]["params"]["diagnostics"].as_array().unwrap().iter().map(|d| d["message"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert!(open(&mut srv, &page, &std::fs::read_to_string(dir.join("ui/pages/index.lynrs")).unwrap()).is_empty());
+        let mut ask = |what: &str| {
+            let params = Json::from_pairs([("textDocument", Json::from_pairs([("uri", Json::from(page.as_str()))])), ("position", Json::from_pairs([("line", Json::Int(1)), ("character", Json::Int(14))]))]);
+            srv.handle_message(&Json::from_pairs([("id", Json::Int(1)), ("method", Json::from(what)), ("params", params)])).remove(0)["result"].clone()
+        };
+        let there = ask("textDocument/definition");
+        assert!(there[0]["uri"].as_str().unwrap().ends_with("/ui/components/tag.lrs") && there[0]["range"]["start"]["line"].as_i64() == Some(1), "{}", there.to_json_string());
+        assert!(ask("textDocument/hover")["contents"]["value"].as_str().unwrap().ends_with("ui/components/tag.lrs:2"));
+        let uri = format!("file://{}", tag.to_string_lossy().replace(' ', "%20"));
+        assert_eq!(open(&mut srv, &uri, "pub fn Tag() -> Node {\n    return (<i>x</b>);\n}\n").len(), 1);
     }
 
     /// A project in a new temporary folder, with `ui/pages/index.lynrs`: its folder, the page and its URI.
-    fn project(name: &str, page: &str) -> (PathBuf, PathBuf, String) {
-        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn lsp {} {}", name, crate::crypto::random_hex(6).unwrap()));
+    fn project(name: &str, page: &str) -> (Temp, PathBuf, String) {
+        let dir = Temp::new(&format!("lyn lsp {name}"));
         std::fs::create_dir_all(dir.join("ui/pages")).unwrap();
         std::fs::write(dir.join("lyn.json"), "{}").unwrap();
         let file = dir.join("ui/pages/index.lynrs");
@@ -841,14 +865,13 @@ mod tests {
         assert_eq!(crate::native::run::rust_errors(&outside, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
         std::fs::write(dir.join("lyn.json"), "{ not json").unwrap();
         assert_eq!(crate::native::run::rust_errors(&file, &alone, LIMIT).map(|f| f.len()).ok(), Some(0));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The server's flow around the checks: change, close, a check that can't run.
     #[test]
     fn checks_follow_changes_and_closes() {
         let undefined = CLEAN.replace("n * 2", "nosuchvar * 2");
-        let (dir, _, uri) = project("flow", CLEAN);
+        let (_dir, _, uri) = project("flow", CLEAN);
         let (out, inbox) = mpsc::channel();
         let mut srv = LspServer::with_host_checks(out);
         let open = |srv: &mut LspServer, text: &str| {
@@ -897,13 +920,12 @@ mod tests {
         open(&mut srv, &undefined.replace("nosuchvar", "nosuchva2"));
         assert!(inbox.recv_timeout(QUIET * 10).is_err());
         drop(srv);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The protocol's other requests, and the frames of stdio.
     #[test]
     fn the_protocols_other_requests() {
-        let (dir, _, uri) = project("requests", CLEAN);
+        let (_dir, _, uri) = project("requests", CLEAN);
         let mut srv = LspServer::default();
         let ask = |srv: &mut LspServer, method: &str, params: Json| {
             srv.handle_message(&Json::from_pairs([("jsonrpc", Json::from("2.0")), ("id", Json::Int(7)), ("method", Json::from(method)), ("params", params)])).remove(0)
@@ -945,6 +967,5 @@ mod tests {
         let mut written = Vec::new();
         write_lsp_message(&mut written, &Json::from_pairs([("id", Json::Int(3))])).unwrap();
         assert_eq!(String::from_utf8(written).unwrap(), "Content-Length: 8\r\n\r\n{\"id\":3}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

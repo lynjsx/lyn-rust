@@ -3,7 +3,7 @@
 `live("channel", load())` is a state that every open page loads again when something happens on the channel. `publish("channel")` on the server says that it did:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 
@@ -91,10 +91,13 @@ let db = lyn::db::Connection::open_memory()?; // the app's connection
 s.live.watch(&db, "messages", "messages");    // table, channel
 ```
 
-Every `INSERT`, `UPDATE` and `DELETE` through this connection, or a clone, then publishes; inside a transaction, when it is committed. Changes by other programs aren't seen, nor are statements that
-start otherwise, such as `WITH` or `REPLACE`.
+Every statement through this connection, or a clone, that changes a row of the table then publishes, however it is written (`REPLACE`, `WITH ... DELETE` and `INSERT ... RETURNING` too). Inside a
+transaction, also one begun with your own `BEGIN`, that is once it is committed, and never after a rollback. A statement that changes no row publishes nothing, and changes by other programs aren't seen.
 
-`publish("messages")` can be called from any Rust code in the app: server functions, endpoints, [jobs](queue-and-schedule.md), threads.
+`publish("messages")` can be called from any Rust code in the app: server functions, endpoints, [jobs](queue-and-schedule.md), threads. In a transaction it counts at once, unless the events are kept in that
+same database: `db.after_commit(|| ...)` around it [waits for the commit](database.md#transactions).
+
+A change while a page is being made isn't lost: the page asks for what came after it was begun. When Redis doesn't answer at that moment, the page is made all the same.
 
 ## Who may listen
 
@@ -124,8 +127,12 @@ s.live.channel("room:*", |req, channel| req.user_id.is_some() && channel != "roo
 `s.live.publish("team.1", json)` sends a value along, for programs that ask for it. Names that no component and no such rule has are closed. `GET /_lyn/live?channels=team.1&since=0` gives the events, for a program that asks:
 
 ```json
-{"cursor":4,"events":[{"seq":4,"channel":"team.1","payload":{"text":"hello"}}]}
+{"cursor":1798761600123,"events":[{"seq":1798761600123,"channel":"team.1","payload":{"text":"hello"}}]}
 ```
+
+It asks again with the `cursor` as `since`. The number of an event is higher than that of the one before, and at least the clock's milliseconds. So the numbers go on when the server starts again, and pages that are open then hear of
+what happens next. When something may have been missed (more happened than the 512 events that are kept, or they were in the memory of a process that has ended), the answer begins with an event for each of the channels whose
+payload is `null`: pages load their values again.
 
 ## Several processes
 
@@ -140,7 +147,9 @@ use lyn::cache::RedisClient;
 s.live.use_redis(RedisClient::new(s.env.get_or("REDIS_URL", "redis://127.0.0.1:6379")));
 ```
 
-Each event is also sent to the Redis channel `lyn:live:<name>`, for other programs. Without a database and Redis, events are in the memory of the process. When the database or Redis can't be reached, pages hear nothing until it is back; the output says why.
+Each event is also sent to the Redis channel `lyn:live:<name>`, for other programs. A script numbers, stores and sends it in one step: a Redis user whose rights are limited needs `+eval`. Without a database and Redis, events are in the memory of the process. When the database or Redis can't be reached, pages hear nothing until it is back; the output says why.
+
+While you develop, [Studio](studio.md#activity) shows the channels and the last events with what they carry, and publishes one to try a page with.
 
 ## Common mistakes
 

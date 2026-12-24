@@ -1,4 +1,4 @@
-// The functions that SprintFlow's pages and the browser call. The data itself is in store.rs.
+// The functions that SprintFlow's pages and the browser call. The data itself is in app/store.rs.
 use crate::bootstrap::{store, typed};
 
 // Who is asking

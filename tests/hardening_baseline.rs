@@ -2,6 +2,9 @@
 
 #![cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
 
+#[path = "../src/temp.rs"]
+mod temp;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -67,12 +70,20 @@ fn h01_dev_tools_gating() {
 
     // 5. Proxied request (X-Forwarded-For) rejected even from 127.0.0.1
     let mut t_proxy = AppTester::new(&app).with_header("X-Forwarded-For", "1.2.3.4");
-    t_proxy.get("/_lyn/studio").assert_status(403);
+    let said = t_proxy.get("/_lyn/studio").assert_status(403).inner.body_string();
+    assert!(said.contains("(x-forwarded-for: 1.2.3.4): open it at localhost"), "{said}");
+    let mut t_junk = AppTester::new(&app).with_header("X-Real-IP", "\"},{<b>\u{fffd}\0");
+    let said = t_junk.get("/_lyn/studio/api/overview").assert_status(403).inner.body_string();
+    assert!(lyn::Json::parse(&said).is_ok_and(|j| j.get("error").is_some()), "{said}");
+    for host in ["localhost\0", "localhost\u{fffd}", "127.0.0.1\0.evil.test"] {
+        AppTester::new(&app).with_host(host).get("/_lyn/studio").assert_status(403);
+    }
     t_proxy.get("/_lyn/hmr").assert_status(403);
 
     // 6. Remote socket peer rejected
     let mut t_remote = AppTester::new(&app).from_ip("203.0.113.50");
-    t_remote.get("/_lyn/studio").assert_status(403);
+    let said = t_remote.get("/_lyn/studio").assert_status(403).inner.body_string();
+    assert!(said.contains("localhost in development mode\""), "{said}");
 
     // 7. Production disables Studio & HMR entirely
     let mut prod_app = app.clone();
@@ -117,13 +128,62 @@ fn studio_env_masks_the_middle_and_reveals_on_request() {
     page.post_json("/_lyn/studio/api/env/reveal", &key("")).assert_status(404);
 }
 
+/// A program written by hand gives Studio its tasks and events, and lets it keep the mails that are sent. Not in production.
+#[cfg(all(unix, feature = "sqlite"))]
+#[test]
+fn studio_of_a_program_written_by_hand() {
+    let dir = temp::Temp::new("lyn_by_hand");
+    let kept = || fs::read_dir(dir.join(".lyn-cache/studio/mail")).map_or(0, |d| d.count());
+    let send = |subject: &str| Mailer::log_to(dir.join("mail.log")).send(&Message::new("shop@lyn.test", "ann@lyn.test", subject).text("Hello")).unwrap();
+    let (tasks, hub) = (lyn::schedule::Scheduler::new(), LiveHub::new());
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = ran.clone();
+    tasks.every_minute("digest", move || {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    hub.channel("orders", |_, _| true);
+    let studio = |app: &App| {
+        let mut s = Studio::new(Arc::new(app.clone()), Profiler::new(), &*dir, Env::new());
+        s.use_schedule(&tasks);
+        s.live = Some(hub.clone());
+        s.keep_activity();
+        s
+    };
+    let mut live = App::new();
+    live.set_production(true);
+    studio(&live);
+    send("from production");
+    assert_eq!(kept(), 0);
+
+    let app = App::new();
+    let s = studio(&app);
+    app.mount_studio(Arc::new(move |req| s.handle_http(req)));
+    send("Your order");
+    let mut page = AppTester::new(&app).with_header("X-Lyn-Studio", "1");
+    let mails = page.get("/_lyn/studio/api/mail").assert_ok().json();
+    // (another test of this program may send one too)
+    let mine: Vec<&Json> = mails["messages"].as_array().unwrap().iter().filter(|m| m["to"][0].as_str() == Some("ann@lyn.test")).collect();
+    assert_eq!(mine.iter().map(|m| (m["subject"].as_str(), m["status"].as_str())).collect::<Vec<_>>(), [(Some("Your order"), Some("logged"))]);
+    let task = page.get("/_lyn/studio/api/schedules").assert_ok().json()["tasks"][0].clone();
+    assert!(task["name"].as_str() == Some("digest") && task["lastRun"].is_null(), "{}", task.to_json_string());
+    let done = page.post_json("/_lyn/studio/api/schedules/run", &Json::from_pairs([("id", task["id"].clone())])).assert_ok().json();
+    assert_eq!((ran.load(std::sync::atomic::Ordering::SeqCst), done["status"].as_str()), (1, Some("ran")), "{}", done.to_json_string());
+    assert_eq!(page.get("/_lyn/studio/api/schedules").json()["tasks"][0]["lastRun"]["status"].as_str(), Some("ran"));
+    page.post_json("/_lyn/studio/api/live/send", &Json::from_pairs([("channel", Json::from("orders")), ("payload", Json::from("7"))])).assert_ok();
+    assert_eq!(AppTester::new(&app).get("/_lyn/studio/api/overview").json()["features"].to_json_string().matches("activity.").count(), 3);
+    assert_eq!(page.get("/_lyn/studio/api/live").json()["events"][0]["payload"].as_str(), Some("7"));
+}
+
 #[test]
 fn h02_h03_production_and_secrets() {
     let mut env = Env::new();
     env.set("APP_ENV", "production");
     assert!(env.is_production());
-    env.set("LYN_ENV", "staging");
+    env.set("LYN_ENV", "development");
     assert!(!env.is_production()); // LYN_ENV overrides APP_ENV
+    env.set("LYN_ENV", "staging");
+    assert!(env.is_production(), "a name that isn't known is never development");
     env.set("LYN_ENV", "prod");
     assert!(env.is_production());
 
@@ -154,7 +214,7 @@ fn h04_h05_health_and_security_headers() {
     let res = t.get("/_lyn/health");
     res.assert_ok();
     let body = res.text();
-    assert!(!body.contains("0.4.2"));
+    assert!(!body.contains("0.5.0"));
     assert!(!body.to_ascii_lowercase().contains("rust"));
     res.assert_header("X-Content-Type-Options", "nosniff");
     res.assert_header("X-Frame-Options", "SAMEORIGIN");
@@ -237,8 +297,7 @@ fn h08_h09_headers_and_redirects() {
 
 #[test]
 fn h10_static_files_hardening() {
-    let tmp = std::env::temp_dir().join("lyn_h10_static_test");
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = temp::Temp::new("lyn_h10_static_test");
     fs::create_dir_all(tmp.join(".well-known")).unwrap();
     fs::write(tmp.join("app.css"), "body{}").unwrap();
     fs::write(tmp.join(".env"), "SECRET=1").unwrap();
@@ -253,7 +312,6 @@ fn h10_static_files_hardening() {
     t.get("/%2e%2e/.env").assert_status(404);
     t.get("/../Cargo.toml").assert_status(404);
 
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -433,11 +491,9 @@ fn h28_h29_h30_h31_mail_upload_storage_outbound() {
     assert_eq!(up.safe_extension(), "txt");
 
     // H-30: LocalDisk traversal + signed URL expiry
-    let tmp = std::env::temp_dir().join("lyn_h30_disk");
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = temp::Temp::new("lyn_h30_disk");
     let disk = LocalDisk::new(&tmp, Some(STRONG_SECRET.into())).unwrap();
     assert!(disk.put("../etc/passwd", b"x").is_err());
-    let _ = fs::remove_dir_all(&tmp);
 
     // H-31: OutboundClient doesn't go on without TLS where the address says https, and sends nothing in the clear
     let (port, heard) = plain_server("", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");

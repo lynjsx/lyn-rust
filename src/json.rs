@@ -99,8 +99,14 @@ impl Json {
         Json::Object(obj.entries)
     }
 
+    /// Sets a member of an object; `Null` becomes one. A value of another kind has no members: it stays, and the log says so.
     pub fn insert(&mut self, key: impl Into<String>, val: Json) {
-        if let Json::Object(entries) = self {
+        if self.is_null() {
+            *self = Json::object();
+        }
+        if !matches!(self, Json::Object(_)) {
+            eprintln!("[lyn] Json: this isn't an object, so \"{}\" isn't set", key.into());
+        } else if let Json::Object(entries) = self {
             let k = key.into();
             if let Some(entry) = entries.iter_mut().find(|(ek, _)| ek == &k) {
                 entry.1 = val;
@@ -110,9 +116,14 @@ impl Json {
         }
     }
 
+    /// Adds an item to a list; `Null` becomes one. A value of another kind stays, and the log says so.
     pub fn push(&mut self, val: Json) {
-        if let Json::Array(items) = self {
-            items.push(val);
+        if self.is_null() {
+            *self = Json::Array(Vec::new());
+        }
+        match self {
+            Json::Array(items) => items.push(val),
+            _ => eprintln!("[lyn] Json: this isn't a list, so nothing is added"),
         }
     }
 
@@ -155,7 +166,7 @@ impl Json {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Json::Int(n) => Some(*n),
-            Json::Float(n) if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 => Some(*n as i64),
+            Json::Float(n) if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < i64::MAX as f64 => Some(*n as i64),
             _ => None,
         }
     }
@@ -186,6 +197,16 @@ impl Json {
         match self {
             Json::Object(o) => Some(o.as_slice()),
             _ => None,
+        }
+    }
+
+    /// The same for JavaScript, which would round a whole number past 2^53: that one is a text.
+    pub(crate) fn for_a_page(self) -> Json {
+        match self {
+            Json::Int(n) if n.unsigned_abs() > 1 << 53 => Json::Str(n.to_string()),
+            Json::Array(all) => Json::Array(all.into_iter().map(Json::for_a_page).collect()),
+            Json::Object(all) => Json::Object(all.into_iter().map(|(k, v)| (k, v.for_a_page())).collect()),
+            v => v,
         }
     }
 
@@ -667,6 +688,17 @@ mod tests {
     }
 
     #[test]
+    fn a_key_or_an_item_never_replaces_a_value_of_another_kind() {
+        let (mut member, mut item) = (Json::Null, Json::Null);
+        member.insert("a", Json::from(1));
+        item.push(Json::from(1));
+        assert_eq!((member.to_json_string(), item.to_json_string()), ("{\"a\":1}".to_string(), "[1]".to_string()));
+        member.push(Json::from(2));
+        item.insert("k", Json::from(2));
+        assert_eq!((member.to_json_string(), item.to_json_string()), ("{\"a\":1}".to_string(), "[1]".to_string()));
+    }
+
+    #[test]
     fn enforces_max_nesting_depth() {
         let deep = "[".repeat(65) + &"]".repeat(65);
         assert_eq!(Json::parse(&deep), Err(JsonError::MaxDepthExceeded));
@@ -678,5 +710,13 @@ mod tests {
     fn sanitizes_invalid_utf8() {
         let bad = b"hello\xffworld";
         assert_eq!(sanitize_utf8(bad), "hello\u{FFFD}world");
+    }
+
+    #[test]
+    fn whole_numbers_at_the_edges() {
+        let n = |s: &str| Json::parse(s).unwrap().as_i64();
+        assert_eq!((n("9223372036854775807"), n("-9223372036854775808"), n("7.0"), n("1e3")), (Some(i64::MAX), Some(i64::MIN), Some(7), Some(1000)));
+        // (the first is one more than there is)
+        assert_eq!((n("9223372036854775808"), n("1e300"), n("7.5"), n("\"7\"")), (None, None, None, None));
     }
 }

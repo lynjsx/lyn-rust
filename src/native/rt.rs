@@ -1,13 +1,16 @@
 //! What the Rust that `lynrs` writes for an app calls (`lyn::rt`), and what the app's own code has at hand without a
 //! `use` (`lyn::rt::prelude`).
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::Location;
 use std::rc::Rc;
 
+use crate::auth::permissions::Permissions;
 use crate::core::{Attr, AttrValue, Node};
 use crate::http::{Request, Response, RpcError};
 use crate::json::Json;
+use crate::native::place::{self, Place};
 
 #[path = "serve.rs"]
 pub mod serve;
@@ -29,7 +32,7 @@ pub mod prelude {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be sent to the browser",
     label = "the browser reads this, and it has no JSON form",
-    note = "structs of .lynrs files have one when all their fields do: numbers, bool, String, Option, Vec, maps, Json and other such structs"
+    note = "structs of the project's source files have one when all their fields do: numbers, bool, String, Option, Vec, maps, Json and other such structs"
 )]
 pub trait ToJson {
     fn to_json(&self) -> Json;
@@ -38,7 +41,7 @@ pub trait ToJson {
 /// A value that can be read from what a browser sends.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be read from what a browser sends",
-    note = "use numbers, bool, String, Option, Vec, Json, or a struct of a .lynrs file made of these"
+    note = "use numbers, bool, String, Option, Vec, Json, or a struct of a source file made of these"
 )]
 pub trait FromJson: Sized {
     fn from_json(v: &Json) -> Result<Self, String>;
@@ -586,17 +589,37 @@ struct Sent {
 pub struct Island {
     comp: &'static Comp,
     conds: RefCell<BTreeMap<usize, bool>>,
+    failed: RefCell<BTreeSet<usize>>,
     values: RefCell<BTreeMap<usize, Option<Json>>>,
     states: RefCell<Vec<(&'static str, Json)>>,
     lives: RefCell<BTreeMap<&'static str, Json>>,
     sent: RefCell<Sent>,
 }
 
+/// The bit of `Comp::features` for a component with a value of `live()`.
+pub(crate) const LIVE: u8 = 8;
+
+/// After which event the page wants to hear of its live values. It is the newest one before the first component that has any
+/// runs, for all of them: what happens while they are read comes after it, and is told.
+fn live_from() -> u64 {
+    let known = HERE.with(|h| h.borrow().live_from);
+    known.unwrap_or_else(|| {
+        let n = serve::hub().map_or(0, |hub| hub.newest_for_page());
+        HERE.with(|h| h.borrow_mut().live_from = Some(n));
+        n
+    })
+}
+
 impl Island {
+    /// (The first thing that a component does.)
     pub fn new(comp: &'static Comp) -> Self {
+        if comp.features & LIVE != 0 {
+            live_from();
+        }
         Self {
             comp,
             conds: RefCell::default(),
+            failed: RefCell::default(),
             values: RefCell::default(),
             states: RefCell::default(),
             lives: RefCell::default(),
@@ -612,8 +635,22 @@ impl Island {
         }
     }
 
+    /// A condition the component may never come to: what is behind one that panics is left out.
+    pub fn try_cond(&self, k: usize, f: impl FnOnce() -> bool) {
+        if !self.conds.borrow().contains_key(&k) {
+            let v = place::ahead(f);
+            if v.is_none() {
+                self.failed.borrow_mut().insert(k);
+            }
+            self.conds.borrow_mut().insert(k, v.unwrap_or(false));
+        }
+    }
+
     /// The answer to a condition where the component asks it.
     pub fn at(&self, k: usize, f: impl FnOnce() -> bool) -> bool {
+        if self.failed.borrow().contains(&k) {
+            return f(); // (the component does come to it, so this is where it panics)
+        }
         self.cond(k, f);
         self.conds.borrow()[&k]
     }
@@ -646,7 +683,7 @@ impl Island {
     /// A value the component may never come to: one that panics is left out, and the browser says so if it needs it.
     pub fn try_value(&self, k: usize, f: impl FnOnce() -> Json) {
         if !self.values.borrow().contains_key(&k) {
-            let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+            let v = place::ahead(f);
             self.values.borrow_mut().insert(k, v);
         }
     }
@@ -656,7 +693,7 @@ impl Island {
     }
 
     pub fn live(&self, name: &'static str, channel: &str, f: &str, args: Vec<Json>) {
-        let v = object(vec![("channel", Json::from(channel)), ("rpc", Json::from(f)), ("args", Json::Array(args))]);
+        let v = object(vec![("channel", Json::from(channel)), ("rpc", Json::from(f)), ("args", Json::Array(args)), ("cursor", Json::Int(live_from() as i64))]);
         self.lives.borrow_mut().insert(name, v);
     }
 
@@ -731,9 +768,23 @@ pub(crate) struct Here {
     pub redirect: Option<String>,
     pub path: String,
     pub query: BTreeMap<String, String>,
-    pub grants: Vec<String>,
+    pub grants: Grants,
     pub slot: Option<Node>,
     pub given: Option<Rc<Given>>,
+    pub live_from: Option<u64>,
+}
+
+/// What the visitor of a page may do. The roles are asked when something of the page wants to know, once for all of it.
+#[derive(Clone, Default)]
+pub(crate) struct Grants(Option<Rc<(Permissions, String, OnceCell<Vec<String>>)>>);
+
+impl Grants {
+    pub fn of(roles: &Permissions, user: Option<&str>) -> Grants {
+        Grants(user.map(|u| Rc::new((roles.clone(), u.to_string(), OnceCell::new()))))
+    }
+    pub fn list(&self) -> &[String] {
+        self.0.as_deref().map_or(&[], |(roles, user, known)| known.get_or_init(|| roles.effective_permissions(user)))
+    }
 }
 
 /// The contexts that the app's setup gives, for one request: each is asked once, so all components show the same.
@@ -761,6 +812,7 @@ pub fn given_context<T: FromJson>(name: &str) -> T {
     let known = g.known.borrow().get(name).cloned();
     let v = known.unwrap_or_else(|| {
         let v = (of.1)(&g.req);
+        crate::http::app::note_context(name, &v);
         g.known.borrow_mut().insert(name.to_string(), v.clone());
         v
     });
@@ -851,7 +903,8 @@ query_float!(f32, f64);
 
 /// Whether the visitor has a permission ("tasks.edit").
 pub fn is_allowed(key: &str) -> bool {
-    HERE.with(|h| crate::auth::permissions::check_grants(&h.borrow().grants, key))
+    let grants = HERE.with(|h| h.borrow().grants.clone());
+    crate::auth::permissions::check_grants(grants.list(), key)
 }
 
 /// Where the layout has the page.
@@ -1055,7 +1108,8 @@ pub fn request_value<T: FromJson>(req: &Request, name: &str) -> Result<T, Respon
     let text = req.params.get(name).or_else(|| req.query.get(name)).or_else(|| req.form.get(name));
     let v = match text {
         Some(s) => Json::from(s.as_str()),
-        None if req.is_json() => match req.json() {
+        // (a GET with that header and nothing in it has no values, and that's all)
+        None if req.is_json() && !req.body.is_empty() => match req.json() {
             Ok(j) => return T::from_json(j.get(name).unwrap_or(&Json::Null)).map_err(|e| bad_request(name, &e)),
             Err(_) => return Err(Response::json_raw(400, r#"{"error":"The body isn't valid JSON"}"#)),
         },
@@ -1071,8 +1125,24 @@ pub fn upload(req: &Request, name: &str) -> Result<crate::http::request::Uploade
 pub fn reply<T: ToJson>(v: T) -> Result<Json, RpcError> {
     Ok(v.to_json())
 }
+#[track_caller]
 pub fn reply_result<T: ToJson, E: Failure>(v: Result<T, E>) -> Result<Json, RpcError> {
-    v.map(|v| v.to_json()).map_err(Failure::into_rpc)
+    let here = Location::caller();
+    v.map(|v| v.to_json()).map_err(|e| logged(e, "a server function", here).0)
+}
+
+/// The error for whoever asked. One that isn't meant for them goes into the log, with where it was made: the place of the
+/// `RpcError`, or else (another type doesn't say) the function that gave it. That is `here`, a line of the Rust around it.
+fn logged<E: Failure>(e: E, what: &str, here: &'static Location<'static>) -> (RpcError, Option<Place>) {
+    let mut e = e.into_rpc();
+    if e.user_facing {
+        return (e, None);
+    }
+    let at = place::noted(&e.message).or_else(|| Place::at(here));
+    let told = place::told(&e.message, at.as_ref());
+    crate::http::rpc::log_error(&format!("{what} failed: "), &told);
+    e.message = told;
+    (e, at)
 }
 
 /// The error of a function the browser calls. A text is for the visitor; any other error is logged, and the visitor gets
@@ -1086,9 +1156,6 @@ pub trait Failure {
 }
 impl Failure for RpcError {
     fn into_rpc(self) -> RpcError {
-        if !self.user_facing {
-            eprintln!("[lyn] a server function failed: {}", self.message);
-        }
         self
     }
 }
@@ -1106,7 +1173,6 @@ macro_rules! hidden {
     ($($t:ty),*) => {$(
         impl Failure for $t {
             fn into_rpc(self) -> RpcError {
-                eprintln!("[lyn] a server function failed: {}", self);
                 RpcError::internal(self.to_string())
             }
         }
@@ -1114,9 +1180,12 @@ macro_rules! hidden {
 }
 hidden!(Box<dyn std::error::Error>, Box<dyn std::error::Error + Send + Sync>, std::io::Error, std::num::ParseIntError, std::num::ParseFloatError, std::fmt::Error);
 
+#[track_caller]
 pub fn tried<T, E: Failure>(v: Result<T, E>) -> Result<T, Response> {
+    let here = Location::caller();
     v.map_err(|e| {
-        let e = e.into_rpc();
+        let (e, _) = logged(e, "an endpoint", here);
+        INSIDE.with(|i| *i.borrow_mut() = (!e.user_facing).then(|| (e.message.clone(), None)));
         let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
         let mut body = object(vec![("error", Json::from(shown))]);
         if let Some(d) = e.data {
@@ -1125,9 +1194,21 @@ pub fn tried<T, E: Failure>(v: Result<T, E>) -> Result<T, Response> {
         Response::json(e.status, &body)
     })
 }
+thread_local! {
+    /// What went wrong in the page, layout or endpoint that this thread has just called, and where, when its visitor isn't told
+    static INSIDE: RefCell<Option<(String, Option<Place>)>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn what_went_wrong_inside() -> Option<(String, Option<Place>)> {
+    INSIDE.with(|i| i.borrow_mut().take())
+}
+
+#[track_caller]
 pub fn page_result<E: Failure>(v: Result<Node, E>) -> Result<Node, Response> {
+    let here = Location::caller();
     v.map_err(|e| {
-        let e = e.into_rpc();
+        let (e, at) = logged(e, "a page", here);
+        INSIDE.with(|i| *i.borrow_mut() = (!e.user_facing).then(|| (e.message.clone(), at)));
         let shown = if e.user_facing { e.message } else { "Internal Server Error".into() };
         Response::html(e.status, format!("<!doctype html><title>Error</title><h1>{}</h1>", crate::core::escape_html(&shown)))
     })
@@ -1148,6 +1229,50 @@ pub fn respond_json<T: ToJson>(v: T) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a server function can take and give: each kind goes to the browser and comes back the same, and what isn't one is
+    /// refused with its place.
+    #[test]
+    fn values_that_go_to_the_browser_and_back() {
+        fn both<T: ToJson + FromJson + PartialEq + std::fmt::Debug>(v: T, json: &str) {
+            let text = to_json(&v).to_json_string();
+            assert_eq!(text, json);
+            assert_eq!(T::from_json(&Json::parse(&text).unwrap()), Ok(v));
+        }
+        both('é', r#""é""#);
+        both(Box::new(7i64), "7");
+        both((1i64, "a".to_string()), r#"[1,"a"]"#);
+        both((1u8, true, Some(0.5)), "[1,true,0.5]");
+        both(vec![Some(1i64), None], "[1,null]");
+        both(HashMap::from([("b".to_string(), 2i64), ("a".to_string(), 1)]), r#"{"a":1,"b":2}"#);
+        both(BTreeMap::from([("a".to_string(), vec!['x'])]), r#"{"a":["x"]}"#);
+        assert_eq!(to_json(&f64::NAN), Json::Null);
+        assert_eq!((to_json(&&"a"), to_json(&std::borrow::Cow::Borrowed("b")), to_json(&Rc::new(3i64))), (Json::from("a"), Json::from("b"), Json::Int(3)));
+        fn no<T: FromJson + std::fmt::Debug>(json: &str) -> String {
+            T::from_json(&Json::parse(json).unwrap()).unwrap_err()
+        }
+        assert_eq!([no::<char>(r#""ab""#), no::<char>(r#""""#), no::<char>("7")], ["must be one character"; 3]);
+        assert_eq!((no::<(i64, i64)>("[1]"), no::<(i64, i64, i64)>("7")), ("must be a list of 2".into(), "must be a list of 3".into()));
+        assert_eq!((no::<Vec<i64>>(r#"[1,"x"]"#), no::<Vec<i64>>("{}")), ("item 2 must be a whole number".into(), "must be a list".into()));
+        assert_eq!((no::<HashMap<String, bool>>(r#"{"on":7}"#), no::<BTreeMap<String, bool>>("[]")), ("on must be true or false".into(), "must be an object".into()));
+        assert_eq!((no::<u8>("300"), no::<u8>("-1"), no::<i64>("1.5")), ("is a number out of range".into(), "is a number out of range".into(), "must be a whole number".into()));
+    }
+
+    /// JSON in markup: as text, and as an attribute.
+    #[test]
+    fn json_in_markup() {
+        let shown = |j: &str| {
+            let j = Json::parse(j).unwrap();
+            (el("p", vec![attr("class", &j)], vec![]).render(), node(j).render())
+        };
+        for (json, attribute, text) in [
+            ("null", "<p></p>", ""), ("7", r#"<p class="7"></p>"#, "7"), ("-2.5", r#"<p class="-2.5"></p>"#, "-2.5"), (r#""a<b""#, r#"<p class="a&lt;b"></p>"#, "a&lt;b"),
+            (r#"["a","b"]"#, r#"<p class="a b"></p>"#, "ab"), (r#"{"on":true,"off":false,"none":null,"zero":0,"n":2}"#, r#"<p class="on n"></p>"#, "02"),
+        ] {
+            assert_eq!(shown(json), (attribute.to_string(), text.to_string()), "{json}");
+        }
+        assert_eq!(css(Json::parse(r#"{"width":"5px","left":3,"top":null,"bold":true}"#).unwrap()), "width:5px;left:3;bold:1");
+    }
 
     #[test]
     fn values_of_the_address_have_types() {
@@ -1171,5 +1296,31 @@ mod tests {
         assert_eq!(pick(v.clone(), "tags()").to_json_string(), r#"[{"tags":[{},{}]}]"#);
         assert_eq!(pick(v.clone(), "").to_json_string(), "[{}]");
         assert_eq!(pick(v.clone(), "*"), v);
+    }
+
+    /// A text is for the visitor. What is wrong inside is for the log and Studio's Profiler.
+    #[test]
+    fn errors_for_the_visitor_and_for_the_developer() {
+        let app = crate::http::App::new();
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let to = kept.clone();
+        app.set_profiler_hook(std::sync::Arc::new(move |p| *to.lock().unwrap() = p.error));
+        let inside = || std::io::Error::other("no disk");
+        app.rpc.register_fn("text", |_, _| reply_result::<i64, _>(Err("Take another name".to_string())));
+        app.rpc.register_fn("short", |_, _| reply_result::<i64, _>(Err("Too short")));
+        app.rpc.register_fn("told", |_, _| reply_result::<i64, _>(Err(RpcError::new(409, "It is gone"))));
+        app.rpc.register_fn("hidden", |_, _| reply_result::<i64, _>(Err(RpcError::internal("no disk"))));
+        app.rpc.register_fn("io", move |_, _| reply_result::<i64, _>(Err(inside())));
+        app.rpc.register_fn("boxed", move |_, _| reply_result::<i64, Box<dyn std::error::Error>>(Err(inside().into())));
+        app.rpc.register_fn("fine", |_, _| reply_result::<i64, String>(Ok(3)));
+        let mut t = crate::testing::AppTester::new(&app);
+        for (name, status, visitor, developer) in [
+            ("text", 422, "Take another name", None), ("short", 422, "Too short", None), ("told", 409, "It is gone", None), ("hidden", 500, "Internal Server Error", Some("no disk")), ("io", 500, "Internal Server Error", Some("no disk")),
+            ("boxed", 500, "Internal Server Error", Some("no disk")), ("fine", 200, "3", None),
+        ] {
+            let r = t.rpc(name, vec![]);
+            assert!(r.status() == status && r.text().contains(visitor) && !r.text().contains("no disk"), "{name}: {} {}", r.status(), r.text());
+            assert_eq!(kept.lock().unwrap().take().as_deref(), developer, "{name}");
+        }
     }
 }

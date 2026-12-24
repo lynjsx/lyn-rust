@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::Wire;
 use crate::crypto::base64_decode;
+use crate::sync::Held;
 
 #[cfg(target_os = "macos")]
 #[path = "tls_apple.rs"]
@@ -71,7 +72,7 @@ pub fn trust(pem: &str) -> Result<usize, String> {
         return Err("there is no certificate (-----BEGIN CERTIFICATE-----) in it".into());
     }
     let n = found.len();
-    let mut roots = ROOTS.write().unwrap();
+    let mut roots = ROOTS.write().held();
     found.retain(|c| !roots.1.contains(c));
     roots.1.extend(found);
     roots.0 += 1;

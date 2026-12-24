@@ -3,14 +3,14 @@
 Write a web app in Rust: pages, the parts that react in the browser, and server functions, together in `.lynrs` files. The server renders HTML. Event handlers are translated to JavaScript, and a handler that calls
 a server function makes the HTTP request for you. An app becomes one native program, with no crates besides Lyn and no Node.js.
 
-**Version 0.4.2 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
+**Version 0.5.0 is a preview.** Read [Limits](docs/limits.md) and [Security](docs/security.md#check-these-first) before you put an app online.
 
 Lyn Rust belongs to the [LynJSX](https://lynjsx.com) family, with the same ideas for other languages.
 
 ## An example
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::db::Connection;
 
@@ -78,13 +78,14 @@ pub fn Index() -> Node {
 ```
 
 ```json
-{ "bootstrap": "setup.rs" }
+{ "name": "Notes", "bootstrap": "app/boot.rs" }
 ```
 
 - `list_notes` and `add_note` are plain Rust on the server. The handler calls `add_note` as if it were local.
 - `live(...)` asks again when the table changes, so a note added in one window shows up in the others.
 - The page works as HTML before any script runs, and a page without state or handlers brings no script in production.
 - Code that the browser can't run is an error when you build, at its line of the `.lynrs` file.
+- Source files end in `.lynrs` or `.lrs`, [as you like](docs/project-structure.md#file-extensions) (`lynrs new app --ext=lrs`).
 
 ## Quickstart
 
@@ -119,7 +120,7 @@ lynrs build                        # one optimized program: dist/app
 
 ## Documentation
 
-- Start: [Getting Started](docs/getting-started.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
+- Start: [Getting Started](docs/getting-started.md), [Project Structure](docs/project-structure.md), [Snippets](docs/snippets.md), [Command Line](docs/cli.md)
 - Pages and components: [Components](docs/components.md), [Pages, Layouts and Navigation](docs/pages.md), [Shared Context](docs/context.md), [Rust in the Browser](docs/browser-stdlib.md),
   [UI Components](docs/ui-components.md)
 - Server: [JSON Endpoints and Validation](docs/endpoints.md), [Database](docs/database.md), [Cache](docs/cache.md), [Uploads and Storage](docs/uploads-and-storage.md), [Mail](docs/mail.md),
@@ -135,6 +136,7 @@ For AI assistants there is [llms.txt](llms.txt).
 ```bash
 cargo test                   # needs node for the checks of browser code
 cargo test --test docs       # compiles the code in the README, llms.txt and the guides
+node tests/coverage.mjs      # how many lines of src/ the tests run, also inside the apps that they start
 npm ci && npm run build      # after a change in runtime/: writes runtime/dist
 ```
 

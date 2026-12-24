@@ -69,7 +69,7 @@ The variables can be in `.env` too. **Over `http://`, others on the network can 
 - A service answers signed calls of its own functions, and `/_lyn/health`. Everything else is a 401: pages, files, Studio, the Admin Console, and calls with a visitor's cookie.
 - The function gets its arguments, `req.user_id` and `req.visitor()`, but no cookies and no headers. So it can't sign anyone in, and `req.context()` gives what a visitor without cookies has.
 - An error of the function reaches the visitor as usual. When no copy answers, it is `This part of the site doesn't answer right now. Please try again`, with status 502; the
-  addresses and the reason are in the app's output. When the function may have run all the same, it is `This part of the site didn't answer. Please check whether it was done before you try again`.
+  addresses and the reason are in the app's output. A refusal that isn't Lyn's own (no JSON in it, as from a proxy in between) counts as no answer. When the function may have run all the same, it is `This part of the site didn't answer. Please check whether it was done before you try again`.
 
 **A call runs once.** Another copy gets it when the first couldn't be reached or had no room for it. When a copy fails while it works on the call, or doesn't answer within ten seconds, the function may have run, so the call ends with an error.
 For functions that may run twice, such as those that only read, say so in the setup file, and the next copy tries:

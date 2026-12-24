@@ -9,6 +9,7 @@ use crate::crypto::{random_hex, sha256_hex};
 use crate::db::{Connection, Row, SqlValue};
 use crate::http::middleware::now_unix;
 use crate::json::Json;
+use crate::sync::Held;
 
 /// The app's users. One of your own is for users that are somewhere else.
 pub trait UserStore: Send + Sync {
@@ -17,6 +18,11 @@ pub trait UserStore: Send + Sync {
     fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, String>;
     /// The first thousand, by id.
     fn all(&self) -> Result<Vec<AuthUser>, String>;
+    /// Up to a thousand with one of these roles (in small letters), whatever their place among all. A store of your own that
+    /// has more than a thousand users should ask for them itself: this one looks through the first thousand.
+    fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        Ok(self.all()?.into_iter().filter(|u| has_role(u, roles)).collect())
+    }
     /// Adds a user with an id of the store's choice. An error when there is one with this address.
     fn add(&self, user: AuthUser) -> Result<AuthUser, String>;
     /// Adds a user, or changes the one that has the id.
@@ -36,6 +42,10 @@ pub trait SessionStore: Send + Sync {
     fn remove_user(&self, user_id: &str, keep: Option<&str>) -> Result<(), String>;
 }
 
+fn has_role(u: &AuthUser, roles: &[&str]) -> bool {
+    u.roles.iter().any(|r| roles.contains(&r.trim().to_ascii_lowercase().as_str()))
+}
+
 pub(super) const TAKEN: &str = "There is an account with this address already";
 
 #[derive(Default)]
@@ -43,16 +53,19 @@ pub struct MemoryUsers(RwLock<BTreeMap<String, AuthUser>>);
 
 impl UserStore for MemoryUsers {
     fn find(&self, id: &str) -> Result<Option<AuthUser>, String> {
-        Ok(self.0.read().unwrap().get(id).cloned())
+        Ok(self.0.read().held().get(id).cloned())
     }
     fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, String> {
-        Ok(self.0.read().unwrap().values().find(|u| u.email.eq_ignore_ascii_case(email)).cloned())
+        Ok(self.0.read().held().values().find(|u| u.email.eq_ignore_ascii_case(email)).cloned())
     }
     fn all(&self) -> Result<Vec<AuthUser>, String> {
-        Ok(self.0.read().unwrap().values().take(1000).cloned().collect())
+        Ok(self.0.read().held().values().take(1000).cloned().collect())
+    }
+    fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        Ok(self.0.read().held().values().filter(|u| has_role(u, roles)).take(1000).cloned().collect())
     }
     fn add(&self, mut user: AuthUser) -> Result<AuthUser, String> {
-        let mut all = self.0.write().unwrap();
+        let mut all = self.0.write().held();
         if all.values().any(|u| u.email.eq_ignore_ascii_case(&user.email)) {
             return Err(TAKEN.into());
         }
@@ -61,11 +74,11 @@ impl UserStore for MemoryUsers {
         Ok(user)
     }
     fn put(&self, user: AuthUser) -> Result<(), String> {
-        self.0.write().unwrap().insert(user.id.clone(), user);
+        self.0.write().held().insert(user.id.clone(), user);
         Ok(())
     }
     fn set_password_hash(&self, id: &str, hash: &str) -> Result<(), String> {
-        if let Some(u) = self.0.write().unwrap().get_mut(id) {
+        if let Some(u) = self.0.write().held().get_mut(id) {
             u.password_hash = hash.into();
         }
         Ok(())
@@ -77,22 +90,22 @@ pub struct MemorySessions(RwLock<BTreeMap<String, SessionData>>);
 
 impl SessionStore for MemorySessions {
     fn load(&self, id: &str) -> Result<Option<SessionData>, String> {
-        Ok(self.0.read().unwrap().get(id).filter(|s| s.expires_at > now_unix()).cloned())
+        Ok(self.0.read().held().get(id).filter(|s| s.expires_at > now_unix()).cloned())
     }
     fn save(&self, session: &SessionData) -> Result<(), String> {
-        let (mut all, now) = (self.0.write().unwrap(), now_unix());
+        let (mut all, now) = (self.0.write().held(), now_unix());
         all.retain(|_, s| s.expires_at > now);
         all.insert(session.id.clone(), session.clone());
         Ok(())
     }
     fn change(&self, id: &str, f: &mut dyn FnMut(&mut SessionData)) -> Result<bool, String> {
-        Ok(self.0.write().unwrap().get_mut(id).filter(|s| s.expires_at > now_unix()).map(f).is_some())
+        Ok(self.0.write().held().get_mut(id).filter(|s| s.expires_at > now_unix()).map(f).is_some())
     }
     fn remove(&self, id: &str) -> Result<Option<SessionData>, String> {
-        Ok(self.0.write().unwrap().remove(id))
+        Ok(self.0.write().held().remove(id))
     }
     fn remove_user(&self, user_id: &str, keep: Option<&str>) -> Result<(), String> {
-        self.0.write().unwrap().retain(|id, s| s.user_id.as_deref() != Some(user_id) || keep == Some(id));
+        self.0.write().held().retain(|id, s| s.user_id.as_deref() != Some(user_id) || keep == Some(id));
         Ok(())
     }
 }
@@ -104,11 +117,11 @@ pub struct DatabaseSessions {
 
 impl DatabaseSessions {
     pub fn new(db: &Connection) -> Result<Self, String> {
-        db.exec(
+        db.prepare("sessions", |db| db.exec(
             "CREATE TABLE IF NOT EXISTS _lyn_sessions (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL, expires_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS _lyn_sessions_user ON _lyn_sessions (user_id);
              CREATE INDEX IF NOT EXISTS _lyn_sessions_end ON _lyn_sessions (expires_at);",
-        )?;
+        ))?;
         Ok(Self { db: db.clone() })
     }
 
@@ -188,7 +201,7 @@ pub struct DatabaseUsers {
 impl DatabaseUsers {
     /// The table `users`, which is made when it isn't there.
     pub fn new(db: &Connection) -> Result<Self, String> {
-        db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE UNIQUE, name TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))")?;
+        db.prepare("users", |db| db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE UNIQUE, name TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')))"))?;
         Self::table(db, "users")
     }
 
@@ -257,6 +270,13 @@ impl UserStore for DatabaseUsers {
     }
     fn all(&self) -> Result<Vec<AuthUser>, String> {
         self.select("ORDER BY id LIMIT 1000", &[])
+    }
+    fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        if !self.has_roles || roles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args: Vec<SqlValue> = roles.iter().map(|r| Json::from(*r).to_json_string().into()).collect();
+        self.select(&format!("WHERE {} ORDER BY id LIMIT 1000", vec!["instr(lower(roles), ?) > 0"; roles.len()].join(" OR ")), &args)
     }
     fn add(&self, mut user: AuthUser) -> Result<AuthUser, String> {
         self.db.transaction(true, |db| {

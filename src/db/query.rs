@@ -905,6 +905,16 @@ pub struct Migration {
     pub down_sql: String,
 }
 
+/// One migration as Studio shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationState {
+    pub name: String,
+    /// The run it was part of; None while it waits
+    pub batch: Option<i64>,
+    /// When, in Unix seconds
+    pub ran_at: Option<i64>,
+}
+
 pub struct Migrator {
     migrations: Vec<Migration>,
 }
@@ -968,22 +978,22 @@ impl Migrator {
     }
 
     pub fn status(&self, db: &Connection) -> Result<Vec<(String, bool, i64)>, String> {
-        Self::ensure_table(db)?;
-        let rows = db.query("SELECT name, batch FROM _lyn_migrations", &[])?;
+        Ok(self.states(db)?.into_iter().map(|m| (m.name, m.batch.is_some(), m.batch.unwrap_or(0))).collect())
+    }
+
+    /// The migrations of the folder, with when each ran.
+    pub fn states(&self, db: &Connection) -> Result<Vec<MigrationState>, String> {
+        // (asking makes no table: without one, none ran)
+        let there = !db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_lyn_migrations'", &[])?.is_empty();
+        let ran = if there { db.query("SELECT name, batch, ran_at FROM _lyn_migrations", &[])? } else { Vec::new() };
         let mut applied = BTreeMap::new();
-        for r in rows {
+        for r in ran {
             if let (Some(SqlValue::Text(n)), Some(SqlValue::Int(b))) = (r.get("name"), r.get("batch")) {
-                applied.insert(n.clone(), *b);
+                applied.insert(n.clone(), (*b, r.get("ran_at").and_then(SqlValue::as_i64)));
             }
         }
-        Ok(self
-            .migrations
-            .iter()
-            .map(|m| match applied.get(&m.name) {
-                Some(&b) => (m.name.clone(), true, b),
-                None => (m.name.clone(), false, 0),
-            })
-            .collect())
+        let of = |name: &str, ran: Option<(i64, Option<i64>)>| MigrationState { name: name.to_string(), batch: ran.map(|r| r.0), ran_at: ran.and_then(|r| r.1) };
+        Ok(self.migrations.iter().map(|m| of(&m.name, applied.remove(&m.name))).collect())
     }
 
     pub fn migrate(&self, db: &Connection) -> Result<Vec<String>, String> {
@@ -1003,15 +1013,21 @@ impl Migrator {
             if applied.contains(&m.name) {
                 continue;
             }
-            db.transaction(true, |c| {
-                c.exec(&m.up_sql).map_err(|e| format!("{}: {}", m.name, e))?;
+            let new = db.transaction(true, |c| {
+                // (another process, or a second click, may have run it since)
+                if c.scalar_int("SELECT COUNT(*) FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(m.name.as_str())])? > 0 {
+                    return Ok(false);
+                }
+                c.exec(&m.up_sql)?;
                 c.execute(
                     "INSERT INTO _lyn_migrations (name, batch) VALUES (?, ?)",
                     &[SqlValue::from(m.name.as_str()), SqlValue::Int(next_batch)],
                 )?;
-                Ok(())
-            })?;
-            ran.push(m.name.clone());
+                Ok(true)
+            }).map_err(|e| format!("{}: {}", m.name, e))?;
+            if new {
+                ran.push(m.name.clone());
+            }
         }
         Ok(ran)
     }
@@ -1036,12 +1052,16 @@ impl Migrator {
                     if m.down_sql.trim().is_empty() {
                         return Err(format!("{}: it says nothing after a line `-- down`, so it can't be rolled back", name));
                     }
-                    db.transaction(true, |c| {
-                        c.exec(&m.down_sql).map_err(|e| format!("{}: {}", m.name, e))?;
-                        c.execute("DELETE FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(name.as_str())])?;
-                        Ok(())
-                    })?;
-                    rolled.push(name.clone());
+                    let undone = db.transaction(true, |c| {
+                        if c.execute("DELETE FROM _lyn_migrations WHERE name = ?", &[SqlValue::from(name.as_str())])?.0 == 0 {
+                            return Ok(false);
+                        }
+                        c.exec(&m.down_sql)?;
+                        Ok(true)
+                    }).map_err(|e| format!("{}: {}", m.name, e))?;
+                    if undone {
+                        rolled.push(name.clone());
+                    }
                 }
             }
         }
@@ -1316,6 +1336,32 @@ impl ModelRepo {
 mod tests {
     use super::*;
 
+    /// Whatever goes wrong in a migration, the message says in which one: also when only the end of its transaction finds it.
+    #[test]
+    fn a_migration_that_fails_is_named() {
+        let db = Connection::open_memory().unwrap();
+        let with = |up: &str, down: &str| {
+            let mut m = Migrator::new();
+            m.add("001_teas", "CREATE TABLE teas (id INTEGER PRIMARY KEY); CREATE TABLE cups (tea INTEGER REFERENCES teas(id) DEFERRABLE INITIALLY DEFERRED);", "DROP TABLE cups; DROP TABLE teas;");
+            m.add("002_cups", up, down);
+            m
+        };
+        let first = with("", "");
+        assert_eq!(first.migrate(&db).unwrap(), ["001_teas", "002_cups"]);
+        db.exec("DELETE FROM _lyn_migrations WHERE name = '002_cups'").unwrap();
+        for (up, why) in [("INSERT INTO cups VALUES (7)", "002_cups: FOREIGN KEY constraint failed"), ("CREAT TABLE x (id)", "002_cups: near \"CREAT\": syntax error"), ("DROP TABLE _lyn_migrations", "002_cups: no such table")] {
+            let e = with(up, "").migrate(&db).unwrap_err();
+            assert!(e.starts_with(why), "{up}: {e}");
+        }
+        assert_eq!(db.scalar_int("SELECT COUNT(*) FROM cups", &[]).unwrap(), 0, "nothing of it stays");
+        assert_eq!(with("SELECT 1", "").migrate(&db).unwrap(), ["002_cups"]);
+        for (down, why) in [("INSERT INTO cups VALUES (7)", "002_cups: FOREIGN KEY constraint failed"), ("DROP TABLE x", "002_cups: no such table: x"), ("", "002_cups: it says nothing after")] {
+            let e = with("", down).rollback(&db).unwrap_err();
+            assert!(e.starts_with(why), "{down}: {e}");
+        }
+        assert_eq!(first.states(&db).unwrap().iter().filter(|m| m.batch.is_some()).count(), 2);
+    }
+
     #[test]
     fn query_builder_rejects_bad_idents_and_ops() {
         assert!(validate_ident("users").is_ok());
@@ -1550,5 +1596,89 @@ mod tests {
         assert_eq!(json[2].get("user"), Some(&Json::Null));
         users.restore(&db, 2).unwrap();
         assert!(users.find(&db, 2).unwrap().is_some());
+    }
+
+    #[test]
+    fn rows_that_go_in_and_come_out() {
+        let db = shop();
+        let t = || QueryBuilder::table("notes");
+        let ids = |q: QueryBuilder| q.order_by("id", "asc").pluck(&db, "id").unwrap().iter().filter_map(SqlValue::as_i64).collect::<Vec<_>>();
+        assert_eq!(t().insert(&db, &[("user_id", 3.into()), ("title", "jam".into()), ("done", true.into()), ("price", 4.25.into())]), Ok(4));
+        assert_eq!(t().insert(&db, &[]), Err("Cannot insert empty row".into()));
+        assert!(t().insert(&db, &[("title) --", "x".into())]).is_err() && t().where_eq("id", 4).update(&db, &[]) == Ok(0));
+        // The second time it changes what is there
+        let put = |title: &str, price: f64| t().upsert(&db, &[("user_id", 3.into()), ("title", title.into()), ("price", price.into())], &["user_id", "title"], &["price"]);
+        assert_eq!((put("jam", 5.5), put("bread", 2.0), t().count(&db)), (Ok(1), Ok(1), Ok(5)));
+        assert_eq!(t().where_eq("title", "jam").value(&db, "price"), Ok(Some(5.5.into())));
+        assert!(t().upsert(&db, &[("title", "x".into())], &["a b"], &[]).is_err() && t().upsert(&db, &[("title", "x".into())], &["id"], &["x = 1; --"]).is_err());
+
+        let number = |v: Result<SqlValue, String>| v.unwrap().as_f64();
+        assert_eq!((number(t().min(&db, "price")), number(t().max(&db, "price")), number(t().where_eq("id", 99).min(&db, "price"))), (Some(1.0), Some(5.5), None));
+        assert!(t().group_by(&["user_id"]).max(&db, "price").unwrap_err().contains("select_sum"));
+        let per = t().select(&["user_id"]).select_avg("price", "a").select_min("price", "lo").select_max("price", "hi").group_by(&["user_id"]).order_by("user_id", "asc").get(&db).unwrap();
+        assert_eq!(["a", "lo", "hi"].map(|k| per[0][k].as_f64()), [Some(1.75), Some(1.0), Some(2.5)]);
+
+        // This, or both of those
+        assert_eq!(ids(t().where_eq("title", "milk").or_where_group(|q| q.where_eq("title", "tea").where_eq("user_id", 2))), [2, 3]);
+        // One of none is nobody, and none of none is everybody
+        assert_eq!((ids(t().where_in("id", vec![])), ids(t().where_not_in("id", vec![])).len(), ids(t().where_in("id", vec![1.into(), 3.into()]))), (vec![], 5, vec![1, 3]));
+        assert_eq!((ids(t().limit(0)), ids(t().offset(3)).len(), ids(t().offset(usize::MAX >> 1))), (vec![], 2, vec![]));
+        let all: Vec<Json> = t().select(&["id", "title"]).where_eq("id", 1).get_as(&db).unwrap();
+        assert_eq!(all[0].to_json_string(), r#"{"id":1,"title":"tea"}"#);
+    }
+
+    #[test]
+    fn a_table_in_every_database() {
+        let make = |d: Dialect| {
+            let mut t = TableBuilder::new(d, "x");
+            t.id();
+            t.text("a").nullable().default(SqlValue::Null);
+            t.varchar("b", 9);
+            t.int("c").default(-3);
+            t.float("d").default(0.5);
+            t.boolean("e").default(true);
+            t.date("f");
+            t.json("g");
+            t.blob("h").nullable();
+            t.to_create_sql().unwrap()
+        };
+        assert_eq!(make(Dialect::Postgres), r#"CREATE TABLE IF NOT EXISTS "x" ("id" BIGSERIAL PRIMARY KEY, "a" TEXT DEFAULT NULL, "b" VARCHAR(9) NOT NULL, "c" BIGINT NOT NULL DEFAULT -3, "d" DOUBLE PRECISION NOT NULL DEFAULT 0.5, "e" INTEGER NOT NULL DEFAULT 1 CHECK ("e" IN (0, 1)), "f" TEXT NOT NULL, "g" JSONB NOT NULL, "h" BYTEA)"#);
+        assert!(make(Dialect::Mysql).starts_with("CREATE TABLE IF NOT EXISTS `x` (`id` BIGINT AUTO_INCREMENT PRIMARY KEY, `a` TEXT DEFAULT NULL, `b` VARCHAR(9) NOT NULL"));
+        assert!(make(Dialect::SqlServer).starts_with("CREATE TABLE IF NOT EXISTS [x] ([id] BIGINT IDENTITY(1,1) PRIMARY KEY, [a] TEXT DEFAULT NULL"));
+        let db = Connection::open_memory().unwrap();
+        db.exec(&make(Dialect::Sqlite)).unwrap();
+        db.exec("INSERT INTO x (b, f, g) VALUES ('123456789', '2026-12-23', '{}')").unwrap();
+        assert_eq!(db.query_one("SELECT a, c, d, e, h FROM x", &[]).unwrap().unwrap().into_values().collect::<Vec<_>>(), [SqlValue::Null, (-3).into(), 0.5.into(), 1.into(), SqlValue::Null]);
+
+        // What can't be written is said, and no table is made
+        let bad = |f: &dyn Fn(&mut TableBuilder)| Schema::create(&db, "y", |t| Ok(f(t))).unwrap_err();
+        for v in [f64::NAN.into(), f64::INFINITY.into(), "x\0y".into(), SqlValue::Blob(vec![1])] {
+            assert_eq!(bad(&|t| { t.text("a").default(v.clone()); }), "The default of a can't be written in SQL", "{v:?}");
+        }
+        assert_eq!(bad(&|t| { t.int("a").on_delete("cascade"); }), "on_delete() on a: say what it refers to with references()");
+        assert_eq!(bad(&|t| { t.int("a"); t.index(&[]); }), "An index of y without columns");
+        assert_eq!(db.list_tables().unwrap(), ["x"]);
+
+        let lock = |d: Dialect| QueryBuilder::with_dialect(d, "x").where_eq("c", 1).lock_for_update().to_select_sql().unwrap().0;
+        assert_eq!([Dialect::Sqlite, Dialect::Postgres, Dialect::Mysql].map(lock), [r#"SELECT * FROM "x" WHERE "c" = ?"#, r#"SELECT * FROM "x" WHERE "c" = ? FOR UPDATE"#, "SELECT * FROM `x` WHERE `c` = ? FOR UPDATE"]);
+    }
+
+    #[test]
+    fn a_model_makes_and_removes_rows() {
+        let db = shop();
+        let notes = ModelRepo::new("notes").fillable(&["Title ", "user_id", "id"]);
+        assert_eq!(notes.create(&db, &[("title", "jam".into()), ("user_id", 3.into()), ("done", 1.into())]), Ok(4));
+        assert_eq!(notes.find(&db, 4).unwrap().unwrap()["done"], SqlValue::Int(0), "only what may be filled in");
+        assert!(notes.create(&db, &[("done", 1.into())]).unwrap_err().contains("fillable"));
+        assert_eq!((notes.delete_by_id(&db, 4), notes.delete_by_id(&db, 4), notes.find(&db, 4)), (Ok(1), Ok(0), Ok(None)));
+        assert_eq!(notes.restore(&db, 4), Err("notes has no soft deletes".into()));
+        // (an id over 32 bits is one like the others)
+        assert_eq!(notes.create(&db, &[("title", "big".into()), ("user_id", 1.into()), ("id", (1i64 << 40).into())]), Ok(1 << 40));
+        assert!(notes.find(&db, 1 << 40).unwrap().is_some() && notes.find(&db, -1).unwrap().is_none());
+
+        let users = QueryBuilder::table("users").select(&["id", "name"]).order_by("id", "asc").get(&db).unwrap();
+        let all = ModelRepo::eager_load_has_many(&db, &users, "id", "notes", "user_id").unwrap();
+        assert_eq!(all.iter().map(|u| u["notes"].as_array().unwrap().len()).collect::<Vec<_>>(), [3, 1, 0]);
+        assert_eq!(ModelRepo::eager_load_has_many(&db, &[], "id", "notes", "user_id"), Ok(vec![]));
     }
 }

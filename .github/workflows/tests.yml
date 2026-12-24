@@ -20,7 +20,7 @@ jobs:
   rust:
     name: rust ${{ matrix.rust }} / ${{ matrix.os }} / sqlite=${{ matrix.sqlite }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +42,9 @@ jobs:
         with:
           node-version: 22
 
+      # (jsdom, for the tests of the pages)
+      - run: npm ci --ignore-scripts
+
       - name: Install Rust
         env:
           RUST: ${{ matrix.rust }}
@@ -56,7 +59,7 @@ jobs:
 
       # Builds and runs apps with lynrs too, and their browser code with Node; tests/docs.rs compiles the code of the guides
       - name: Tests
-        run: cargo test --locked $FEATURES
+        run: cargo test --locked --no-fail-fast $FEATURES
 
       - name: Browser runtime with compiled components
         run: node tests/runtime_test.mjs
@@ -82,17 +85,25 @@ jobs:
         with:
           node-version: 22
 
+      # (jsdom, for the tests of the pages)
+      - run: npm ci --ignore-scripts
+
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
           rustup default stable
           rustc --version
 
-      - name: Install SQLite
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Install SQLite and Redis
+        run: |
+          sudo apt-get update && sudo apt-get install -y libsqlite3-dev redis-server
+          timeout 30 sh -c 'until redis-cli ping; do sleep 1; done'
 
-      # Fails below the minimum that the script has. (With the tests that cargo test leaves out: a release build)
+      # Fails below the minimum that the script has. (With the tests that cargo test leaves out: a release build. The script
+      # that numbers live events runs in this Redis; elsewhere the tests have a stand-in)
       - name: The tests run enough of src/, also inside the apps that they start
+        env:
+          LYN_TEST_REDIS: 127.0.0.1:6379
         run: node tests/coverage.mjs -- --include-ignored
 
       - name: The lines of the language server's files that no test runs
@@ -100,6 +111,30 @@ jobs:
         run: |
           node tests/coverage.mjs --lines src/lsp/mod.rs
           node tests/coverage.mjs --lines src/native/run.rs
+
+  linux-arm:
+    name: rust stable / linux arm (demos)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Install SQLite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      # Which of the system's calls a demo may make is a list of numbers, and each processor has its own
+      - name: A demo is held there too
+        run: |
+          cargo test --locked --lib -- dev::confine dev::demo
+          cargo test --locked --test parity -- a_demo_is_built
 
   runtime:
     name: browser runtime (dist up to date)
@@ -115,7 +150,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       - run: npm audit --audit-level=high
 

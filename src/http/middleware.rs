@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::crypto::sha256_hex;
 use crate::http::request::Request;
 use crate::http::response::Response;
+use crate::sync::Held;
 
 pub const MAX_MEMORY_BUCKETS: usize = 10_000;
 
@@ -103,25 +104,35 @@ impl Default for Cors {
 
 impl Cors {
     pub fn apply(&self, req: &Request, res: &mut Response) {
-        let Some(origin) = req.header("origin") else {
-            return;
-        };
-        let allow_origin = if self.allowed_origins.iter().any(|o| o == "*") && !self.allow_credentials {
+        let everyone = self.allowed_origins.iter().any(|o| o == "*") && !self.allow_credentials;
+        if !everyone && self.allowed_origins.iter().all(|o| o == "*") {
+            return; // (nobody)
+        }
+        // What every site may read is the same answer for all of them, and for whoever names none: a cache gives it to the next
+        let allow_origin = if everyone {
             Some("*".to_string())
-        } else if self.allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
-            Some(origin.to_string())
         } else {
-            None
+            vary_by_origin(res);
+            req.header("origin").filter(|origin| self.allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(origin))).map(String::from)
         };
         if let Some(ao) = allow_origin {
             let _ = res.set_header("Access-Control-Allow-Origin", &ao);
-            let _ = res.set_header("Vary", "Origin");
             let _ = res.set_header("Access-Control-Allow-Methods", &self.allowed_methods.join(", "));
             let _ = res.set_header("Access-Control-Allow-Headers", &self.allowed_headers.join(", "));
             if self.allow_credentials {
                 let _ = res.set_header("Access-Control-Allow-Credentials", "true");
             }
         }
+    }
+}
+
+/// Says that the answer isn't the same for every site, beside what the app says that it depends on. Also when the request names
+/// no site: a cache would give its answer, which allows nobody, to the page of one that may read it.
+fn vary_by_origin(res: &mut Response) {
+    let mut on: Vec<String> = res.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("vary")).flat_map(|h| h.1.split(',')).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+    if !on.iter().any(|v| v == "*" || v.eq_ignore_ascii_case("origin")) {
+        on.push("Origin".into());
+        let _ = res.set_header("Vary", &on.join(", "));
     }
 }
 
@@ -216,11 +227,11 @@ impl RateLimiter {
         if let Some(dir) = &self.dir {
             return self.check_file(dir, key, max_attempts, decay_seconds, now);
         }
-        let mut map = self.buckets.lock().unwrap();
+        let mut map = self.buckets.lock().held();
         if let Some(b) = map.get_mut(key) {
             if now >= b.reset_at {
                 b.count = 1;
-                b.reset_at = now + decay_seconds;
+                b.reset_at = in_secs(decay_seconds);
                 return RateLimitResult {
                     allowed: true,
                     remaining: max_attempts.saturating_sub(1),
@@ -262,7 +273,7 @@ impl RateLimiter {
             key.to_string(),
             Bucket {
                 count: 1,
-                reset_at: now + decay_seconds,
+                reset_at: in_secs(decay_seconds),
             },
         );
         RateLimitResult {
@@ -273,12 +284,28 @@ impl RateLimiter {
     }
 
     pub fn bucket_count(&self) -> usize {
-        self.buckets.lock().unwrap().len()
+        self.buckets.lock().held().len()
+    }
+
+    /// Whether something was counted for `key` that still counts.
+    pub fn is_counted(&self, key: &str) -> bool {
+        let now = now_unix();
+        match &self.dir {
+            Some(dir) => fs::read_to_string(bucket_file(dir, key)).ok().and_then(|t| t.trim().split_once(':')?.1.parse::<u64>().ok()).is_some_and(|until| now < until),
+            None => self.buckets.lock().held().get(key).is_some_and(|b| now < b.reset_at),
+        }
+    }
+
+    /// Starts to count again for `key`.
+    pub fn forget(&self, key: &str) {
+        match &self.dir {
+            Some(dir) => drop(fs::remove_file(bucket_file(dir, key))),
+            None => drop(self.buckets.lock().held().remove(key)),
+        }
     }
 
     fn check_file(&self, dir: &PathBuf, key: &str, max_attempts: u32, decay_seconds: u64, now: u64) -> RateLimitResult {
-        let fname = format!("{}.rl", &sha256_hex(key.as_bytes())[..32]);
-        let path = dir.join(fname);
+        let path = bucket_file(dir, key);
         let (mut count, mut reset_at) = if let Ok(raw) = fs::read_to_string(&path) {
             let mut parts = raw.trim().split(':');
             let c = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -289,7 +316,7 @@ impl RateLimiter {
         };
         if now >= reset_at {
             count = 0;
-            reset_at = now + decay_seconds;
+            reset_at = in_secs(decay_seconds);
         }
         if count >= max_attempts {
             return RateLimitResult {
@@ -311,6 +338,10 @@ impl RateLimiter {
             retry_after: 0,
         }
     }
+}
+
+fn bucket_file(dir: &std::path::Path, key: &str) -> PathBuf {
+    dir.join(format!("{}.rl", &sha256_hex(key.as_bytes())[..32]))
 }
 
 pub type MiddlewareFn = Arc<dyn Fn(&mut Request, &dyn Fn(&mut Request) -> Response) -> Response + Send + Sync>;
@@ -358,6 +389,11 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// The time in so many seconds. "For ever" (`u64::MAX`) is the last one that a database can keep, not one long ago.
+pub(crate) fn in_secs(secs: u64) -> u64 {
+    now_unix().saturating_add(secs).min(i64::MAX as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +411,30 @@ mod tests {
         assert!(!rl.check("hot", 2, 60).allowed);
     }
 
+    /// In memory, and in files that several processes share.
+    #[test]
+    fn what_was_counted_can_be_asked_and_forgotten() {
+        let temp = crate::temp::Temp::new("lyn_limits");
+        let dir = temp.join("limits");
+        let files = RateLimiter::new().with_directory(&dir).unwrap();
+        for (rl, other) in [(RateLimiter::new(), None), (files.clone(), Some(RateLimiter::new().with_directory(&dir).unwrap()))] {
+            let other = other.unwrap_or_else(|| rl.clone());
+            let key = "account ../é🫖\0";
+            assert!(!rl.is_counted(key));
+            assert!(rl.check(key, 1, 60).allowed && other.is_counted(key) && !other.is_counted("another"));
+            let r = other.check(key, 1, 60);
+            assert!(!r.allowed && (59..=60).contains(&r.retry_after), "{}", r.retry_after);
+            other.forget(key);
+            assert!(!rl.is_counted(key) && rl.check(key, 1, 60).allowed);
+            assert!(rl.check("over", 1, 0).allowed && !rl.is_counted("over") && rl.check("over", 1, 0).allowed, "its time is up at once");
+        }
+        // A file that says nothing counts nothing
+        for f in fs::read_dir(&dir).unwrap().flatten() {
+            fs::write(f.path(), "junk").unwrap();
+        }
+        assert!(!files.is_counted("account ../é🫖\0") && files.check("account ../é🫖\0", 1, 60).allowed);
+    }
+
     #[test]
     fn security_headers_defaults_and_https_hsts() {
         let sh = SecurityHeaders::default();
@@ -387,5 +447,81 @@ mod tests {
         let mut res_https = Response::text(200, "ok");
         sh.apply(&mut res_https, true);
         assert!(res_https.header("Strict-Transport-Security").is_some());
+    }
+
+    /// "For ever" isn't over at once.
+    #[test]
+    fn a_time_without_an_end() {
+        assert_eq!(in_secs(u64::MAX), i64::MAX as u64);
+        assert!((60..=61).contains(&(in_secs(60) - now_unix())));
+        let temp = crate::temp::Temp::new("lyn_for_ever");
+        for rl in [RateLimiter::new(), RateLimiter::new().with_directory(temp.join("limits")).unwrap()] {
+            assert!(rl.check("a", 1, 0).allowed && rl.check("a", 1, u64::MAX).allowed);
+            let r = rl.check("a", 1, 60);
+            assert!(!r.allowed && r.retry_after > 1 << 60, "{}", r.retry_after);
+        }
+    }
+
+    /// Another site's page reads an answer only when the app names that site.
+    #[test]
+    fn sites_that_may_read_an_answer() {
+        let answer = |cors: &Cors, origin: Option<&str>| {
+            let mut req = Request::new("GET", "/");
+            if let Some(o) = origin {
+                req.set_header("Origin", o);
+            }
+            let mut res = Response::text(200, "ok");
+            cors.apply(&req, &mut res);
+            ["Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Vary"].map(|h| res.header(h).unwrap_or("").to_string())
+        };
+        let cors = |origins: &[&str], signed_in: bool| Cors { allowed_origins: origins.iter().map(|o| o.to_string()).collect(), allow_credentials: signed_in, ..Default::default() };
+        let (none, no, shop) = (["", "", ""], ["", "", "Origin"], "https://shop.example");
+        assert_eq!([answer(&Cors::default(), Some(shop)), answer(&Cors::default(), None)], [none; 2]);
+        // (a cache must not give this answer, which allows nobody, to the shop's page)
+        assert_eq!(answer(&cors(&[shop], false), None), no);
+        for other in ["https://shop.example.evil.example", "http://shop.example", "https://shop.example:444", "null", ""] {
+            assert_eq!(answer(&cors(&[shop], true), Some(other)), no, "{other}");
+        }
+        assert_eq!(answer(&cors(&["https://a.example", shop], true), Some(shop)), [shop, "true", "Origin"]);
+        // (one answer for all, also for a request that names no site: a cache may keep it for everybody)
+        assert_eq!([answer(&cors(&["*"], false), Some(shop)), answer(&cors(&["*"], false), None)], [["*", "", ""]; 2]);
+        assert_eq!(answer(&cors(&["*"], true), Some(shop)), none, "every site, signed in as the visitor: never");
+        // What the app says that its answer depends on stays
+        for (said, all) in [(&["Accept-Language"][..], "Accept-Language, Origin"), (&["Accept, origin"], "Accept, origin"), (&["*"], "*"), (&["Cookie", "Accept , "], "Cookie, Accept, Origin"), (&[""], "Origin")] {
+            let mut res = Response::text(200, "ok");
+            for v in said {
+                res.append_header("Vary", v).unwrap();
+            }
+            cors(&[shop], false).apply(&Request::new("GET", "/"), &mut res);
+            let vary: Vec<&str> = res.headers.iter().filter(|h| h.0 == "Vary").map(|h| h.1.as_str()).collect();
+            assert_eq!(vary, [all], "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_comes_from_the_apps_own_pages() {
+        let ok = |headers: &[(&str, &str)]| {
+            let mut r = Request::new("POST", "/");
+            r.set_header("Host", "app.test:8080");
+            for (k, v) in headers {
+                r.set_header(*k, *v);
+            }
+            verify_same_origin(&r, &["https://admin.example".into()])
+        };
+        for mine in [&[][..], &[("Origin", "http://app.test:8080")], &[("Origin", " HTTP://APP.test:8080 "), ("Sec-Fetch-Site", "same-origin")], &[("Origin", "https://admin.example"), ("Sec-Fetch-Site", "cross-site")]] {
+            assert!(ok(mine), "{mine:?}");
+        }
+        for other in [("Origin", "null"), ("Origin", "http://app.test"), ("Origin", "http://app.test:8080.evil.example"), ("Origin", "app.test:8080"), ("Origin", "https://admin.example.evil.example"), ("Sec-Fetch-Site", " Cross-Site")] {
+            assert!(!ok(&[other]), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn headers_of_the_apps_own() {
+        let sh = SecurityHeaders::default().with_override("x-frame-options", "DENY").with_override("Permissions-Policy", "");
+        let mut res = Response::text(200, "ok");
+        res.set_header("Referrer-Policy", "no-referrer").unwrap();
+        sh.apply(&mut res, false);
+        assert_eq!(["X-Frame-Options", "Permissions-Policy", "Referrer-Policy"].map(|h| res.header(h)), [Some("DENY"), None, Some("no-referrer")]);
     }
 }

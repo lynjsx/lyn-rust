@@ -1,0 +1,2006 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="frame-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lyn Studio — Developer Management UI</title>
+<script>(()=>{try{const t=localStorage.getItem('lyn_studio_theme')||(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark');document.documentElement.dataset.theme=t;}catch{}})();</script>
+<style>
+  :root{--bg:#262626;--panel:#303030;--panel2:#3a3a3a;--code-bg:#1c1c1c;--border:#444444;--border-hover:#5c6385;--th-bg:rgba(255,255,255,.04);--text:#e6e6e6;--muted:#a6a6a6;--group:#8c8c8c;--accent:#8892bf;--accent2:#4f5b93;--accent-text:#c8cff0;--accent-soft:rgba(136,146,191,.2);--accent-border:rgba(136,146,191,.45);--btn-text:#ffffff;--link:#99a7e0;--ok:#34d399;--ok-text:#6ee7b7;--warn:#f59e0b;--warn-text:#fcd34d;--err:#f43f5e;--err-text:#fda4af;--info-text:#93c5fd;--teal-text:#c8cff0;--h1-border:#4f5b93;--tb-bg:#4f5b93;--tb-border:#353d66;--tb-active:#353d66;--tb-text:#eef0fa;--tb-pill-bg:rgba(0,0,0,.22);--tb-pill-border:rgba(255,255,255,.22);--side-bg:#222222;--side-border:#383838;--side-text:#cccccc;--side-muted:#8f8f8f;--side-hover:#2e2e2e;--side-active:#3d4775;--side-active-text:#ffffff;--hl-k:#a5b4fc;--hl-s:#6ee7b7;--hl-v:#7dd3fc;--hl-c:#7c8299;--hl-a:#fcd34d;--hl-n:#fdba74;--hl-f:#67e8f9;--hl-t:#fda4af;--topbar-h:52px;color-scheme:dark}
+  :root[data-theme="light"]{--bg:#f2f2f2;--panel:#ffffff;--panel2:#e6e8f2;--code-bg:#f7f7f7;--border:#cccccc;--border-hover:#8892bf;--th-bg:#eceef6;--text:#333333;--muted:#666666;--group:#999999;--accent:#4f5b93;--accent2:#8892bf;--accent-text:#364070;--accent-soft:rgba(79,91,147,.12);--accent-border:rgba(79,91,147,.35);--btn-text:#ffffff;--link:#336699;--ok:#059669;--ok-text:#047857;--warn:#d97706;--warn-text:#b45309;--err:#cc2244;--err-text:#b91c1c;--info-text:#336699;--teal-text:#4f5b93;--h1-border:#c4c9df;--tb-bg:#8892bf;--tb-border:#4f5b93;--tb-active:#4f5b93;--tb-text:#ffffff;--tb-pill-bg:rgba(53,61,102,.32);--tb-pill-border:rgba(255,255,255,.28);--side-bg:#333333;--side-border:#444444;--side-text:#d4d4d4;--side-muted:#999999;--side-hover:#404040;--side-active:#4f5b93;--side-active-text:#ffffff;--hl-k:#4f5b93;--hl-s:#047857;--hl-v:#0369a1;--hl-c:#6b7280;--hl-a:#b45309;--hl-n:#c2410c;--hl-f:#0f766e;--hl-t:#be123c;color-scheme:light}
+  *{box-sizing:border-box}
+  [hidden]{display:none!important}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Fira Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;overflow-x:hidden}
+  .topbar{position:sticky;top:0;z-index:30;height:var(--topbar-h);background:var(--tb-bg);border-bottom:4px solid var(--tb-border);display:flex;align-items:stretch;justify-content:space-between;gap:8px;padding:0 14px;color:var(--tb-text);box-shadow:0 2px 6px rgba(0,0,0,.18)}
+  .tb-left,.tb-center,.tb-right{display:flex;align-items:center;gap:6px;min-width:0}
+  .tb-center{align-items:stretch;gap:0;overflow-x:auto;scrollbar-width:none}
+  .tb-center::-webkit-scrollbar{display:none}
+  .tb-right{flex-shrink:0}
+  .tb-brand{display:flex;align-items:center;gap:7px;font-weight:700;font-size:15px;white-space:nowrap;padding-right:6px;color:#ffffff;letter-spacing:-.01em}
+  .lyn-mark{display:inline-flex;align-items:center;justify-content:center;padding:2px 12px 4px;border-radius:999px;background:#4f5b93;border:2px solid rgba(255,255,255,.8);color:#ffffff;font:italic 800 20px/1.05 ui-sans-serif,system-ui,sans-serif;letter-spacing:-.02em;text-shadow:0 1px 2px rgba(0,0,0,.35)}
+  .icon-btn{background:var(--tb-pill-bg);border:1px solid var(--tb-pill-border);color:#ffffff;width:28px;height:28px;padding:0;line-height:1;border-radius:3px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0}
+  .icon-btn:hover{background:rgba(0,0,0,.34)}
+  .top-nav{background:none;border:none;color:var(--tb-text);padding:0 11px;border-radius:0;cursor:pointer;font:500 13px/1 "Fira Sans",ui-sans-serif,system-ui;white-space:nowrap;display:inline-flex;align-items:center;opacity:.92;transition:background .12s,opacity .12s}
+  .top-nav:hover{background:rgba(0,0,0,.14);opacity:1;color:#ffffff}
+  .top-nav.active{background:var(--tb-active);color:#ffffff;opacity:1;box-shadow:inset 0 3px 5px rgba(0,0,0,.22)}
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:3px;font-size:12px;line-height:1;background:var(--panel2);border:1px solid var(--border);color:var(--text);white-space:nowrap;cursor:pointer;text-decoration:none}
+  .pill:hover{border-color:var(--border-hover)}
+  .topbar .pill{height:28px;padding:0 9px;line-height:1;background:var(--tb-pill-bg);border-color:var(--tb-pill-border);color:#ffffff;font-family:inherit}
+  .topbar .pill:hover{background:rgba(0,0,0,.34);border-color:rgba(255,255,255,.45)}
+  .topbar #tb-user{max-width:145px;overflow:hidden;text-overflow:ellipsis;display:inline-block;line-height:26px}
+  .pill.imp{background:#883b5d;border-color:rgba(255,255,255,.35);color:#ffffff}
+  .shell{display:flex;flex:1;min-height:calc(100vh - var(--topbar-h));min-width:0}
+  aside.sidebar{width:228px;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-border);padding:14px 10px;display:flex;flex-direction:column;gap:3px;flex-shrink:0;position:sticky;top:var(--topbar-h);height:calc(100vh - var(--topbar-h));overflow-y:auto;transition:width .15s ease,padding .15s ease}
+  body.sidebar-collapsed aside.sidebar{width:0;padding:0;border-right:none;overflow:hidden;visibility:hidden}
+  .side-group{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--side-muted);padding:12px 10px 4px;border-bottom:1px dotted rgba(255,255,255,.12);margin-bottom:4px}
+  .side-group:first-child{padding-top:2px}
+  .nav{background:none;border:none;color:var(--side-text);text-align:left;padding:7px 10px;border-radius:3px;cursor:pointer;font:500 13px/1.3 "Fira Sans",ui-sans-serif,system-ui;display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%}
+  .nav:hover{background:var(--side-hover);color:#ffffff} .nav.active{background:var(--side-active);color:var(--side-active-text)}
+  .nav-count{font:600 11px/1 ui-monospace,monospace;padding:2px 6px;border-radius:3px;background:rgba(255,255,255,.1);color:var(--side-text)}
+  .nav.active .nav-count{background:rgba(255,255,255,.22);color:#ffffff}
+  .side-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--side-border);display:flex;flex-direction:column;gap:6px}
+  main{flex:1;padding:20px 24px;overflow-x:hidden;min-width:0;max-width:100%}
+  h1{margin:0 0 18px;padding-bottom:8px;border-bottom:1px solid var(--h1-border);font-size:20px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px;margin-bottom:20px}
+  .stat{background:var(--panel);border:1px solid var(--border);border-top:3px solid var(--accent);border-radius:3px;padding:14px 16px}
+  .stat .label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  .stat .val{font-size:24px;font-weight:700;margin-top:4px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:3px;margin-bottom:18px;overflow-x:auto}
+  .card-head{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--border);background:var(--th-bg);font-weight:600;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;gap:10px;flex-wrap:wrap}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:9px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:12px;background:var(--th-bg)}
+  tr:last-child td{border-bottom:none}
+  code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  pre{margin:0;padding:14px;background:var(--code-bg);overflow:auto;max-height:320px;border-radius:3px;border:1px solid var(--border)}
+  .badge{display:inline-block;padding:2px 7px;border-radius:3px;font-size:11px;font-weight:600;font-family:ui-monospace,monospace}
+  .b-get{background:rgba(16,185,129,.15);color:var(--ok-text)} .b-post{background:rgba(59,130,246,.16);color:var(--info-text)}
+  .b-err{background:rgba(244,63,94,.18);color:var(--err-text)} .b-warn{background:rgba(245,158,11,.18);color:var(--warn-text)}
+  .b-attr{background:var(--accent-soft);color:var(--teal-text);margin-right:4px}
+  .btn{background:var(--accent);color:var(--btn-text);border:none;padding:7px 13px;border-radius:3px;font:600 12px/1 "Fira Sans",ui-sans-serif,system-ui;cursor:pointer}
+  .btn:hover{filter:brightness(1.08)} .btn.sec{background:var(--panel2);border:1px solid var(--border);color:var(--text)}
+  .btn.danger{background:var(--err);color:#fff}
+  .btn.sm{padding:4px 9px;font-size:11px}
+  .env-val{word-break:break-all} .env-actions{white-space:nowrap;text-align:right;width:1%}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  input,textarea,select{background:var(--code-bg);border:1px solid var(--border);color:var(--text);border-radius:3px;padding:7px 10px;font:13px ui-monospace,monospace}
+  textarea{width:100%;min-height:80px;resize:vertical}
+  .pad{padding:16px} .muted{color:var(--muted)} .hidden{display:none}
+  .md{line-height:1.65;font-size:14px}
+  .md h1{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--h1-border);display:block}
+  .md h2{font-size:16px;margin:18px 0 8px;color:var(--text)}
+  .md h3{font-size:14px;margin:14px 0 6px;color:var(--text)}
+  .md p{margin:0 0 10px}
+  .md ul{margin:0 0 12px;padding-left:20px}
+  .md li{margin:4px 0}
+  .md code{background:var(--code-bg);border:1px solid var(--border);padding:1px 5px;border-radius:3px;font-size:12px}
+  .md pre{margin:10px 0 14px} .md pre code{background:none;border:none;padding:0}
+  .md table{margin:10px 0 14px;border:1px solid var(--border);border-radius:3px;overflow:hidden}
+  .md a{color:var(--link);text-decoration:none;border-bottom:1px solid rgba(51,102,153,.35)} .md a:hover{border-bottom-color:var(--link)}
+  .md blockquote{margin:10px 0;padding:8px 14px;border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 3px 3px 0;color:var(--muted)}
+  .hl-k{color:var(--hl-k);font-weight:600}.hl-s{color:var(--hl-s)}.hl-v{color:var(--hl-v)}.hl-c{color:var(--hl-c);font-style:italic}.hl-a{color:var(--hl-a);font-weight:600}.hl-n{color:var(--hl-n)}.hl-f{color:var(--hl-f)}.hl-t{color:var(--hl-t)}
+  /* Menus: the Sections menu replaces the tabs when the bar is narrow; the ⋯ menu holds the less used actions */
+  .tb-drop{position:relative;display:flex;align-items:center}
+  .tb-menu{position:absolute;top:calc(100% + 8px);right:0;min-width:210px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(0,0,0,.3);padding:5px;z-index:40;display:flex;flex-direction:column;gap:1px}
+  .tb-sections .tb-menu{left:0;right:auto}
+  .menu-item{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;background:none;border:none;color:var(--text);padding:8px 10px;border-radius:3px;font:500 13px/1.2 "Fira Sans",ui-sans-serif,system-ui;text-align:left;text-decoration:none;cursor:pointer;white-space:nowrap}
+  .menu-item:hover,.menu-item:focus-visible{background:var(--accent-soft);outline:none}
+  .menu-item.active{background:var(--side-active);color:var(--side-active-text)}
+  .menu-item .menu-note{color:var(--muted);font-size:12px}
+  .menu-sep{height:1px;background:var(--border);margin:4px 2px}
+  .tb-sections{display:none}
+  #tb-section-btn{max-width:190px;overflow:hidden;text-overflow:ellipsis}
+  /* For screen readers, and the link that Tab shows first */
+  .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+  .skip{position:absolute;left:-9999px;top:8px;z-index:50;background:var(--panel);color:var(--link);padding:8px 14px;border-radius:3px}
+  .skip:focus{left:8px}
+  main:focus,h1:focus,[data-title]:focus{outline:none}
+  @media (max-width: 1040px){.tb-center{display:none}.tb-sections{display:flex}}
+  @media (max-width: 560px){.tb-brand .tb-word{display:none}.topbar #tb-user{max-width:90px}.topbar{padding:0 8px}}
+</style>
+</head>
+<body>
+<a class="skip" href="#studio-main">Skip to the content</a>
+<header class="topbar">
+  <div class="tb-left">
+    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar" aria-label="Sidebar" aria-expanded="true" aria-controls="sidebar">☰</button>
+    <div class="tb-brand"><span class="lyn-mark">lyn</span> <span class="tb-word">Studio</span></div>
+    <div class="tb-drop tb-sections">
+      <button class="pill" id="tb-section-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="tb-section-menu" title="Sections">Overview ▾</button>
+      <div class="tb-menu" id="tb-section-menu" role="menu" hidden></div>
+    </div>
+  </div>
+  <nav class="tb-center" aria-label="Primary sections">
+    <button class="top-nav active" data-tab="overview" aria-current="page">Overview</button>
+    <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
+    <button class="top-nav" data-tab="graph">Components</button>
+    <button class="top-nav" data-tab="auth">Auth &amp; Middleware</button>
+    <button class="top-nav" data-tab="db">Database</button>
+    <button class="top-nav" data-tab="activity">Activity</button>
+    <button class="top-nav" data-tab="ui">UI &amp; Generator</button>
+    <button class="top-nav" data-tab="profiler">Profiler</button>
+    <button class="top-nav" data-tab="diagnostics">Diagnostics</button>
+  </nav>
+  <div class="tb-right">
+    <button class="pill" id="tb-user" onclick="switchTab('auth','impersonation')" title="Account Impersonation">Guest</button>
+    <button class="icon-btn" onclick="loadTab(activeTab, activeSub)" title="Refresh active view" aria-label="Refresh">↻</button>
+    <div class="tb-drop">
+      <button class="icon-btn" id="tb-more-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="tb-more-menu" title="More" aria-label="More">⋯</button>
+      <div class="tb-menu" id="tb-more-menu" role="menu" hidden>
+        <button class="menu-item" role="menuitem" id="tb-db" onclick="switchTab('db','tables')" title="Database status"><span>Database</span><span class="menu-note" id="tb-db-note">—</span></button>
+        <button class="menu-item" role="menuitem" id="toggle-theme" title="Switch theme" aria-label="Switch theme">Light theme</button>
+        <div class="menu-sep"></div>
+        <a class="menu-item" role="menuitem" href="/_lyn/admin" title="Application Admin Console">Admin console <span>↗</span></a>
+        <a class="menu-item" role="menuitem" href="/">Open the app <span>↗</span></a>
+      </div>
+    </div>
+  </div>
+</header>
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="Section menu"></aside>
+  <main id="studio-main" tabindex="-1"></main>
+</div>
+<div id="said" class="sr-only" role="status"></div>
+<script>
+const API = '/_lyn/studio/api/';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Any value as data for a handler, inside an attribute: JSON.parse(this.dataset.x) gives it back with its type, so an
+// id that is text doesn't become a number, nor the other way round
+const jsonAttr = v => esc(JSON.stringify(v ?? null));
+// Only these may become a link or an image: what a component's author writes could be a javascript: address. A web
+// address, or a path of this site. No control character: browsers drop a tab or line break, and /<tab>/other.example is
+// //other.example then
+const webUrl = u => /^https?:\/\/[^\x00-\x1f\x7f]+$/i.test(String(u ?? '')) ? String(u) : '';
+const pathUrl = u => /^\/(?![\/\\])[^\x00-\x1f\x7f]*$/.test(String(u ?? '')) ? String(u) : '';
+
+// The answer's data. Whatever goes wrong is in its `error`: every view and action shows it
+async function api(path, opts = {}) {
+  let data = null;
+  try {
+    const res = await fetch(API + path, {
+      ...opts,
+      headers: { 'X-Lyn-Studio': '1', ...(opts.body ? {'Content-Type':'application/json'} : {}), ...(opts.headers || {}) }
+    });
+    const text = await res.text();
+    try { data = JSON.parse(text); } catch {}
+    if (data === null || typeof data !== 'object') data = { error: `The server answered HTTP ${res.status} without data` };
+    if (!res.ok && !data.error) data.error = `The server answered HTTP ${res.status}`;
+  } catch (e) {
+    data = { error: 'No answer from the server: ' + e.message };
+  }
+  if (path === 'overview' && !data.error) useFramework(data);
+  return data;
+}
+const errorCard = text => `<div class="card" role="alert" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)">${esc(text)}</div></div>`;
+// Says something to a screen reader: what changed somewhere else than where the focus is
+function say(text) {
+  const box = document.getElementById('said');
+  box.textContent = box.textContent === text ? text + '\u00a0' : text; // (the same words again are said again)
+}
+const textOf = html => { const box = document.createElement('div'); box.innerHTML = html; return box.textContent.trim(); };
+const okCard = html => `<div class="card" role="status" style="border-left:3px solid var(--ok)"><div class="pad" style="color:var(--ok-text)">${html}</div></div>`;
+
+// Runs an action and reloads the view, with the outcome above it: `said` is what to say (HTML) when it worked. When the
+// visitor is somewhere else by then, nothing is reloaded: the outcome is above what they open next.
+// A second click while it runs does nothing. With `one`, that goes for this one thing only (its id), and an error says
+// its name: another one can be started meanwhile
+let notice = '';
+const running = new Set();
+const runKey = (path, id) => path + ' ' + JSON.stringify(id);
+async function act(path, body, said, reload, one = null) {
+  const key = one ? runKey(path, one.id) : path;
+  if (running.has(key)) return null;
+  running.add(key);
+  const from = [activeTab, activeSub];
+  try {
+    const res = await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
+    const failed = res.error || (res.ok === false ? 'The server didn\'t do it.' : '');
+    const outcome = failed ? errorCard((one ? one.name + ': ' : '') + failed) : okCard(said(res));
+    notice += outcome;
+    const here = activeTab === from[0] && activeSub === from[1];
+    if (!failed || !here) say(textOf(outcome)); // (an error that is drawn is an alert: it is said anyway)
+    if (one) running.delete(key); // its button can be used again in what is drawn now
+    if (here) await reload();
+    return res;
+  } finally {
+    running.delete(key);
+  }
+}
+// Each drawing of a view that waits for answers takes a number. An answer that comes when another drawing has begun,
+// here or on another tab, isn't drawn over it
+let drawing = 0;
+const beginDrawing = () => { const mine = ++drawing; return () => mine === drawing; };
+const plural = (n, one, many = one + 's') => `${esc(n)} ${Number(n) === 1 ? one : many}`;
+
+let activeTab = 'overview';
+let activeSub = null;
+const cache = {};
+
+// What differs between Lyn ports comes from the API (overview): framework, text (trusted HTML written by the
+// port), and features (the sections this port has; none listed = all)
+let FW = {};
+let TEXT = {};
+let FEATURES = null;
+const T = k => TEXT[k] ?? '';
+const has = f => !FEATURES || FEATURES.includes(f);
+const tabHas = tab => !FEATURES || FEATURES.some(f => f === tab || f.startsWith(tab + '.'));
+// The sections of the tabs that have them, each a feature
+const SECTIONS = {
+  overview: ['summary', 'env', 'cache'],
+  routes: ['pages', 'endpoints', 'rpc', 'services', 'playground'],
+  auth: ['impersonation', 'matrix', 'global', 'builtin'],
+  db: ['tables', 'sql', 'migrations', 'queue'],
+  activity: ['live', 'schedules', 'mail', 'workflows', 'traces'],
+  ui: ['catalog', 'remote', 'crud', 'export', 'install'],
+};
+// One thing of a section, "table:users", belongs to it
+const OPENED = { table: 'tables', mail: 'mail', run: 'workflows', trace: 'traces' };
+const opened = sub => { const at = String(sub || '').indexOf(':'); return at < 0 ? null : { kind: sub.slice(0, at), id: sub.slice(at + 1) }; };
+// The section to show: the one asked for if this port has it, else the first it has
+function section(tab, sub) {
+  const one = opened(sub);
+  const wanted = one ? OPENED[one.kind] : sub;
+  if (SECTIONS[tab].includes(wanted) && has(`${tab}.${wanted}`)) return sub;
+  return SECTIONS[tab].find(s => has(`${tab}.${s}`)) || SECTIONS[tab][0];
+}
+// Every overview answer has them: a server that was restarting, or was changed, is caught up with
+function useFramework(d) {
+  FW = d.framework || {};
+  TEXT = d.text || {};
+  FEATURES = Array.isArray(d.features) ? d.features : null;
+  HL_EXTRA = (FW.keywords || []).filter(k => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).map(k => '|' + k).join('');
+  applyFeatures();
+}
+function applyFeatures() {
+  document.querySelectorAll('.top-nav, #tb-section-menu .menu-item').forEach(b => { b.hidden = !tabHas(b.dataset.tab); });
+  const user = document.getElementById('tb-user');
+  if (user) user.hidden = !has('auth.impersonation');
+  const db = document.getElementById('tb-db');
+  if (db) db.hidden = !tabHas('db');
+}
+
+function switchTab(tab, sub = null) {
+  if (!tabHas(tab)) return;
+  activeTab = tab;
+  activeSub = sub;
+  document.querySelectorAll('.top-nav, #tb-section-menu .menu-item').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+    if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  const current = document.querySelector(`.top-nav[data-tab="${tab}"]`);
+  if (current) document.getElementById('tb-section-btn').textContent = current.textContent + ' ▾';
+  closeMenus();
+  loadTab(tab, sub);
+}
+window.switchTab = switchTab;
+
+document.querySelectorAll('.top-nav').forEach(btn => {
+  btn.onclick = () => switchTab(btn.dataset.tab, null);
+});
+
+// The Sections menu lists the same tabs as the bar, which it stands in for when the bar is too narrow
+const sectionMenu = document.getElementById('tb-section-menu');
+document.querySelectorAll('.top-nav').forEach(btn => {
+  const item = document.createElement('button');
+  item.className = 'menu-item' + (btn.classList.contains('active') ? ' active' : '');
+  item.setAttribute('role', 'menuitem');
+  item.dataset.tab = btn.dataset.tab;
+  item.textContent = btn.textContent;
+  item.onclick = () => switchTab(btn.dataset.tab, null);
+  sectionMenu.appendChild(item);
+});
+
+// Menus open and close by click and keyboard: arrows, Home and End move in one, Escape and leaving it close it. The
+// focus goes back to the button when the item that had it is hidden
+const openerOf = menu => document.querySelector(`[aria-controls="${menu.id}"]`);
+const menuItems = menu => [...menu.querySelectorAll('.menu-item')].filter(item => !item.hidden);
+function closeMenus() {
+  document.querySelectorAll('.tb-menu').forEach(menu => {
+    if (menu.hidden) return;
+    const hadFocus = menu.contains(document.activeElement);
+    menu.hidden = true;
+    openerOf(menu).setAttribute('aria-expanded', 'false');
+    if (hadFocus) openerOf(menu).focus();
+  });
+}
+function openMenu(menu, at) {
+  closeMenus();
+  menu.hidden = false;
+  openerOf(menu).setAttribute('aria-expanded', 'true');
+  const items = menuItems(menu);
+  const item = at === 'last' ? items[items.length - 1] : (items.find(i => i.classList.contains('active')) || items[0]);
+  if (item) item.focus();
+}
+document.querySelectorAll('.tb-menu').forEach(menu => {
+  const opener = openerOf(menu);
+  menu.querySelectorAll('.menu-item').forEach(item => item.setAttribute('tabindex', '-1'));
+  opener.onclick = (ev) => {
+    ev.stopPropagation();
+    if (menu.hidden) openMenu(menu); else closeMenus();
+  };
+  opener.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    ev.preventDefault();
+    openMenu(menu, ev.key === 'ArrowUp' ? 'last' : 'first');
+  });
+  menu.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Tab') closeMenus(); // and Tab goes on from the button
+    const items = menuItems(menu);
+    const at = items.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[ev.key];
+    if (to === undefined || !items.length) return;
+    ev.preventDefault();
+    items[(to + items.length) % items.length].focus();
+  });
+  menu.addEventListener('focusout', (ev) => {
+    if (ev.relatedTarget && ev.relatedTarget !== opener && !menu.contains(ev.relatedTarget)) closeMenus();
+  });
+});
+document.addEventListener('click', (ev) => { if (!ev.target.closest('.tb-menu')) closeMenus(); });
+document.addEventListener('keydown', (ev) => {
+  const open = ev.key === 'Escape' && document.querySelector('.tb-menu:not([hidden])');
+  if (!open) return;
+  closeMenus();
+  openerOf(open).focus();
+});
+window.addEventListener('resize', closeMenus);
+
+document.getElementById('toggle-sidebar').onclick = () => {
+  const collapsed = document.body.classList.toggle('sidebar-collapsed');
+  document.getElementById('toggle-sidebar').setAttribute('aria-expanded', String(!collapsed));
+  document.getElementById('sidebar').inert = collapsed; // what can't be seen can't be reached with Tab either
+};
+
+function syncThemeBtn() {
+  const isLight = document.documentElement.dataset.theme === 'light';
+  const btn = document.getElementById('toggle-theme');
+  if (!btn) return;
+  btn.textContent = isLight ? '☾  Dark theme' : '☀  Light theme';
+  btn.title = isLight ? 'Switch to dark theme' : 'Switch to light theme';
+  btn.setAttribute('aria-label', btn.title);
+}
+document.getElementById('toggle-theme').onclick = () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('lyn_studio_theme', next); } catch {}
+  syncThemeBtn();
+  closeMenus();
+};
+syncThemeBtn();
+
+// Draws a box anew. The button or field in it that has the keyboard's focus has it again when it is still there: after
+// Refresh or Send, Tab doesn't start over at the top of the page. When it is gone, the heading has it
+const sameControl = el => el.id || el.hasAttribute('onclick') ? [el.tagName, el.id, el.getAttribute('onclick'), JSON.stringify({ ...el.dataset })].join('\n') : null;
+function redraw(box, html) {
+  const had = box !== document.activeElement && box.contains(document.activeElement) ? sameControl(document.activeElement) : null;
+  const lost = box !== document.activeElement && box.contains(document.activeElement);
+  box.innerHTML = html;
+  keepFeatures(box);
+  box.querySelectorAll('.nav.active').forEach(el => el.setAttribute('aria-current', 'page'));
+  box.querySelectorAll('th').forEach(el => { if (!el.textContent.trim()) el.setAttribute('aria-label', 'Actions'); });
+  const heading = box.querySelector('h1');
+  if (heading) heading.setAttribute('tabindex', '-1');
+  if (!lost) return;
+  const again = had && [...box.querySelectorAll('button, input, select, textarea')].find(el => !el.disabled && sameControl(el) === had);
+  const next = again || heading || box.querySelector('.nav.active');
+  if (next) next.focus({ preventScroll: true });
+}
+const setSidebar = html => redraw(document.getElementById('sidebar'), html);
+function setMain(html) {
+  const above = notice;
+  notice = '';
+  const main = document.getElementById('studio-main');
+  const title = () => main.querySelector('h1')?.childNodes[0]?.textContent.trim() || '';
+  const before = title();
+  redraw(main, above + html);
+  if (!above && title() !== before) say(title());
+}
+// What belongs to a section this port doesn't have goes
+function keepFeatures(box) {
+  box.querySelectorAll('[data-f]').forEach(el => { if (!has(el.dataset.f)) el.remove(); });
+}
+const fmtTs = ts => ts ? new Date(ts * 1000).toLocaleString() : '—';
+// [name, value] pairs as a table of two columns; a name may be there twice
+const pairTable = pairs => '<table><tbody>' + pairs.map(([k, v]) => `<tr><td style="width:200px"><code>${esc(k)}</code></td><td><code>${esc(typeof v === 'object' && v !== null ? JSON.stringify(v) : v)}</code></td></tr>`).join('') + '</tbody></table>';
+const kvTable = obj => {
+  const entries = Object.entries(obj || {});
+  return entries.length ? pairTable(entries) : '<div class="pad muted">None</div>';
+};
+// A view whose data didn't come: says why, and offers to try again
+function setFailed(title, error) {
+  setMain(`<h1>${esc(title)} <button class="btn sec" onclick="loadTab(activeTab, activeSub)">Try again</button></h1>${errorCard(error)}`);
+}
+
+async function refreshChrome() {
+  const [ov, imp] = await Promise.all([api('overview'), has('auth.impersonation') ? api('impersonation') : { error: 'not here' }]);
+  if (!ov.error) document.getElementById('tb-db-note').textContent = ov.dbConnected ? `${ov.dbDriver} · ${ov.tablesCount} table${Number(ov.tablesCount) === 1 ? '' : 's'}` : 'none';
+  if (imp.error) return; // the view says it
+  const userEl = document.getElementById('tb-user');
+  const u = imp.currentUser;
+  const name = u ? u.name || u.fullName || u.email || ('#' + u.id) : 'Guest';
+  userEl.classList.toggle('imp', !!(imp.isImpersonating && u));
+  userEl.textContent = imp.isImpersonating && u ? 'Impersonating: ' + name : name;
+}
+
+async function loadTab(tab, sub = null) {
+  if (!FW.name) await api('overview'); // the first one failed
+  if (!tabHas(tab)) return;
+  beginDrawing(); // what the tab before still waits for isn't drawn any more
+  if (tab === 'overview') return renderOverview(sub || 'summary');
+  if (tab === 'routes') return renderRoutes(sub || 'pages');
+  if (tab === 'graph') return renderGraph();
+  if (tab === 'auth') return renderAuth(sub || 'impersonation');
+  if (tab === 'db') return renderDb(sub || 'tables', dbPage);
+  if (tab === 'activity') return renderActivity(sub || 'live');
+  if (tab === 'ui') return renderUi(sub || 'catalog');
+  if (tab === 'profiler') return renderProfiler(sub || 'all');
+  if (tab === 'diagnostics') return renderDiagnostics(sub || 'problems');
+}
+
+// --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
+async function renderGraph() {
+  setSidebar(`<div class="side-group">Components</div><div class="pad muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>`);
+  setMain('<h1>Component graph <button class="btn sec" onclick="renderGraph()">Refresh</button></h1><div id="lyn-graph"><p class="muted">Reading the project…</p></div>');
+  const current = beginDrawing();
+  const data = await api('graph');
+  if (!current()) return;
+  const box = document.getElementById('lyn-graph');
+  if (!box) return;
+  if (data.error) { redraw(box, errorCard(data.error)); return; }
+  LynGraph.mount(box, data);
+}
+
+// --- .env values: a secret arrives with its middle hidden; its full value is fetched only for Unmask or Copy ---
+let envShown = [];
+function envRowsFrom(env) {
+  envShown = Array.isArray(env)
+    ? env.map(e => ({ key: e.key, value: e.value, masked: !!e.masked, full: e.masked ? null : e.value, open: false }))
+    : Object.entries(env || {}).map(([key, value]) => ({ key, value, masked: false, full: value, open: false }));
+  return envShown;
+}
+async function envFull(e) {
+  if (e.full !== null) return e.full;
+  const res = await api('env/reveal', { method: 'POST', body: JSON.stringify({ key: e.key }) });
+  if (typeof res.value !== 'string') throw new Error(res.error || 'Could not read the value');
+  e.full = res.value;
+  return e.full;
+}
+window.toggleEnv = async (i) => {
+  const e = envShown[i];
+  const val = document.getElementById('env-val-' + i);
+  const eye = document.getElementById('env-eye-' + i);
+  if (!e || !val || !eye) return;
+  try {
+    e.open = !e.open;
+    val.textContent = e.open ? await envFull(e) : e.value;
+    eye.textContent = e.open ? 'Mask' : 'Unmask';
+  } catch (err) {
+    e.open = false;
+    eye.textContent = 'Unmask';
+    val.textContent = e.value + ' (' + err.message + ')';
+  }
+};
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  return ok ? Promise.resolve() : Promise.reject(new Error('Copy is blocked by the browser'));
+}
+window.copyEnv = async (i) => {
+  const e = envShown[i];
+  const btn = document.getElementById('env-copy-' + i);
+  if (!e || !btn) return;
+  try {
+    await copyText(await envFull(e));
+    btn.textContent = 'Copied';
+  } catch (err) {
+    btn.textContent = 'Copy failed';
+    btn.title = err.message;
+  }
+  say(btn.textContent);
+  setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+};
+
+// --- 1. OVERVIEW ---
+async function renderOverview(sub) {
+  const current = beginDrawing();
+  const d = await api('overview');
+  if (!current()) return;
+  sub = activeSub = section('overview', sub);
+  if (d.error) return setFailed('Overview', d.error);
+  const envList = envRowsFrom(d.env);
+  setSidebar(`
+    <div class="side-group">Overview</div>
+    <button class="nav ${sub === 'summary' ? 'active' : ''}" data-f="overview.summary" onclick="renderOverview('summary')"><span>Health &amp; Summary</span></button>
+    <button class="nav ${sub === 'env' ? 'active' : ''}" data-f="overview.env" onclick="renderOverview('env')"><span>Environment (.env)</span><span class="nav-count">${envList.length}</span></button>
+    <button class="nav ${sub === 'cache' ? 'active' : ''}" data-f="overview.cache" onclick="renderOverview('cache')"><span>Cache</span></button>
+    <div class="side-group">Quick Jump</div>
+    <button class="nav" data-f="routes.pages" onclick="switchTab('routes','pages')"><span>Pages</span><span class="nav-count">${esc(d.pagesCount)}</span></button>
+    <button class="nav" data-f="routes.endpoints" onclick="switchTab('routes','endpoints')"><span>JSON Endpoints</span><span class="nav-count">${esc(d.endpointsCount)}</span></button>
+    <button class="nav" data-f="routes.rpc" onclick="switchTab('routes','rpc')"><span>Server Functions</span><span class="nav-count">${esc(d.serverFunctionsCount)}</span></button>
+    <button class="nav" data-f="db.tables" onclick="switchTab('db','tables')"><span>DB Tables</span><span class="nav-count">${d.dbConnected ? esc(d.tablesCount) : '—'}</span></button>
+  `);
+
+  if (sub === 'env') {
+    const envRows = envList.map((e, i) => `<tr>
+        <td><code>${esc(e.key)}</code></td>
+        <td><code id="env-val-${i}" class="env-val">${esc(e.value)}</code></td>
+        <td class="env-actions">
+          ${e.masked ? `<button class="btn sec sm" id="env-eye-${i}" onclick="toggleEnv(${i})">Unmask</button>` : ''}
+          <button class="btn sec sm" id="env-copy-${i}" onclick="copyEnv(${i})">Copy</button>
+        </td></tr>`).join('')
+      || `<tr><td colspan="3" class="muted">${T('envEmpty')}</td></tr>`;
+    setMain(`
+      <h1>Environment (.env — the middle of secrets is hidden) <button class="btn sec" onclick="renderOverview('env')">Refresh</button></h1>
+      <div class="card"><table><thead><tr><th>Key</th><th>Value</th><th></th></tr></thead><tbody>${envRows}</tbody></table></div>
+    `);
+    return;
+  }
+
+  if (sub === 'cache') {
+    const c = await api('cache');
+    if (!current()) return;
+    if (c.error && !c.store) return setFailed('Cache', c.error);
+    const left = e => e.expiresAt === null ? 'until forgotten' : Math.max(0, e.expiresAt - c.now) + ' s';
+    const rows = (c.entries || []).map(e => `<tr><td><code>${esc(e.key)}</code></td><td>${esc(e.bytes)} B</td><td>${esc(left(e))}</td><td style="text-align:right"><button class="btn sec" data-k="${jsonAttr(e.key)}" onclick="cacheForget(JSON.parse(this.dataset.k))">Forget</button></td></tr>`).join('')
+      || `<tr><td colspan="4" class="muted">${c.error ? esc(c.error) : (c.listed ? T('cacheEmpty') : 'This store can\'t list its keys.')}</td></tr>`;
+    setMain(`
+      <h1>Cache (${esc(c.store)}) <div class="row"><button class="btn sec" onclick="cacheFlush()">Flush</button><button class="btn sec" onclick="renderOverview('cache')">Refresh</button></div></h1>
+      <div class="card"><div style="overflow:auto"><table><thead><tr><th>Key</th><th>Size</th><th>Time left</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`);
+    return;
+  }
+
+  const lc = d.lastCompile;
+  const compileVal = lc ? `${lc.durationMs} ms` : `${d.refreshMs ?? 0} ms`;
+  const compileNote = lc ? `${lc.compiledFiles} file${lc.compiledFiles === 1 ? '' : 's'} at ${lc.time}` : 'cache check';
+
+  setMain(`
+    <h1>Overview <button class="btn sec" onclick="renderOverview('summary')">Refresh</button></h1>
+    <div class="grid">
+      <div class="stat"><div class="label">Components</div><div class="val">${esc(d.componentsCount ?? 0)}</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(d.interactiveComponentsCount ?? 0)} interactive · ${esc(d.staticComponentsCount ?? 0)} static</div></div>
+      <div class="stat"><div class="label">Last Compile</div><div class="val">${esc(compileVal)}</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(compileNote)}</div></div>
+      <div class="stat"><div class="label">Pages</div><div class="val">${esc(d.pagesCount)}</div></div>
+      <div class="stat"><div class="label">JSON Endpoints</div><div class="val">${esc(d.endpointsCount)}</div></div>
+      <div class="stat"><div class="label">Server Functions</div><div class="val">${esc(d.serverFunctionsCount)}</div></div>
+      <div class="stat"><div class="label">DB Tables</div><div class="val">${d.dbConnected ? esc(d.tablesCount) : '—'}</div></div>
+      <div class="stat"><div class="label">${esc(FW.runtime)} Version</div><div class="val">${esc(FW.runtimeVersion)}</div></div>
+      <div class="stat"><div class="label">Recent Errors</div><div class="val" style="color:${d.recentErrors ? 'var(--err)' : 'var(--ok)'}">${esc(d.recentErrors)}</div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><span>Project Info</span><span>Navigation: ${esc(d.navigation)}</span></div>
+      <table><tbody>
+        <tr><td class="muted" style="width:180px">Root</td><td><code>${esc(d.root)}</code></td></tr>
+        <tr><td class="muted">Source Files</td><td>${esc(d.filesCount ?? 0)} <code>${esc(FW.fileExt)}</code> files</td></tr>
+        <tr><td class="muted">Last Compile Run</td><td><code>${esc(compileVal)}</code> (${esc(compileNote)}, check: ${esc(d.refreshMs ?? 0)} ms)</td></tr>
+        <tr><td class="muted">Database</td><td><code>${d.dbConnected ? esc(`${d.dbDriver} (${d.tablesCount} tables)`) : 'Not connected'}</code></td></tr>
+        <tr><td class="muted">Recorded Requests</td><td>${esc(d.recentRequests)}</td></tr>
+      </tbody></table>
+    </div>`);
+}
+
+window.cacheForget = key => act('cache/forget', { key }, () => `Forgot <code>${esc(key)}</code>.`, () => renderOverview('cache'));
+window.cacheFlush = () => act('cache/flush', null, () => 'The cache is empty.', () => renderOverview('cache'));
+
+// --- 2. ROUTES & RPC ---
+async function renderRoutes(sub) {
+  sub = activeSub = section('routes', sub);
+  const current = beginDrawing();
+  const [d, svc] = await Promise.all([api('routes'), api('services')]);
+  if (!current()) return;
+  if (d.error || (sub === 'services' && svc.error)) return setFailed('Routes & RPC', d.error || svc.error);
+  cache.routes = d;
+  setSidebar(`
+    <div class="side-group">Routes &amp; RPC</div>
+    <button class="nav ${sub === 'pages' ? 'active' : ''}" data-f="routes.pages" onclick="renderRoutes('pages')"><span>Pages</span><span class="nav-count">${d.pages.length}</span></button>
+    <button class="nav ${sub === 'endpoints' ? 'active' : ''}" data-f="routes.endpoints" onclick="renderRoutes('endpoints')"><span>JSON Endpoints</span><span class="nav-count">${d.endpoints.length}</span></button>
+    <button class="nav ${sub === 'rpc' ? 'active' : ''}" data-f="routes.rpc" onclick="renderRoutes('rpc')"><span>Server Functions</span><span class="nav-count">${d.serverFunctions.length}</span></button>
+    <button class="nav ${sub === 'services' ? 'active' : ''}" data-f="routes.services" onclick="renderRoutes('services')"><span>Microservices</span><span class="nav-count">${(svc.services || []).length}</span></button>
+    <div class="side-group">Tools</div>
+    <button class="nav ${sub === 'playground' ? 'active' : ''}" data-f="routes.playground" onclick="renderRoutes('playground')"><span>RPC Playground</span></button>
+  `);
+
+  const attrs = list => (list || []).map(a => `<span class="badge b-attr">${esc(a)}</span>`).join('');
+
+  if (sub === 'services') {
+    const sRows = (svc.services || []).map(s => `<tr>
+      <td><strong>${esc(s.name)}</strong></td>
+      <td><code>${esc(s.url)}</code></td>
+      <td>${(s.prefixes || []).map(p => `<span class="badge b-attr">${esc(p)}</span>`).join('') || '<span class="muted">manual</span>'}</td>
+      <td>${esc(s.timeoutSeconds)}s · ${plural(s.retries, 'retry', 'retries')}</td>
+      <td>${s.signed ? '<span class="badge b-get">HMAC Signed</span>' : '<span class="badge b-warn">Unsigned</span>'}</td>
+    </tr>`).join('') || `<tr><td colspan="5" class="muted">${T('servicesEmpty')}</td></tr>`;
+    setMain(`
+      <h1>Microservices Mesh <span class="badge b-post">self: ${esc(svc.self || 'app')}</span></h1>
+      <div class="card"><table><thead><tr><th>Service</th><th>RPC URL</th><th>Prefixes</th><th>Policy</th><th>Auth</th></tr></thead><tbody>${sRows}</tbody></table></div>`);
+    return;
+  }
+
+  if (sub === 'playground') {
+    const prefill = cache.rpcTarget || '';
+    setMain(`
+      <h1>RPC Playground (POST /_lyn/rpc)</h1>
+      <div class="card"><div class="pad">
+        <div class="row" style="margin-bottom:10px">
+          <input id="rpc-fn" aria-label="Server function" value="${esc(prefill)}" placeholder="${esc(T('rpcPlaceholder'))}" style="flex:1">
+          <button class="btn" onclick="runRpc()">Invoke</button>
+        </div>
+        <textarea id="rpc-args" aria-label="Arguments (JSON)" placeholder='JSON args array or object, e.g. ["hello"]'>[]</textarea>
+        <pre id="rpc-out" style="margin-top:10px" class="muted">Response will appear here...</pre>
+      </div></div>`);
+    return;
+  }
+
+  if (sub === 'endpoints') {
+    const rows = d.endpoints.map(e => `<tr><td><span class="badge b-post">${esc(e.method)}</span></td><td><code>${esc(e.path)}</code></td><td><code>${esc(e.function)}</code></td><td>${attrs(e.attributes)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No JSON endpoints</td></tr>';
+    setMain(`<h1>JSON Endpoints (${d.endpoints.length}) <button class="btn sec" onclick="renderRoutes('endpoints')">Refresh</button></h1>
+      <div class="card"><table><thead><tr><th>Method</th><th>Path</th><th>Function</th><th>Attributes</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    return;
+  }
+
+  if (sub === 'rpc') {
+    const rows = d.serverFunctions.map(f => `<tr><td><code>${esc(f.signature ?? (f.function + '(' + f.params.map(p => p.type + ' ' + p.name).join(', ') + ')'))}</code></td><td>${attrs(f.attributes)}</td><td style="text-align:right"><button class="btn sec" data-f="routes.playground" data-fn="${esc(f.function)}" onclick="fillRpc(this.dataset.fn)">Test</button></td></tr>`).join('') || '<tr><td colspan="3" class="muted">No server functions</td></tr>';
+    setMain(`<h1>Server Functions (${d.serverFunctions.length}) <button class="btn sec" onclick="renderRoutes('rpc')">Refresh</button></h1>
+      <div class="card"><table><thead><tr><th>Signature</th><th>Attributes</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    return;
+  }
+
+  const rows = d.pages.map(p => `<tr><td><span class="badge b-get">GET</span></td><td>${pathUrl(p.path) ? `<a href="${esc(pathUrl(p.path))}" style="color:var(--link)">${esc(p.path)}</a>` : esc(p.path)}</td><td><code>${esc(p.component)}</code></td><td>${attrs(p.attributes)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No pages</td></tr>';
+  setMain(`<h1>Pages (${d.pages.length}) <button class="btn sec" onclick="renderRoutes('pages')">Refresh</button></h1>
+    <div class="card"><table><thead><tr><th>Method</th><th>Path</th><th>Component</th><th>Attributes</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+
+window.fillRpc = fn => { cache.rpcTarget = fn; renderRoutes('playground'); };
+window.runRpc = async () => {
+  const fn = document.getElementById('rpc-fn').value.trim();
+  const out = document.getElementById('rpc-out');
+  try {
+    const args = JSON.parse(document.getElementById('rpc-args').value || '[]');
+    const t0 = performance.now();
+    const res = await fetch('/_lyn/rpc', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'X-Lyn-Rpc':'1'},
+      body: JSON.stringify({fn, args})
+    });
+    const body = await res.json();
+    out.textContent = `HTTP ${res.status} (${(performance.now() - t0).toFixed(1)} ms)\n` + JSON.stringify(body, null, 2);
+  } catch (e) { out.textContent = 'Error: ' + e.message; }
+  say(out.textContent.split('\n')[0]);
+};
+
+// --- 3. AUTH & MIDDLEWARE ---
+let mwFilter = 'all';
+let mwDataCache = null;
+
+async function renderAuth(sub) {
+  sub = activeSub = section('auth', sub);
+  const current = beginDrawing();
+  const [imp, mw] = await Promise.all([api('impersonation'), api('middlewares')]);
+  if (!current()) return;
+  const wrong = sub === 'impersonation' ? imp.error : mw.error;
+  if (wrong) return setFailed('Auth & Middleware', wrong);
+  mwDataCache = mw;
+
+  setSidebar(`
+    <div class="side-group">Auth &amp; Identity</div>
+    <button class="nav ${sub === 'impersonation' ? 'active' : ''}" data-f="auth.impersonation" onclick="renderAuth('impersonation')"><span>Account Impersonation</span><span class="nav-count">${(imp.accounts || []).length}</span></button>
+    <div class="side-group">Middleware</div>
+    <button class="nav ${sub === 'matrix' ? 'active' : ''}" data-f="auth.matrix" onclick="renderAuth('matrix')"><span>Route Matrix</span><span class="nav-count">${(mw.routes || []).length}</span></button>
+    <button class="nav ${sub === 'global' ? 'active' : ''}" data-f="auth.global" onclick="renderAuth('global')"><span>Global Stack</span><span class="nav-count">${(mw.global || []).length}</span></button>
+    <button class="nav ${sub === 'builtin' ? 'active' : ''}" data-f="auth.builtin" onclick="renderAuth('builtin')"><span>Built-in Guards</span><span class="nav-count">${(mw.builtin || []).length}</span></button>
+  `);
+
+  if (sub === 'global') {
+    const rows = (mw.global || []).map((g, i) => `<tr><td>${i + 1}</td><td><code>${esc(g)}</code></td><td><span class="badge b-get">Active</span></td></tr>`).join('')
+      || `<tr><td colspan="3" class="muted">${T('middlewareEmpty')}</td></tr>`;
+    setMain(`<h1>Global HTTP Middleware Stack (${(mw.global || []).length})</h1>
+      <div class="card"><table><thead><tr><th>#</th><th>Middleware</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    return;
+  }
+
+  if (sub === 'builtin') {
+    const rows = (mw.builtin || []).map(b => `<tr><td><code>${esc(b.name)}</code></td><td><code>${esc(b.usage)}</code></td><td class="muted">${esc(b.description)}</td></tr>`).join('');
+    setMain(`<h1>Built-in Middlewares &amp; Guards</h1>
+      <div class="card"><table><thead><tr><th>Name</th><th>Usage</th><th>Purpose</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    return;
+  }
+
+  if (sub === 'matrix') {
+    setMain(`
+      <h1>Route &amp; RPC Middleware Matrix (${(mw.routes || []).length})
+        <div class="row">
+          ${[['all', 'All'], ['protected', 'Protected'], ['public', 'Public'], ['page', 'Pages'], ['endpoint', 'Endpoints'], ['rpc', 'RPC']].map(([f, label]) => `<button class="btn sec" data-mw="${f}" onclick="setMwFilter(this.dataset.mw)">${label}</button>`).join('')}
+        </div>
+      </h1>
+      <div class="card"><table><thead><tr><th>Kind</th><th>Route / Function</th><th>Middlewares &amp; Attributes</th><th>Access</th></tr></thead><tbody id="mw-matrix-body"></tbody></table></div>`);
+    renderMwMatrix();
+    return;
+  }
+
+  const user = imp.currentUser;
+  const userLabel = user
+    ? `${esc(user.name || user.fullName || user.email || ('User #' + (user.id ?? '?')))} ${user.email ? `(${esc(user.email)})` : ''}`
+    : 'Guest (not signed in)';
+  const statusBadge = imp.isImpersonating
+    ? '<span class="badge b-warn">IMPERSONATING</span>'
+    : (user ? '<span class="badge b-get">SIGNED IN</span>' : '<span class="badge" style="background:var(--panel2);color:var(--muted)">GUEST</span>');
+
+  const accRows = (imp.accounts || []).map(a => {
+    const id = a.id ?? '';
+    const email = a.email ?? '';
+    const name = a.name || a.fullName || email || ('#' + id);
+    const role = a.role || a.roleLabel || a.status || '—';
+    const isCurrent = user && ((id !== '' && String(user.id) === String(id)) || (email !== '' && user.email === email));
+    return `<tr>
+      <td><code>${esc(id)}</code></td>
+      <td><strong>${esc(name)}</strong>${email ? `<div class="muted" style="font-size:12px">${esc(email)}</div>` : ''}</td>
+      <td><span class="badge b-attr">${esc(role)}</span></td>
+      <td style="text-align:right">${isCurrent
+        ? '<span class="badge b-get">Active</span>'
+        : `<button class="btn sec" data-id="${jsonAttr(a.id)}" data-email="${esc(email)}" onclick="impersonateAccount(JSON.parse(this.dataset.id), this.dataset.email)">Impersonate</button>`}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="4" class="muted">${T('accountsEmpty')}</td></tr>`;
+
+  setMain(`
+    <h1>Account Impersonation (Dev Only) <div class="row">${statusBadge}${imp.isImpersonating || user ? '<button class="btn danger" onclick="stopImpersonating()">Stop Impersonating / Sign Out</button>' : ''}</div></h1>
+    <div class="card">
+      <div class="pad" style="border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div>Active session: <strong>${userLabel}</strong></div>
+        <div class="row">
+          <input id="imp-id" aria-label="User ID or email" placeholder="User ID or email..." style="width:200px">
+          <button class="btn" onclick="impersonateManual()">Impersonate</button>
+        </div>
+      </div>
+      <table><thead><tr><th>ID</th><th>Account</th><th>Role</th><th></th></tr></thead><tbody>${accRows}</tbody></table>
+    </div>`);
+}
+
+function renderMwMatrix() {
+  const body = document.getElementById('mw-matrix-body');
+  if (!body || !mwDataCache) return;
+  const rows = (mwDataCache.routes || []).filter(r => {
+    if (mwFilter === 'protected') return r.protected;
+    if (mwFilter === 'public') return !r.protected;
+    if (mwFilter === 'page' || mwFilter === 'endpoint' || mwFilter === 'rpc') return r.kind === mwFilter;
+    return true;
+  });
+  document.querySelectorAll('[data-mw]').forEach(b => {
+    b.classList.toggle('sec', b.dataset.mw !== mwFilter);
+    b.setAttribute('aria-pressed', String(b.dataset.mw === mwFilter));
+  });
+  body.innerHTML = rows.map(r => {
+    const attrs = (r.middlewares || []).map(a => `<span class="badge b-attr">${esc(a)}</span>`).join('') || '<span class="muted">none</span>';
+    const access = r.protected ? '<span class="badge b-get">Protected</span>' : '<span class="badge b-warn">Public</span>';
+    return `<tr>
+      <td><span class="badge ${r.kind === 'page' ? 'b-get' : 'b-post'}">${esc(r.method)}</span></td>
+      <td><code>${esc(r.target)}</code><div class="muted" style="font-size:11px">${esc(r.symbol)}</div></td>
+      <td>${attrs}</td>
+      <td>${access}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="muted">No matching routes.</td></tr>';
+}
+
+window.setMwFilter = f => { mwFilter = f; renderMwMatrix(); say(document.getElementById('mw-matrix-body').children.length + ' shown'); };
+const impersonate = who => act('impersonation/start', who, () => 'You are now signed in as that account.', () => renderAuth('impersonation')).then(refreshChrome);
+window.impersonateAccount = (id, email) => impersonate({ id, email });
+window.impersonateManual = () => {
+  const v = document.getElementById('imp-id').value.trim();
+  if (v) return impersonate(v.includes('@') ? { email: v } : { id: v });
+};
+window.stopImpersonating = () => act('impersonation/stop', null, () => 'Stopped.', () => renderAuth('impersonation')).then(refreshChrome);
+
+// --- 4. DATABASE & MIGRATIONS (Sidebar lists every table directly!) ---
+let dbPage = 1; // of the table that is open
+// The connections of an app that has several. A view keeps the one it was drawn for (viewConnection), so its buttons
+// never do on another what was meant for it. With one connection nothing is said about it, here or to the server
+let dbConnections = [];
+let dbConnection = null;
+let dbDefault = null;
+let dbTyped = null; // SQL that was typed when another connection was chosen
+let dbChoice = 0;
+const several = () => dbConnections.length > 1;
+const viewConnection = () => document.getElementById('studio-main').dataset.connection ?? null;
+const otherThanDefault = name => several() && name !== dbDefault;
+const onConnection = name => several() ? ' on ' + esc(name) : '';
+const withConnection = (body, name) => several() ? { ...body, connection: name } : body;
+
+// The select has a box of its own: drawn once, before anything is asked of the connection, so one that hangs can be left
+function dbSidebar(html) {
+  const list = JSON.stringify(dbConnections);
+  let box = document.getElementById('db-connections');
+  const drawn = box ? box.dataset.list === list : !several() && document.getElementById('db-nav');
+  if (!drawn) {
+    setSidebar(several() ? `<div id="db-connections" data-list="${esc(list)}">
+      <div class="side-group"><label for="db-connection">Connection</label></div>
+      <div style="padding:4px 10px 8px"><select id="db-connection" style="width:100%" onchange="chooseConnection(this.selectedIndex)">${dbConnections.map(c => `<option>${esc(c.name)}${c.driver ? ` (${esc(c.driver)})` : ''}</option>`).join('')}</select></div>
+    </div><div id="db-nav"></div>` : '<div id="db-nav"></div>');
+  }
+  box = document.getElementById('db-connections');
+  if (box) box.hidden = activeSub === 'queue'; // the jobs are the default connection's, whichever is chosen
+  const select = document.getElementById('db-connection');
+  if (select) select.selectedIndex = dbConnections.findIndex(c => c.name === dbConnection);
+  const nav = document.getElementById('db-nav');
+  redraw(nav, html);
+}
+window.chooseConnection = at => {
+  const input = document.getElementById('sql-input');
+  if (input) dbTyped = input.value;
+  dbConnection = dbConnections[at].name;
+  beginDrawing(); // what the one before still answers isn't drawn
+  const sub = opened(activeSub) ? 'tables' : activeSub;
+  activeSub = sub;
+  dbSidebar('');
+  setMain(`<h1>Database &amp; Migrations</h1><p class="muted">Opening ${esc(dbConnection)}…</p>`);
+  // The arrow keys go through all of them: only the one they stop at is opened
+  clearTimeout(dbChoice);
+  dbChoice = setTimeout(() => { if (activeTab === 'db') renderDb(sub); }, 300);
+};
+// On another connection than the default a button asks once more, in its place. (Not at the second click of a double one)
+window.askAgain = (btn, question, go) => {
+  if (!otherThanDefault(viewConnection())) return go();
+  if (btn.dataset.asked) return Date.now() - Number(btn.dataset.asked) < 500 ? undefined : go();
+  const label = btn.textContent;
+  btn.dataset.asked = String(Date.now());
+  btn.textContent = question;
+  say(question + ' Press the button again.');
+  setTimeout(() => { delete btn.dataset.asked; btn.textContent = label; }, 5000);
+};
+
+const keyMark = column => column.pk ? ' <span class="badge b-attr" title="Primary key" style="padding:0 4px;font-size:10px">PK</span>' : '';
+async function renderDb(sub, page = 1) {
+  sub = activeSub = section('db', sub);
+  dbPage = page;
+  clearTimeout(dbChoice);
+  const current = beginDrawing();
+  if (has('db.connections')) {
+    const c = await api('db/connections');
+    if (!current()) return;
+    if (c.error) return setFailed('Database & Migrations', c.error);
+    dbConnections = c.connections || [];
+    dbDefault = c.default ?? null;
+    if (!dbConnections.some(x => x.name === dbConnection)) dbConnection = dbDefault ?? (dbConnections[0] || {}).name ?? null;
+    const box = document.getElementById('db-connections');
+    if (box) box.hidden = sub === 'queue';
+    else if (several()) dbSidebar('');
+  } else {
+    dbConnections = [];
+  }
+  const name = dbConnection;
+  const on = several() ? 'connection=' + encodeURIComponent(name) : '';
+  // Only what this port has: the rest would be an error
+  const [t, m, q] = await Promise.all([
+    has('db.tables') ? api('db/tables' + (on && '?' + on)) : { connected: true, tables: [] },
+    has('db.migrations') ? api('migrations' + (on && '?' + on)) : {},
+    has('db.queue') ? api('queue') : {},
+  ]);
+  if (!current()) return;
+  document.getElementById('studio-main').dataset.connection = name ?? '';
+  // The jobs are on the default connection: they are there when another one, still chosen, isn't
+  const elsewhere = sub === 'queue' && several();
+  const wrong = (!elsewhere && t.error) || (sub === 'migrations' && m.error) || (sub === 'queue' && q.error);
+  if (wrong) return setFailed('Database & Migrations' + (several() ? ' on ' + name : ''), wrong);
+  // Jobs may be kept somewhere else than in a database
+  const queueNav = () => `<button class="nav ${sub === 'queue' ? 'active' : ''}" data-f="db.queue" onclick="renderDb('queue')"><span>Queue &amp; Jobs</span><span class="nav-count">${esc(qTotal)}</span></button>`;
+  const qStats = q.stats || {pending:0, delayed:0, reserved:0, failed:0, queues:{}};
+  const qTotal = (qStats.pending || 0) + (qStats.delayed || 0) + (qStats.reserved || 0) + (qStats.failed || 0);
+  if (!t.connected && !elsewhere) {
+    dbSidebar(`<div class="side-group">Database</div><div class="pad muted" style="font-size:12px">Not connected</div>${q.connected ? queueNav() : ''}`);
+    if (sub !== 'queue' || !q.connected) {
+      setMain(`<h1>Database &amp; Migrations</h1><div class="card"><div class="pad muted">${T('dbNotConnected')}</div></div>`);
+      return;
+    }
+  }
+
+  const tableNav = (t.tables || []).map(tb => {
+    const key = 'table:' + tb.name;
+    return `<button class="nav ${sub === key ? 'active' : ''}" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)"><span>${esc(tb.name)}</span><span class="nav-count">${esc(tb.rows ?? '?')}</span></button>`;
+  }).join('');
+
+  const driver = t.driver ? ` (${esc(t.driver)})` : '';
+  if (t.connected || elsewhere) dbSidebar(`
+    <div class="side-group">Tools</div>
+    <button class="nav ${sub === 'tables' ? 'active' : ''}" data-f="db.tables" onclick="renderDb('tables')"><span>All Tables</span><span class="nav-count">${(t.tables || []).length}</span></button>
+    <button class="nav ${sub === 'sql' ? 'active' : ''}" data-f="db.sql" onclick="renderDb('sql')"><span>SQL Runner</span></button>
+    <button class="nav ${sub === 'migrations' ? 'active' : ''}" data-f="db.migrations" onclick="renderDb('migrations')"><span>Migrations</span><span class="nav-count">${(m.migrations || []).length}</span></button>
+    ${queueNav()}
+    ${tableNav ? `<div data-f="db.tables"><div class="side-group">Tables${driver}</div>${tableNav}</div>` : ''}
+  `);
+
+  if (sub === 'queue') {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const jobRows = (q.jobs || []).map(j => {
+      const stateBadge = j.reservedAt
+        ? '<span class="badge b-warn">reserved</span>'
+        : (j.availableAt > nowSec ? '<span class="badge b-post">delayed</span>' : '<span class="badge b-get">ready</span>');
+      return `<tr>
+        <td><code>#${esc(j.id)}</code></td>
+        <td><code>${esc(j.queue)}</code></td>
+        <td><code>${esc(j.name)}</code> ${stateBadge}</td>
+        <td>${esc(j.priority)}</td>
+        <td>${esc(j.attempts)}/${esc(j.maxAttempts)}</td>
+        <td style="white-space:nowrap">${esc(fmtTs(j.availableAt))}</td>
+        <td><code style="font-size:11px">${esc(JSON.stringify(j.payload ?? {}))}</code></td>
+        <td style="color:var(--err);font-size:11px">${esc(j.lastError || '')}</td>
+      </tr>`;
+    }).join('') || `<tr><td colspan="8" class="muted">${T('queueEmpty')}</td></tr>`;
+
+    const failRows = (q.failed || []).map(f => `<tr>
+      <td><code>#${esc(f.id)}</code></td>
+      <td><code>${esc(f.queue)}</code></td>
+      <td><code>${esc(f.name)}</code></td>
+      <td><code>${esc(f.exception_class || '')}</code></td>
+      <td style="color:var(--err);font-size:11px">${esc(f.error_message || '')}</td>
+      <td><code style="font-size:11px">${esc(typeof f.payload === 'string' ? f.payload : JSON.stringify(f.payload ?? {}))}</code></td>
+      <td style="white-space:nowrap;text-align:right">
+        <button class="btn sec" data-id="${jsonAttr(f.id)}" onclick="queueRetry({ id: JSON.parse(this.dataset.id) })">Retry</button>
+        <button class="btn sec" data-id="${jsonAttr(f.id)}" onclick="queueForget({ id: JSON.parse(this.dataset.id) })">Forget</button>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="7" class="muted">No failed jobs in dead-letter table.</td></tr>';
+
+    const progItems = q.progress || [];
+    const progRows = progItems.map(p => {
+      const pct = Math.max(0, Math.min(100, Number(p.progress || 0)));
+      const stCls = p.status === 'completed' ? 'b-get' : (p.status === 'failed' ? 'b-err' : 'b-warn');
+      const barCol = p.status === 'failed' ? 'var(--err)' : (p.status === 'completed' ? 'var(--ok)' : 'var(--accent)');
+      return `<tr>
+        <td><code>#${esc(p.jobId)}</code></td>
+        <td><code>${esc(p.queue)}</code></td>
+        <td><code>${esc(p.name)}</code></td>
+        <td><span class="badge ${stCls}">${esc(p.status)}</span></td>
+        <td style="min-width:140px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="flex:1;height:6px;background:var(--border);border-radius:3px;overflow:hidden"><div style="width:${pct}%;height:100%;background:${barCol}"></div></div>
+            <span style="font-size:11px;min-width:30px;text-align:right">${pct}%</span>
+          </div>
+        </td>
+        <td style="font-size:12px">${esc(p.message || p.error || '—')}</td>
+        <td style="white-space:nowrap">${esc(fmtTs(p.updatedAt))}</td>
+      </tr>`;
+    }).join('') || `<tr><td colspan="7" class="muted">${T('queueProgressEmpty')}</td></tr>`;
+
+    setMain(`
+      <h1>Queue &amp; Jobs <div class="row">
+        <button class="btn" onclick="queueWork()">Work Ready Jobs</button>
+        <button class="btn sec" onclick="queueRetry({ all: true })">Retry All Failed</button>
+        <button class="btn sec" onclick="queueForget({ all: true })">Flush Failed</button>
+        <button class="btn sec" onclick="renderDb('queue')">Refresh</button>
+      </div></h1>
+      <div class="grid">
+        <div class="stat"><div class="label">Pending (Ready)</div><div class="val">${esc(qStats.pending || 0)}</div></div>
+        <div class="stat"><div class="label">Delayed</div><div class="val">${esc(qStats.delayed || 0)}</div></div>
+        <div class="stat"><div class="label">Reserved</div><div class="val">${esc(qStats.reserved || 0)}</div></div>
+        <div class="stat"><div class="label">Failed (Dead-Letter)</div><div class="val" style="color:${qStats.failed ? 'var(--err)' : 'var(--ok)'}">${esc(qStats.failed || 0)}</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span>Active &amp; Delayed Jobs</span><span>${(q.jobs || []).length} shown</span></div>
+        <div style="overflow:auto"><table><thead><tr><th>ID</th><th>Queue</th><th>Job</th><th>Prio</th><th>Attempts</th><th>Available</th><th>Payload</th><th>Last Error</th></tr></thead><tbody>${jobRows}</tbody></table></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-head"><span>Job Progress</span><span>${progItems.length} tracked</span></div>
+        <div style="overflow:auto"><table><thead><tr><th>Job ID</th><th>Queue</th><th>Job</th><th>Status</th><th>Progress</th><th>Message</th><th>Updated</th></tr></thead><tbody>${progRows}</tbody></table></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div class="card-head"><span>Dead-Letter (Failed Jobs)</span><span>${(q.failed || []).length} shown</span></div>
+        <div style="overflow:auto"><table><thead><tr><th>ID</th><th>Queue</th><th>Job</th><th>Exception</th><th>Error</th><th>Payload</th><th></th></tr></thead><tbody>${failRows}</tbody></table></div>
+      </div>`);
+    return;
+  }
+
+  if (sub.startsWith('table:')) {
+    const table = sub.slice(6);
+    const d = await api(`db/rows?table=${encodeURIComponent(table)}&page=${encodeURIComponent(page)}${on && '&' + on}`);
+    if (!current()) return;
+    if (d.error) return setFailed('Table: ' + table, d.error);
+    const cols = (d.columns || []).map(c => c.name);
+    const head = (d.columns || []).map(c => `<th>${esc(c.name)}${keyMark(c)}</th>`).join('');
+    const body = (d.items || []).map(r => '<tr>' + cols.map(c => `<td><code>${sqlCell(r[c])}</code></td>`).join('') + '</tr>').join('') || `<tr><td colspan="${cols.length}" class="muted">Empty table</td></tr>`;
+    setMain(`
+      <h1><span>Table: ${esc(table)}${onConnection(name)}</span> <div class="row"><span class="badge b-get">${esc(d.total)} rows</span>${Number(d.lastPage) > 1 ? `
+        <button class="btn sec sm" data-t="${esc(table)}" ${Number(d.page) > 1 ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage - 1)">Previous</button>
+        <span class="muted" style="font-size:12px;font-weight:400">Page ${esc(d.page)} of ${esc(d.lastPage)}</span>
+        <button class="btn sec sm" data-t="${esc(table)}" ${Number(d.page) < Number(d.lastPage) ? '' : 'disabled'} onclick="renderDb('table:' + this.dataset.t, dbPage + 1)">Next</button>` : ''}</div></h1>
+      <div class="card"><div style="overflow:auto"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`);
+    return;
+  }
+
+  if (sub === 'sql') {
+    setMain(`
+      <h1>SQL Query Runner${onConnection(name)}${driver}</h1>
+      <div class="card">
+        <div class="card-head"><span>Query</span><label style="font-weight:400;text-transform:none"><input type="checkbox" id="sql-write"> Allow write queries</label></div>
+        <div class="pad">
+          <textarea id="sql-input" aria-label="SQL" placeholder="SELECT * FROM members LIMIT 20">${esc(dbTyped ?? '')}</textarea>
+          <div class="row" style="margin-top:8px"><button class="btn" onclick="runSql()">Execute</button></div>
+          <div id="sql-out" style="margin-top:10px" class="muted">Results appear here...</div>
+        </div>
+      </div>`);
+    dbTyped = null;
+    return;
+  }
+
+  if (sub === 'migrations') {
+    const other = otherThanDefault(name) ? onConnection(name) : '';
+    const migRows = (m.migrations || []).map(r => `<tr><td><code>${esc(r.migration)}</code></td><td><span class="badge ${r.status === 'ran' ? 'b-get' : 'b-warn'}">${esc(r.status)}</span></td><td>${esc(r.batch ?? '—')}</td><td>${esc(r.ran_at ?? '—')}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No migrations found in ' + esc(m.directory) + '</td></tr>';
+    setMain(`
+      <h1><span>Migrations${onConnection(name)}</span> ${m.runnable === false ? '' : `<div class="row"><button class="btn" onclick="askAgain(this, 'Really run migrations on ' + viewConnection() + '?', runMigrate)">Run Migrations${other}</button><button class="btn sec" onclick="askAgain(this, 'Really roll back on ' + viewConnection() + '?', runRollback)">${other ? 'Roll back last batch' + other : 'Rollback Last Batch'}</button></div>`}</h1>
+      ${m.runnable === false ? '<p class="muted">This app\'s migrations run on the default connection only.</p>' : ''}
+      <div class="card"><div class="card-head"><span>Directory</span><code>${esc(m.directory)}</code></div><table><thead><tr><th>File</th><th>Status</th><th>Batch</th><th>Ran At</th></tr></thead><tbody>${migRows}</tbody></table></div>`);
+    return;
+  }
+
+  const tableRows = (t.tables || []).map(tb => `<tr><td><code>${esc(tb.name)}</code></td><td>${esc(tb.rows ?? '?')}</td><td>${tb.error ? `<span style="color:var(--err-text)">${esc(tb.error)}</span>` : (tb.columns || []).map(c => `<code>${esc(c.name)}</code>${keyMark(c)}`).join(', ')}</td><td style="text-align:right"><button class="btn sec" data-t="${esc(tb.name)}" onclick="renderDb('table:' + this.dataset.t)">Browse</button></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No tables yet</td></tr>';
+  setMain(`
+    <h1>Database Tables${onConnection(name)}${driver} <div class="row"><button class="btn sec" data-f="db.sql" onclick="renderDb('sql')">SQL Runner</button><button class="btn" data-f="db.migrations" onclick="renderDb('migrations')">Migrations</button></div></h1>
+    <div class="card"><table><thead><tr><th>Table</th><th>Rows</th><th>Columns</th><th></th></tr></thead><tbody>${tableRows}</tbody></table></div>`);
+}
+
+window.runSql = async () => {
+  const sql = document.getElementById('sql-input').value;
+  const allowWrite = document.getElementById('sql-write').checked;
+  const out = document.getElementById('sql-out');
+  out.className = 'muted';
+  out.textContent = 'Running...';
+  const name = viewConnection();
+  const mine = ++sqlRun;
+  const res = await api('db/query', {method:'POST', body: JSON.stringify(withConnection({sql, allowWrite}, name))});
+  if (mine !== sqlRun || !out.isConnected) return; // a newer query, or another view
+  sqlResult = res;
+  sqlOn = onConnection(name);
+  showSqlResult('table');
+  say(textOf(out.innerHTML.split('<table')[0]).replace(/\s+/g, ' ').replace(/ Table JSON$/, ''));
+};
+// The last result, shown as a table of its rows, or as the JSON the server sent, and where it is from
+let sqlResult = null;
+let sqlOn = '';
+let sqlRun = 0;
+function sqlCell(v) {
+  if (v === null || v === undefined) return '<span class="muted">NULL</span>';
+  if (typeof v === 'object') return `<code>${esc(JSON.stringify(v))}</code>`;
+  const s = String(v);
+  return s.length > 300 ? `<span title="${esc(s)}">${esc(s.slice(0, 300))}…</span>` : esc(s);
+}
+function sqlTable(rows) {
+  const cols = [];
+  rows.forEach(r => Object.keys(r || {}).forEach(k => { if (!cols.includes(k)) cols.push(k); }));
+  if (!cols.length) return '<div class="muted">No rows.</div>';
+  const head = cols.map(c => `<th>${esc(c)}</th>`).join('');
+  const body = rows.map(r => `<tr>${cols.map(c => `<td>${sqlCell((r || {})[c])}</td>`).join('')}</tr>`).join('');
+  return `<div class="card" style="margin:0"><div style="overflow:auto;max-height:60vh"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
+}
+window.showSqlResult = (view) => {
+  const out = document.getElementById('sql-out');
+  const res = sqlResult;
+  if (!out || !res) return;
+  out.className = '';
+  if (res.error) {
+    out.innerHTML = `<span class="badge b-err">Error${sqlOn}</span> ${esc(res.error)}`;
+    return;
+  }
+  const time = res.durationMs !== undefined ? ` in ${esc(res.durationMs)} ms` : '';
+  if (res.type === 'statement') {
+    out.innerHTML = `<span class="badge b-get">OK</span> ${esc(res.affected)} row(s) affected${sqlOn}${time}`;
+    return;
+  }
+  const rows = Array.isArray(res.rows) ? res.rows : [];
+  const shown = rows.length < (res.count ?? rows.length) ? `, first ${rows.length} shown` : '';
+  const views = `<div class="row" style="gap:6px">
+      <button class="btn sm ${view === 'table' ? '' : 'sec'}" aria-pressed="${view === 'table'}" onclick="showSqlResult('table')">Table</button>
+      <button class="btn sm ${view === 'json' ? '' : 'sec'}" aria-pressed="${view === 'json'}" onclick="showSqlResult('json')">JSON</button></div>`;
+  redraw(out, `<div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <span class="muted">${esc(res.count ?? rows.length)} row(s)${sqlOn}${shown}${time}</span>${views}</div>`
+    + (view === 'json' ? `<pre>${esc(JSON.stringify(res, null, 2))}</pre>` : sqlTable(rows)));
+};
+const migrated = (list, did, none, name) => ((list || []).length ? `${did} ${plural(list.length, 'migration')}: ${list.map(m => `<code>${esc(m)}</code>`).join(', ')}` : none) + (several() ? ` (connection <code>${esc(name)}</code>)` : '');
+const migrate = (action, said) => {
+  const name = viewConnection();
+  return act('migrations/' + action, withConnection({}, name), res => said(res, name), () => renderDb('migrations')).then(refreshChrome);
+};
+window.runMigrate = () => migrate('run', (res, name) => migrated(res.applied, 'Ran', 'Nothing to migrate.', name));
+window.runRollback = () => migrate('rollback', (res, name) => migrated(res.rolledBack, 'Rolled back', 'Nothing to roll back.', name));
+window.queueWork = () => act('queue/work', null, res => `Processed ${plural(res.processed ?? 0, 'job')}.`, () => renderDb('queue'));
+window.queueRetry = what => act('queue/retry', what, res => `Queued ${plural(res.retried ?? 0, 'failed job')} again.`, () => renderDb('queue'));
+window.queueForget = what => act('queue/forget', what, res => `Removed ${plural(res.removed ?? 0, 'failed job')}.`, () => renderDb('queue'));
+
+// --- 4A. ACTIVITY: what the app does when nobody looks (live events, scheduled tasks, mail, workflows, traces) ---
+const ACTIVITY = { live: 'Live Hub', schedules: 'Schedules', mail: 'Sent Mail', workflows: 'Workflows', traces: 'Traces' };
+const errorText = text => `<div style="color:var(--err);font-size:12px;margin-top:3px">${esc(text)}</div>`;
+const mutedText = text => `<div class="muted" style="font-size:11px">${esc(text)}</div>`;
+const orDash = v => v === null || v === undefined ? '—' : esc(v);
+const fmtMs = ms => ms === null || ms === undefined ? '—' : esc(ms) + ' ms';
+const badge = (cls, text) => `<span class="badge ${cls}">${esc(text)}</span>`;
+const listCard = (name, heads, rows, empty, note = '') => `<div class="card">
+    <div class="card-head"><span>${esc(name)}</span><span>${rows.length} shown</span></div>
+    <div style="overflow:auto"><table><thead><tr>${heads.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('') || `<tr><td colspan="${heads.length}" class="muted">${empty}</td></tr>`}</tbody></table></div>
+    ${note && `<div class="pad muted" style="font-size:12px;border-top:1px solid var(--border)">${note}</div>`}
+  </div>`;
+const openCell = (kind, id) => `<td style="text-align:right"><button class="btn sec sm" data-id="${jsonAttr(id)}" onclick="renderActivity('${kind}:' + JSON.parse(this.dataset.id), 'h1')">Open</button></td>`;
+const refreshBtn = '<button class="btn sec" onclick="renderActivity(activeSub)">Refresh</button>';
+// The way back from one mail, run or trace, to the row it was opened from
+const backBtn = (name, id) => `<button class="btn sec" data-id="${jsonAttr(id)}" onclick="renderActivity('${name}', this.dataset.id)">← All ${name === 'mail' ? 'mail' : name}</button>`;
+
+// `focus`: what has the keyboard's focus then, the heading ('h1') or the button of the row with this id (as JSON)
+async function renderActivity(sub, focus = null) {
+  sub = activeSub = section('activity', sub);
+  const current = beginDrawing();
+  const one = opened(sub);
+  const name = one ? OPENED[one.kind] : sub;
+  // Before anything is asked: a store that hangs doesn't take away the way to the other sections
+  setSidebar('<div class="side-group">Activity</div>' + SECTIONS.activity.map(s =>
+    `<button class="nav ${s === name ? 'active' : ''}" data-f="activity.${s}" onclick="renderActivity('${s}')"><span>${ACTIVITY[s]}</span></button>`).join(''));
+  const [path, view] = one
+    ? { mail: ['mail/message', mailOpened], run: ['workflows/run', workflowOpened], trace: ['traces/trace', traceOpened] }[one.kind]
+    : { live: ['live', liveView], schedules: ['schedules', schedulesView], mail: ['mail', mailList], workflows: ['workflows', workflowList], traces: ['traces', traceList] }[name];
+  const d = await api(one ? `${path}?id=${encodeURIComponent(one.id)}` : path);
+  if (!current()) return;
+  if (d.error && !(name === 'live' && d.channels) && !(one && d.id !== undefined)) return setFailed(ACTIVITY[name], d.error);
+  const { title = esc(ACTIVITY[name]), buttons = refreshBtn, html } = view(d);
+  setMain(`<h1 tabindex="-1"><span>${title}</span> <div class="row">${buttons}</div></h1>
+    ${d.scope === 'process' ? '<p class="muted">Only this server process: what another one does, such as a queue worker, isn\'t here.</p>' : ''}${html}`);
+  const main = document.getElementById('studio-main');
+  const target = focus === 'h1' ? main.querySelector('h1') : focus && [...main.querySelectorAll('button[data-id]')].find(b => b.dataset.id === focus);
+  if (target) target.focus();
+}
+window.renderActivity = renderActivity;
+const againIn = (sub, focus) => () => renderActivity(sub, focus);
+
+let liveTyped = {}; // what is in the form, through a reload
+function liveView(d) {
+  const channels = d.channels || [];
+  const events = d.events;
+  const names = channels.filter(c => !c.pattern).map(c => c.name);
+  const payloads = d.payloads !== false;
+  const counted = channels.some(c => c.subscribers !== null && c.subscribers !== undefined);
+  const named = (events || []).some(e => e.event !== null && e.event !== undefined);
+  const channelRows = channels.map(c => `<tr><td><code>${esc(c.name)}</code> ${c.pattern ? badge('b-attr', 'pattern') : ''}</td>${counted ? `<td>${orDash(c.subscribers)}</td>` : ''}</tr>`);
+  const eventRows = (events || []).map(e => `<tr><td><code>${esc(e.id)}</code></td><td><code>${esc(e.channel)}</code></td>${named ? `<td>${orDash(e.event)}</td>` : ''}${payloads ? `<td><code style="font-size:11px">${orDash(e.payload)}</code></td>` : ''}<td style="white-space:nowrap">${esc(fmtTs(e.createdAt))}</td></tr>`);
+  const heads = ['ID', 'Channel', ...(named ? ['Event'] : []), ...(payloads ? ['Payload'] : []), 'Time'];
+  return { html: `
+    <div class="card">
+      <div class="card-head"><span>Send a test event</span>${badge('b-attr', d.transport)}</div>
+      <div class="pad"><div class="row">
+        <input id="live-channel" list="live-names" aria-label="Channel" placeholder="Channel" value="${esc(liveTyped.channel ?? names[0] ?? '')}" oninput="liveTyped.channel = this.value">
+        <datalist id="live-names">${names.map(n => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+        ${payloads ? `<input id="live-payload" aria-label="Payload (JSON)" placeholder="Payload (JSON)" style="flex:1;min-width:200px" value="${esc(liveTyped.payload ?? '{"ping": true}')}" oninput="liveTyped.payload = this.value">` : ''}
+        <button class="btn" onclick="liveSend()">Send</button>
+      </div></div>
+    </div>
+    ${listCard('Channels', ['Channel', ...(counted ? ['Subscribers'] : [])], channelRows, T('liveEmpty'),
+      [channels.length === 200 ? 'The latest 200 channels.' : '', counted ? 'Subscribers are open streams to this server process. Pages that ask every few seconds, as live() does without a hub, aren\'t counted.' : ''].filter(Boolean).join(' '))}
+    ${listCard('Recent events', heads, eventRows, events ? T('liveEventsEmpty') : `<span style="color:var(--err-text)">${esc(d.error ?? 'The events can\'t be listed.')}</span>`,
+      events && d.history === 'latest' ? 'This port keeps only the newest event of each channel.' : '')}` };
+}
+window.liveSend = () => {
+  const channel = document.getElementById('live-channel').value;
+  const payload = document.getElementById('live-payload');
+  liveTyped = payload ? { channel, payload: payload.value } : { channel };
+  return act('live/send', { ...liveTyped }, res => res.registered === false
+    ? `Sent, but no page can follow <code>${esc(channel)}</code>: the app registers no channel for this name.`
+    : `Sent to <code>${esc(channel)}</code>.`, againIn('live'));
+};
+
+function schedulesView(d) {
+  const rows = (d.tasks || []).map(t => {
+    const last = t.lastRun;
+    const waits = running.has(runKey('schedules/run', t.id));
+    return `<tr>
+      <td><code>${esc(t.name)}</code>${t.description ? mutedText(t.description) : ''}</td>
+      <td><code>${esc(t.expression)}</code>${mutedText(t.timezone ?? 'local time')}${t.problem ? errorText(t.problem) : ''}</td>
+      <td style="white-space:nowrap">${t.nextRun ? esc(fmtTs(t.nextRun)) : (t.problem ? '—' : 'never')}</td>
+      <td style="white-space:nowrap">${last ? esc(fmtTs(last.startedAt)) + (last.durationMs === null || last.durationMs === undefined ? '' : mutedText(last.durationMs + ' ms')) : '—'}</td>
+      <td>${t.running ? badge('b-warn', 'running') + ' ' : ''}${last ? badge(last.status === 'ran' ? 'b-get' : 'b-err', last.status) + (last.error ? errorText(last.error) : '') : (t.running ? '' : '—')}</td>
+      <td style="text-align:right"><button class="btn sec sm" data-id="${jsonAttr(t.id)}" data-name="${esc(t.name)}" ${waits ? 'disabled' : ''} onclick="runTask(this)">${waits ? 'Running…' : 'Run now'}</button></td>
+    </tr>`;
+  });
+  return { html: `<p class="muted">${T('schedulesNote')}</p>` + listCard('Scheduled tasks', ['Task', 'When', 'Next run', 'Last run', 'Result', ''], rows, T('schedulesEmpty')) };
+}
+window.runTask = btn => {
+  const id = JSON.parse(btn.dataset.id);
+  const name = btn.dataset.name;
+  const run = act('schedules/run', { id }, res => res.status === 'running'
+    ? `<code>${esc(name)}</code> is still running. Its result will be in this list.`
+    : `Ran <code>${esc(name)}</code> in ${fmtMs(res.durationMs)}.`, againIn('schedules', btn.dataset.id), { id, name });
+  btn.disabled = true;
+  btn.textContent = 'Running…';
+  return run;
+};
+
+const MAIL_STATUS = { sent: 'b-get', logged: 'b-attr', failed: 'b-err' };
+const subjectOf = m => m.subject ? esc(m.subject) : '<span class="muted">(no subject)</span>';
+function mailList(d) {
+  const to = m => {
+    const all = m.to || [];
+    if (!all.length) return Number(m.recipients) > 0 ? `<span class="muted">only Cc or Bcc (${esc(m.recipients)})</span>` : '—';
+    const shown = all.slice(0, 3);
+    const more = Number(m.recipients) - shown.length;
+    return esc(shown.join(', ')) + (more > 0 ? mutedText(`+ ${more} more recipient${more === 1 ? '' : 's'}`) : '');
+  };
+  const rows = (d.messages || []).map(m => `<tr>
+      <td style="white-space:nowrap">${esc(fmtTs(m.sentAt))}</td><td>${to(m)}</td><td>${subjectOf(m)}</td><td>${esc(m.transport)}</td>
+      <td>${badge(MAIL_STATUS[m.status] || 'b-attr', m.status)}${m.error ? errorText(m.error) : ''}</td>${openCell('mail', m.id)}</tr>`);
+  return {
+    buttons: refreshBtn + '<button class="btn danger" onclick="clearMail()">Clear</button>',
+    html: listCard('Mail', ['Time', 'To', 'Subject', 'Transport', 'Result', ''], rows, T('mailEmpty'),
+      'Kept for this page in development only: the last 50, for 24 hours. They may hold links that sign somebody in.'),
+  };
+}
+window.clearMail = () => act('mail/clear', null, () => 'The list is empty.', againIn('mail'));
+
+// A mail's HTML as something to look at. What could load, run or lead away is taken out first (a policy doesn't stop
+// preconnect, nor a click inside the frame), then the frame's sandbox and policy refuse it again. HTML that was taken
+// apart and written again can be read in another way than the first time, so this goes on until nothing changes; a mail
+// that never gets there isn't shown
+const MAIL_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
+const MAIL_HEAD = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${MAIL_CSP}"><meta charset="utf-8">`;
+const MAIL_GONE = 'script, link, meta, base, template, iframe, frame, frameset, object, embed, animate, set';
+function mailView(source) {
+  const read = html => new DOMParser().parseFromString(MAIL_HEAD + html, 'text/html');
+  const strip = html => {
+    const doc = read(html);
+    doc.querySelectorAll(MAIL_GONE).forEach(el => el.remove());
+    doc.querySelectorAll('*').forEach(el => ['href', 'xlink:href', 'ping', 'action', 'formaction'].forEach(a => el.removeAttribute(a)));
+    return doc.documentElement.outerHTML;
+  };
+  const links = [...read(source).querySelectorAll('a[href], area[href]')].map(a => ({ text: [...a.textContent.trim().replace(/\s+/g, ' ')].slice(0, 80).join(''), href: a.getAttribute('href') }));
+  let out = strip(source);
+  for (let tries = 0; ; tries++) {
+    const next = strip(out);
+    if (next === out) break;
+    if (tries === 5) return { links, frame: null };
+    out = next;
+  }
+  return { links, frame: `<iframe sandbox="" referrerpolicy="no-referrer" title="The mail's HTML" srcdoc="${esc(MAIL_HEAD + out)}" style="width:100%;height:460px;border:1px solid var(--border);border-radius:8px;background:#fff;display:block"></iframe>` };
+}
+let mailLinks = [];
+window.copyMailLink = async (at, btn) => {
+  try { await copyText(mailLinks[at].href); btn.textContent = 'Copied'; } catch (e) { btn.textContent = e.message; }
+  say(btn.textContent);
+};
+const plainCard = (name, html, note = '') => `<div class="card"><div class="card-head"><span>${name}</span>${note && `<span class="muted">${note}</span>`}</div>${html}</div>`;
+function mailOpened(m) {
+  const { links, frame } = m.html ? mailView(String(m.html)) : { links: [], frame: '' };
+  mailLinks = links.slice(0, 20);
+  const list = v => (v || []).join(', ');
+  const about = [['From', m.from], ['To', list(m.to)], ['Cc', list(m.cc)], ['Bcc', list(m.bcc)], ['Reply-To', m.replyTo], ['Recipients', m.recipients],
+    ['Sent', fmtTs(m.sentAt)], ['Transport', m.transport], ['Result', m.status], ['Error', m.error]].filter(([, v]) => v !== null && v !== undefined && v !== '');
+  // One `cut` for both: the one that was cut ends with …
+  const cut = body => m.cut && String(body).endsWith('…') ? '<div class="pad muted" style="font-size:12px">Cut at 256 KiB.</div>' : '';
+  const linkRows = mailLinks.map((l, i) => `<tr><td>${l.text ? esc(l.text) : '<span class="muted">(no text)</span>'}</td><td><code style="word-break:break-all">${esc(l.href)}</code></td><td style="text-align:right"><button class="btn sec sm" onclick="copyMailLink(${i}, this)">Copy</button></td></tr>`).join('');
+  const files = (m.attachments || []).map(a => `<tr><td><code>${esc(a.name)}</code></td><td>${orDash(a.type)}</td><td>${a.bytes === null || a.bytes === undefined ? '—' : esc(a.bytes) + ' B'}</td></tr>`).join('');
+  return {
+    title: subjectOf(m),
+    buttons: backBtn('mail', m.id),
+    html: plainCard('Mail', pairTable(about))
+      + (m.html ? plainCard('HTML', `<div class="pad">${frame ?? '<p style="color:var(--err-text)">This HTML can\'t be shown safely. Its source is below.</p>'}
+          <details style="margin-top:8px"><summary style="cursor:pointer" class="muted">HTML source</summary><pre style="max-height:50vh;overflow:auto">${esc(m.html)}</pre></details></div>${cut(m.html)}`, 'Pictures from the web and links are off') : '')
+      + (linkRows && plainCard('Links in the HTML', `<div style="overflow:auto"><table><tbody>${linkRows}</tbody></table></div>`, links.length > 20 ? `20 of ${links.length} shown` : ''))
+      + (m.text ? plainCard('Text', `<div class="pad"><pre style="white-space:pre-wrap">${esc(m.text)}</pre></div>${cut(m.text)}`) : '')
+      + ((m.headers || []).length ? plainCard('Headers', pairTable(m.headers.map(h => [h.name, h.value]))) : '')
+      + (files && plainCard('Attachments', `<table><thead><tr><th>Name</th><th>Type</th><th>Size</th></tr></thead><tbody>${files}</tbody></table>`, 'content isn\'t kept')),
+  };
+}
+
+const RUN_STATUS = { completed: 'b-get', failed: 'b-err', running: 'b-warn', sleeping: 'b-attr', waiting: 'b-attr' };
+const runState = r => badge(RUN_STATUS[r.status] || 'b-attr', r.status) + (r.error ? errorText(r.error) : '');
+function workflowList(d) {
+  const rows = (d.runs || []).map(r => `<tr>
+      <td><code>${esc(r.name)}</code>${mutedText(r.id)}</td><td>${runState(r)}</td>
+      <td>${orDash(r.step)}${r.wakeAt ? mutedText('until ' + fmtTs(r.wakeAt)) : ''}</td>
+      <td>${orDash(r.attempts)}</td><td style="white-space:nowrap">${esc(fmtTs(r.updatedAt))}</td>${openCell('run', r.id)}</tr>`);
+  return { html: listCard('Workflow runs', ['Workflow', 'State', 'Step', 'Attempts', 'Updated', ''], rows, T('workflowsEmpty')) };
+}
+const cutNote = d => d.cut ? 'The first 200 are shown.' : '';
+function workflowOpened(r) {
+  const about = [['ID', r.id], ['State', r.status], ['Step', r.step], ['Goes on', r.wakeAt ? fmtTs(r.wakeAt) : null], ['Attempts', r.attempts],
+    ['Created', r.createdAt ? fmtTs(r.createdAt) : null], ['Updated', r.updatedAt ? fmtTs(r.updatedAt) : null], ['Error', r.error]].map(([k, v]) => [k, v ?? '—']);
+  const steps = (r.steps || []).map(s => `<tr>
+      <td><code>${esc(s.name)}</code></td><td>${esc(s.kind)}</td><td>${badge(RUN_STATUS[s.status] || 'b-attr', s.status)}</td><td>${orDash(s.attempts)}</td>
+      <td>${fmtMs(s.durationMs)}</td><td><code style="font-size:11px">${orDash(s.result)}</code></td><td style="color:var(--err);font-size:12px">${orDash(s.error)}</td></tr>`);
+  return {
+    title: esc(r.name),
+    buttons: backBtn('workflows', r.id),
+    html: plainCard('Run', pairTable(about))
+      + (r.input === null || r.input === undefined ? '' : plainCard('Input', `<div class="pad"><pre>${esc(r.input)}</pre></div>`))
+      + listCard('Steps', ['Step', 'Kind', 'State', 'Attempts', 'Duration', 'Result', 'Error'], steps, 'No steps yet',
+        [cutNote(r), r.ordered === false ? 'By name: this port\'s journal doesn\'t keep the order.' : ''].filter(Boolean).join(' ')),
+  };
+}
+
+function traceList(d) {
+  const rows = (d.traces || []).map(t => `<tr>
+      <td><code>${esc(t.name)}</code> ${t.partial ? badge('b-warn', 'incomplete') : ''}${mutedText(t.id)}</td><td style="white-space:nowrap">${esc(fmtTs(t.startedAt))}</td>
+      <td>${fmtMs(t.durationMs)}</td><td>${esc(t.spans)}</td><td ${Number(t.errors) === 0 ? '' : 'style="color:var(--err)"'}>${esc(t.errors)}</td>${openCell('trace', t.id)}</tr>`);
+  return {
+    buttons: refreshBtn + '<button class="btn danger" onclick="clearTraces()">Clear</button>',
+    html: listCard('Traces', ['Trace', 'Started', 'Duration', 'Spans', 'Errors', ''], rows, T('tracesEmpty')),
+  };
+}
+window.clearTraces = () => act('traces/clear', null, () => 'The list is empty.', againIn('traces'));
+function traceOpened(t) {
+  const total = Number(t.durationMs) || 0;
+  const share = ms => total > 0 ? Math.max(0, Math.min(100, (Number(ms) || 0) / total * 100)) : 0;
+  const rows = (t.spans || []).map(s => {
+    const from = share(s.offsetMs);
+    const width = total > 0 ? Math.min(100 - from, share(s.durationMs)) : 100;
+    const attributes = Object.keys(s.attributes || {}).length ? `<details><summary class="muted" style="cursor:pointer;font-size:11px">Attributes</summary>${kvTable(s.attributes)}</details>` : '';
+    return `<tr>
+      <td><div style="padding-left:${Math.max(0, Math.min(10, Number(s.depth) || 0)) * 14}px"><code>${esc(s.name)}</code> <span class="muted" style="font-size:11px">${esc(s.kind)}</span>${s.error ? errorText(s.error) : ''}${attributes}</div></td>
+      <td style="min-width:200px;width:45%"><div style="height:6px;background:var(--border);border-radius:3px;overflow:hidden"><div style="margin-left:${from}%;width:${width}%;min-width:2px;height:100%;background:${s.status === 'error' ? 'var(--err)' : 'var(--accent)'}"></div></div></td>
+      <td style="white-space:nowrap">${fmtMs(s.durationMs)}</td></tr>`;
+  });
+  return {
+    title: esc(t.name),
+    buttons: backBtn('traces', t.id),
+    html: `<p class="muted">${esc(fmtTs(t.startedAt))}, ${fmtMs(t.durationMs)}</p>` + listCard('Spans', ['Span', 'When', 'Duration'], rows, 'No spans',
+      [cutNote(t), t.partial ? 'Some spans of this trace aren\'t here: they were dropped, haven\'t ended, or belong to another service.' : ''].filter(Boolean).join(' ')),
+  };
+}
+
+// --- 4B. UI LIBRARY & MODEL CRUD GENERATOR ---
+async function renderUi(sub) {
+  sub = activeSub = section('ui', sub);
+  const current = beginDrawing();
+  const d = await api('ui/catalog');
+  if (!current()) return;
+  if (d.error) return setFailed('UI & Generator', d.error);
+  cache.ui = d;
+
+  setSidebar(`
+    <div class="side-group">UI Library</div>
+    <button class="nav ${sub === 'catalog' ? 'active' : ''}" data-f="ui.catalog" onclick="renderUi('catalog')"><span>Built-in UI Kit</span><span class="nav-count">${(d.catalog || []).length}</span></button>
+    <button class="nav ${sub === 'remote' ? 'active' : ''}" data-f="ui.remote" onclick="renderUi('remote')"><span>Online Explorer</span><span class="nav-count">GH</span></button>
+    <button class="nav ${sub === 'crud' ? 'active' : ''}" data-f="ui.crud" onclick="renderUi('crud')"><span>CRUD Generator</span></button>
+    <div class="side-group">Share Online</div>
+    <button class="nav ${sub === 'export' ? 'active' : ''}" data-f="ui.export" onclick="renderUi('export')"><span>Export Bundle</span></button>
+    <button class="nav ${sub === 'install' ? 'active' : ''}" data-f="ui.install" onclick="renderUi('install')"><span>Install Bundle</span></button>
+    <div class="pad muted" style="font-size:11px;margin-top:8px">Target: <code>${esc(d.componentsDir)}</code></div>
+  `);
+
+  const target = d.componentsNamespace ? ` (${esc(d.componentsNamespace)})` : ''; // not every language has namespaces
+  if (sub === 'remote') {
+    const repo = cache.remoteRepo || FW.componentsRepo || '';
+    const branch = cache.remoteBranch || 'main';
+    cache.remCategory = '';
+    cache.remTag = '';
+    setMain(`
+      <h1>Online Component Explorer <a id="rem-link" target="_blank" rel="noopener" class="pill" style="color:var(--link);font-weight:500"></a></h1>
+      <div class="card"><div class="pad">
+        <div class="row" style="margin-bottom:10px">
+          <input id="rem-repo" aria-label="Repository" value="${esc(repo)}" placeholder="owner/repo" style="width:220px">
+          <input id="rem-branch" aria-label="Branch, tag or commit" value="${esc(branch)}" placeholder="main" style="width:80px">
+          <select id="rem-cat" aria-label="Category" onchange="cache.remCategory = this.value; renderRemoteList()" style="min-width:150px"><option value="">All Categories</option></select>
+          <input id="rem-search" aria-label="Search" placeholder="Search name, description, tags..." oninput="renderRemoteList()" style="flex:1;min-width:180px">
+          <button class="btn sec" onclick="loadRemoteCatalog(true)">Refresh</button>
+        </div>
+        <div id="rem-tags" class="row" style="gap:6px"></div>
+      </div></div>
+      <div id="rem-msg"></div>
+      <div id="rem-preview"></div>
+      <div id="rem-list"><div class="card"><div class="pad muted">Loading components from <code>${esc(repo)}</code>...</div></div></div>`);
+    loadRemoteCatalog(false);
+    return;
+  }
+
+  if (sub === 'crud') {
+    const tableOpts = (d.tables || []).map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+    setMain(`
+      <h1>Model / Table CRUD Generator</h1>
+      <div class="card"><div class="pad">
+        <div class="row" style="margin-bottom:12px">
+          <div style="flex:1;min-width:200px">
+            <label for="crud-table" class="muted" style="display:block;font-size:12px;margin-bottom:4px">Pick existing DB table (optional)</label>
+            <select id="crud-table" style="width:100%" onchange="if(this.value) document.getElementById('crud-model').value = this.value">
+              <option value="">— Select a table —</option>
+              ${tableOpts}
+            </select>
+          </div>
+          <div style="flex:1;min-width:200px">
+            <label for="crud-model" class="muted" style="display:block;font-size:12px;margin-bottom:4px">Model or Table Name</label>
+            <input id="crud-model" placeholder="e.g. Product or store_products" style="width:100%">
+          </div>
+        </div>
+        <div style="margin-bottom:12px">
+          <label for="crud-fields" class="muted" style="display:block;font-size:12px;margin-bottom:4px">Fields (leave blank to take those of the model or table)</label>
+          <input id="crud-fields" placeholder="title:string,price:float,category:string,notes:string:nullable" style="width:100%">
+        </div>
+        <div class="row" style="margin-bottom:14px">
+          <label><input type="checkbox" id="crud-virtual"> VirtualList mode (10,000+ rows)</label>
+          <label><input type="checkbox" id="crud-auth"> ${T('crudAuthLabel')}</label>
+          <label><input type="checkbox" id="crud-force"> Overwrite if exists</label>
+        </div>
+        <button class="btn" onclick="generateCrudUi()">Generate CRUD Page</button>
+        <pre id="crud-out" style="margin-top:12px" class="muted">Generated file path and live route will appear here...</pre>
+      </div></div>`);
+    return;
+  }
+
+  if (sub === 'export') {
+    const fileOpts = (d.files || []).map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+    setMain(`
+      <h1>Export Shareable UI Bundle (<code>.lyn-ui.json</code>)</h1>
+      <div class="card"><div class="pad">
+        <div class="row" style="margin-bottom:10px">
+          <select id="exp-file" aria-label="Component" style="flex:1;min-width:240px">${fileOpts}</select>
+          <input id="exp-name" aria-label="Bundle name" placeholder="Bundle name (optional)" style="width:180px">
+          <input id="exp-ver" aria-label="Version" value="1.0.0" placeholder="Version" style="width:90px">
+        </div>
+        <div class="row" style="margin-bottom:12px">
+          <input id="exp-author" aria-label="Author" placeholder="Author / GitHub handle" style="width:200px">
+          <input id="exp-desc" aria-label="Description" placeholder="Short description for online UI libraries" style="flex:1;min-width:220px">
+          <button class="btn" onclick="exportBundleUi()">Export JSON</button>
+        </div>
+        <pre id="exp-out" class="muted">Shareable lyn-ui/v1 JSON bundle will appear here...</pre>
+      </div></div>`);
+    return;
+  }
+
+  if (sub === 'install') {
+    setMain(`
+      <h1>Install Shared UI Bundle (<code>.lyn-ui.json</code>)</h1>
+      <div class="card"><div class="pad">
+        <div class="muted" style="font-size:12px;margin-bottom:6px">Paste any <code>lyn-ui/v1</code> JSON bundle from GitHub or an online UI library. ${d.componentsNamespace ? `Its namespace is changed to <code>${esc(d.componentsNamespace)}</code>.` : `It goes to <code>${esc(d.componentsDir)}</code>.`}</div>
+        <textarea id="inst-json" aria-label="Bundle (JSON)" style="min-height:180px" placeholder="${esc(T('bundlePlaceholder'))}"></textarea>
+        <div class="row" style="margin-top:10px">
+          <label><input type="checkbox" id="inst-force"> Overwrite if exists</label>
+          <button class="btn" onclick="installBundleUi()">Install Component</button>
+        </div>
+        <pre id="inst-out" style="margin-top:10px" class="muted">Installation result will appear here...</pre>
+      </div></div>`);
+    return;
+  }
+
+  const cards = (d.catalog || []).map(c => {
+    const tags = (c.tags || []).map(t => `<span class="badge b-attr">${esc(t)}</span>`).join('');
+    return `<div class="card" style="margin-bottom:12px"><div class="pad" style="display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap">
+      <div style="flex:1;min-width:240px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+          <strong style="font-size:15px">${esc(c.name)}</strong>
+          <span class="badge b-post">v${esc(c.version)}</span>
+          ${c.installed ? '<span class="badge b-get">Installed</span>' : ''}
+        </div>
+        <div class="muted" style="font-size:13px;margin-bottom:8px">${esc(c.description)}</div>
+        <div>${tags}</div>
+      </div>
+      <div>
+        <button class="btn ${c.installed ? 'sec' : ''}" data-name="${esc(c.name)}" data-force="${c.installed ? '1' : '0'}" onclick="addUiComponent(this.dataset.name, this.dataset.force === '1')">
+          ${c.installed ? 'Reinstall' : '+ Add to Project'}
+        </button>
+      </div>
+    </div></div>`;
+  }).join('');
+
+  setMain(`
+    <h1>Shareable UI Kit <span class="muted" style="font-size:13px;font-weight:400">Installs into <code>${esc(d.componentsDir)}</code>${target}</span></h1>
+    ${cards}`);
+}
+
+// What is listed is what a preview, a demo and an install are of: the repository and branch it was asked for, at the
+// commit it was read at. What is typed for the next listing doesn't count before that is there
+let remoteAsked = 0;
+let remotePreview = 0;
+const listed = () => cache.remoteData || { repo: '', branch: '', commit: null, items: [] };
+window.loadRemoteCatalog = async (refresh = false) => {
+  const box = document.getElementById('rem-list');
+  if (!box) return; // the visitor went somewhere else
+  const repo = document.getElementById('rem-repo').value.trim() || FW.componentsRepo || '';
+  const branch = document.getElementById('rem-branch').value.trim() || 'main';
+  cache.remoteRepo = repo;
+  cache.remoteBranch = branch;
+  const link = document.getElementById('rem-link');
+  link.textContent = repo + ' ↗';
+  link.setAttribute('href', webUrl('https://github.com/' + encodeURI(repo)));
+  const mine = ++remoteAsked;
+  const res = await api(`ui/remote?repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}&refresh=${refresh ? '1' : '0'}`);
+  if (mine !== remoteAsked || !box.isConnected) return; // another one was asked for since
+  const was = demoKey();
+  cache.remoteData = res.error ? null : { ...res, repo, branch };
+  if (demoKey() !== was) { // what is open is of the listing before
+    remotePreview++;
+    document.getElementById('rem-preview').innerHTML = '';
+  }
+  if (res.error) redraw(box, errorCard(res.error));
+  else renderRemoteList();
+};
+
+window.renderRemoteList = () => {
+  const box = document.getElementById('rem-list');
+  const d = cache.remoteData;
+  if (!box || !d) return;
+
+  const catSel = document.getElementById('rem-cat');
+  if (catSel) {
+    const curCat = cache.remCategory || '';
+    const cats = d.categories || [];
+    catSel.innerHTML = '<option value="">All Categories</option>' + cats.map(c => `<option value="${esc(c)}" ${c === curCat ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  }
+
+  const tagsEl = document.getElementById('rem-tags');
+  if (tagsEl) {
+    const allTags = d.tags || [];
+    const activeTag = cache.remTag || '';
+    redraw(tagsEl, allTags.length
+      ? '<span class="muted" style="font-size:12px">Tags:</span>'
+        + (activeTag ? '<button class="btn sec" style="padding:3px 8px;font-size:11px" onclick="cache.remTag=\'\';renderRemoteList()">Clear tag ✕</button>' : '')
+        + allTags.map(t => `<button class="btn ${t === activeTag ? '' : 'sec'}" style="padding:3px 8px;font-size:11px" data-tag="${esc(t)}" aria-pressed="${t === activeTag}" onclick="cache.remTag=(cache.remTag===this.dataset.tag?\'\':this.dataset.tag);renderRemoteList()">#${esc(t)}</button>`).join('')
+      : '');
+  }
+
+  const q = (document.getElementById('rem-search')?.value || '').trim().toLowerCase();
+  const selCat = cache.remCategory || '';
+  const selTag = (cache.remTag || '').toLowerCase();
+  const items = (d.items || []).filter(it => {
+    if (selCat && it.category !== selCat) return false;
+    if (selTag && !(it.tags || []).map(x => String(x).toLowerCase()).includes(selTag)) return false;
+    if (!q) return true;
+    return [it.name, it.description, it.category, ...(it.tags || [])].join(' ').toLowerCase().includes(q);
+  });
+  if (d.empty || !items.length) {
+    redraw(box, `<div class="card"><div class="pad">
+      <div style="margin-bottom:8px"><strong>${d.empty ? `No components published in ${esc(d.repo)} yet.` : 'No components match your filter.'}</strong></div>
+      <div class="muted" style="font-size:13px;margin-bottom:10px">Organize components by category under <code>components/&lt;Category&gt;/&lt;Name&gt;/</code> with separate <code>component/</code>, <code>demo/</code>, <code>docs/</code>, and <code>faq/</code> folders (plus an optional root <code>registry.json</code>), push to <code>https://github.com/${esc(d.repo)}</code>, and click <strong>Refresh</strong>:</div>
+      <pre>components/
+  Overlay/
+    Modal/
+      component/Modal${esc(FW.fileExt)}
+      demo/Demo${esc(FW.fileExt)}
+      docs/README.md
+      faq/FAQ.md
+
+// registry.json (optional metadata)
+{
+  "components": [
+    {
+      "name": "Modal",
+      "version": "1.0.0",
+      "category": "Overlay",
+      "description": "Accessible dialog modal",
+      "tags": ["modal", "dialog", "a11y"],
+      "file": "components/Overlay/Modal/component/Modal${esc(FW.fileExt)}",
+      "demo": "components/Overlay/Modal/demo/Demo${esc(FW.fileExt)}",
+      "docs": "components/Overlay/Modal/docs/README.md",
+      "faq": "components/Overlay/Modal/faq/FAQ.md"
+    }
+  ]
+}</pre>
+    </div></div>`);
+    return;
+  }
+  redraw(box, '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px">' + items.map(c => {
+    const idx = (d.items || []).indexOf(c);
+    const tags = (c.tags || []).map(t => `<button class="badge b-attr" style="border:none;cursor:pointer" data-tag="${esc(t)}" onclick="cache.remTag=this.dataset.tag;renderRemoteList()">#${esc(t)}</button>`).join('');
+    const imgHtml = webUrl(c.imageUrl)
+      ? `<div style="background:var(--code-bg);border-bottom:1px solid var(--border);aspect-ratio:16/9;overflow:hidden;display:flex;align-items:center;justify-content:center;cursor:pointer" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'file')">
+           <img src="${esc(webUrl(c.imageUrl))}" alt="${esc(c.name)} preview" loading="lazy" style="width:100%;height:100%;object-fit:cover;display:block">
+         </div>`
+      : '';
+    const byHtml = c.author
+      ? (webUrl(c.website)
+          ? `<a href="${esc(webUrl(c.website))}" target="_blank" rel="noopener" style="color:var(--link);text-decoration:none">${esc(c.author)}</a>`
+          : `<span>${esc(c.author)}</span>`)
+      : '';
+    const metaLine = (byHtml || c.contributedAt)
+      ? `<div class="muted" style="font-size:11px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${byHtml ? 'By ' + byHtml : ''}${byHtml && c.contributedAt ? ' · ' : ''}${c.contributedAt ? esc(c.contributedAt) : ''}</div>`
+      : '';
+    return `<div class="card" style="margin-bottom:0;display:flex;flex-direction:column">
+      ${imgHtml}
+      <div class="pad" style="display:flex;flex-direction:column;gap:8px;flex:1">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:15px">${esc(c.name)}</strong>
+          <span class="badge b-post">v${esc(c.version)}</span>
+          <button class="badge" style="background:var(--panel2);color:var(--muted);border:none;cursor:pointer" data-cat="${esc(c.category)}" onclick="cache.remCategory=this.dataset.cat;renderRemoteList()">${esc(c.category)}</button>
+          ${c.installed ? '<span class="badge b-get">Installed</span>' : ''}
+        </div>
+        ${metaLine}
+        <div class="muted" style="font-size:13px">${esc(c.description)}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px">${tags}</div>
+        <div class="row" style="margin-top:auto;padding-top:8px;border-top:1px solid var(--border);justify-content:space-between">
+          <div class="row" style="gap:6px">
+            <button class="btn sec" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'file')">Source</button>
+            ${c.demo ? `<button class="btn sec" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'demo')">Demo</button>` : ''}
+            ${c.docs ? `<button class="btn sec" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'docs')">Docs</button>` : ''}
+            ${c.faq ? `<button class="btn sec" data-idx="${idx}" onclick="inspectRemoteComponent(+this.dataset.idx, 'faq')">FAQ</button>` : ''}
+          </div>
+          <button class="btn ${c.installed ? 'sec' : ''}" data-file="${esc(c.file)}" data-force="${c.installed ? '1' : '0'}" onclick="installRemoteComponent(this.dataset.file, this.dataset.force === '1')">
+            ${c.installed ? 'Reinstall' : '+ Install'}
+          </button>
+        </div>
+      </div>
+    </div>`;
+  }).join('') + '</div>');
+};
+
+function renderMarkdown(md) {
+  const inline = s => {
+    let out = esc(s);
+    out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    out = out.replace(/\[([^[\]]+)\]\((https?:\/\/[^)\s\x00-\x1f\x7f]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return out;
+  };
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  let html = '';
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) {
+      const codeLines = [];
+      const lang = line.trim().slice(3).trim().toLowerCase();
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i++]);
+      }
+      i++;
+      html += `<pre><code>${highlightCode(codeLines.join('\n'), lang)}</code></pre>`;
+      continue;
+    }
+    if (/^\|.+\|$/.test(line.trim()) && i + 1 < lines.length && /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())) {
+      const parseRow = r => r.trim().slice(1, -1).split('|').map(c => c.trim());
+      const headers = parseRow(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && /^\|.+\|$/.test(lines[i].trim())) {
+        bodyRows.push(parseRow(lines[i++]));
+      }
+      html += '<table><thead><tr>' + headers.map(h => `<th>${inline(h)}</th>`).join('') + '</tr></thead><tbody>'
+        + bodyRows.map(r => '<tr>' + r.map(c => `<td>${inline(c)}</td>`).join('') + '</tr>').join('')
+        + '</tbody></table>';
+      continue;
+    }
+    const h = line.match(/^\s*(#{1,6})\s+(.+)$/);
+    if (h) {
+      const lvl = Math.min(3, h[1].length);
+      html += `<h${lvl}>${inline(h[2])}</h${lvl}>`;
+      i++;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(lines[i++].replace(/^\s*[-*]\s+/, ''));
+      }
+      html += '<ul>' + items.map(it => `<li>${inline(it)}</li>`).join('') + '</ul>';
+      continue;
+    }
+    if (line.trim().startsWith('> ')) {
+      const q = [];
+      while (i < lines.length && lines[i].trim().startsWith('> ')) {
+        q.push(lines[i++].trim().slice(2));
+      }
+      html += `<blockquote>${inline(q.join(' '))}</blockquote>`;
+      continue;
+    }
+    if (line.trim() === '') {
+      i++;
+      continue;
+    }
+    const para = [lines[i++]]; // whatever it is: every turn of this loop takes a line, or a page could hang here
+    while (i < lines.length && lines[i].trim() !== '' && !/^(#{1,6}\s|```|\||> |[-*]\s)/.test(lines[i].trim())) {
+      para.push(lines[i++]);
+    }
+    html += `<p>${inline(para.join(' '))}</p>`;
+  }
+  return `<div class="md">${html}</div>`;
+}
+
+// Extra keywords a port's language highlights (from the API: framework.keywords)
+let HL_EXTRA = '';
+// How comments look in the languages where they aren't as in C
+const COMMENTS = Object.create(null); // (a language could be called constructor)
+for (const [langs, pattern] of [
+  ['python ruby perl elixir tcl roc sh bash shell yaml toml', String.raw`(?<!\S)#[^\n]*`], ['lua sql', String.raw`--[^\n]*`],
+  ['erlang', String.raw`(?<!\S)%[^\n]*`], ['cobol', String.raw`\*>[^\n]*`], ['ocaml', String.raw`\(\*[\s\S]{0,4000}?\*\)`],
+  ['pascal', String.raw`\(\*[\s\S]{0,4000}?\*\)|\{[^{}\n]*\}|\/\/[^\n]*`],
+]) for (const lang of langs.split(' ')) COMMENTS[lang] = pattern;
+function highlightCode(code, lang = '') {
+  const s = String(code ?? '');
+  if (lang === 'text' || lang === 'plain' || lang === 'txt') return esc(s);
+  const comment = COMMENTS[lang] || String.raw`\/\*[\s\S]{0,4000}?\*\/|\/\/[^\n]*`;
+  const re = new RegExp(String.raw`(${comment})|(#\[[^\]\n]{1,200}\])|('(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\])*")|(\$[A-Za-z_][A-Za-z0-9_]*)|(<\/?[A-Za-z][A-Za-z0-9_:-]*|\/?>)|\b(function|return|use|namespace|class|final|readonly|public|private|protected|static|if|elseif|else|foreach|for|while|as|new|match|fn|try|catch|finally|throw|true|false|null|string|int|float|bool|array|mixed|void|object|declare|const|echo|require|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|DELETE|CREATE|TABLE|ORDER|BY|LIMIT|AND|OR|JOIN|ON|git|curl|ssh|lyn${HL_EXTRA})\b|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()`, 'g');
+  let out = '', last = 0, m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > last) out += esc(s.slice(last, m.index));
+    const cls = m[1] ? 'hl-c' : m[2] ? 'hl-a' : m[3] ? 'hl-s' : m[4] ? 'hl-v' : m[5] ? 'hl-t' : m[6] ? 'hl-k' : m[7] ? 'hl-n' : 'hl-f';
+    out += `<span class="${cls}">${esc(m[0])}</span>`;
+    last = re.lastIndex;
+  }
+  if (last < s.length) out += esc(s.slice(last));
+  return out;
+}
+
+// A demo is code its repository's owner wrote, and showing it runs it on this machine (the server, in a process of its
+// own) and in this browser (in a frame that can't reach this page). Only the framework's own library runs without
+// asking; for another one the answer counts for the commit that is listed
+const demosAllowed = new Set();
+// The commit the listing was read at, so a preview, a demo and an install are what the list showed
+const listedRef = () => listed().commit || listed().branch;
+const demoKey = () => `${listed().repo}@${listedRef()}`;
+const isOwnLibrary = () => listed().repo === FW.componentsRepo && listed().branch === 'main';
+window.runRemoteDemo = idx => {
+  demosAllowed.add(demoKey());
+  return inspectRemoteComponent(idx, 'demo');
+};
+
+window.inspectRemoteComponent = async (idx, section = 'file') => {
+  const item = (listed().items || [])[idx];
+  if (!item) return;
+  const targetFile = item[section] || item.file;
+  const { repo } = listed();
+  const branch = listedRef();
+  const box = document.getElementById('rem-preview');
+  const mine = ++remotePreview;
+  // From the list the focus goes to what opens above it; Close brings it back
+  if (!box.contains(document.activeElement)) remoteOpener = sameControl(document.activeElement);
+  const inside = box.contains(document.activeElement);
+  if (!inside) box.innerHTML = '<div class="card"><div class="pad muted">Fetching ' + esc(targetFile) + '...</div></div>';
+  const res = await api(`ui/remote/preview?file=${encodeURIComponent(targetFile)}&repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`);
+  if (mine !== remotePreview || !box.isConnected) return; // another one was opened, or the list is another one now
+  if (res.error) {
+    redraw(box, errorCard(res.error));
+    return;
+  }
+  const tabs = [
+    ['file', 'Component'],
+    ...(item.demo ? [['demo', 'Demo']] : []),
+    ...(item.docs ? [['docs', 'Docs']] : []),
+    ...(item.faq ? [['faq', 'FAQ']] : []),
+  ].map(([k, label]) => `<button class="btn ${k === section ? '' : 'sec'}" aria-pressed="${k === section}" data-idx="${idx}" data-sec="${k}" onclick="inspectRemoteComponent(+this.dataset.idx, this.dataset.sec)">${label}</button>`).join('');
+
+  let content;
+  if (section === 'demo' && item.demo) {
+    const demoUrl = `${API}ui/remote/demo?file=${encodeURIComponent(item.file)}&demo=${encodeURIComponent(item.demo)}&repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`;
+    const ask = !isOwnLibrary() && !demosAllowed.has(demoKey());
+    content = (ask ? `
+      <div style="padding:14px;border:1px solid var(--border);border-left:3px solid var(--warn);border-radius:3px">
+        <strong>This runs code from <code>${esc(repo)}</code></strong>
+        <p class="muted" style="margin:6px 0 10px">The demo is compiled and run on this machine, without your app's files, settings or database, and shown in a sandboxed frame. Read its source below first, and run it only if you trust whoever wrote it.</p>
+        <button class="btn" data-idx="${idx}" onclick="runRemoteDemo(+this.dataset.idx)">Run the demo</button>
+      </div>` : `
+      <iframe src="${esc(demoUrl)}" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${esc(item.name)} live demo" style="width:100%;height:460px;border:1px solid var(--border);border-radius:8px;background:#f8fafc;display:block"></iframe>`) + `
+      <details style="margin-top:12px" ${ask ? 'open' : ''}>
+        <summary style="cursor:pointer;color:var(--muted);font-size:12px;user-select:none">View Demo${esc(FW.fileExt)} source</summary>
+        <pre style="margin-top:8px"><code>${highlightCode(res.source, FW.lang)}</code></pre>
+      </details>`;
+  } else if (res.kind === 'markdown') {
+    content = renderMarkdown(res.source);
+  } else {
+    content = `<pre><code>${highlightCode(res.source, FW.lang)}</code></pre>`;
+  }
+
+  const byName = item.author ? esc(item.author) : '';
+  const byHtml = webUrl(item.website)
+    ? `<a href="${esc(webUrl(item.website))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none">${byName || esc(item.website)}</a>`
+    : byName;
+  const contribMeta = (byHtml || item.contributedAt)
+    ? `<div class="muted" style="font-size:11px;margin-top:2px">${byHtml ? 'By ' + byHtml : ''}${byHtml && item.contributedAt ? ' · ' : ''}${item.contributedAt ? esc(item.contributedAt) : ''}</div>`
+    : '';
+
+  redraw(box, `<div class="card">
+    <div class="card-head">
+      <div>
+        <span data-title tabindex="-1">${esc(item.name)} — <code>${esc(res.file)}</code></span>
+        ${contribMeta}
+      </div>
+      <div class="row">${tabs}<button class="btn sec" onclick="closeRemotePreview()">Close</button></div>
+    </div>
+    <div class="pad">${content}</div>
+  </div>`);
+  if (!inside || !box.contains(document.activeElement)) box.querySelector('[data-title]').focus();
+};
+let remoteOpener = null;
+window.closeRemotePreview = () => {
+  remotePreview++;
+  document.getElementById('rem-preview').innerHTML = '';
+  const opener = remoteOpener && [...document.querySelectorAll('#rem-list button')].find(b => sameControl(b) === remoteOpener);
+  (opener || document.querySelector('#studio-main h1')).focus();
+};
+
+window.installRemoteComponent = async (file, force) => {
+  const { repo, branch, commit } = listed();
+  const res = await api('ui/remote/install', {method:'POST', body: JSON.stringify({file, repo, branch, commit, force})});
+  const outcome = res.ok
+    ? okCard(`${installed(res)}${res.commit ? ` at <code>${esc(String(res.commit).slice(0, 12))}</code>` : ''}`)
+    : errorCard(res.error || 'It was not installed.');
+  say(textOf(outcome));
+  const msg = document.getElementById('rem-msg');
+  if (!msg) { notice += outcome; return; } // the visitor is somewhere else: it is above what they open next
+  msg.innerHTML = outcome;
+  if (res.ok) loadRemoteCatalog(false);
+};
+
+const installed = res => `Installed <code>${esc(res.path)}</code>${res.namespace ? ` (${esc(res.namespace)})` : ''}`;
+const shown = (out, text, done) => { out.textContent = text; say(text.startsWith('Error: ') ? text : done); };
+window.addUiComponent = (name, force) => act('ui/add', { name, force }, installed, () => renderUi('catalog'));
+window.generateCrudUi = async () => {
+  const out = document.getElementById('crud-out');
+  const res = await api('ui/crud', {method:'POST', body: JSON.stringify({
+    model: document.getElementById('crud-model').value,
+    fields: document.getElementById('crud-fields').value,
+    virtual: document.getElementById('crud-virtual').checked,
+    auth: document.getElementById('crud-auth').checked,
+    force: document.getElementById('crud-force').checked,
+  })});
+  shown(out, res.error ? 'Error: ' + res.error : JSON.stringify(res, null, 2), 'The page was generated.');
+  refreshChrome();
+};
+window.exportBundleUi = async () => {
+  const out = document.getElementById('exp-out');
+  const res = await api('ui/export', {method:'POST', body: JSON.stringify({
+    file: document.getElementById('exp-file').value,
+    name: document.getElementById('exp-name').value,
+    version: document.getElementById('exp-ver').value,
+    author: document.getElementById('exp-author').value,
+    description: document.getElementById('exp-desc').value,
+  })});
+  shown(out, res.ok ? JSON.stringify(res.bundle, null, 2) : 'Error: ' + res.error, 'The bundle is below.');
+};
+window.installBundleUi = async () => {
+  const out = document.getElementById('inst-out');
+  const res = await api('ui/install', {method:'POST', body: JSON.stringify({
+    bundle: document.getElementById('inst-json').value,
+    force: document.getElementById('inst-force').checked,
+  })});
+  shown(out, res.error ? 'Error: ' + res.error : JSON.stringify(res, null, 2), 'The component was installed.');
+};
+
+// --- 5. PROFILER & SQL (Full Request Inspector: context, params, headers, response, SQL) ---
+async function renderProfiler(sub) {
+  activeSub = sub;
+  const current = beginDrawing();
+  const d = await api('profiler');
+  if (!current()) return;
+  if (d.error) return setFailed('Requests & SQL Profiler', d.error);
+  const all = d.entries || [];
+  cache.profiler = all;
+  const withSql = all.filter(e => (e.queryCount || 0) > 0);
+  const errs = all.filter(e => e.status >= 400 || e.error);
+  const rpcs = all.filter(e => String(e.uri || '').includes('/_lyn/rpc'));
+
+  const recentNav = all.slice(0, 15).map(e => {
+    const key = 'req:' + e.id;
+    const cls = e.status >= 500 ? 'b-err' : (e.status >= 400 ? 'b-warn' : 'b-get');
+    return `<button class="nav ${sub === key ? 'active' : ''}" data-id="${esc(e.id)}" onclick="renderProfiler('req:' + this.dataset.id)" title="${esc(e.method + ' ' + e.uri)}">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="badge ${cls}" style="margin-right:5px">${esc(e.status)}</span>${esc(e.path || e.uri)}</span>
+      <span class="nav-count">${esc(e.durationMs)}ms</span>
+    </button>`;
+  }).join('');
+
+  setSidebar(`
+    <div class="side-group">Filters</div>
+    <button class="nav ${sub === 'all' ? 'active' : ''}" onclick="renderProfiler('all')"><span>All Requests</span><span class="nav-count">${all.length}</span></button>
+    <button class="nav ${sub === 'sql' ? 'active' : ''}" onclick="renderProfiler('sql')"><span>With SQL</span><span class="nav-count">${withSql.length}</span></button>
+    <button class="nav ${sub === 'errors' ? 'active' : ''}" onclick="renderProfiler('errors')"><span>Errors (4xx/5xx)</span><span class="nav-count">${errs.length}</span></button>
+    <button class="nav ${sub === 'rpc' ? 'active' : ''}" onclick="renderProfiler('rpc')"><span>RPC Calls</span><span class="nav-count">${rpcs.length}</span></button>
+    <div class="side-group">Recent Requests</div>
+    ${recentNav || '<div class="pad muted" style="font-size:12px">None yet</div>'}
+    <div class="side-foot">
+      <button class="btn danger" style="width:100%" onclick="clearProfiler()">Clear Profiler</button>
+    </div>
+  `);
+
+  if (sub.startsWith('req:')) {
+    const id = sub.slice(4);
+    const e = all.find(x => String(x.id) === id);
+    if (!e) {
+      setMain('<h1>Request not found</h1><div class="card"><div class="pad muted">This request is no longer in the buffer.</div></div>');
+      return;
+    }
+    const cls = e.status >= 500 ? 'b-err' : (e.status >= 400 ? 'b-warn' : 'b-get');
+    const qRows = (e.queries || []).map((q, i) => `<tr><td>${i + 1}</td><td><code>${esc(q.sql)}</code>${q.bindings && Object.keys(q.bindings).length ? `<div class="muted" style="font-size:11px;margin-top:3px">Bindings: <code>${esc(JSON.stringify(q.bindings))}</code></div>` : ''}</td><td>${esc(q.rows)}</td><td>${esc(q.durationMs)} ms</td></tr>`).join('')
+      || '<tr><td colspan="4" class="muted">No SQL queries executed.</td></tr>';
+
+    const ctx = e.context || {};
+    const route = e.route || {};
+    const params = e.params || {};
+    const resp = e.response || {};
+
+    setMain(`
+      <h1><span><span class="badge ${cls}" style="margin-right:8px">${esc(e.status)}</span>${esc(e.method)} ${esc(e.uri)}</span>
+        <button class="btn sec" onclick="renderProfiler('all')">← All Requests</button>
+      </h1>
+      ${e.error ? `<div class="card" style="border-left:3px solid var(--err)"><div class="pad" style="color:var(--err-text)"><strong>Error:</strong> ${esc(e.error)}</div></div>` : ''}
+      <div class="grid">
+        <div class="stat"><div class="label">Duration</div><div class="val">${esc(e.durationMs)} ms</div></div>
+        <div class="stat"><div class="label">SQL Queries</div><div class="val">${esc(e.queryCount)} <span class="muted" style="font-size:13px">(${esc(e.totalSqlMs ?? 0)}ms)</span></div></div>
+        <div class="stat"><div class="label">Memory Peak</div><div class="val">${esc(e.memoryMb ?? '—')} MB</div></div>
+        <div class="stat"><div class="label">Response Size</div><div class="val">${esc(resp.size ?? 0)} B</div></div>
+        <div class="stat"><div class="label">Client IP</div><div class="val" style="font-size:16px">${esc(e.ip || '—')}</div></div>
+      </div>
+      <div class="card"><div class="card-head"><span>Context &amp; Route</span>${ctx.isImpersonating ? '<span class="badge b-warn">IMPERSONATING</span>' : ''}</div>
+        ${kvTable({
+          'Route Kind': route.kind || '—',
+          'Route Pattern': route.pattern || '—',
+          'Handler': route.handler || '—',
+          'Active User': ctx.user ? ctx.user : 'Guest',
+          'Lyn Context': ctx.values && Object.keys(ctx.values).length ? ctx.values : '(empty)',
+        })}
+      </div>
+      <div class="card"><div class="card-head"><span>Route &amp; Query Params</span></div>
+        ${kvTable({ ...(params.route || {}), ...(params.query || {}) })}
+      </div>
+      ${params.body !== null && params.body !== undefined ? `<div class="card"><div class="card-head"><span>Request Payload / RPC Args (secrets redacted)</span></div><div class="pad"><pre>${esc(typeof params.body === 'string' ? params.body : JSON.stringify(params.body, null, 2))}</pre></div></div>` : ''}
+      <div class="card"><div class="card-head"><span>SQL Queries (${esc(e.queryCount)})</span><span>Total: ${esc(e.totalSqlMs ?? 0)} ms</span></div>
+        <table><thead><tr><th>#</th><th>Query &amp; Bindings</th><th>Rows</th><th>Time</th></tr></thead><tbody>${qRows}</tbody></table>
+      </div>
+      <div class="card"><div class="card-head"><span>Request Headers (sensitive redacted)</span></div>${kvTable(e.headers)}</div>
+      <div class="card"><div class="card-head"><span>Response Headers &amp; Preview</span><span>${esc(resp.size ?? 0)} bytes</span></div>
+        ${kvTable(resp.headers)}
+        ${resp.preview ? `<div class="pad" style="border-top:1px solid var(--border)"><pre>${esc(typeof resp.preview === 'string' ? resp.preview : JSON.stringify(resp.preview, null, 2))}</pre></div>` : ''}
+      </div>`);
+    return;
+  }
+
+  const list = sub === 'sql' ? withSql : (sub === 'errors' ? errs : (sub === 'rpc' ? rpcs : all));
+  const rows = list.map(e => {
+    const cls = e.status >= 500 ? 'b-err' : (e.status >= 400 ? 'b-warn' : 'b-get');
+    const handler = e.route && e.route.handler ? `<div class="muted" style="font-size:11px">${esc(e.route.kind + ': ' + e.route.handler)}</div>` : '';
+    const who = e.context && e.context.user ? `<span class="badge b-attr">${esc(e.context.user.email || e.context.user.name || ('#' + e.context.user.id))}</span>` : '<span class="muted">Guest</span>';
+    return `<tr>
+      <td>${esc(e.time)}</td>
+      <td><span class="badge ${cls}">${esc(e.status)}</span></td>
+      <td><code>${esc(e.method)} ${esc(e.uri)}</code>${handler}${e.error ? `<div style="color:var(--err);margin-top:3px;font-size:12px">${esc(e.error)}</div>` : ''}</td>
+      <td>${who}</td>
+      <td>${esc(e.durationMs)} ms</td>
+      <td>${esc(e.queryCount)}</td>
+      <td style="text-align:right"><button class="btn sec" data-id="${esc(e.id)}" onclick="renderProfiler('req:' + this.dataset.id)">Inspect</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="7" class="muted">No matching requests recorded.</td></tr>';
+
+  setMain(`
+    <h1>Requests &amp; SQL Profiler <div class="row"><button class="btn sec" onclick="renderProfiler(activeSub)">Refresh</button><button class="btn danger" onclick="clearProfiler()">Clear</button></div></h1>
+    <div class="card"><table><thead><tr><th>Time</th><th>Status</th><th>Request &amp; Handler</th><th>User</th><th>Time</th><th>SQL</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+window.clearProfiler = () => act('profiler/clear', null, () => 'The list is empty.', () => renderProfiler('all'));
+
+// --- 6. DIAGNOSTICS ---
+async function renderDiagnostics(sub = 'problems') {
+  if (sub !== 'problems' && !has('diagnostics.files')) sub = 'problems';
+  activeSub = sub;
+  const current = beginDrawing();
+  const d = await api('diagnostics');
+  if (!current()) return;
+  if (d.error) return setFailed('Diagnostics', d.error);
+  if (!d.checked) sub = activeSub = 'problems'; // the list of files isn't known this time
+  const problems = d.problems || [];
+  const checked = d.checked || [];
+  const one = opened(sub);
+  setSidebar(`
+    <div class="side-group">Diagnostics</div>
+    <button class="nav ${sub === 'problems' ? 'active' : ''}" onclick="renderDiagnostics('problems')"><span>Problems</span><span class="nav-count">${problems.length}</span></button>
+    ${d.checked ? `<button class="nav ${sub === 'problems' ? '' : 'active'}" data-f="diagnostics.files" onclick="renderDiagnostics('files')"><span>Checked files</span><span class="nav-count">${checked.length}</span></button>` : ''}
+    <div class="pad muted" style="font-size:12px">Checked ${esc(d.files)} file(s).</div>
+  `);
+  const recheck = '<button class="btn sec" onclick="renderDiagnostics(activeSub)">Re-check</button>';
+  if (sub === 'files') {
+    const count = (n, color) => Number(n) === 0 ? '0' : `<span style="color:${color}">${esc(n)}</span>`;
+    const rows = checked.map(f => `<tr><td><code>${esc(f.file)}</code></td><td>${count(f.errors, 'var(--err)')}</td><td>${count(f.warnings, 'var(--warn-text)')}</td><td style="text-align:right"><button class="btn sec sm" data-file="${esc(f.file)}" onclick="renderDiagnostics('file:' + this.dataset.file)">Show</button></td></tr>`).join('')
+      || '<tr><td colspan="4" class="muted">No files</td></tr>';
+    setMain(`
+      <h1>Checked files ${recheck}</h1>
+      <div class="card"><div style="overflow:auto;max-height:60vh"><table><thead><tr><th>File</th><th>Errors</th><th>Warnings</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`);
+    return;
+  }
+  const rows = (one ? problems.filter(p => p.file === one.id) : problems).map(p => `<tr><td><code>${esc(p.file)}:${esc(p.line)}:${esc(p.column)}</code></td><td>${p.severity === 'warning' ? badge('b-warn', 'warning') + ' ' : ''}${esc(p.message)}</td></tr>`).join('')
+    || `<tr><td colspan="2" style="color:var(--ok)">${one ? '✓ No problems in this file.' : `✓ No problems found across ${esc(d.files)} file(s).`}</td></tr>`;
+  setMain(`
+    <h1>${one ? esc(one.id) + ' <div class="row"><button class="btn sec" onclick="renderDiagnostics(\'problems\')">← All problems</button>' + recheck + '</div>' : 'Problems ' + recheck}</h1>
+    <div class="card"><table><thead><tr><th>Location</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+
+(async () => {
+  await api('overview');
+  const tabs = [...document.querySelectorAll('.top-nav')].map(b => b.dataset.tab);
+  switchTab(tabs.find(tabHas) || 'overview');
+  refreshChrome();
+})();
+</script>
+<script>
+__STUDIO_GRAPH_JS__</script>
+</body>
+</html>

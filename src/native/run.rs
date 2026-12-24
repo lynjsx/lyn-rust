@@ -1,32 +1,39 @@
 //! `lynrs serve` and `lynrs build` for an app: writes it as a Cargo package in `.lyn-cache/app`, builds it with the
 //! framework, and runs it. A compiler's message about the generated Rust is about the same line of the `.lynrs` file.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::codegen::{translate, App};
+use super::place::number_of;
 use super::settings;
 use crate::compiler::Diagnostic;
-use crate::compiler::project::{collect_lynrs_files, CompiledProject, LynConfig};
+use crate::compiler::project::{collect_sources, CompiledProject, LynConfig};
 use crate::config::Env;
 use crate::crypto::{random_hex, sha256_hex};
-use crate::db::{Connection, Migrator};
+use crate::db::Migrator;
+use crate::dev::confine::{self, memory_of, Confine};
 use crate::json::Json;
 use crate::service::{is_worker, SplitPlan};
+use crate::sync::Held;
 
-/// The `.lynrs` files of a project: each with its path from the project's folder.
+/// The source files of a project (`.lynrs` and `.lrs`): each with its path from the project's folder.
 pub fn sources(dir: &Path, config: &LynConfig) -> Vec<(String, String)> {
     let mut files = Vec::new();
     for s in config.sources.keys() {
-        collect_lynrs_files(&dir.join(s), &mut files);
+        collect_sources(&dir.join(s), &mut files);
     }
     if files.is_empty() {
-        collect_lynrs_files(dir, &mut files);
+        collect_sources(dir, &mut files);
     }
     files.sort();
     files.dedup();
@@ -159,23 +166,139 @@ pub struct Builder {
     pub dir: PathBuf,
     pub release: bool,
     root: PathBuf,
+    /// The name of its program
+    package: &'static str,
+    /// Where Cargo builds it, if not in the app's own folder
+    target: Option<PathBuf>,
+    /// For code that isn't the project's own: it gets nothing of this process's environment, and keeps to these limits
+    alone: Option<Limits>,
+    /// How many `.lynrs` files were other than at the last build
+    changed: Cell<usize>,
 }
 
-/// Writes a file unless it already says that, so Cargo only builds what changed.
-fn write(path: &Path, text: &str) -> Result<(), String> {
+/// What Cargo and `rustc` need of the environment.
+const TOOLS: [&str; 14] = ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "CARGO", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "LYN_RUST_ROOT", "SDKROOT", "DEVELOPER_DIR"];
+
+/// Writes a file unless it already says that, so Cargo only builds what changed: whether it did.
+fn write(path: &Path, text: &str) -> Result<bool, String> {
     if fs::read_to_string(path).is_ok_and(|t| t == text) {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(|e| format!("{}: {}", d.display(), e))?;
     }
-    fs::write(path, text).map_err(|e| format!("{}: {}", path.display(), e))
+    fs::write(path, text).map(|_| true).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// How much a program that isn't the project's own may take.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub time: Duration,
+    /// Of what it says
+    pub bytes: u64,
+    /// Of memory, where the system tells it
+    pub memory: u64,
+}
+
+/// What a program says, if it keeps to its limits. What it started ends with it.
+fn output(cmd: &mut Command, limits: Limits) -> Result<Output, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let size = Arc::new(AtomicU64::new(0));
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (size, all, (done, ended)) = (size.clone(), Arc::new(Mutex::new(Vec::new())), mpsc::channel::<()>());
+        let into = all.clone();
+        std::thread::spawn(move || {
+            let (_done, mut pipe, mut some) = (done, pipe?, [0u8; 16 * 1024]);
+            // (what comes after too much isn't kept, nor read: the program waits until it is ended)
+            while let Ok(n) = pipe.read(&mut some) {
+                into.lock().held().extend_from_slice(&some[..n]);
+                if n == 0 || size.fetch_add(n as u64, Ordering::SeqCst) + n as u64 > limits.bytes {
+                    break;
+                }
+            }
+            Some(())
+        });
+        (all, ended)
+    };
+    let (said, errors) = (read(child.stdout.take().map(|p| Box::new(p) as _)), read(child.stderr.take().map(|p| Box::new(p) as _)));
+    let until = Instant::now() + limits.time;
+    let status = loop {
+        let ended = child.try_wait().map_err(|e| e.to_string())?;
+        let over = if size.load(Ordering::SeqCst) > limits.bytes {
+            Some(format!("it said more than {} bytes", limits.bytes))
+        } else if ended.is_some() {
+            None
+        } else if Instant::now() > until {
+            Some(format!("it took more than {} seconds", limits.time.as_secs_f64()))
+        } else {
+            (memory_of(child.id()) > limits.memory).then(|| format!("it took more than {} MB of memory", limits.memory >> 20))
+        };
+        if ended.is_some() || over.is_some() {
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // SAFETY: only the group is meant that this program was given above; 9 is SIGKILL
+                unsafe { kill(-(child.id() as i32), 9) };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        match (over, ended) {
+            (Some(why), _) => return Err(why),
+            (None, Some(s)) => break s,
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    // (who left its group could hold them open for ever, and isn't waited for)
+    let all = |(all, ended): (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>)| {
+        let _ = ended.recv_timeout(Duration::from_secs(1));
+        std::mem::take(&mut *all.lock().held())
+    };
+    let (stdout, stderr) = (all(said), all(errors));
+    if size.load(Ordering::SeqCst) > limits.bytes {
+        return Err(format!("it said more than {} bytes", limits.bytes));
+    }
+    Ok(Output { status, stdout, stderr })
 }
 
 impl Builder {
     pub fn new(dir: &Path, release: bool) -> Result<Self, String> {
         let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
-        Ok(Self { dir, release, root: root()? })
+        Ok(Self { dir, release, root: root()?, package: "app", target: None, alone: None, changed: Cell::new(0) })
+    }
+
+    pub(crate) fn package(mut self, name: &'static str) -> Self {
+        self.package = name;
+        self
+    }
+
+    pub(crate) fn target(mut self, dir: PathBuf) -> Self {
+        self.target = Some(dir);
+        self
+    }
+
+    pub(crate) fn alone(mut self, limits: Limits) -> Self {
+        self.alone = Some(limits);
+        self
+    }
+
+    /// Runs the program in the project's folder, with nothing of this process's environment, to draw a page and do nothing
+    /// else: what it says.
+    pub(crate) fn run(&self, exe: &Path, args: &[&str], limits: Limits) -> Result<String, String> {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let mut cmd = Confine { read: vec![self.dir.clone()], write: Vec::new(), draws: true }.command(exe, &args)?;
+        cmd.current_dir(&self.dir).env_clear().envs([("HOME", &self.dir), ("TMPDIR", &self.dir)]);
+        let done = output(&mut cmd, limits)?;
+        if !done.status.success() {
+            let why: String = String::from_utf8_lossy(&done.stderr).trim().chars().take(2000).collect();
+            return Err(if why.is_empty() { format!("its process ended with {}", done.status) } else { why });
+        }
+        String::from_utf8(done.stdout).map_err(|e| e.to_string())
     }
 
     pub fn app_dir(&self, config: &LynConfig) -> PathBuf {
@@ -186,7 +309,7 @@ impl Builder {
     pub fn write(&self, config: &LynConfig) -> Result<(App, PathBuf), String> {
         let list = sources(&self.dir, config);
         if list.is_empty() {
-            return Err(format!("there are no .lynrs files in {}", self.dir.display()));
+            return Err(format!("there are no .lynrs or .lrs files in {}", self.dir.display()));
         }
         let app = translate(list, &pages_dir(config));
         if !app.problems.is_empty() {
@@ -210,15 +333,17 @@ impl Builder {
             }
         };
         write(&out.join("src/main.rs"), &app.main.replace("/*BOOTSTRAP*/", &module).replace("setup: SETUP", &format!("setup: {}", setup)))?;
+        let mut changed = 0;
         for (i, text) in app.rust.iter().enumerate() {
-            write(&out.join(format!("src/file{}.rs", i)), text)?;
+            changed += usize::from(write(&out.join(format!("src/file{}.rs", i)), text)?);
         }
+        self.changed.set(changed);
         let features = if cfg!(feature = "sqlite") { "" } else { ", default-features = false" };
         write(
             &out.join("Cargo.toml"),
             &format!(
-                "# Written by lynrs\n[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
-                self.root.to_string_lossy(), features
+                "# Written by lynrs\n[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nlyn-rust = {{ path = {:?}{} }}\n\n[profile.dev]\ndebug = 1\n\n# (passwords are hashed many times over: that takes seconds without)\n[profile.dev.package.lyn-rust]\nopt-level = 1\n\n[workspace]\n",
+                self.package, self.root.to_string_lossy(), features
             ),
         )?;
         Ok(())
@@ -247,16 +372,36 @@ impl Builder {
     fn cargo(&self, what: &str, app: &App, out: &Path, limit: Option<Duration>) -> Result<String, Vec<RustError>> {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let one = |text: String| vec![RustError { file: String::new(), line: 1, code: String::new(), message: text.clone(), text, snippet: String::new() }];
-        let mut cmd = Command::new(&cargo);
-        cmd.current_dir(out).args([what, "--offline", "--quiet", "--message-format=json"]).env("CARGO_TARGET_DIR", out.join("target"));
+        let target = self.target.clone().unwrap_or_else(|| out.join("target"));
+        let mut args: Vec<&OsStr> = [what, "--offline", "--quiet", "--message-format=json"].map(OsStr::new).into();
+        // (not in the environment, which `env!` in the code could read)
+        args.extend([OsStr::new("--target-dir"), target.as_os_str()]);
         if self.release {
-            cmd.arg("--release");
+            args.push(OsStr::new("--release"));
         }
-        let ran = |e: io::Error| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e));
-        let done = match limit {
-            None => cmd.stdin(Stdio::null()).output().map_err(ran)?,
-            Some(limit) => {
-                let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(ran)?;
+        let mut cmd = match self.alone {
+            None => {
+                let mut c = Command::new(&cargo);
+                c.args(&args);
+                c
+            }
+            // Somebody else's code: no `include!` of it reads what isn't Rust's or Lyn's, whatever was missed before
+            Some(_) => {
+                let _ = fs::create_dir_all(&target);
+                let mut read = confine::tools();
+                read.push(self.root.clone());
+                let mut c = Confine { read, write: vec![self.dir.clone(), target.clone()], draws: false }.command(&program(&cargo), &args).map_err(one)?;
+                c.env_clear().envs(TOOLS.iter().filter_map(|k| Some((*k, std::env::var_os(k)?)))).env("TMPDIR", &self.dir);
+                c
+            }
+        };
+        cmd.current_dir(out);
+        let ran = |e: String| one(format!("could not run {}: {} (lynrs needs Rust: https://rustup.rs)", cargo, e));
+        let done = match (self.alone, limit) {
+            (Some(limits), _) => output(&mut cmd, limits).map_err(ran)?,
+            (None, None) => cmd.stdin(Stdio::null()).output().map_err(|e| ran(e.to_string()))?,
+            (None, Some(limit)) => {
+                let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| ran(e.to_string()))?;
                 // (read while it runs: a full pipe would stop it)
                 let pipe = |r: Option<Box<dyn io::Read + Send>>| std::thread::spawn(move || {
                     let mut all = Vec::new();
@@ -312,15 +457,14 @@ impl Builder {
         let code = m.get("code").and_then(|c| c.get("code")).and_then(Json::as_str).map_or(String::new(), |c| format!("[{}]", c));
         let place = |s: &Json| -> Option<(String, String)> {
             let file = s.get("file_name")?.as_str()?;
-            let line = s.get("line_start")?.as_i64()? as usize;
-            let n: Option<usize> = file.strip_prefix("src/file").and_then(|f| f.strip_suffix(".rs")).and_then(|f| f.parse().ok());
-            let Some(f) = n.and_then(|n| app.files.get(n).map(|f| (n, f))) else {
+            let number = |k: &str| s.get(k)?.as_i64()?.try_into().ok();
+            let line: u32 = number("line_start")?;
+            let Some((f, lines)) = number_of(file).and_then(|n| Some((app.files.get(n)?, app.lines.get(n)?))) else {
                 let rel = Path::new(file).strip_prefix(&self.dir).map_or(file.to_string(), |p| p.to_string_lossy().into_owned());
                 return Some((format!("{}:{}", rel, line), String::new()));
             };
-            let own = f.1.source.matches('\n').count() + 1;
-            let at = if line <= own { line } else { app.extra_lines[f.0].get(line - own - 1).copied().unwrap_or(own) };
-            Some((format!("{}:{}", f.1.path, at), f.1.source.lines().nth(at - 1).unwrap_or("").to_string()))
+            let at = lines.in_file(line, number("column_start").unwrap_or(1));
+            Some((format!("{}:{}", f.path, at), f.source.lines().nth(at - 1).unwrap_or("").to_string()))
         };
         let empty = Vec::new();
         let spans = m.get("spans").and_then(Json::as_array).map_or(empty.as_slice(), |s| s);
@@ -383,6 +527,13 @@ impl Builder {
     }
 }
 
+/// Where a program is that `PATH` knows.
+fn program(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = if name.contains(['/', '\\']) { None } else { std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()) };
+    found.unwrap_or_else(|| PathBuf::from(name))
+}
+
 /// What an app is made from. A change to any of it builds it again.
 fn fingerprint(dir: &Path, config: &LynConfig) -> String {
     let mut all = String::new();
@@ -420,6 +571,55 @@ fn fingerprint(dir: &Path, config: &LynConfig) -> String {
 
 /// Ends a process of the app with `lynrs serve`, whatever ends that.
 struct Running(Option<Child>);
+
+/// The copy of an app's program that one `lynrs serve` runs: another one of the same project has its own.
+struct Copied(PathBuf);
+
+impl Copied {
+    /// Its name has the number of this process, so that what a killed `lynrs` left can be told from what still runs.
+    fn new(exe: &Path) -> Self {
+        static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for e in exe.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let left = name.strip_prefix("app-running").map(|n| n.split(['-', '.']).find_map(|p| p.parse::<u32>().ok()));
+            // (one without a number is an older lynrs's)
+            if left.is_some_and(|id| id.is_none_or(|id| id != std::process::id() && !is_running(id))) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(exe.with_file_name(format!("app-running-{}-{}{}", std::process::id(), n, std::env::consts::EXE_SUFFIX)))
+    }
+
+    /// (a copy: the next build replaces the program while this one runs)
+    fn take(&self, exe: &Path) -> Result<(), String> {
+        let _ = fs::remove_file(&self.0);
+        fs::copy(exe, &self.0).map(drop).map_err(|e| format!("{}: {}", self.0.display(), e))
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Whether there is a process with this number. Where nobody can say, a program that runs can't be removed anyway.
+fn is_running(id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // (somebody else's process may not be asked: then it is there)
+        i32::try_from(id).is_ok_and(|id| id > 0 && (unsafe { kill(id, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        false
+    }
+}
 
 impl Running {
     fn stop(&mut self) {
@@ -542,13 +742,24 @@ impl SplitRun {
 /// Builds the app and runs it. In development it is built again when a file changes, unless `hot` is off; while a change
 /// doesn't build, the app that runs shows what is wrong on its pages.
 pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8, String> {
-    let env = Env::load_file(dir.join(".env"));
+    let env = Env::load_file(dir.join(".env")).readable()?;
     let production = env.is_production();
+    // (first what makes it production, when that is a surprise)
+    settings::say_notices(&LynConfig::load(dir), &env);
     if production {
-        Env::check_secret(&env.get("APP_SECRET").unwrap_or_default(), true)?;
+        Env::check_secret(&env.app_key().unwrap_or_default(), true).map_err(|e| format!("APP_KEY: {}", e))?;
     }
     let builder = Builder::new(dir, production)?;
     let hot = opts.hot && !production;
+    let port_of = |config: &LynConfig| opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| config.port.unwrap_or(8080).to_string());
+    // (said before the build, which takes a while)
+    if let Some(port) = settings::load(&builder.dir).ok().and_then(|c| port_of(&c).parse::<u16>().ok()) {
+        if std::net::TcpListener::bind((opts.host.as_str(), port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) {
+            return Err(format!("port {} is already in use on {}, perhaps by another `lynrs serve`: stop that program, or choose another port with --port", port, opts.host));
+        }
+    }
+    // (dropped last, when nothing runs any more)
+    let mut copied: Option<Copied> = None;
     let mut app = Running(None);
     let mut parts: Option<SplitRun> = None;
     let mut last = String::new();
@@ -559,6 +770,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
         let read = settings::load_or_say(&builder.dir);
         if let Ok(c) = &read {
             config = c.clone();
+            settings::say_notices(c, &env);
         }
         let now = if hot || first { fingerprint(&builder.dir, &config) } else { last.clone() };
         if now != last {
@@ -566,15 +778,20 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
             let _ = writeln!(out, "[lynrs] building {}{}", dir.display(), if first { " (the first build compiles lyn-rust too)" } else { "" });
             let _ = out.flush();
             first = false;
+            let start = Instant::now();
             match read.and_then(|c| builder.build(&c)) {
                 Ok(exe) => {
+                    if !production {
+                        // For Studio's Overview
+                        let took = crate::dev::studio::compile_json(start.elapsed().as_secs_f64() * 1000.0, builder.changed.get(), sources(&builder.dir, &config).len());
+                        write(&crate::dev::studio::compile_file(&builder.dir, &config), &took.to_json_string())?;
+                    }
                     app.stop();
                     parts = None;
                     write(&status, &format!("ok {}\n", now))?;
-                    // (a copy: the next build replaces the program while this one runs)
-                    let run = exe.with_file_name(format!("app-running{}", std::env::consts::EXE_SUFFIX));
-                    let _ = fs::remove_file(&run);
-                    fs::copy(&exe, &run).map_err(|e| format!("{}: {}", run.display(), e))?;
+                    let copy = copied.get_or_insert_with(|| Copied::new(&exe));
+                    copy.take(&exe)?;
+                    let run = copy.0.clone();
                     let mut cmd = Command::new(&run);
                     cmd.current_dir(&builder.dir).args(["--supervised", "--host", &opts.host, "--build", &now, "--status"]).arg(&status);
                     if let Some(p) = &opts.port {
@@ -588,8 +805,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
                         if services.is_empty() {
                             let _ = writeln!(out, "[lynrs] --split: no function has #[service(\"...\")], so this is one process");
                         } else {
-                            let port = opts.port.clone().or_else(|| env.get("APP_PORT")).unwrap_or_else(|| "8080".into());
-                            let port = port.parse().map_err(|_| "--port needs a number")?;
+                            let port = port_of(&config).parse().map_err(|_| "--port needs a number")?;
                             let mut s = SplitRun::new(&services, port, replicas, &env, &builder.dir, &run, &now)?;
                             s.start(out)?;
                             cmd.env("LYN_SERVICE", "").env("LYN_SPLIT_SERVICES", &s.plan.split_env).env("INTERNAL_SERVICE_KEY", &s.key);
@@ -630,6 +846,7 @@ pub fn serve(dir: &Path, opts: &ServeOptions, out: &mut dyn Write) -> Result<u8,
 pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let builder = Builder::new(dir, true)?;
     let config = settings::load_or_say(&builder.dir)?;
+    settings::say_notices(&config, &Env::load_file(builder.dir.join(".env")));
     let _ = writeln!(out, "[lynrs] building {} (optimized: this takes a while)", dir.display());
     let _ = out.flush();
     let exe = match builder.build(&config) {
@@ -650,9 +867,10 @@ pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
 
 /// `lynrs queue:work` and the like: the app does them, as its jobs and tasks are its own code.
 pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, String> {
-    let env = Env::load_file(dir.join(".env"));
+    let env = Env::load_file(dir.join(".env")).readable()?;
     let builder = Builder::new(dir, env.is_production())?;
     let config = settings::load_or_say(&builder.dir)?;
+    settings::say_notices(&config, &env);
     let exe = match builder.build(&config) {
         Ok(e) => e,
         Err(e) => {
@@ -677,19 +895,20 @@ pub fn command(dir: &Path, args: &[String], out: &mut dyn Write) -> Result<u8, S
 pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String> {
     let dir = fs::canonicalize(dir).map_err(|_| format!("there is no folder {}", dir.display()))?;
     let config = settings::load_or_say(&dir)?;
+    let env = Env::load_file(dir.join(".env")).readable()?;
+    settings::say_notices(&config, &env);
     let folder = dir.join(&config.migrations);
     let m = Migrator::from_dir(&folder)?;
     if m.is_empty() {
         let _ = writeln!(out, "There are no .sql files in {} (lynrs make:migration writes one)", folder.display());
         return Ok(0);
     }
-    let env = Env::load_file(dir.join(".env"));
-    let path = super::rt::serve::database_path(&dir, &env);
+    let path = super::rt::serve::database_path(&dir, &env)?;
     if what == "migrate:status" && !path.is_file() {
         let _ = writeln!(out, "{} doesn't exist yet: nothing has run", path.display());
         return Ok(0);
     }
-    let db = Connection::open_sqlite(&path.to_string_lossy(), true)?;
+    let db = super::rt::serve::open_database(&path)?;
     match what {
         "migrate:status" => {
             for (name, ran, batch) in m.status(&db)? {
@@ -721,9 +940,70 @@ pub fn migrate(dir: &Path, what: &str, out: &mut dyn Write) -> Result<u8, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::Temp;
+
+    /// What isn't the project's own gets so much time and no more.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_doesnt_end() {
+        let dir = Temp::new("lyn run é");
+        let limits = |time: u64, bytes: u64| Limits { time: Duration::from_millis(time), bytes, memory: 1 << 40 };
+        let ran = |script: &str, time: u64, bytes: u64| output(Command::new("sh").args(["-c", script]).current_dir(&dir), limits(time, bytes));
+        // Whoever a program started is gone with it: this one would say so later
+        let left = |why: &str| {
+            std::thread::sleep(Duration::from_millis(900));
+            assert!(!dir.join("late").exists(), "{why}");
+        };
+        let start = Instant::now();
+        assert_eq!(ran("(sleep 0.8; echo x > late) & sleep 30", 200, 100).unwrap_err(), "it took more than 0.2 seconds");
+        left("after its time");
+        assert!(ran("(sleep 0.8; echo x > late) & echo started", 20_000, 100).unwrap().status.success());
+        left("when it ended itself");
+        assert_eq!(ran("(sleep 0.8; echo x > late) & while true; do echo 0123456789; done", 20_000, 5_000).unwrap_err(), "it said more than 5000 bytes");
+        left("after it said too much");
+        assert!(start.elapsed() < Duration::from_secs(15));
+        // One that got away, into a group of its own, isn't waited for
+        let start = Instant::now();
+        assert_eq!(ran("set -m; sleep 20 & echo done", 20_000, 100).unwrap().stdout, b"done\n");
+        assert_eq!(ran("set -m; sleep 20 & set +m; sleep 30", 200, 100).unwrap_err(), "it took more than 0.2 seconds");
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(ran("echo 0123456789 >&2", 20_000, 5).unwrap_err().contains("more than 5 bytes"), "too much, and over already");
+        let o = ran("i=0; while [ $i -lt 9000 ]; do echo 0123456789; i=$((i+1)); done; echo no >&2; exit 3", 20_000, 100_000).unwrap();
+        assert_eq!((o.status.code(), o.stdout.len(), o.stderr.as_slice()), (Some(3), 99_000, &b"no\n"[..]));
+        assert!(output(&mut Command::new("/no/such/program"), limits(1000, 10)).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(Builder::new(&dir, false).err().unwrap().contains("there is no folder"));
+    }
 
     /// Cargo's messages that aren't about a line of a page: not errors, without a place, in the setup file, in a
     /// macro of the standard library.
+    /// Each `lynrs serve` has a copy of the program of its own; what one left that was killed goes with the next.
+    #[test]
+    #[cfg(unix)]
+    fn copies_of_the_program() {
+        let dir = crate::temp::Temp::new("copies of the program");
+        let exe = dir.join("app");
+        fs::write(&exe, "program").unwrap();
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        for old in ["app-running".to_string(), format!("app-running-{}-0", gone.id()), "app-running-1-0".into(), "app-runner".into()] {
+            fs::write(dir.join(old), "old").unwrap();
+        }
+        let (one, two) = (Copied::new(&exe), Copied::new(&exe));
+        one.take(&exe).unwrap();
+        two.take(&exe).unwrap();
+        one.take(&exe).unwrap();
+        let names = || { let mut n: Vec<String> = fs::read_dir(&*dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); n.sort(); n };
+        let own = |c: &Copied| c.0.file_name().unwrap().to_string_lossy().into_owned();
+        let mut left = vec!["app".into(), "app-runner".into(), "app-running-1-0".into(), own(&one), own(&two)];
+        left.sort();
+        assert_eq!(names(), left, "the first process of all is there, and somebody else's");
+        drop((one, two));
+        assert_eq!(names(), ["app", "app-runner", "app-running-1-0"]);
+        assert!(Copied::new(&exe).take(&dir.join("nowhere")).unwrap_err().contains("app-running-"));
+    }
+
     #[test]
     fn cargo_messages_without_a_place_in_a_page() {
         let dir = fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -744,12 +1024,11 @@ mod tests {
     /// A file that isn't one of the project's sources is read with them.
     #[test]
     fn a_file_outside_the_sources_is_checked_with_them() {
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lyn check outside {}", crate::crypto::random_hex(6).unwrap()));
+        let dir = Temp::new("lyn check outside");
         fs::create_dir_all(dir.join("ui/pages")).unwrap();
         fs::write(dir.join("lyn.json"), "{}").unwrap();
         fs::write(dir.join("ui/pages/index.lynrs"), "pub fn Index() -> Node {\n    return (<p>hi</p>);\n}\n").unwrap();
         let found = check_file(&dir.join("notes.lynrs"), "pub fn Bad() -> Node {\n    return (<div html={x}><span>bad</span></div>);\n}\n");
         assert_eq!(found.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(), ["LYNRS002"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

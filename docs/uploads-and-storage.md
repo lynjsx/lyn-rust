@@ -4,7 +4,7 @@ A file comes in through a form that posts to an [endpoint](endpoints.md) with a 
 with the S3 interface. To send a file without leaving the page, and show how far it is, use [`call()`](components.md#requests-call).
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::storage::LocalDisk;
 use lyn::Setup;
@@ -16,7 +16,7 @@ pub fn disk() -> &'static LocalDisk {
 }
 
 pub fn setup(s: &mut Setup) -> Result<(), String> {
-    let _ = DISK.set(LocalDisk::new("storage", s.env.get("APP_SECRET"))?);
+    let _ = DISK.set(LocalDisk::new("storage", s.env.app_key())?);
     s.app.max_upload_bytes = 20 * 1024 * 1024; // the default is 10 MB
     Ok(())
 }
@@ -216,4 +216,4 @@ Amazon S3, Cloudflare R2 (region `auto`), MinIO and others with the same interfa
 | `{"error":"photo must be a file"}` | The form has no `enctype="multipart/form-data"`, or the field another name |
 | `{"error":"Payload Too Large"}` | More than `max_upload_bytes`. A web server in front has a limit of its own |
 | `no method named put found` | `use lyn::storage::Disk;` is missing |
-| `Weak secret: expected at least 32 bytes, got 5` | `APP_SECRET` is too short for links |
+| `Weak secret: expected at least 32 bytes, got 5` | `APP_KEY` is too short for links |

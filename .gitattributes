@@ -1,0 +1,2 @@
+# The pages that every port of Lyn shares: byte for byte lyn-php's
+src/dev/ui/* -text

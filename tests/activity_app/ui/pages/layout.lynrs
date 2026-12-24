@@ -1,0 +1,4 @@
+pub fn Layout(children: Node) -> Node {
+    let all: i64 = live("orders", count());
+    return (<div><nav><a id="to-slow" href="/slow">Slow</a> <b id="all">{all}</b></nav>{children}</div>);
+}

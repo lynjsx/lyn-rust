@@ -3,7 +3,7 @@
 Three things work together: your setup file says **who is asking**, attributes on functions say **who may**, and roles say **who has which permission**.
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::auth::AuthManager;
 use lyn::Setup;
@@ -114,7 +114,7 @@ Give a server function with a guard a `Result`, as `publish_page` has: only then
 | `#[auth("reports")]` | `s.ability(...)`, whether this user has the ability |
 | `#[auth(redirect = "/login")]` | As `#[auth]`; a page then sends visitors who aren't signed in there. With an ability: `#[auth("reports", redirect = "/login")]` |
 | `#[permission("pages.publish")]` | That a role of the user has the permission. Several: all of them. `"a\|b"`: one of them |
-| `#[rate_limit(max = 10, decay = 60)]` | At most 10 requests in 60 seconds from one address |
+| `#[rate_limit(max = 10, decay = 60)]` | At most 10 requests in 60 seconds from one [address](#rate-limits) |
 
 They run before the function, wherever a request can reach it:
 
@@ -126,7 +126,8 @@ They run before the function, wherever a request can reach it:
 | A component | `#[permission]` only: it renders nothing, and its data isn't in the page | The same |
 
 An attribute where it would guard nothing is a compile error, `LYNRS011`: `#[auth]` on a component that isn't a page, or on a function that only your own
-server code calls. A guard is for calls from outside: when one of your Rust functions calls `publish_page`, nothing is asked.
+server code calls. So is everything about an attribute that isn't written right: a misspelt name (`#[atuh]`), an option it doesn't have (`#[auth(role = "admin")]`), an empty key, a second
+`#[auth]` on one function, `#![auth]`, a guard inside a function, or a comment such as `// lyn:auth` with a space. `lynrs check` names the line. A guard is for calls from outside: when one of your Rust functions calls `publish_page`, nothing is asked.
 
 **A function without an attribute is open to everyone.** Each server function that a handler calls is an address of its own, also when the only page that calls
 it is protected. Put the guard on the function.
@@ -165,7 +166,7 @@ let mut auth = s.open_auth()?;
 auth.session_ttl_secs = 30 * 86400;        // 8 hours without it
 ```
 
-`open_auth` keeps users in the table `users` and sessions in `_lyn_sessions`, so a restart signs nobody out. It signs with `APP_SECRET`, and needs one of 32 bytes or more.
+`open_auth` keeps users in the table `users` and sessions in `_lyn_sessions`, so a restart signs nobody out. It signs with `APP_KEY`, and needs one of 32 bytes or more.
 
 | | |
 | --- | --- |
@@ -189,7 +190,7 @@ use lyn::auth::{AuthManager, DatabaseUsers};
 
 let db = lyn::db::Connection::open_memory()?; // the app's database
 db.exec("CREATE TABLE members (id INTEGER PRIMARY KEY, email TEXT NOT NULL, name TEXT, password_hash TEXT, shop TEXT)")?;
-let secret = s.env.get_or("APP_SECRET", "");
+let secret = s.env.app_key().unwrap_or_default();
 if s.production {
     let auth = AuthManager::with_database(&secret, s.production, &db)?.with_users(DatabaseUsers::table(&db, "members")?);
     let a = auth.clone();
@@ -197,7 +198,7 @@ if s.production {
 }
 ```
 
-It needs the columns `id`, `email`, `name` and `password_hash`; others are yours. For users that are somewhere else, write an `impl UserStore`, and an `impl SessionStore` for sessions.
+It needs the columns `id`, `email`, `name` and `password_hash`; others are yours. For users that are somewhere else, write an `impl UserStore`, and an `impl SessionStore` for sessions. Give a `UserStore` with more than a thousand users its own `with_role`: without it, the Admin Console's sign-in with one click looks for administrators among the first thousand only.
 `AuthManager::new(secret, production)?` keeps both in memory, for tests: `create_user_with_password(id, email, name, password, roles)` adds its users.
 
 Passwords are hashed with PBKDF2-HMAC-SHA256 in 600,000 rounds. That takes about half a second, and with `lynrs serve` a little more. For tests,
@@ -206,6 +207,8 @@ Passwords are hashed with PBKDF2-HMAC-SHA256 in 600,000 rounds. That takes about
 ### Acting as another user
 
 `auth().impersonate(req, "2")?` makes the session of this request act as user 2, and `auth().stop_impersonating(req)` goes back. Check first who may do that.
+
+While you develop, [Studio](studio.md#acting-as-another-account) does it with a click, for your browser alone.
 
 ## Tokens
 
@@ -228,15 +231,15 @@ pub fn token(email: String, password: String) -> Result<Json, RpcError> {
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/notes/1
 ```
 
-`auth().user(req)` accepts the token as it does a session. Tokens are signed with `APP_SECRET`; a new secret ends them all. `auth().revocations.revoke(&id)` ends one, by the
+`auth().user(req)` accepts the token as it does a session. Tokens are signed with `APP_KEY`; a new secret ends them all. `auth().revocations.revoke(&id)` ends one, by the
 id that `issue_token` gives. With `open_auth`, the list of ended tokens is in the database.
 
 Clocks of two computers differ a little, so a token counts for 30 seconds more than it says. `auth.token_leeway_secs` in the setup file changes that.
 
 ## Permissions
 
-`#[permission]` and `permission="..."` in [markup](components.md#permissions-in-markup) define the permissions by using them. Roles hold permissions, and users have roles,
-directly or through a group:
+`#[permission]` and `permission="..."` in [markup](components.md#permissions-in-markup) define the permissions by using them. Without a `label` and a `group`, the console calls `orders.refund` "Orders — Refund" and
+lists it under "Orders". Roles hold permissions, and users have roles, directly or through a group:
 
 | On `s.permissions` | |
 | --- | --- |
@@ -261,13 +264,14 @@ if db.scalar_int("SELECT COUNT(*) FROM lyn_roles WHERE slug = 'author'", &[])? =
 }
 ```
 
-In a component, `is_allowed("pages.edit")` asks for the visitor; it works in event handlers too. In an endpoint or a server function it is always `false`: use the attribute there. The
-visitor's permissions are in the page's source.
+In a component, `is_allowed("pages.edit")` asks for the visitor; it works in event handlers too. In an endpoint or a server function it is always `false`: use the attribute there. When a
+component's browser code asks, the visitor's permissions are in the page's source (`<meta name="lyn-permissions">`). A page that doesn't ask has no such list, and the roles aren't looked up for it.
 
 ## Rate limits
 
 `#[rate_limit(max = 10, decay = 60)]` counts requests for this function by the visitor's address, before anything else is asked. Too many give a 429, `Too Many Requests`, with
 `Retry-After`. Functions with the same `key = "search"` count together. Counters are in memory.
+One connection usually has a whole network of IPv6 addresses, so those with the same first half (a `/64`) count as one.
 
 Behind a proxy, name it in [`LYN_TRUSTED_PROXIES`](building-and-deploying.md#https-and-the-proxy), or all visitors count as one.
 
@@ -358,7 +362,7 @@ pub fn Orders() -> Node {
 The setup file from [the start](#auth-permissions-and-middleware), with a sign-in through GitHub:
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::auth::{AuthManager, OAuthClient, OAuthProviderConfig};
 use lyn::db::Connection;
@@ -381,7 +385,7 @@ pub fn github() -> &'static (OAuthClient, OAuthProviderConfig) {
 pub fn setup(s: &mut Setup) -> Result<(), String> {
     let db = s.open_db()?;
     db.exec("CREATE TABLE IF NOT EXISTS logins (provider TEXT, their_id TEXT, user_id TEXT NOT NULL, PRIMARY KEY (provider, their_id))")?;
-    let client = OAuthClient::new(&s.env.get_or("APP_SECRET", ""), s.production)?;
+    let client = OAuthClient::new(&s.env.app_key().unwrap_or_default(), s.production)?;
     let provider = OAuthProviderConfig::github(&s.env.get_or("GITHUB_ID", ""), &s.env.get_or("GITHUB_SECRET", ""), "https://shop.example.com/login/github/back");
     let _ = GITHUB.set((client, provider));
     let _ = AUTH.set(s.open_auth()?);
@@ -422,7 +426,7 @@ There are `github`, `google`, `discord` and `microsoft`; for others, fill in an 
 | What you see | Cause |
 | --- | --- |
 | Everything is allowed while developing | There is no `s.open_auth()` or `s.user`, so you are the admin. Add one |
-| `Weak secret: expected at least 32 bytes, got 0` at the start | `APP_SECRET` is missing |
+| `Weak secret: expected at least 32 bytes, got 0` at the start | `APP_KEY` is missing |
 | Signing in works, and the next page says `Please sign in` | In production the cookie is `Secure`: use HTTPS. Or the app was restarted in between |
 | Signed out after each change while developing | `lynrs serve` restarts the app, and the sessions of `AuthManager::new` are in memory. Use `s.open_auth()` |
 | The header still shows `Sign in` after signing in | `navigate` keeps the layout. Use `load_page` |

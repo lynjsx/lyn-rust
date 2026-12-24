@@ -35,7 +35,7 @@ fn runs_the_apps_own_rust() {
     assert_eq!(renamed, r#"{"ok":true,"result":{"id":1,"title":"b","points":2,"level":"Low","tags":[]}}"#);
     for (f, args, status, says) in [
         ("shout", "[3]", 422, "text must be a string"),
-        ("shout", r#"["a","b"]"#, 400, "takes 1 values"),
+        ("shout", r#"["a","b"]"#, 400, "expected at most 1 arguments"),
         ("rename", r#"[{"id":1.5},"b"]"#, 422, "task id must be a whole number"),
         ("half", "[3]", 422, "3 is odd"),
         // No browser code calls this one, so no browser can
@@ -55,6 +55,13 @@ fn runs_the_apps_own_rust() {
     let (status, head, _) = s.ask("GET", "/go", &[], "");
     assert_eq!(status, 302);
     assert!(head.contains("Location: /item/1"));
+    // (a `next` of a link: one line in ASCII, on this site)
+    for (next, to) in [("/%C4%AF/other.example", Some("/%C4%AF/other.example")), ("/%C4%8D%C4%8AX-Injected:1", Some("/%C4%8D%C4%8AX-Injected:1")), ("%C4%8D%C4%8A", None), ("//other.example", None)] {
+        let (status, head, _) = s.ask("GET", &format!("/go?next={next}"), &[], "");
+        let sent: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("Location: ")).collect();
+        assert_eq!((status, sent), (if to.is_some() { 302 } else { 500 }, to.into_iter().collect()), "{next}: {head}");
+        assert!(!head.contains("\nX-Injected"), "{head}");
+    }
     assert_eq!(s.get("/panics").0, 500);
     assert_eq!(s.get("/api/health"), (200, "ok".into()));
     assert_eq!(s.get("/api/tasks/2"), (200, "\"Docs\"".into()));
@@ -89,6 +96,14 @@ fn guards_run() {
         let page = s.ask("GET", "/team", who, "").2;
         assert!(page.contains("<h1>Team</h1>"));
         assert_eq!(page.contains("PAY"), there, "{who:?} {page}");
+    }
+    // What the visitor may do is told to a page whose browser code asks, and to no other
+    for (who, list) in [(&[][..], "[]"), (&[bob], "[]"), (&[ann], "[&quot;notes.read&quot;]")] {
+        let page = s.ask("GET", "/m/asks", who, "").2;
+        assert!(page.contains(&format!("<meta name=\"lyn-permissions\" content=\"{list}\">")), "{who:?} {page}");
+        for path in ["/team", "/m/tabs"] {
+            assert!(!s.ask("GET", path, who, "").2.contains("lyn-permissions"), "{who:?} {path}");
+        }
     }
     assert_eq!((s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0, s.rpc("rare", "[]", &[]).0), (200, 200, 429));
 }
@@ -158,7 +173,7 @@ fn the_admin_console_and_its_functions_are_closed() {
         let invoke = {
             let mut h = h.clone();
             h.push("Content-Type: application/json");
-            s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#)
+            s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"admin_rpc:forget_all","args":{}}"#)
         };
         [{ let a = s.ask("GET", "/api/everyone", who, ""); (a.0, a.2) }, { let a = s.ask("GET", "/_lyn/admin/api/schema", &h, ""); (a.0, a.2) }, (invoke.0, invoke.2)]
     };
@@ -166,6 +181,8 @@ fn the_admin_console_and_its_functions_are_closed() {
     for (status, _) in everywhere(&dev, &[]) {
         assert_eq!(status, 200);
     }
+    // (the extension of the project's files, as its lyn.json says)
+    assert!(everywhere(&dev, &[])[1].1.contains(r#""fileExt":".lrs""#));
     // A request through a proxy isn't this computer's, whoever is signed in
     let mut ann: Vec<&str> = PROXIED.to_vec();
     ann.push("Cookie: who=ann");
@@ -182,7 +199,7 @@ fn the_admin_console_and_its_functions_are_closed() {
         assert_eq!(dev.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, 403);
     }
     // One with a permission of its own asks for that too, and the Console is the only way to it
-    let readers = |who: &str| dev.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json", who], r#"{"id":"for_readers","args":{}}"#);
+    let readers = |who: &str| dev.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json", who], r#"{"id":"admin_rpc:for_readers","args":{}}"#);
     assert!(readers("Cookie: who=ann").2.contains("41"));
     for who in ["Cookie: who=bob", "X-Nobody: 1"] {
         assert!(!readers(who).2.contains("41"), "{who}");
@@ -196,7 +213,7 @@ fn the_admin_console_and_its_functions_are_closed() {
                 assert!(matches!(status, 401 | 403), "{who:?} {status} {body}");
             }
         }
-        let login = |password: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"password":"{password}"}}"#));
+        let login = |password: &str| s.ask("POST", "/_lyn/admin/api/login", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"username":"admin","password":"{password}"}}"#));
         assert_eq!(login("guess").0, 401);
         let (status, head, _) = login("open sesame");
         assert_eq!(status, 200);
@@ -215,7 +232,7 @@ fn the_admin_console_and_its_functions_are_closed() {
 #[test]
 fn the_admin_callback_keeps_ordinary_users_out() {
     for production in [false, true] {
-        let mut env = vec![("BOSS", "1")];
+        let mut env = vec![("BOSS", "rbac")];
         if production {
             env.extend([("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]);
         }
@@ -225,18 +242,154 @@ fn the_admin_callback_keeps_ordinary_users_out() {
             [
                 s.ask("GET", "/_lyn/admin/api/schema", &h, "").0,
                 s.ask("GET", "/_lyn/admin/api/rbac", &h, "").0,
-                s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"forget_all","args":{}}"#).0,
+                s.ask("POST", "/_lyn/admin/api/invoke", &h, r#"{"id":"admin_rpc:forget_all","args":{}}"#).0,
                 s.ask("GET", "/api/everyone", &h, "").0,
             ]
         };
         assert_eq!(all("Cookie: who=boss"), [200; 4]);
+        env[0].1 = "1";
+        let roles = Server::start(APP, &env).ask("GET", "/_lyn/admin/api/rbac", &["X-Lyn-Admin: 1", "Cookie: who=boss"], "");
+        assert!(roles.0 == 403 && roles.2.contains("'admin.rbac'"), "{}", roles.2);
         for who in ["Cookie: who=ann", "Cookie: who=bob", "Cookie: who=admin@localhost", "X-Nobody: 1"] {
             assert!(all(who).iter().all(|s| matches!(s, 401 | 403)), "{who} {:?} production: {production}", all(who));
         }
         // (ann may read notes: she is signed in, just not an admin)
         assert_eq!(s.rpc("notes", "[]", &["Cookie: who=ann"]).0, 200);
         let h = ["X-Lyn-Admin: 1", "Content-Type: application/json", "Cookie: who=ann"];
-        assert_eq!(s.ask("POST", "/_lyn/admin/api/dev-login", &h, "{}").0, if production { 403 } else { 200 });
+        let pick = |body: &str| s.ask("POST", "/_lyn/admin/api/dev-login", &h, body).0;
+        assert_eq!((pick("{}"), pick(r#"{"id":"ann"}"#), pick(r#"{"id":"boss"}"#)), (403, 403, 403), "a rule of the app decides, not a click");
+    }
+}
+
+/// An error names the line in the app's file: in a page before and after its components, in markup of several lines, in what is
+/// computed for the browser ahead of it, in the app's own Rust, and where the standard library is what panics. The error page
+/// shows that line, a function's answer names it, and so does the terminal.
+#[test]
+fn an_error_names_its_line() {
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-lines.txt");
+    let s = Server::start_logged(APP, &[], &log);
+    let source = |file: &str| std::fs::read_to_string(Path::new(APP).join(file)).unwrap();
+    let place = |file: &str, text: &str| format!("{file}:{}", 1 + source(file).lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{file} has no {text}")));
+    let (page, own) = ("ui/pages/breaks.lrs", "setup.rs");
+    let outside = |n: i64| format!("index out of bounds: the len is 1 but the index is {n}");
+    let mut said = Vec::new();
+    for (n, file, at, what) in [
+        (11, page, "off(at, 11)", outside(11)), (12, page, "off(at, 12)", "no entry found for key".into()), (22, page, "let sum: i64", "attempt to add with overflow".into()), (13, page, "nothing is left of 13", "nothing is left of 13".into()),
+        (14, page, "stock_of(at, 14)", "no stock of 14".into()), (15, page, "off(at, 15)", outside(15)), (17, page, "off(at, 17)", outside(17)), (18, page, "the eighteenth", outside(18)), (24, page, "off(at, 24)", outside(24)),
+        (21, page, "off(at, 21)", outside(21)), (20, own, "at == 20", outside(20)),
+    ] {
+        let place = place(file, at);
+        let (status, page) = s.get(&format!("/breaks?at={n}"));
+        let line = source(file).lines().nth(place.rsplit(':').next().unwrap().parse::<usize>().unwrap() - 1).unwrap().replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+        assert!(status == 500 && page.contains(&format!("<code>{place}</code>")) && page.lines().any(|l| l.trim_start_matches("<pre>").starts_with(">> ") && l.ends_with(&line)), "{n}, {place}: {page}");
+        let failed = if (13..=14).contains(&n) { format!("a page failed: {what}") } else { format!("Breaks panicked: {what}") };
+        said.push(format!("[lyn] {failed} ({place})"));
+        if !(13..=14).contains(&n) {
+            said.push(format!("panicked at {place}:"));
+        }
+    }
+    // The browser may never need these, so the page is fine
+    for (n, at) in [(16, "list[sixteenth]"), (19, "off(at, 19)"), (23, "off(at, 23)")] {
+        assert_eq!(s.get(&format!("/breaks?at={n}")).0, 200, "{n}");
+        said.push(format!("[lyn] {}: this can't be computed for the browser, and the page as it is now doesn't need it: {}", place(page, at), outside(n)));
+    }
+    for (name, n, at, what, log) in [
+        ("break_call", 31, "off(at, 31)", format!("break_call() panicked: {}", outside(31)), ""), ("break_call", 32, "stock_of(at, 32)", "no stock of 32".into(), "a server function failed: "),
+        ("break_number", 33, "pub fn break_number", "invalid digit found in string".into(), "a server function failed: "),
+    ] {
+        let place = place(page, at);
+        assert_eq!(s.rpc(name, &format!("[{n}]"), &[]), (500, format!(r#"{{"ok":false,"status":500,"error":"{what} ({place})"}}"#)));
+        assert_eq!(s.rpc(name, &format!("[{n}]"), PROXIED), (500, r#"{"ok":false,"status":500,"error":"Internal Server Error"}"#.to_string()));
+        said.push(format!("[lyn] {log}{what} ({place})"));
+    }
+    for (n, at, what, log) in [(41, "off(at, 41)", format!("break_api() panicked: {}", outside(41)), ""), (42, "stock_of(at, 42)", "no stock of 42".into(), "an endpoint failed: ")] {
+        let (place, path) = (place(page, at), format!("/api/breaks?at={n}"));
+        assert_eq!(s.get(&path), (500, format!(r#"{{"error":"{what} ({place})"}}"#)));
+        assert_eq!(s.ask("GET", &path, PROXIED, "").2, r#"{"error":"Internal Server Error"}"#);
+        said.push(format!("[lyn] {log}{what} ({place})"));
+    }
+    // The Console says it too when it runs an endpoint
+    let run = |at: i64| s.ask("POST", "/_lyn/admin/api/invoke", &["X-Lyn-Admin: 1", "Content-Type: application/json"], &format!(r#"{{"id":"endpoint:GET:/api/admin/breaks","args":{{"at":{at}}}}}"#));
+    let (failed, ran, at) = (run(51), run(1), place(page, "stock_of(at, 51)"));
+    assert!(failed.0 == 500 && failed.2.contains(&format!(r#""error":"no stock of 51 ({at})""#)) && ran.0 == 200, "{failed:?} {ran:?}");
+    said.push(format!("[lyn] an endpoint failed: no stock of 51 ({at})"));
+    assert_eq!((s.get("/breaks").0, s.rpc("break_call", "[1]", &[]).1, s.rpc("break_number", "[1]", &[]).1), (200, r#"{"ok":true,"result":33}"#.into(), r#"{"ok":true,"result":33}"#.into()));
+    drop(s);
+    let text = std::fs::read_to_string(&log).unwrap();
+    for line in said {
+        assert!(text.lines().any(|l| l.ends_with(&line)), "{line} in {text}");
+    }
+    assert!(!text.contains("src/file"), "{text}");
+
+    // The calls that led there name them too
+    let s = Server::start_logged(APP, &[("RUST_BACKTRACE", "1")], &log);
+    assert_eq!(s.get("/breaks?at=21").0, 500);
+    drop(s);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("at ui/")).collect();
+    let (row, used) = (place(page, "off(at, 21)"), place(page, "<Row at={at} />"));
+    assert!(text.contains("stack backtrace:") && !text.contains("src/file") && calls.starts_with(&[&row[3..], &used[3..]]), "{calls:?} in {text}");
+}
+
+/// What goes wrong is in the terminal, whoever asked. Only the developer, at this computer, reads it in the browser too.
+#[test]
+fn what_went_wrong_is_in_the_terminal() {
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-terminal.txt");
+    let why = "index out of bounds: the len is 3 but the index is 7";
+    for env in [&[][..], &[("LYN_ENV", "production"), ("APP_SECRET", "0123456789abcdef0123456789abcdef")]] {
+        let s = Server::start_logged(APP, env, &log);
+        for (who, developer) in [(&[][..], env.is_empty()), (&["X-Forwarded-For: 192.0.2.7"], false), (PROXIED, false)] {
+            let (status, head, page) = s.ask("GET", "/panics", who, "");
+            assert_eq!(status, 500, "{head}");
+            assert_eq!(page.contains("index out of bounds: the len is 0 but the index is 0") && page.contains("Panics panicked"), developer, "{who:?} {env:?}: {page}");
+            assert!(developer || !["panicked", "index out", ".lynrs", ".rs"].iter().any(|w| page.contains(w)), "{who:?}: {page}");
+            let says = if developer { format!("boom() panicked: {why} (ui/actions/tasks.lynrs:48)") } else { "Internal Server Error".into() };
+            assert_eq!(s.rpc("boom", "[7]", who), (500, format!(r#"{{"ok":false,"status":500,"error":"{says}"}}"#)), "{who:?} {env:?}");
+        }
+        drop(s);
+        let said = std::fs::read_to_string(&log).unwrap();
+        for line in ["[lyn] Panics panicked: index out of bounds: the len is 0 but the index is 0 (ui/pages/item.lynrs:20)".to_string(), format!("[lyn] boom() panicked: {why} (ui/actions/tasks.lynrs:48)")] {
+            assert_eq!(said.lines().filter(|l| *l == line).count(), 3, "{line} in {said}");
+        }
+    }
+}
+
+/// What a visitor typed or chose in a page before its scripts ran stays, when the server wrote the input for the same value.
+#[test]
+fn what_was_typed_before_the_scripts_ran() {
+    let changes = [
+        ("typed-before.js", "../../src/Testing/js/fake-dom.js", "./fake-dom.js"),
+        ("typed-before.js", "querySelector('[data-pe-id]')", "querySelector('[data-pe-comp=\"Typed\"]')"), // (its layout has a state too)
+        // Lyn-Rust's blocks have no templates to copy: both keep the elements of the server
+        ("typed-before.js", r"['C:\\fakepath\\a.txt', '']", r"['C:\\fakepath\\a.txt', 'C:\\fakepath\\a.txt']"),
+    ];
+    let Some(dir) = common::cases_of_pages("typed", &changes) else { return };
+    let s = Server::start(APP, &[]);
+    // The runtime is in the pages, instead of its address; without the part that opens other pages, which asks for a `location`
+    let save = |path: &str, file: &str| {
+        let (status, mut page) = s.get(path);
+        assert_eq!(status, 200, "{path}: {page}");
+        while let Some(at) = page.find("<script src=\"") {
+            let end = at + page[at..].find("</script>").unwrap() + "</script>".len();
+            let from = page[at..end].split('"').nth(1).unwrap().replace("&amp;", "&");
+            let (status, code) = s.get(&from);
+            assert_eq!(status, 200, "{from}");
+            page.replace_range(at..end, &if from.contains("nav.js") { String::new() } else { format!("<script>{}</script>", code.replace("</script", "<\\/script")) });
+        }
+        std::fs::write(dir.join(file), &page).unwrap();
+        page
+    };
+    let page = save("/typed", "page.html");
+    assert!(page.contains(r#"<input id="keep-text" value="saved""#), "{page}");
+    let areas = save("/typed/area", "areas.html");
+    let text = "\n\n Two &lt;lines&gt;\nof &quot;text&quot; &amp; é🫖</textarea>";
+    assert!(areas.matches(text).count() == 2 && areas.contains("<textarea id=\"yes\">1</textarea>") && areas.contains("<option value=\"m\" selected>"), "{areas}");
+    let doms: &[&str] = if common::has_jsdom() { &["fake", "jsdom"] } else { &["fake"] };
+    for dom in doms {
+        for case in ["inputs", "untouched", "typed", "reported", "chosen", "anotherState", "anotherChoice", "chosenFile"] {
+            assert_eq!(common::node(&dir, &["typed-before.js", "page.html", case, dom], &[]), (true, format!("{case}: ok\n")), "{dom}");
+        }
+        assert_eq!(common::node(&dir, &["areas.js", "areas.html", dom], &[]), (true, "ok\n".into()), "{dom}");
     }
 }
 
@@ -294,7 +447,7 @@ fn jobs_and_tasks_are_the_apps() {
     let after = s.ask("POST", "/api/visits", &["Content-Type: application/json"], r#"{"page":"/jobs"}"#).2;
     assert_eq!(after, (before + 1).to_string());
     assert!(app(&["schedule:list"]).contains("tidy"));
-    let db = lyn::db::Connection::open_sqlite(dir.join("app.db").to_str().unwrap(), true).unwrap();
+    let db = lyn::db::Connection::open_sqlite(dir.join("database/app.sqlite").to_str().unwrap(), true).unwrap();
     let queue = lyn::queue::Queue::with_sqlite(db).unwrap();
     queue.dispatch("mark", lyn::Json::from_pairs([("page", lyn::Json::from("/jobs"))]), Default::default()).unwrap();
     assert_eq!(app(&["queue:work"]), "1 job(s) done\n");
@@ -322,6 +475,13 @@ fn check_full_has_the_errors_of_rustc() {
     assert_eq!((found["diagnostics"][0]["line"].as_i64(), found["diagnostics"][0]["code"].as_str()), (Some(2), Some("E0308")));
     page("3");
     assert_eq!(cli(&["check", d, "--full"]).0, 0);
+    // What the server computes ahead, for the browser, is in the Rust twice: the error is of its own line, and said once
+    let (before, value) = ("pub fn count() -> i64 { 3 }\n\npub fn Index() -> Node {\n    let mut n = state(0);\n    return (\n        <main>\n            <button onClick={|| n += 1}>{n}</button>\n", "            <p>{format!(\"{} {}\", n, count().length())}</p>\n");
+    std::fs::write(dir.join("ui/pages/index.lynrs"), format!("{before}{value}        </main>\n    );\n}}\n")).unwrap();
+    let (_, json) = cli(&["check", d, "--full", "--format=json"]);
+    let found = lyn::Json::parse(&json).unwrap();
+    let found: Vec<_> = found["diagnostics"].as_array().unwrap().iter().map(|d| (d["file"].as_str().unwrap(), d["line"].as_i64().unwrap(), d["code"].as_str().unwrap())).collect();
+    assert_eq!(found, [("ui/pages/index.lynrs", 8, "E0599")], "{json}");
 }
 
 /// Of a list of rows, the page has the fields that browser code reads.
@@ -340,10 +500,11 @@ fn a_page_has_only_the_fields_it_reads() {
 fn live_values() {
     let s = Server::start(APP, &[]);
     let page = s.get("/live").1;
-    assert!(page.contains(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10]}}"#), "{page}");
+    let from = page.split(r#""live":{"n":{"channel":"ticks","rpc":"ticks","args":[10],"cursor":"#).nth(1).and_then(|t| t.split('}').next()).unwrap_or_else(|| panic!("{page}"));
+    assert!(!s.get(&format!("/_lyn/live?channels=ticks&since={from}")).1.contains(r#""channel":"ticks""#), "{from}: nothing happened since the page was made");
     assert_eq!(s.rpc("tick", "[]", &[]).1, r#"{"ok":true,"result":1}"#);
     // (the events are in the database, with those of an earlier start)
-    let (status, body) = s.get("/_lyn/live?channels=ticks&since=0");
+    let (status, body) = s.get(&format!("/_lyn/live?channels=ticks&since={from}"));
     assert!(status == 200 && body.contains(r#""channel":"ticks""#), "{body}");
     let cursor = lyn::Json::parse(&body).unwrap()["cursor"].as_i64().unwrap();
     assert!(cursor >= 1 && !s.get(&format!("/_lyn/live?channels=ticks&since={cursor}")).1.contains(r#""channel":"ticks""#));
@@ -390,6 +551,7 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("return (<p>{save(&n.to_string())}</p>);", 4, "LYNRS012 save() runs on the server"),
         ("return (<button onClick={|| n = std::process::id()}>{n}</button>);", 4, "LYNRS012 the browser can't run std::process::id()"),
         ("return (<button onClick={|| n = missing(1)}>{n}</button>);", 4, "LYNRS012 the browser doesn't know missing()"),
+        ("let mut l: Vec<String> = state(vec![\"x\".to_string()]);\nreturn (<button onClick={|| l[\"k\"] = \"z\".to_string()}>{n}{l.len()}</button>);", 5, "LYNRS012 a list has numbers for its places"),
         ("return (<button onClick={|| m = 1}>{n}</button>);", 4, "LYNRS012 `m` isn't a state"),
         ("return (<button onClick={|| { match save(\"a\") { Ok(_) => n = 1, Err(_) => n = 2 } }}>{n}</button>);", 4, "LYNRS012 this is no Result"),
         ("return (<button onClick={|| { if let Ok(_) = save(\"a\") { n = 1; } }}>{n}</button>);", 4, "LYNRS012 this is no Result"),
@@ -421,6 +583,9 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("pub fn A() -> Node { let mut t = context(\"theme\"); return (<p onClick={|| t = 1}>{t}</p>); }", "LYNRS003 say the type of a context"),
         ("#[route(\"GET\", \"/{a*}/b\")]\npub fn A(a: &str) -> Node { return (<p>{a}</p>); }", "LYNRS010 /{a*}/b: a parameter for several segments"),
         ("#[route(\"GET\", \"/\")]\n#[admin(group = \"x\")]\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[admin] is for functions that return data"),
+        ("#[admin(group = \"x\")]\n#[field(\"nam\", label = \"Name\")]\npub fn add(name: String) -> i64 { 1 }\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[field(\"nam\")]: add() has no parameter of that name"),
+        ("#[route(\"POST\", \"/add\")]\n#[field(\"name\", label = \"Name\")]\npub fn add(name: String) -> i64 { 1 }\npub fn A() -> Node { return (<p/>); }", "LYNRS011 #[field] is for a function with #[admin], and add() has none"),
+        ("#[admin(group = \"x\")]\npub fn take(file: lyn::http::UploadedFile) -> i64 { 1 }\npub fn A() -> Node { return (<p/>); }", "LYNRS016 take() gets a file only at an address"),
         ("#[admin(group = \"x\")]\npub fn wipe() -> i64 { 1 }\npub fn A() -> Node { let mut n = state(1); return (<p onClick={|| n = wipe()}>{n}</p>); }", "LYNRS011 wipe() has #[admin]"),
         ("#[admin(group = \"x\")]\npub fn all() -> i64 { 1 }\npub fn A() -> Node { let mut n = live(\"all\", all()); return (<p>{n}</p>); }", "LYNRS011 all() has #[admin]"),
         ("#[route(\"GET\", \"/\")]\npub fn A(admin: bool) -> Node { return (<p/>); }", "LYNRS016 `admin` isn't in the page's address"),

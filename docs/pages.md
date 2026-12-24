@@ -172,7 +172,7 @@ Links are plain links: `<a href="/about">`. What a click does depends on `naviga
 | Value | A click on a link within the app |
 | --- | --- |
 | `"spa"` (the default) | Fetches the page and swaps what is inside the layout. The layout keeps its state |
-| `"ssr"` | Loads the page, as on any website |
+| `"mpa"` | Loads the page, as on any website |
 
 The server renders the page either way, with the same guards. With `"spa"`:
 
@@ -211,16 +211,15 @@ always load the page they lead to.
 
 ## Errors in a page
 
-A panic while a page renders is a 500. `lynrs serve` shows its message, and the terminal its place:
+A panic while a page renders is a 500, and so is an `Err` of the page that isn't for the visitor. The terminal names the file and the line, also when the statement is in a component:
 
 ```text
-thread '<unnamed>' panicked at src/file3.rs:12:17:
+thread '<unnamed>' panicked at ui/pages/order.lynrs:12:
 index out of bounds: the len is 0 but the index is 0
-[lyn] OrderPage panicked: index out of bounds: the len is 0 but the index is 0
 ```
 
-Line 12 is line 12 of the `.lynrs` file. Which file `file3` is stands at the top of `.lyn-cache/app/src/main.rs`. In production visitors see
-`500 Internal Server Error`; the log is the same.
+With `lynrs serve`, the page shows the same with the lines around it, to a browser on this computer only, and without the passwords and keys of `.env`. Visitors elsewhere, such as a phone on your network or
+through a tunnel, read that something went wrong, and in production `500 Internal Server Error`. The log is the same. `RUST_BACKTRACE=1` adds the calls that led there.
 
 ## Common mistakes
 

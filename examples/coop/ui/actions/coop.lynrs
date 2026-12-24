@@ -1,4 +1,4 @@
-// The functions that BayaniCoop's pages and the browser call. The data itself is in store.rs.
+// The functions that BayaniCoop's pages and the browser call. The data itself is in app/store.rs.
 use crate::bootstrap::{store, typed};
 
 // Who is asking
@@ -107,7 +107,7 @@ pub fn badges(req: &Request) -> Badges {
     typed(store().read(|c| c.member_badges(me)))
 }
 
-// What members and staff do: each gives the page as it is then. Who may do it is in store.rs
+// What members and staff do: each gives the page as it is then. Who may do it is in app/store.rs
 
 #[auth]
 pub fn respond_dash_co_maker(req: &Request, request: i64, decision: &str) -> Result<DashboardData, RpcError> {

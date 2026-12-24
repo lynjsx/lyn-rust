@@ -3,7 +3,7 @@
 Write a mail as a component, and send it with a `Mailer` that you make once, in the [setup file](getting-started.md#the-setup-file):
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use lyn::mail::Mailer;
 use lyn::Setup;
@@ -125,6 +125,11 @@ Port 465, or a host written as `smtps://mail.example.com`, starts with TLS; othe
 | `require_tls: true` | No TLS, no mail |
 | `require_tls: false` | Uses TLS when the server offers it, and then checks it just the same. Without a password, mail for a server without TLS goes in the open |
 | A user and password | Never leave this computer without TLS, whatever `require_tls` says |
+
+## Looking at mail
+
+While you develop, [Studio](studio.md#activity) shows the last 50 mails as they went out, whatever they were sent with: to whom, the headers, the text, and the HTML as a mail program shows it. One that wasn't sent is there with the reason. Mail of
+`Mailer::fake()` isn't.
 
 ## Common mistakes
 

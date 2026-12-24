@@ -1,0 +1,10 @@
+/// The Console finds these by their folder; a page calls the first one too.
+pub fn list_notes(about: String, pinned: Option<bool>, least: f64) -> Vec<String> {
+    vec![format!("{about} {pinned:?} {least}")]
+}
+
+#[admin(group = "Notes", kind = "form", ability = "notes.write")]
+#[route("POST", "/api/notes")]
+pub fn add_note(text: String, stars: Option<f64>, tags: Option<Vec<String>>) -> String {
+    format!("{text} {stars:?} {tags:?}")
+}

@@ -109,9 +109,9 @@ pub fn buy(id: i64) -> Result<Response, String> {
 | | |
 | --- | --- |
 | `Response::json(201, &value)`, `text(200, "...")`, `html(200, "...")`, `bytes(200, "image/png", data)`, `new(204, vec![])` | A body with its status |
-| `Response::redirect("/path", 303)` | Within the app. Another address is an `Err`, so a `?next=` from a link can't send visitors away |
+| `Response::redirect("/path", 303)` | Within the app. Another address is an `Err`, so a `?next=` from a link can't send visitors away. Characters outside ASCII go out percent-encoded, in every redirect: `/č` is `Location: /%C4%8D` |
 | `Response::redirect_external("https://...", 302)` | To another site |
-| `res.set_header(name, value)`, `res.append_header(name, value)` | `Err` for a line break in the value |
+| `res.set_header(name, value)`, `res.append_header(name, value)` | `Err` for a line break in the value. Other characters are sent as UTF-8; percent-encode what a program reads that expects ASCII |
 | `res.set_cookie(name, value, &options)` | [Cookies](auth-and-middleware.md#cookies) |
 
 A response is sent in one piece. Streams and server-sent events aren't possible.
@@ -187,7 +187,7 @@ A handler that calls a server function sees only the text of an error, so the fi
 | `string`, `integer`, `numeric`, `boolean`, `array` | The type. Numbers and booleans can be text: `"5"` is an `integer` |
 | `min:3`, `max:80`, `between:1,10` | The number, with `integer` or `numeric` beside it; otherwise the number of characters or items |
 | `in:small,large`, `not_in:root,admin` | One of these, or none of them |
-| `email`, `url`, `uuid`, `alpha`, `alpha_num` | The form. `url` is `http` or `https` |
+| `email`, `url`, `uuid`, `alpha`, `alpha_num` | The form. `email` is one address without a name, and `url` is `http` or `https` with a host |
 | `confirmed` | The same as the field `password_confirmation`, for `password` |
 
 Rules are separated by `|`. A rule that doesn't exist is an error for every value: `Unknown validation rule 'emial' on field 'email'`. A missing field without
@@ -214,7 +214,7 @@ s.app.with_cors(Cors {
 s.app.trusted_origins = vec!["https://shop.example.com".into()]; // may also send POST and the like
 ```
 
-`"*"` allows every site to read, and doesn't work together with `allow_credentials`.
+`"*"` allows every site to read, and doesn't work together with `allow_credentials`. Every answer says so then, also one to a request without an `Origin`, so a cache can keep one for all.
 
 ## Calling other services
 

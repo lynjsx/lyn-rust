@@ -1,7 +1,7 @@
 // How many lines of src/ the tests run: `node tests/coverage.mjs`.
 //
 // The tests start apps that `lynrs` builds, so these programs are measured too: their profiles come from the environment.
-// Needs rustc's own tools (`rustup component add llvm-tools`). Unit tests (`#[cfg(test)] mod tests`, tests.rs) aren't counted as code.
+// Needs rustc's own tools (`rustup component add llvm-tools`). Unit tests (`#[cfg(test)] mod tests`, tests.rs, temp.rs) aren't counted as code.
 //
 //   --report        only the report of the last run
 //   -- --include-ignored  also the tests that are left out of `cargo test` (a release build)
@@ -10,11 +10,17 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
-// Percent of lines that must be run: today's, rounded down. `parts` are files or folders of src/.
+// Percent of lines that must be run: a little under what was measured. `parts` are files or folders of src/.
 const MINIMUM = {
-  all: 75,
-  // The language server, and the checks and builds it runs
-  parts: { 'lsp/mod.rs': 95, 'native/run.rs': 95 },
+  all: 93,
+  parts: {
+    // Studio, the Admin Console and the UI kit; the project's settings and layout
+    'admin dev ui': 98.4,
+    'compiler/project.rs native/settings.rs native/graph.rs cli/scaffold.rs': 99,
+    // The language server, and the checks and builds it runs
+    'lsp/mod.rs': 95,
+    'native/run.rs': 96,
+  },
 };
 
 const root = resolve(import.meta.dirname, '..');
@@ -78,7 +84,7 @@ let lines;
 for (const line of readFileSync(report, 'utf8').split('\n')) {
   if (line.startsWith('SF:')) {
     const name = relative(join(root, 'src'), line.slice(3));
-    lines = name.startsWith('..') || name.endsWith('/tests.rs') ? undefined : files.get(name) ?? files.set(name, new Map()).get(name);
+    lines = name.startsWith('..') || name.endsWith('/tests.rs') || name === 'temp.rs' ? undefined : files.get(name) ?? files.set(name, new Map()).get(name);
   } else if (lines && line.startsWith('DA:')) {
     const [n, count] = line.slice(3).split(',').map(Number);
     lines.set(n, Math.max(lines.get(n) ?? 0, count));
@@ -92,7 +98,7 @@ if (all >= 0) {
 const rows = [];
 for (const [name, counted] of [...files].sort()) {
   const text = readFileSync(join(root, 'src', name), 'utf8').split('\n');
-  const tests = text.findIndex((l, i) => l === '#[cfg(test)]' && /^(pub\(crate\) )?mod \w+ \{/.test(text[i + 1] ?? ''));
+  const tests = text.findIndex((l, i) => /^#\[cfg\((test|all\(test, .*\))\)\]$/.test(l) && /^(pub\(crate\) )?mod \w+ \{/.test(text[i + 1] ?? ''));
   const code = [...counted].filter(([n]) => tests < 0 || n <= tests).sort((a, b) => a[0] - b[0]);
   rows.push({ name, text, all: code.length, run: code.filter(([, c]) => c > 0).length, not: code.filter(([, c]) => c === 0).map(([n]) => n) });
 }

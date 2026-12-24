@@ -21,6 +21,7 @@ use crate::http::request::Request;
 use crate::http::rpc::RpcError;
 use crate::http::security::require_secret;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const SERVICE_TOKEN_TYPE: &str = "lyn-service";
 pub const SERVICE_TOKEN_HEADER: &str = "X-Lyn-Service-Auth";
@@ -86,7 +87,7 @@ impl ReplayCache {
     /// Once a minute, removes the files of tokens that ended long ago.
     fn tidy(&self, dir: &std::path::Path, now: u64) {
         {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = self.seen.lock().held();
             if seen.get("").is_some_and(|&last| now < last + 60) {
                 return;
             }
@@ -125,7 +126,7 @@ impl ReplayCache {
             }
             return made.is_ok();
         }
-        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.seen.lock().held();
         map.retain(|_, &mut exp| exp + SERVICE_LEEWAY_SECS >= now);
         if map.contains_key(jti) {
             return false;
@@ -291,7 +292,7 @@ impl Mesh {
         self.services.insert(key.clone(), endpoints);
         self.rr_counters
             .lock()
-            .unwrap()
+            .held()
             .insert(key, Arc::new(AtomicUsize::new(0)));
     }
 
@@ -309,6 +310,11 @@ impl Mesh {
                 }
             }
         }
+    }
+
+    /// How long a call to one copy of a service may take, in seconds.
+    pub(crate) fn timeout_secs(&self) -> u64 {
+        OutboundRequest::new("POST", "").timeout_ms / 1000
     }
 
     pub fn services(&self) -> &BTreeMap<String, Vec<String>> {
@@ -343,7 +349,7 @@ impl Mesh {
         }
 
         let start_idx = {
-            let counters = self.rr_counters.lock().unwrap();
+            let counters = self.rr_counters.lock().held();
             counters
                 .get(target_service)
                 .map(|c| c.fetch_add(1, Ordering::Relaxed) % nodes.len())
@@ -395,14 +401,14 @@ impl Mesh {
                     return Err(RpcError::new(res.status, err_msg));
                 }
                 Ok(res) if res.status >= 400 && res.status < 500 => {
-                    let said = Json::parse(&res.body_string()).ok();
-                    let msg = said
-                        .as_ref()
-                        .and_then(|j| j.get("error").and_then(Json::as_str).map(ToString::to_string))
-                        .unwrap_or_else(|| format!("Service error (HTTP {})", res.status));
-                    let mut err = RpcError::new(res.status, msg);
-                    err.data = said.and_then(|j| j.get("data").cloned());
-                    return Err(err);
+                    let said = Json::parse(&res.body_string()).unwrap_or(Json::Null);
+                    if let Some(msg) = said.get("error").and_then(Json::as_str) {
+                        let mut err = RpcError::new(res.status, msg);
+                        err.data = said.get("data").cloned();
+                        return Err(err);
+                    }
+                    // (not the service: a proxy before it, or another program at its address. The visitor did nothing wrong)
+                    last_err = format!("{} returned HTTP {}, and not as a service of this app does", base, res.status);
                 }
                 // (503 without an answer of the function: the server had no room for the request)
                 Ok(res) => {
@@ -463,6 +469,10 @@ impl Split {
 
     pub fn service(&self) -> Option<&str> {
         self.me.as_ref().map(|m| m.0.as_str())
+    }
+
+    pub(crate) fn mesh(&self) -> Option<&Mesh> {
+        self.mesh.as_ref()
     }
 
     /// The mesh, if functions of this service run in another process.
@@ -631,7 +641,8 @@ mod tests {
     /// Copies of a service share the folder: what one of them took, no other takes.
     #[test]
     fn a_token_counts_once_for_all_copies_on_a_computer() {
-        let dir = std::env::temp_dir().join(format!("lyn-seen-{}", random_hex(8).unwrap()));
+        let temp = crate::temp::Temp::new("lyn-seen");
+        let dir = temp.join("seen");
         let copies: Vec<ReplayCache> = (0..4).map(|_| ReplayCache::directory(&dir).unwrap()).collect();
         for n in 0..50 {
             let (jti, start) = (format!("token {n}"), std::sync::Barrier::new(copies.len()));
@@ -641,10 +652,7 @@ mod tests {
             });
             assert_eq!(taken, 1, "{jti}");
         }
-        for e in fs::read_dir(&dir).unwrap().flatten() {
-            fs::remove_file(e.path()).unwrap();
-        }
-        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         // Without the folder nothing can be noted, so nothing is taken
         assert!(!copies[0].check_and_record("another", now_unix() + 60));
     }
@@ -697,6 +705,23 @@ mod tests {
                 let r = m.forward_rpc("billing", "charge", &[], &req);
                 let again = safe || !arrived;
                 assert_eq!((*calls.lock().unwrap(), r.is_ok()), (1 + again as i32, again), "{status} {safe} {arrived}");
+            }
+        }
+
+        // What the function says to its caller is passed on. A page of a proxy says nothing of the call: the other copy gets it,
+        // and when there is none, that is no fault of the visitor
+        for (answer, says) in [(r#"{"ok":false,"status":404,"error":"No such order","data":{"id":7}}"#, Some("No such order")), ("<h1>404 Not Found</h1>", None), ("", None), ("\"no\"", None), (r#"{"message":"Forbidden"}"#, None), (r#"{"error":{"code":7}}"#, None)] {
+            for copies in ["http://127.0.0.1:8081", "http://127.0.0.1:8081,http://127.0.0.1:8082"] {
+                let mut m = Mesh::new("gateway", secret).unwrap().with_outbound(OutboundClient::with_mock(move |req| {
+                    let (status, body) = if req.url.contains("8081") { (404, answer) } else { (200, r#"{"ok":true,"result":1}"#) };
+                    Ok(OutboundResponse { status, headers: vec![], body: body.as_bytes().to_vec() })
+                }));
+                m.load_split_env(&format!("billing={copies}"));
+                match (m.forward_rpc("billing", "charge", &[], &req), says) {
+                    (Err(e), Some(says)) => assert_eq!((e.status, e.message.as_str(), e.data.map(|d| d["id"].as_i64())), (404, says, Some(Some(7)))),
+                    (Err(e), None) => assert!(e.status == 502 && !copies.contains("8082") && e.message.ends_with("doesn't answer right now. Please try again"), "{answer}: {e:?}"),
+                    (Ok(n), says) => assert!(says.is_none() && copies.contains("8082") && n == Json::Int(1), "{answer}"),
+                }
             }
         }
 

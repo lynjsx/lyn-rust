@@ -1,4 +1,4 @@
-//! The code in README.md, llms.txt and docs/*.md is compiled, so the guides can't drift from the framework.
+//! The code in README.md, llms.txt, docs/*.md, the Admin Console's Docs tab and the texts of both pages is compiled, so the guides can't drift from the framework.
 //!
 //! - A ```rust block whose first line is `// some/path.lynrs` or `// some/path.rs` is that file of a small app. The same
 //!   path again in a guide starts a new version of the app: the files so far, with that one replaced.
@@ -21,6 +21,12 @@ struct App {
     files: BTreeMap<String, String>,
     bodies: Vec<String>,
 }
+
+/// What the samples of the Docs tab find in `crate::bootstrap`.
+const DB: &str = "use std::sync::OnceLock;
+static DB: OnceLock<lyn::db::Connection> = OnceLock::new();
+pub fn db() -> &'static lyn::db::Connection { DB.get().unwrap() }
+pub fn setup(s: &mut lyn::Setup) -> Result<(), String> { let _ = DB.set(s.open_db()?); Ok(()) }";
 
 fn apps_of(guide: &str) -> Vec<App> {
     let mut apps = vec![App::default()];
@@ -52,6 +58,84 @@ fn apps_of(guide: &str) -> Vec<App> {
     apps
 }
 
+/// The samples of the Docs tab (`src/dev/admin-docs.json`), as a guide of their own.
+fn console_docs(root: &Path) -> String {
+    let doc = lyn::Json::parse(&fs::read_to_string(root.join("src/dev/admin-docs.json")).unwrap()).unwrap();
+    let mut guide = String::new();
+    for section in doc["sections"].as_array().unwrap() {
+        for sample in section["html"].as_str().unwrap().split("<pre>").skip(1) {
+            let code = sample.split("</pre>").next().unwrap().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+            guide.push_str(&format!("\n```rust\n{code}\n```\n"));
+        }
+    }
+    guide
+}
+
+/// The code in the texts of Studio and the Admin Console (`src/dev/port.rs`), each piece where it belongs in an app. A piece
+/// that isn't known here fails: say how to compile it, or that it is no code.
+fn console_texts() -> String {
+    const NO_CODE: [&str; 11] = [".env", "lynrs serve --split", "lynrs queue:work", "lynrs schedule:run", "lynrs schedule:work", "LYN_SPLIT_SERVICES", ".lynrs", "/api/admin/*", "\"database\": \"database/app.sqlite\"", "#[route]", "...\" }"];
+    let plain = |t: &str| t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
+    let mut pieces: Vec<String> = Vec::new();
+    let mut whole = Vec::new();
+    for (key, text) in [lyn::dev::port::studio_text(), lyn::dev::port::admin_text()].iter().flat_map(|t| t.as_object().unwrap().to_vec()) {
+        let text = text.as_str().unwrap().to_string();
+        match key.as_str() {
+            "emptyCode" | "groupSnippet" => whole.push(text),
+            "bundlePlaceholder" => {
+                let bundle = lyn::Json::parse(&text).unwrap();
+                assert_eq!((bundle["schema"].as_str(), bundle["name"].as_str()), (Some("lyn-ui/v1"), Some("MyCard")));
+                whole.push(bundle["source"].as_str().unwrap().replace("...", "return (<p>{title}</p>); }"));
+            }
+            "discoveryAttribute" | "discoveryRegistered" | "permissionAttr" => pieces.push(text),
+            _ => pieces.extend(text.split("<code>").skip(1).map(|c| plain(c.split("</code>").next().unwrap()))),
+        }
+    }
+    for m in lyn::dev::port::builtin_middlewares().as_array().unwrap() {
+        pieces.extend(m["usage"].as_str().unwrap().split("  or  ").map(str::to_string));
+    }
+    let (mut page, mut setup) = (String::new(), String::from(
+        "let (payload, json) = (Json::Null, Json::Null);\nlet queue = s.open_queue()?;\nlet cache = lyn::cache::Cache::memory(9);\nfn clean_up() -> Result<(), String> { Ok(()) }\n\
+        let mailer = lyn::mail::Mailer::log_to(\"mail.log\");\nlet message = lyn::mail::Message::new(\"a@x.test\", \"b@x.test\", \"Tea\");\n",
+    ));
+    for (i, p) in pieces.iter().filter(|p| !NO_CODE.contains(&p.as_str())).enumerate() {
+        match p.as_str() {
+            "#[service(\"billing\")]" => page.push_str(&format!("{p}\npub fn billed(n: i64) -> i64 {{ n }}\n")),
+            "#[permission]" => page.push_str("#[permission(\"tea.see\")]\npub fn seen() -> i64 { 1 }\n"),
+            "#[admin]" | "#[admin(...)]" => page.push_str(&format!("{}\npub fn run{i}() -> i64 {{ 1 }}\n", p.replace("...", "group = \"Tea\""))),
+            a if a.starts_with("#[") => page.push_str(&format!("{a}\n#[route(\"GET\", \"/api/p{i}\")]\npub fn p{i}() -> i64 {{ 1 }}\n")),
+            "<div permission=\"key\">" => page.push_str(&format!("pub fn Shown{i}() -> Node {{ return ({p}</div>); }}\n")),
+            "publish(\"orders\")" => page.push_str(&format!("pub fn tell{i}() {{ {p}; }}\n")),
+            "is_allowed(\"key\")" => page.push_str(&format!("pub fn Asked{i}() -> Node {{ return (<p>{{if {p} {{ \"yes\" }} else {{ \"no\" }}}}</p>); }}\n")),
+            "s.admin.register(...)" => setup.push_str("s.admin.register(lyn::admin::AdminItem::new(\"tea\", \"action\", |_, _| Ok(Json::Null)));\n"),
+            c if c.starts_with("cache.") => setup.push_str(&format!("let _: String = {}?;\n", c.replace("...", "Ok(\"x\".to_string())"))),
+            c if c.starts_with("job.") => setup.push_str(&format!("queue.register(\"j{i}\", |job, _| {{ {c}; Ok(Json::Null) }});\n")),
+            c if c.starts_with("let ") => setup.push_str(&format!("{c}\n")),
+            c if c.starts_with("s.") || c.starts_with("queue.") || c.starts_with("mailer.") => setup.push_str(&format!("let _ = {};\n", c.trim_end_matches(';').replace("ConsoleUser { .. }", "ConsoleUser { id: \"1\".into(), ..Default::default() }"))),
+            other => panic!("how is {other:?} compiled?"),
+        }
+    }
+    // The two long ones: filled in as the page does it
+    let empty = whole.iter().find(|w| w.contains("list_users")).unwrap().replace("{ ... }", "{ todo!() }");
+    let mut group = whole.iter().find(|w| w.contains("register_group")).unwrap().clone();
+    for (token, value) in [("{name}", "Tea \"x\""), ("{nameJson}", "\"Tea \\\"x\\\"\""), ("{iconJson}", "\"users\""), ("{descriptionJson}", "\"\""), ("{order}", "10"), ("{nextOrder}", "20"), ("{slug}", "tea-x"), ("{slugIdent}", "tea_x")] {
+        assert!(group.contains(token), "{token}");
+        group = group.replace(token, value);
+    }
+    assert!(!group.contains("{name") && !group.contains("Json}"));
+    let (boot, more) = group.split_once("// Add another function").unwrap();
+    setup.push_str(boot);
+    let card = whole.iter().find(|w| w.contains("MyCard")).unwrap();
+    let block = |code: &str| format!("\n```rust\n{code}\n```\n");
+    [
+        block(&format!("// ui/components/pieces.lynrs\n{card}\n{page}")),
+        block(&format!("{}\n#[derive(Clone)]\npub struct User {{ pub name: String }}\n", empty.trim_start())),
+        block(&format!("// ui/admin/tea.lynrs\n//{more}")),
+        block(&setup),
+    ]
+    .concat()
+}
+
 /// Writes the app and returns its `main.rs`.
 fn write(dir: &Path, app: &App) -> Result<PathBuf, String> {
     let _ = fs::remove_dir_all(dir);
@@ -66,12 +150,13 @@ fn write(dir: &Path, app: &App) -> Result<PathBuf, String> {
     if !app.files.keys().any(|f| f.ends_with(".lynrs")) {
         put("ui/pages/index.lynrs", "pub fn Index() -> Node { return (<p>hello</p>); }\n");
     }
-    let mut setup = app.files.get("setup.rs").cloned().unwrap_or_else(|| "pub fn setup(_: &mut lyn::Setup) -> Result<(), String> { Ok(()) }\n".into());
+    let boot = if app.files.contains_key("setup.rs") { "setup.rs" } else { "app/boot.rs" };
+    let mut setup = app.files.get(boot).cloned().unwrap_or_else(|| "pub fn setup(_: &mut lyn::Setup) -> Result<(), String> { Ok(()) }\n".into());
     for (i, b) in app.bodies.iter().enumerate() {
         setup.push_str(&format!("\nmod body{i} {{ use super::*; use lyn::rt::prelude::*;\npub fn body(s: &mut lyn::Setup) -> Result<(), String> {{\n{b}\nOk(()) }} }}\n"));
     }
-    put("setup.rs", &setup);
-    put("lyn.json", r#"{ "sources": { "ui": "app" }, "bootstrap": "setup.rs" }"#);
+    put(boot, &setup);
+    put("lyn.json", &format!(r#"{{ "bootstrap": "{boot}" }}"#));
     let (_, out) = Builder::new(dir, false)?.write(&LynConfig::load(dir))?;
     Ok(out.join("src/main.rs"))
 }
@@ -87,10 +172,17 @@ fn the_code_in_the_guides_compiles() {
     let mut manifest = String::from("[package]\nname = \"guides\"\nversion = \"0.0.0\"\nedition = \"2024\"\nautobins = false\n\n[workspace]\n\n[dependencies]\n");
     manifest.push_str(&format!("lyn-rust = {{ path = {:?} }}\n", root.to_string_lossy()));
     let mut problems = Vec::new();
-    for g in &guides {
-        let of = if g.parent() == Some(root) { "root-" } else { "" };
-        let name = format!("{}{}", of, g.file_stem().unwrap().to_string_lossy().to_lowercase());
-        for (i, app) in apps_of(&fs::read_to_string(g).unwrap()).iter().enumerate() {
+    let mut texts: Vec<(String, String)> = guides
+        .iter()
+        .map(|g| {
+            let of = if g.parent() == Some(root) { "root-" } else { "" };
+            (format!("{}{}", of, g.file_stem().unwrap().to_string_lossy().to_lowercase()), fs::read_to_string(g).unwrap())
+        })
+        .collect();
+    texts.push(("admin-docs-tab".into(), format!("\n```rust\n// app/boot.rs\n{DB}\n```\n{}", console_docs(root))));
+    texts.push(("console-texts".into(), console_texts()));
+    for (name, text) in &texts {
+        for (i, app) in apps_of(text).iter().enumerate() {
             let name = if i == 0 { name.clone() } else { format!("{name}-{}", i + 1) };
             match write(&tmp.join(&name), app) {
                 Ok(main) => manifest.push_str(&format!("\n[[bin]]\nname = {name:?}\npath = {:?}\n", main.to_string_lossy())),

@@ -4,7 +4,7 @@ A job is work that the visitor doesn't wait for: an export, a batch of mail. A s
 here, or [another process](#who-does-the-jobs).
 
 ```rust
-// setup.rs
+// app/boot.rs
 use std::sync::OnceLock;
 use std::time::Duration;
 use lyn::queue::{JobContext, Queue};
@@ -128,6 +128,10 @@ Anyone can ask for any id, so give a job an owner when its result isn't for ever
 
 A job's status is `pending`, `reserved` (it runs), `completed` or `failed`. `ctx.progress(50, "Half way", None)` sets the number and the text.
 
+Of a job that failed, `progress_msg` and what `live()` gives to pages only say `The job failed`, while developing too, as an error can hold a path, SQL or an address. The reason is in the
+terminal, in Studio, in `lynrs queue:failed` and in `last_error`, which isn't for pages. For an error that visitors may read, the job says so: `return Err(ctx.for_visitors("The file has no rows"));`.
+A job whose data in the table can't be read fails at once, without running.
+
 ### Who does the jobs
 
 Each job is done by one worker, however many there are: several threads, or several processes with the same database file.
@@ -142,6 +146,8 @@ Pages that follow a job hear of it in both cases, as [live events](live.md#sever
 ### When the app stops
 
 A job that was running when the app stopped is tried again about a minute later, from the beginning. So a job should do no harm when it runs twice: check what is done already. Each try counts: after `max_attempts` the job has failed.
+
+When the database is away as a job ends, the worker keeps how it went until that can be written down, and doesn't do the job again. `lynrs queue:work` ends only then.
 
 A job can take as long as it needs: while it runs, its worker tells the queue three times a minute that it still has it.
 
@@ -169,7 +175,10 @@ s.schedule.weekdays("report", 6, 30, move || {
 s.schedule.call("every ten minutes", "*/10 * * * *", true, || Ok(()))?;
 ```
 
-`lynrs schedule:list` shows them. Nothing runs them by itself. Have one of these do it:
+A task whose time can't be read, as in `call("report", "61 * * * *", ..)` or `daily_at("report", 24, 0, ..)`, doesn't keep the app from starting. It is there, never runs, and the scheduler, the log and Studio say why;
+the other tasks run.
+
+`lynrs schedule:list` shows them, and [Studio](studio.md#activity) when each runs next and how its last run went; it also runs one at once. Nothing runs them by itself. Have one of these do it:
 
 - `./app schedule:work`, or `lynrs schedule:work`, which goes on until it is stopped;
 - a line for `cron`, which runs what is due: `* * * * * cd /srv/shop && ./app schedule:run`;
@@ -201,7 +210,7 @@ that; the others do it always. Without a database, choose one of the two: with b
 **Times are UTC.** When both a day and a weekday are given, both must fit, unlike in cron.
 
 What is due in a minute runs one task after another. While a long one runs, the next minutes pass unseen, so let a task dispatch a job rather than do the work. After a restart nothing is
-made up for.
+made up for. An `Err` or a panic is a failure of that task: the others run all the same.
 
 ## Events inside the app
 

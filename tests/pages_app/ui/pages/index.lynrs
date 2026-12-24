@@ -1,0 +1,22 @@
+#[route("GET", "/")]
+pub fn Index() -> Node {
+    let mut cart: i64 = context("cart");
+    let mut left = state(1);
+    let mut saved = state("");
+    return (
+        <section>
+            <Card title="Cart">
+                <button onClick={|| { saved = save_card("x", 1); left -= 1; }}>Add {left}{saved}</button>
+                <i>{cart}</i>
+            </Card>
+        </section>
+    );
+}
+
+pub fn save_card(title: String, copies: i64) -> String {
+    let _ = copies;
+    title
+}
+
+#[admin(title = "Save a card", kind = "action", group = "Cards", confirm = "Sure?", danger = true)]
+pub fn keep_card(title: String, copies: Option<i64>) -> String { save_card(title, copies.unwrap_or(1)) }

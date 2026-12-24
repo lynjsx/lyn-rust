@@ -185,5 +185,5 @@ lynrs ui:export Pagination pagination.lyn-ui.json
 lynrs ui:install pagination.lyn-ui.json
 ```
 
-The bundle is a JSON file with the source of one component from `ui/components/`. Read the source before you install one from someone else: it becomes part of your app, with all that Rust can do.
+The bundle is a JSON file with the source of one component from `ui/components/`, or of the file that you name (`ui/shop/basket.lynrs`), of at most 200,000 bytes. When it uses other components of the project, they are named under `requires`, and have to be there before it is installed. Read the source before you install one from someone else: it becomes part of your app, with all that Rust can do.
 `ui:install` doesn't write over a component of the same name, unless you add `--force`.

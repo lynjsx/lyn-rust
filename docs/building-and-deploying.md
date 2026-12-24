@@ -22,15 +22,16 @@ The program looks for a few files in the folder it is started in:
 | `public/` | Static files |
 | `.env` | Settings, if you don't set them another way |
 | `database/migrations/` | The SQL files, if your setup runs [migrations](database.md#migrations) |
-| Your database, storage folders, ... | Where your setup file says. Relative paths start at the same folder |
+| `database/app.sqlite`, storage folders, ... | The data of the server itself, where `lyn.json`, `DB_PATH` and your setup file say. Relative paths start at the same folder |
 
 The `.lynrs` files and the setup file are in the program. So:
 
 ```bash
 lynrs build
-rm -rf release && mkdir release
+rm -rf release && mkdir -p release/database
 cp dist/app lyn.json release/
-cp -r public database release/        # database/ has the migrations
+cp -r public release/
+cp -r database/migrations release/database/   # not database/app.sqlite: it would replace the server's data
 rsync -a release/ shop@shop.example.com:/srv/shop/
 ```
 
@@ -52,7 +53,7 @@ glibc no newer than the server's. There is no option for another target, but `ly
 
 ```bash
 cd /srv/shop
-LYN_ENV=production APP_SECRET=… ./app --port 8080
+APP_ENV=production APP_KEY=… ./app --port 8080
 # Lyn-Rust (production) on http://127.0.0.1:8080
 #   Admin:  http://127.0.0.1:8080/_lyn/admin
 ```
@@ -62,14 +63,14 @@ LYN_ENV=production APP_SECRET=… ./app --port 8080
 | `--host`, or `APP_HOST` | `127.0.0.1` |
 | `--port`, or `APP_PORT` | `8080` |
 
-`LYN_ENV` can also be in `.env`. Without `LYN_ENV=production` (or `APP_ENV=production`) the program runs in development mode, with Studio and an open
+`APP_ENV` can also be in `.env`. Without `APP_ENV=production` (or `LYN_ENV=production`) the program runs in development mode, with Studio and an open
 admin console for requests from the same computer, so never leave it out on a server. As a systemd service:
 
 ```ini
 [Service]
 WorkingDirectory=/srv/shop
 ExecStart=/srv/shop/app
-Environment=LYN_ENV=production APP_PORT=8080
+Environment=APP_ENV=production APP_PORT=8080
 EnvironmentFile=/etc/shop.env
 Restart=always
 User=shop
@@ -78,7 +79,7 @@ User=shop
 WantedBy=multi-user.target
 ```
 
-`/etc/shop.env` holds `APP_SECRET=…` (make one with `openssl rand -hex 32`) and other secrets, readable by root only. The user `shop` must be able to
+`/etc/shop.env` holds `APP_KEY=…` (make one with `openssl rand -hex 32`) and other secrets, readable by root only. The user `shop` must be able to
 write to the database's folder.
 
 `GET /_lyn/health` answers `{"ok":true,"status":"healthy"}`, for monitoring.
@@ -121,13 +122,13 @@ Several are separated by commas, and a range is written as `10.0.0.0/8`. In the 
 | | Development | Production |
 | --- | --- | --- |
 | Studio, `/_lyn/hmr` | On, for this computer | 404 |
-| Errors in a page | The message | `500 Internal Server Error` |
-| Errors in a server function that aren't for the visitor | The message | `Internal Server Error` |
-| `APP_SECRET` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
+| Errors in a page | The message, the file and the line, for this computer | `500 Internal Server Error` |
+| Errors in a server function or an endpoint that aren't for the visitor | The same | `Internal Server Error` |
+| `APP_KEY` | Any | At least 32 bytes, or the app doesn't start: `Signing secret must be at least 32 bytes in production (got 5)` |
 | Admin console | Open on this computer | 403 until there is a [password](admin.md#signing-in) |
 | Session cookie of `AuthManager` | `Secure` when the request is HTTPS | Always `Secure`, so signing in over plain HTTP doesn't work. `SESSION_SECURE_COOKIE=false` changes that, for a trial on your own network |
 
-The message and the place of every panic are in the program's output in both, so `journalctl -u shop` shows them.
+The message and the place of every such error are in the program's output in both, so `journalctl -u shop` shows them.
 
 ## Static files
 
@@ -146,7 +147,11 @@ Files are read whole for each request, without `ETag`, ranges or compression. Le
 
 ## One process
 
-A request gets a thread of its own, up to 512 at a time (the next ones get a 503). An app uses all processor cores.
+A request gets a thread of its own, up to 512 at a time (the next ones get a 503 or wait). An app uses all processor cores.
+
+A panic in a page, a function, a job or a task is an error of that one thing, and the server goes on. A `Mutex` of yours that was locked meanwhile is *poisoned*: `lock().unwrap()` panics from then on, for everybody. For what many requests
+share, write `lock().unwrap_or_else(|e| e.into_inner())`. Running out of memory or of stack ends the whole program, and with `panic = "abort"` every panic does. `lynrs` doesn't set that, but `CARGO_PROFILE_RELEASE_PANIC` or `~/.cargo/config.toml` may. So
+let the service start the program again, as `Restart=always` does above.
 
 What is in memory is gone after a restart, and isn't shared with other processes: rate limits, `Cache::memory`, the events of [`live()`](live.md#several-processes) in an app without a database, and the sessions of an `AuthManager` without a
 [database](auth-and-middleware.md#sign-in). Run one process, or [split](microservices.md) it. For an update, replace
@@ -165,4 +170,4 @@ cargo install --path lyn-rust --no-default-features
 
 ## Serving without building
 
-`LYN_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server.
+`APP_ENV=production lynrs serve` also runs an optimized app, for a trial. It needs Rust and the framework's sources on the server.

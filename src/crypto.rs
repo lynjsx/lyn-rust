@@ -402,4 +402,32 @@ mod tests {
         let enc = base64url_encode(b"lyn-rust!");
         assert_eq!(base64url_decode(&enc).unwrap(), b"lyn-rust!");
     }
+
+    /// The examples of RFC 4648, and texts that are none.
+    #[test]
+    fn bytes_as_text() {
+        for (bytes, text) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!((base64_encode(bytes.as_bytes()).as_str(), base64_decode(text).unwrap().as_slice()), (text, bytes.as_bytes()));
+            assert_eq!((base64url_encode(bytes.as_bytes()).as_str(), base64url_decode(text.trim_end_matches('=')).unwrap().as_slice()), (text.trim_end_matches('='), bytes.as_bytes()));
+        }
+        assert_eq!((base64_encode(&[0xfb, 0xff]).as_str(), base64url_encode(&[0xfb, 0xff]).as_str()), ("+/8=", "-_8"));
+        assert!(base64_decode("Zm9v!").is_err() && base64_decode("Zm9vY").is_err());
+        assert_eq!((hex_encode(&[0, 0xab, 0xff]), hex_decode("00aBfF")), ("00abff".into(), Ok(vec![0, 0xab, 0xff])));
+        assert!(hex_decode("abc").is_err() && hex_decode("zz").is_err() && hex_decode("0é").is_err());
+        let (a, b) = (uuid_v4().unwrap(), uuid_v4().unwrap());
+        assert!(a != b && a.len() == 36 && a.as_bytes()[14] == b'4' && b"89ab".contains(&a.as_bytes()[19]) && a.split('-').map(str::len).eq([8, 4, 4, 4, 12]), "{a}");
+    }
+
+    /// A stored hash that isn't whole lets nobody in, and one that would take minutes to check isn't tried.
+    #[test]
+    fn stored_hashes_that_arent_right() {
+        let good = hash_password("tea", 1).unwrap();
+        assert!(good.starts_with("$pbkdf2-sha256$10000$") && verify_password("tea", &good), "never fewer rounds than the least");
+        let parts: Vec<&str> = good.split('$').collect();
+        let of = |rounds: &str, salt: &str, key: &str| format!("$pbkdf2-sha256${rounds}${salt}${key}");
+        for bad in ["".into(), "tea".into(), good[1..].into(), good.replace("sha256", "sha1"), of("9999", parts[3], parts[4]), of("4000000000", parts[3], parts[4]), of("x", parts[3], parts[4]), of("10000", "", parts[4]), of("10000", "!", parts[4]), of("10000", parts[3], ""), of("10000", parts[3], &parts[4][..40]), format!("{good}$")] {
+            assert!(!verify_password("tea", &bad), "{bad}");
+        }
+        assert!(password_needs_rehash("tea", 10_000) && password_needs_rehash(&of("x", "a", "b"), 10_000));
+    }
 }

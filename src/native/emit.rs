@@ -55,8 +55,8 @@ pub struct Problem {
 #[derive(Debug, Default)]
 pub struct Plan {
     pub island: bool,
-    /// Code before the byte at each place, in this order
-    pub inserts: BTreeMap<usize, Vec<String>>,
+    /// Code before the byte at each place, in this order; with the place in the source of what it computes
+    pub inserts: BTreeMap<usize, Vec<(String, Option<usize>)>>,
     /// The number of an element (by its place), of a text or a block (by its expression)
     pub elements: HashMap<usize, usize>,
     pub texts: HashMap<u32, usize>,
@@ -149,6 +149,10 @@ struct Op {
     k: usize,
     when: F,
     text: String,
+    /// Where it is in the source
+    at: usize,
+    /// A condition that may panic where the component wouldn't have come to it
+    risky: bool,
 }
 
 pub struct Emitter<'a> {
@@ -168,6 +172,8 @@ pub struct Emitter<'a> {
     mode: Mode,
     /// In code that runs when something happens
     handler: bool,
+    /// In a closure that a list calls for each of its items: for none, when it is empty
+    each: bool,
     /// In statements inside an expression or a handler: all of them are the browser's
     inline: bool,
     /// The locals are in scope (else `__derived` gives them)
@@ -317,6 +323,7 @@ pub fn compile<'a>(src: &'a str, func: &'a Func, known: &'a Known) -> Output {
         owners: vec![None],
         mode: Mode::Derived,
         handler: false,
+        each: false,
         inline: false,
         in_body: false,
         awaits: false,
@@ -483,14 +490,14 @@ impl<'a> Emitter<'a> {
         // What the server computes, where
         for op in std::mem::take(&mut self.ops) {
             let when = self.facts.bdd.project(op.when);
-            let what = if op.cond { format!("__isl.cond({}, || ({}));", op.k, op.text) } else {
+            let what = if op.cond { format!("__isl.{}({}, || ({}));", if op.risky { "try_cond" } else { "cond" }, op.k, op.text) } else {
                 let f = if self.values[op.k].risky { "try_value" } else { "value" };
                 let need = &self.values[op.k].need;
                 let (a, b) = if need.all { (String::new(), String::new()) } else { ("lyn::rt::pick(".into(), format!(", {:?})", need.write())) };
                 format!("__isl.{}({}, || {});", f, op.k, op.text.replace('\u{2}', &a).replace('\u{3}', &b))
             };
             let text = if when == TRUE { what } else { format!("if {} {{ {} }}", self.facts.bdd.write(when, &ite), what) };
-            self.out.plan.inserts.entry(op.point).or_default().push(text);
+            self.out.plan.inserts.entry(op.point).or_default().push((text, Some(op.at)));
         }
         // What goes with the page
         let mut send = String::new();
@@ -512,7 +519,7 @@ impl<'a> Emitter<'a> {
                         let x = &self.sc.decls[d];
                         (x.name.clone(), x.after, x.live.clone())
                     };
-                    self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.state({}, || lyn::rt::to_json(&{}));", js_str(&name), name));
+                    self.out.plan.inserts.entry(after).or_default().push((format!(" __isl.state({}, || lyn::rt::to_json(&{}));", js_str(&name), name), None));
                     send.push_str(&format!("if {} {{ __isl.send_state({}); }} ", test, js_str(&name)));
                     if let Some(Live { channel, named, f, args }) = live_of {
                         if self.known.admin.contains(&f) {
@@ -527,7 +534,7 @@ impl<'a> Emitter<'a> {
                         // (the request is not for the browser: the server has the next one itself)
                         let req = self.known.requests.get(&f).cloned().unwrap_or_default();
                         let list: Vec<String> = args.iter().enumerate().filter(|(i, _)| !req.contains(i)).map(|(_, a)| format!("lyn::rt::to_json(&({}))", one_line(&self.src[a.span.start..a.span.end]))).collect();
-                        self.out.plan.inserts.entry(after).or_default().push(format!(" __isl.live({}, {}, {}, vec![{}]);", js_str(&name), channel, js_str(&f), list.join(", ")));
+                        self.out.plan.inserts.entry(after).or_default().push((format!(" __isl.live({}, {}, {}, vec![{}]);", js_str(&name), channel, js_str(&f), list.join(", ")), None));
                         live.push_str(&format!("if {} {{ __isl.send_live({}); }} ", test, js_str(&name)));
                     }
                 }
@@ -1402,7 +1409,7 @@ impl<'a> Emitter<'a> {
                     Sym::Server(text, k, _) => {
                         let text = ask(&text);
                         let k = format!("{} ? {}", key, k);
-                        em.server_cond(text, k).1
+                        em.server_cond(text, k, at).1
                     }
                     Sym::State => em.state_lit(format!("{} case {}", key, n), None),
                     _ => em.state_lit(format!("{} case {}", key, n), Some(at)),
@@ -1425,7 +1432,7 @@ impl<'a> Emitter<'a> {
         match s {
             Sym::None => FALSE,
             Sym::Some(_) => TRUE,
-            Sym::Server(text, k, until) if *until > self.point => self.server_cond(format!("({}).is_some()", text), format!("{} is some", k)).1,
+            Sym::Server(text, k, until) if *until > self.point => self.server_cond(format!("({}).is_some()", text), format!("{} is some", k), at).1,
             Sym::Ite(c, a, b) => {
                 let pc = self.pc;
                 self.pc = self.facts.bdd.and(pc, *c);
@@ -1446,7 +1453,7 @@ impl<'a> Emitter<'a> {
         *n += 1;
         match s {
             Sym::Bool(f) => *f,
-            Sym::Server(text, k, until) if *until > self.point => self.server_cond(text.clone(), k.clone()).1,
+            Sym::Server(text, k, until) if *until > self.point => self.server_cond(text.clone(), k.clone(), at).1,
             Sym::Ite(c, a, b) => {
                 let a = self.truth_of(a, key, at, n);
                 let b = self.truth_of(b, key, at, n);
@@ -1728,6 +1735,10 @@ impl<'a> Emitter<'a> {
                 if n.starts_with(|c: char| c.is_ascii_digit()) { format!("{}[{}]", x, n) } else { format!("{}.{}", x, n) }
             }
             Kind::Index(x, i) => {
+                // The browser would make a map of the list, and its len() would be nothing
+                if matches!(self.sc.ty(x), Ty::List(_)) && self.sc.ty(i) == Ty::Str {
+                    self.err(i.span.start, "LYNRS012", "a list has numbers for its places, not a text key: a map (`BTreeMap<String, ...>`) has keys");
+                }
                 let x = self.place(x, d);
                 let i = self.js(i);
                 format!("{}[{}]", x, i)
@@ -2118,7 +2129,7 @@ impl<'a> Emitter<'a> {
             }
         };
         let text = format!("lyn::rt::is_allowed({})", text);
-        Some(self.server_cond(text.clone(), text))
+        Some(self.server_cond(text.clone(), text, a.span.start))
     }
 
     /// What `runtime/call.js` needs of a `call()`.
@@ -2439,8 +2450,14 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn op(&mut self, cond: bool, k: usize, text: String) {
+    /// Whether the server comes to this place, with the state as it is at first. Where it doesn't, the browser may.
+    fn reached(&mut self) -> bool {
+        self.certain && !self.handler && !self.each && self.facts.bdd.project(self.pc) == self.pc
+    }
+
+    fn op(&mut self, cond: bool, k: usize, text: String, at: usize) {
         let when = self.pc;
+        let risky = cond && !text.starts_with("lyn::rt::is_allowed(") && !self.reached();
         for i in 0..self.ops.len() {
             if self.ops[i].point == self.point && self.ops[i].cond == cond && self.ops[i].k == k {
                 let w = self.ops[i].when;
@@ -2449,13 +2466,13 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        self.ops.push(Op { point: self.point, cond, k, when, text });
+        self.ops.push(Op { point: self.point, cond, k, when, text, at, risky });
     }
 
     /// `__p.c3`: a condition the server decides.
-    fn server_cond(&mut self, text: String, key: String) -> (String, F) {
+    fn server_cond(&mut self, text: String, key: String, at: usize) -> (String, F) {
         let v = self.facts.atom(format!("server {}", key), true, None);
-        self.op(true, v, text);
+        self.op(true, v, text, at);
         (format!("__p.c{}", v), self.facts.bdd.lit(v))
     }
 
@@ -2480,7 +2497,7 @@ impl<'a> Emitter<'a> {
             }
         }
         let (text, wraps, key, _) = self.rust_parts(e)?;
-        let risky = !self.certain && e.any(&mut |x| matches!(x.kind, Kind::Call(..) | Kind::Method(..) | Kind::Index(..) | Kind::Binary(..) | Kind::Macro(..)));
+        let risky = !self.reached() && e.any(&mut |x| matches!(x.kind, Kind::Call(..) | Kind::Method(..) | Kind::Index(..) | Kind::Binary(..) | Kind::Macro(..)));
         let k = match self.value_keys.get(&key) {
             Some(k) => {
                 self.values[*k].risky |= risky;
@@ -2494,7 +2511,7 @@ impl<'a> Emitter<'a> {
         };
         let text = format!("\u{2}lyn::rt::to_json(&({}{}))\u{3}", if tail.is_empty() { text.clone() } else { format!("({})", text) }, tail);
         let text = self.wrapped(text, &wraps);
-        self.op(false, k, text);
+        self.op(false, k, text, e.span.start);
         self.read(What::Value(k), e.span.start);
         self.from = Some(Origin { value: k, path: vec![], pair: false });
         if risky {
@@ -2676,7 +2693,7 @@ impl<'a> Emitter<'a> {
         }
         if !self.sc.dynamic(e) {
             if let Some((text, key, _)) = self.rust_of(e) {
-                let (js, f) = self.server_cond(text, key);
+                let (js, f) = self.server_cond(text, key, e.span.start);
                 if !self.handler && e.any(&mut |x| matches!(x.kind, Kind::Call(..) | Kind::Method(..))) && !self.said_wrapped(e) {
                     if let Some(v) = js.strip_prefix("__p.c").and_then(|v| v.parse().ok()) {
                         self.out.plan.asked.insert(e.id, v);
@@ -2798,7 +2815,7 @@ impl<'a> Emitter<'a> {
             return ("true".into(), TRUE);
         }
         let key = format!("{} is {}", key, pat);
-        self.server_cond(format!("matches!({}, {})", subject, pat), key)
+        self.server_cond(format!("matches!({}, {})", subject, pat), key, v.span.start)
     }
 
     /// The name a pattern (or a part of one) declares.
@@ -3308,7 +3325,7 @@ impl<'a> Emitter<'a> {
             Kind::Struct(p, fs, base) => {
                 let name = p.last().unwrap();
                 let Some(fields) = self.known.types.structs.get(name) else {
-                    return self.err(e.span.start, "LYNRS012", format!("the browser doesn't know `{}`: declare the struct in a .lynrs file", name));
+                    return self.err(e.span.start, "LYNRS012", format!("the browser doesn't know `{}`: declare the struct in a source file", name));
                 };
                 let mut parts = Vec::new();
                 if let Some(b) = base {
@@ -3460,7 +3477,9 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        let each = std::mem::replace(&mut self.each, true);
         let (js, is_async) = self.arrow(ps, body, "");
+        self.each = each;
         self.inline = was;
         self.env = env;
         self.pc = pc;
@@ -3603,7 +3622,7 @@ impl<'a> Emitter<'a> {
             "replace_url" if count(1) && self.handler => format!("__lyn.navigate({}, {{ shallow: true, replace: true }})", a(0)),
             "alert" if count(1) && self.handler => format!("window.alert({})", a(0)),
             "confirm" if count(1) && self.handler => format!("window.confirm({})", a(0)),
-            _ => self.err(at, "LYNRS012", format!("the browser doesn't know {}(): it isn't a function of the project's .lynrs files, nor one of those Lyn has for browser code", p.join("::"))),
+            _ => self.err(at, "LYNRS012", format!("the browser doesn't know {}(): it isn't a function of the project's source files, nor one of those Lyn has for browser code", p.join("::"))),
         }
     }
 
@@ -3983,7 +4002,7 @@ impl<'a> Emitter<'a> {
             self.values.len() - 1
         });
         self.values[k].need.all = true;
-        self.op(false, k, format!("\u{2}lyn::rt::to_json(&({}))\u{3}", name));
+        self.op(false, k, format!("\u{2}lyn::rt::to_json(&({}))\u{3}", name), pos);
         self.read(What::Value(k), pos);
         format!("__p.v{}", k)
     }

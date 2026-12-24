@@ -1,0 +1,35 @@
+use std::collections::BTreeMap;
+
+/// What the shop sold.
+#[admin(group = "Shop", kind = "table", title = "Orders", icon = "cart", order = 1, columns = "id, title", group_order = 5)]
+#[route("GET", "/api/admin/orders/{shop}")]
+pub fn list_orders(shop: String, search: Option<String>, limit: Option<i64>) -> Vec<BTreeMap<String, String>> {
+    let row = |t: &str| BTreeMap::from([("id".to_string(), format!("{shop}/{}", limit.unwrap_or(0))), ("title".to_string(), t.to_string())]);
+    vec![row(search.as_deref().unwrap_or("Tea"))]
+}
+
+#[admin(group = "Shop", kind = "form", title = "New order", ability = "orders.make")]
+#[field("status", label = "State", options = "new: Just made, paid", help = "Where it is", default = "new")]
+#[field("pieces", min = 1, max = 9, placeholder = "How many")]
+pub fn make_order(title: String, status: String, pieces: i64, gift: bool, note: Option<String>, more: Option<Vec<i64>>) -> Result<String, RpcError> {
+    if title.is_empty() {
+        return Err(RpcError::with_data(422, "Check the fields", lyn::Json::parse(r#"{"title":["Title is missing"]}"#).unwrap()));
+    }
+    Ok(format!("{title} {status} {pieces} {gift} {} {}", note.unwrap_or("-".into()), more.map_or(0, |m| m.len())))
+}
+
+#[admin(group = "Shop", kind = "import", title = "Import orders", columns = "title, total")]
+pub fn import_orders(text: String, dry_run: bool) -> usize { if dry_run { 0 } else { text.lines().count() - 1 } }
+
+#[admin(group = "Tools", kind = "action", title = "Break", danger = true, confirm = "Really?")]
+pub fn break_it() -> i64 { panic!("a secret of the inside") }
+
+/// Found by where it is.
+#[route("GET", "/api/admin/stats")]
+pub fn stats() -> BTreeMap<String, i64> { BTreeMap::from([("orders".to_string(), 3)]) }
+
+#[route("DELETE", "/api/admin/log")]
+pub fn clear_log() -> bool { true }
+
+#[route("POST", "/api/admin/orders/upload")]
+pub fn upload_orders(file: lyn::http::UploadedFile) -> usize { file.bytes.len() }

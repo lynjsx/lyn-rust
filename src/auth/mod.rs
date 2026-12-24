@@ -22,7 +22,7 @@ pub use store::{DatabaseSessions, DatabaseUsers, MemorySessions, MemoryUsers, Se
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::crypto::{
@@ -30,12 +30,13 @@ use crate::crypto::{
     password_needs_rehash, random_hex, verify_dummy_password, verify_password, DEFAULT_PBKDF2_ROUNDS,
 };
 use crate::db::{Connection, SqlValue};
-use crate::http::middleware::{now_unix, RateLimiter};
+use crate::http::middleware::{in_secs, now_unix, RateLimiter};
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::http::rpc::{add_cookie, RpcError};
 use crate::http::security::require_secret;
 use crate::json::Json;
+use crate::sync::Held;
 
 pub const AUTH_TOKEN_TYPE: &str = "lyn-auth";
 pub const SESSION_COOKIE_NAME: &str = "lyn_session";
@@ -72,6 +73,8 @@ pub type GateFn = Arc<dyn Fn(&AuthUser, &str) -> bool + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct TokenRevocations {
     revoked: Arc<RwLock<BTreeSet<String>>>,
+    /// The size and time of the file when it was read last: other processes add to it
+    seen: Arc<RwLock<Option<(u64, std::time::SystemTime)>>>,
     file_path: Option<PathBuf>,
     db: Option<Connection>,
 }
@@ -83,7 +86,7 @@ impl TokenRevocations {
 
     /// In the table `_lyn_revoked_tokens`.
     pub fn database(db: &Connection) -> Result<Self, String> {
-        db.exec("CREATE TABLE IF NOT EXISTS _lyn_revoked_tokens (id TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL)")?;
+        db.prepare("revoked tokens", |db| db.exec("CREATE TABLE IF NOT EXISTS _lyn_revoked_tokens (id TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL)"))?;
         Ok(Self { db: Some(db.clone()), ..Self::default() })
     }
 
@@ -98,17 +101,24 @@ impl TokenRevocations {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
-        let mut set = BTreeSet::new();
-        if let Ok(raw) = fs::read_to_string(&p) {
-            for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                set.insert(line.to_string());
-            }
+        let new = Self { file_path: Some(p.clone()), ..Self::default() };
+        new.read_file(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        Ok(new)
+    }
+
+    /// Adds what is in the file by now. (What is known stays, also when somebody empties the file.)
+    fn read_file(&self, file: &Path) -> std::io::Result<()> {
+        let now = match fs::metadata(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            m => m.and_then(|m| Ok((m.len(), m.modified()?)))?,
+        };
+        if *self.seen.read().held() == Some(now) {
+            return Ok(());
         }
-        Ok(Self {
-            revoked: Arc::new(RwLock::new(set)),
-            file_path: Some(p),
-            db: None,
-        })
+        let text = fs::read(file)?;
+        self.revoked.write().held().extend(String::from_utf8_lossy(&text).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+        *self.seen.write().held() = Some(now);
+        Ok(())
     }
 
     pub fn revoke(&self, jti: &str) {
@@ -117,21 +127,24 @@ impl TokenRevocations {
                 eprintln!("[lyn] a token wasn't revoked: {}", e);
             }
         }
-        let mut set = self.revoked.write().unwrap();
-        set.insert(jti.to_string());
+        self.revoked.write().held().insert(jti.to_string());
         if let Some(p) = &self.file_path {
-            let content = set.iter().cloned().collect::<Vec<_>>().join("\n");
-            let _ = fs::write(p, content);
+            // (added at the end: another process may have added others)
+            let mut how = fs::OpenOptions::new();
+            how.create(true).append(true);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+            std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+            if let Err(e) = how.open(p).and_then(|mut f| std::io::Write::write_all(&mut f, format!("\n{jti}\n").as_bytes())) {
+                eprintln!("[lyn] a revoked token isn't in {}: {}", p.display(), e);
             }
         }
     }
 
     pub fn is_revoked(&self, jti: &str) -> bool {
-        if self.revoked.read().unwrap().contains(jti) {
+        if self.revoked.read().held().contains(jti) {
+            return true;
+        }
+        if self.file_path.as_ref().is_some_and(|p| self.read_file(p).is_err()) || self.revoked.read().held().contains(jti) {
             return true;
         }
         // (a token counts as revoked when the database can't say)
@@ -209,8 +222,7 @@ impl AuthManager {
     /// What is wrong with them is an error for the visitor (422); what the database says is for the log.
     pub fn sign_up(&self, email: &str, name: &str, password: &str) -> Result<AuthUser, RpcError> {
         let email = email.trim();
-        let shape = email.split_once('@').is_some_and(|(a, d)| !a.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.') && !d.contains('@'));
-        if !shape || email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>,;\"".contains(c)) {
+        if !crate::validation::is_email(email) {
             return Err(RpcError::new(422, "That isn't an email address"));
         }
         check_new_password(password)?;
@@ -239,16 +251,21 @@ impl AuthManager {
     /// and the one the browser had ends. After ten tries in a minute for one account from one address, or fifty from one
     /// address, it is an error with the status 429.
     pub fn sign_in(&self, req: &Request, email: &str, password: &str) -> Result<AuthUser, RpcError> {
-        let from = req.visitor();
+        let from = crate::http::security::counted_as(req.visitor());
         let key = format!("{} {}", from, crate::crypto::sha256_hex(email.trim().to_lowercase().as_bytes()));
-        for (key, max) in [(from, 50), (key.as_str(), 10)] {
-            let r = self.attempts.check(key, max, 60);
+        for (key, max) in [(from, 50), (key, 10)] {
+            let r = self.attempts.check(&key, max, 60);
             if !r.allowed {
                 return Err(RpcError::new(429, format!("Too many tries. Please wait {} seconds", r.retry_after.max(1))));
             }
         }
-        let user = self.attempt(email.trim(), password).ok_or_else(|| RpcError::unauthorized("Wrong address or password"))?;
-        self.start_session(req, &user.id).map_err(RpcError::internal)?;
+        // (a right password isn't called wrong because the database can't say)
+        let later = |e: String| {
+            or_say::<()>(Err(e));
+            RpcError::new(503, "Signing in doesn't work at the moment. Please try again later")
+        };
+        let user = self.check_password(email.trim(), password).map_err(later)?.ok_or_else(|| RpcError::unauthorized("Wrong address or password"))?;
+        self.start_session(req, &user.id).map_err(later)?;
         Ok(user)
     }
 
@@ -259,7 +276,7 @@ impl AuthManager {
             self.sessions.remove(&old)?;
         }
         let session = self.new_session(user_id)?;
-        add_cookie(SESSION_COOKIE_NAME, &self.sign_session_id(&session.id), self.cookie_options(req.is_https, Some(self.session_ttl_secs as i64)));
+        add_cookie(SESSION_COOKIE_NAME, &self.sign_session_id(&session.id), self.cookie_options(req.is_https, Some(self.session_ttl_secs.min(i64::MAX as u64) as i64)));
         Ok(session)
     }
 
@@ -299,23 +316,44 @@ impl AuthManager {
         or_say(self.users.all())
     }
 
+    /// The same as `find_user`, and why the accounts can't be asked: for who must tell that from no account.
+    pub(crate) fn look_up(&self, id: &str) -> Result<Option<AuthUser>, String> {
+        self.users.find(id)
+    }
+
+    pub(crate) fn all_users(&self) -> Result<Vec<AuthUser>, String> {
+        self.users.all()
+    }
+
+    pub(crate) fn with_role(&self, roles: &[&str]) -> Result<Vec<AuthUser>, String> {
+        self.users.with_role(roles)
+    }
+
+    pub(crate) fn of_email(&self, email: &str) -> Result<Option<AuthUser>, String> {
+        self.users.find_by_email(email)
+    }
+
     pub fn define_gate(
         &self,
         ability: impl Into<String>,
         pred: impl Fn(&AuthUser, &str) -> bool + Send + Sync + 'static,
     ) {
-        self.gates.write().unwrap().insert(ability.into(), Arc::new(pred));
+        self.gates.write().held().insert(ability.into(), Arc::new(pred));
     }
 
     /// Authenticates by email/password with constant-time dummy hash for unknown users & automatic rehash (H-15).
     pub fn attempt(&self, email: &str, password: &str) -> Option<AuthUser> {
-        let candidate = or_say(self.users.find_by_email(email));
-        let Some(mut user) = candidate else {
+        or_say(self.check_password(email, password))
+    }
+
+    /// The same, and why the accounts can't be asked.
+    pub(crate) fn check_password(&self, email: &str, password: &str) -> Result<Option<AuthUser>, String> {
+        let Some(mut user) = self.users.find_by_email(email)? else {
             verify_dummy_password(password, self.password_rounds);
-            return None;
+            return Ok(None);
         };
         if !verify_password(password, &user.password_hash) {
-            return None;
+            return Ok(None);
         }
         // A new hash when this one has fewer rounds than `password_rounds` asks for (H-15)
         if password_needs_rehash(&user.password_hash, self.password_rounds) {
@@ -324,7 +362,7 @@ impl AuthManager {
                 user.password_hash = new_hash;
             }
         }
-        Some(user)
+        Ok(Some(user))
     }
 
     fn new_session(&self, user_id: &str) -> Result<SessionData, String> {
@@ -337,7 +375,7 @@ impl AuthManager {
             csrf_token: csrf,
             flash: BTreeMap::new(),
             data: BTreeMap::new(),
-            expires_at: now_unix() + self.session_ttl_secs,
+            expires_at: in_secs(self.session_ttl_secs),
         };
         self.sessions.save(&session)?;
         Ok(session)
@@ -347,7 +385,7 @@ impl AuthManager {
     pub fn login(&self, user_id: &str, req_is_https: bool, res: &mut Response) -> Result<SessionData, String> {
         let session = self.new_session(user_id)?;
         let signed = self.sign_session_id(&session.id);
-        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs as i64));
+        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs.min(i64::MAX as u64) as i64));
         res.set_cookie(SESSION_COOKIE_NAME, &signed, &opts)?;
         Ok(session)
     }
@@ -361,10 +399,10 @@ impl AuthManager {
         let new_csrf = random_hex(24).map_err(|e| e.to_string())?;
         sess.id = new_sid.clone();
         sess.csrf_token = new_csrf;
-        sess.expires_at = now_unix() + self.session_ttl_secs;
+        sess.expires_at = in_secs(self.session_ttl_secs);
         self.sessions.save(&sess)?;
         let signed = self.sign_session_id(&new_sid);
-        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs as i64));
+        let opts = self.cookie_options(req_is_https, Some(self.session_ttl_secs.min(i64::MAX as u64) as i64));
         res.set_cookie(SESSION_COOKIE_NAME, &signed, &opts)?;
         Ok(sess)
     }
@@ -430,6 +468,10 @@ impl AuthManager {
 
     /// Resolves authenticated user from session cookie OR revocable Bearer token.
     pub fn user(&self, req: &Request) -> Option<AuthUser> {
+        // (Studio's Account Impersonation: only in development, for a request of this computer)
+        if let Some(u) = req.acting_as().and_then(|id| self.find_user(id)) {
+            return Some(u);
+        }
         if let Some(sess) = self.session(req) {
             if let Some(uid) = sess.user_id {
                 return self.find_user(&uid);
@@ -497,7 +539,9 @@ impl AuthManager {
     /// Fail-closed authorization check (H-13): denies guests, checks explicit gates, then Granular RBAC `Permissions`.
     pub fn can(&self, user: Option<&AuthUser>, ability: &str) -> bool {
         let Some(u) = user else { return false };
-        if let Some(gate) = self.gates.read().unwrap().get(ability).cloned() {
+        // (a gate may ask the database: the lock isn't held meanwhile)
+        let gate = self.gates.read().held().get(ability).cloned();
+        if let Some(gate) = gate {
             return gate(u, ability);
         }
         self.permissions.check(Some(&u.id), ability)
@@ -552,7 +596,7 @@ fn check_new_password(password: &str) -> Result<(), RpcError> {
 /// What a store said no to. Nobody is signed in by an error.
 fn or_say<T: Default>(r: Result<T, String>) -> T {
     r.unwrap_or_else(|e| {
-        eprintln!("[lyn] sign-in: {}", e);
+        crate::sync::say_now_and_then(&format!("sign-in: {}", crate::dev::mask::message(&e)));
         T::default()
     })
 }
@@ -595,6 +639,70 @@ mod tests {
     }
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The account that the developer chose in Studio comes before who is signed in, for as long as there is one.
+    #[test]
+    fn acts_as_another_account() {
+        let mut a = AuthManager::new(SECRET, false).unwrap();
+        a.password_rounds = 1000;
+        for (id, email) in [("7", "ann@lyn.test"), ("8", "bob@lyn.test")] {
+            a.create_user_with_password(id, email, "", "correct horse", vec![]).unwrap();
+        }
+        let mut res = Response::text(200, "");
+        a.login("7", false, &mut res).unwrap();
+        let mut req = Request::new("GET", "/");
+        req.set_header("Cookie", res.header("Set-Cookie").unwrap().split(';').next().unwrap());
+        let who = |id: Option<&str>| {
+            let mut r = req.clone();
+            r.acting_as = id.map(str::to_string);
+            a.user(&r).map(|u| u.id)
+        };
+        assert_eq!((who(None).as_deref(), who(Some("8")).as_deref(), who(Some("99")).as_deref()), (Some("7"), Some("8"), Some("7")), "nobody becomes an account that is gone");
+        assert!(a.user(&Request::new("GET", "/")).is_none());
+    }
+
+    /// A store of the app's own that says nothing about roles is asked for its first thousand users.
+    #[test]
+    fn a_store_without_a_search_for_roles() {
+        struct Own(MemoryUsers);
+        impl UserStore for Own {
+            fn find(&self, id: &str) -> Result<Option<AuthUser>, String> { self.0.find(id) }
+            fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, String> { self.0.find_by_email(email) }
+            fn all(&self) -> Result<Vec<AuthUser>, String> { self.0.all() }
+            fn add(&self, user: AuthUser) -> Result<AuthUser, String> { self.0.add(user) }
+            fn put(&self, user: AuthUser) -> Result<(), String> { self.0.put(user) }
+            fn set_password_hash(&self, id: &str, hash: &str) -> Result<(), String> { self.0.set_password_hash(id, hash) }
+        }
+        let mut a = AuthManager::new(SECRET, false).unwrap().with_users(Own(MemoryUsers::default()));
+        a.password_rounds = 1000;
+        for (id, role) in [("1", "Admin "), ("2", "member"), ("3", "administrator")] {
+            a.create_user_with_password(id, &format!("{id}@lyn.test"), "", "correct horse", vec![role.into()]).unwrap();
+        }
+        assert_eq!(a.with_role(&["owner", "admin"]).unwrap().into_iter().map(|u| u.id).collect::<Vec<_>>(), ["1"]);
+        assert_eq!(a.of_email("2@LYN.test").unwrap().map(|u| u.id).as_deref(), Some("2"));
+    }
+
+    /// A right password isn't called wrong because the database can't say, and nobody is half signed in.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn signing_in_without_the_database() {
+        let db = crate::db::Connection::open_memory().unwrap();
+        let mut a = AuthManager::with_database(SECRET, false, &db).unwrap();
+        a.password_rounds = 1000;
+        a.create_user_with_password("1", "ann@lyn.test", "", "correct horse", vec![]).unwrap();
+        let sign_in = |password: &str| a.sign_in(&Request::new("POST", "/"), "ann@lyn.test", password).map(|u| u.id).map_err(|e| (e.status, e.message));
+        let away = Err((503, "Signing in doesn't work at the moment. Please try again later".to_string()));
+        assert_eq!((sign_in("correct horse"), sign_in("wrong").map_err(|e| e.0)), (Ok("1".into()), Err(401)));
+        for (breaks, mends) in [
+            ("ALTER TABLE users RENAME COLUMN password_hash TO away", "ALTER TABLE users RENAME COLUMN away TO password_hash"),
+            ("ALTER TABLE _lyn_sessions RENAME TO away", "ALTER TABLE away RENAME TO _lyn_sessions"),
+        ] {
+            db.exec(breaks).unwrap();
+            assert_eq!(sign_in("correct horse"), away, "{breaks}");
+            db.exec(mends).unwrap();
+        }
+        assert_eq!(sign_in("correct horse"), Ok("1".into()));
+    }
 
     /// A request with the cookies that the answer to the last one set.
     fn next(req: &mut Request) -> Request {
@@ -657,6 +765,13 @@ mod tests {
             let e = a.sign_in(&req, "bob@lyn.test", "guess").unwrap_err();
             assert_eq!(e.status, if n < 10 { 401 } else { 429 });
         }
+        // Whoever has one IPv6 address has all of its network
+        for n in 0..52 {
+            req.remote_addr = format!("2001:db8:1:{}::{n:x}", n / 51);
+            let (who, limit) = if n < 11 { ("bob@lyn.test".to_string(), 10) } else { (format!("{n}@lyn.test"), 50) };
+            let e = a.sign_in(&req, &who, "guess").unwrap_err();
+            assert_eq!(e.status, if n < limit || n == 51 { 401 } else { 429 }, "{n}");
+        }
     }
 
     #[test]
@@ -705,5 +820,107 @@ mod tests {
         assert!(a.verify_token(&token(now - 90, -5)).is_err());
         a.token_leeway_secs = 0;
         assert!(a.verify_token(&token(now - 90, now - 10)).is_err());
+    }
+
+    /// A token that was ended stays so for a process that starts later, and one for something else is none.
+    #[test]
+    fn tokens_of_another_process_and_purpose() {
+        let temp = crate::temp::Temp::new("lyn_tokens");
+        let file = temp.join("tokens/ended.txt");
+        let make = || {
+            let mut a = AuthManager::new(SECRET, false).unwrap();
+            (a.password_rounds, a.revocations) = (1000, TokenRevocations::file(&file).unwrap());
+            a.create_user_with_password("1", "ann@lyn.test", "Ann", "correct horse", vec![]).unwrap();
+            a
+        };
+        let a = make();
+        let (token, jti) = a.issue_token("1", u64::MAX).unwrap();
+        let mut req = Request::new("GET", "/");
+        req.set_header("Authorization", format!("Bearer {token}"));
+        assert_eq!(format!("{:?}", a.user(&req).unwrap()), "AuthUser(1, ann@lyn.test)");
+        let b = make();
+        assert!(b.user(&req).is_some());
+        a.revocations.revoke(&jti);
+        b.revocations.revoke("another");
+        assert!(a.user(&req).is_none() && b.user(&req).is_none(), "also in one that started before");
+        assert!(a.revocations.is_revoked("another"));
+        fs::write(&file, "").unwrap();
+        assert!(a.revocations.is_revoked(&jti));
+        a.revocations.revoke(&jti);
+        assert_eq!(make().verify_token(&token).unwrap_err(), "Token has been revoked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for (typ, aud, says) in [("lyn-storage-url", "lyn-app", "Invalid token purpose"), (AUTH_TOKEN_TYPE, "another-app", "Invalid token audience")] {
+            let claims = Json::from_pairs([("typ", Json::from(typ)), ("aud", Json::from(aud)), ("sub", Json::from("1")), ("exp", Json::Int(i64::MAX))]);
+            let text = base64url_encode(claims.to_json_string().as_bytes());
+            let signed = format!("{text}.{}", base64url_encode(&hmac_sha256(SECRET.as_bytes(), text.as_bytes())));
+            assert_eq!(a.verify_token(&signed).unwrap_err(), says);
+        }
+        assert_eq!(a.verify_token("nothing").unwrap_err(), "Malformed token");
+    }
+
+    fn sessions_change(mut a: AuthManager) {
+        a.password_rounds = 1000;
+        for (id, name) in [("1", "ann"), ("2", "bob")] {
+            a.create_user_with_password(id, &format!("{name}@lyn.test"), name, "correct horse", vec![]).unwrap();
+        }
+        let with = |res: &Response| {
+            let mut r = Request::new("GET", "/");
+            r.set_header("Cookie", res.header("Set-Cookie").unwrap().split(';').next().unwrap());
+            r
+        };
+        let mut res = Response::text(200, "");
+        let old = a.login("1", false, &mut res).unwrap();
+        let before = with(&res);
+        assert!(a.verify_csrf(&before, &old.csrf_token) && !a.verify_csrf(&before, "") && !a.verify_csrf(&Request::new("GET", "/"), &old.csrf_token));
+        // More rights, another id: who knew the old one has nothing
+        let mut res = Response::text(200, "");
+        let new = a.regenerate_session(&old.id, false, &mut res).unwrap();
+        let after = with(&res);
+        assert!(a.user(&before).is_none() && a.user(&after).is_some_and(|u| u.id == "1") && new.csrf_token != old.csrf_token);
+        assert_eq!(a.regenerate_session(&old.id, false, &mut res).err().as_deref(), Some("Session not found"));
+        a.end_sessions("1").unwrap();
+        assert!(a.user(&after).is_none());
+        // One without an end isn't over at once
+        a.session_ttl_secs = u64::MAX;
+        let mut res = Response::text(200, "");
+        a.login("2", false, &mut res).unwrap();
+        assert!(res.header("Set-Cookie").unwrap().contains("; Max-Age=9223372036854775807;") && a.user(&with(&res)).is_some_and(|u| u.id == "2"));
+        // A gate decides alone
+        a.define_gate("orders.own", |u, ability| u.id == "1" && ability == "orders.own");
+        let may = |id: &str| a.can(a.find_user(id).as_ref(), "orders.own");
+        assert_eq!((may("1"), may("2"), may("3")), (true, false, false));
+    }
+
+    #[test]
+    fn sessions_with_another_id_and_without_an_end() {
+        sessions_change(AuthManager::new(SECRET, false).unwrap());
+        #[cfg(feature = "sqlite")]
+        sessions_change(AuthManager::with_database(SECRET, false, &Connection::open_memory().unwrap()).unwrap());
+    }
+
+    /// A gate of the app's own decides before the roles do, and for nobody who isn't signed in.
+    #[test]
+    fn a_gate_decides_before_the_roles() {
+        let auth = AuthManager::new("0123456789abcdef0123456789abcdef", false).unwrap();
+        let role = auth.permissions.create_role("Desk", "", "").unwrap();
+        auth.permissions.set_role_permissions(role.id, vec!["desk.*".into()]).unwrap();
+        auth.permissions.assign_role_to_user("ann", role.id).unwrap();
+        let user = |id: &str| AuthUser { id: id.into(), email: format!("{id}@example.com"), name: id.into(), roles: Vec::new(), password_hash: String::new() };
+        let (ann, bo) = (user("ann"), user("bo"));
+        assert!(auth.can(Some(&ann), "desk.open") && !auth.can(Some(&bo), "desk.open") && !auth.can(None, "desk.open"));
+        let again = auth.clone();
+        auth.define_gate("desk.open", move |u, ability| {
+            // No lock is held while it runs: it may take long, or define another
+            assert!(again.gates.try_write().is_ok());
+            again.define_gate("later", |_, _| true);
+            ability == "desk.open" && u.id == "bo"
+        });
+        assert!(!auth.can(Some(&ann), "desk.open") && auth.can(Some(&bo), "desk.open") && !auth.can(None, "desk.open"));
+        assert!(auth.can(Some(&ann), "desk.close") && !auth.can(Some(&bo), "desk.close"), "the others are the roles' still");
+        assert!(auth.can(Some(&bo), "later"));
     }
 }

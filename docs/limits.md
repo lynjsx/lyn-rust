@@ -1,6 +1,6 @@
 # Limits
 
-What version 0.4.2 doesn't do, or does differently than you may expect.
+What version 0.5.0 doesn't do, or does differently than you may expect.
 
 ## Markup and state
 
@@ -28,6 +28,7 @@ What version 0.4.2 doesn't do, or does differently than you may expect.
 | Form | 1000 parts, 100 files |
 | Requests at a time | 512 |
 | Live channels | 32 per request; the last 512 events are kept |
+| Studio | 50 mails, 50 events, the last 200 requests; none of it in production |
 | Rate limit counters | 10,000 |
 
 - Responses are sent whole: no streams, server-sent events or WebSockets. [Live updates](live.md) ask the server from time to time instead.
@@ -40,18 +41,18 @@ What version 0.4.2 doesn't do, or does differently than you may expect.
 
 ## Database
 
-- SQLite only. One connection, so queries run one after another.
+- SQLite only. One connection, so queries run one after another: a slow one, also one typed into [Studio](studio.md), makes every request wait that needs the database. Studio stops one after ten seconds.
 - The builder has no subqueries. Migrations are SQL files.
 
 ## Users, jobs, mail
 
 - Roles of `AuthManager` users in the database are those of [`s.permissions`](auth-and-middleware.md#permissions). Session data has to be JSON.
-- `#[rate_limit]` counts by address only, in memory.
+- `#[rate_limit]` counts by address only (IPv6 by the `/64` network), in memory.
 - Schedules are in UTC.
 
 ## Tools
 
-- The language server doesn't know Rust errors or the types of Rust: [Editors](editors.md).
+- The language server shows rustc's errors, but doesn't know the types of Rust: [Editors](editors.md).
 
 ## Crates
 

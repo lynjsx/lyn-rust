@@ -21,12 +21,15 @@ use crate::http::request::{Request, MAX_UPLOAD_BYTES_DEFAULT};
 use crate::http::response::Response;
 use crate::http::router::{Route, RouteHandler, Router};
 use crate::http::rpc::ServerRegistry;
-use crate::http::security::{is_dev_request_allowed, path_within_root, sanitize_static_rel_path};
+use crate::http::security::{is_dev_request_allowed, is_dev_request_allowed_as, may_read_errors, passed_on_by, path_within_root, sanitize_static_rel_path};
 use crate::db::QueryLogEntry;
 use crate::json::Json;
 use crate::runtime::{etag_for, module_script, script_cache_control};
+use crate::sync::{copy, Held};
 
-#[derive(Debug, Clone)]
+/// What is known of a request that was answered. It has what the visitor sent as it is: Studio's Profiler takes the secrets
+/// out before it keeps any of it.
+#[derive(Debug, Clone, Default)]
 pub struct RequestProfile {
     pub id: u64,
     pub method: String,
@@ -40,8 +43,67 @@ pub struct RequestProfile {
     /// The function a call is for
     pub function: String,
     pub user: String,
+    /// Whether somebody else acts as this user
+    pub impersonating: bool,
     /// What it asked the database
     pub queries: Vec<QueryLogEntry>,
+    /// As `at`, with fractions
+    pub timestamp: f64,
+    /// The kind ("page", "endpoint" or "rpc"), the address as the app writes it, and the function
+    pub route: Option<(String, String, String)>,
+    pub params: BTreeMap<String, String>,
+    pub headers: Vec<(String, String)>,
+    /// The first 256 KB of the body, and how long all of it is
+    pub body: Vec<u8>,
+    pub body_size: usize,
+    /// The fields of a form with files
+    pub form: Json,
+    pub response_headers: Vec<(String, String)>,
+    /// The first 256 KB of the answer, and how long all of it is
+    pub response_body: Vec<u8>,
+    pub response_size: usize,
+    /// The contexts that were asked for
+    pub contexts: Vec<(String, Json)>,
+    /// What went wrong on the server
+    pub error: Option<String>,
+}
+
+/// What the code that answers a request says of it, for its profile.
+#[derive(Default)]
+struct Notes {
+    route: Option<(String, String, String)>,
+    params: BTreeMap<String, String>,
+    contexts: BTreeMap<String, Json>,
+    impersonating: bool,
+    form: Json,
+    error: Option<String>,
+}
+
+thread_local! {
+    /// Of the request that this thread answers, while somebody wants to know
+    static NOTES: std::cell::RefCell<Option<Notes>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note(f: impl FnOnce(&mut Notes)) {
+    NOTES.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut() {
+            f(n);
+        }
+    });
+}
+
+pub(crate) fn note_error(message: &str) {
+    note(|n| {
+        n.error.get_or_insert_with(|| message.chars().take(2000).collect());
+    });
+}
+
+pub(crate) fn note_context(name: &str, value: &Json) {
+    note(|n| drop(n.contexts.insert(name.into(), value.clone())));
+}
+
+pub(crate) fn note_impersonation() {
+    note(|n| n.impersonating = true);
 }
 
 /// Who is asking: the id that becomes `Request::user_id`.
@@ -83,7 +145,11 @@ pub struct App {
     pub max_upload_bytes: usize,
     pub trusted_proxies: Vec<String>,
     pub trusted_origins: Vec<String>,
+    /// Names other than localhost under which Studio answers this computer (`LYN_STUDIO_HOSTS`)
+    pub studio_hosts: Vec<String>,
     pub rpc_path: String,
+    /// Signs the cookie with which Studio has the developer act as one of the app's accounts. Without it, nobody can
+    pub(crate) studio_key: Option<Arc<Vec<u8>>>,
     contexts: Option<Arc<Contexts>>,
     studio_handler: Arc<RwLock<Option<RouteHandler>>>,
     admin_handler: Arc<RwLock<Option<(String, RouteHandler)>>>,
@@ -116,7 +182,9 @@ impl App {
             max_upload_bytes: MAX_UPLOAD_BYTES_DEFAULT,
             trusted_proxies: Vec::new(),
             trusted_origins: Vec::new(),
+            studio_hosts: Vec::new(),
             rpc_path: "/_lyn/rpc".to_string(),
+            studio_key: None,
             contexts: None,
             studio_handler: Arc::new(RwLock::new(None)),
             admin_handler: Arc::new(RwLock::new(None)),
@@ -163,35 +231,35 @@ impl App {
     }
 
     pub fn mount_studio(&self, handler: RouteHandler) {
-        *self.studio_handler.write().unwrap() = Some(handler);
+        *self.studio_handler.write().held() = Some(handler);
     }
 
     pub fn mount_admin(&self, prefix: impl Into<String>, handler: RouteHandler) {
         let p = prefix.into();
         let clean = format!("/{}", p.trim_matches('/'));
-        *self.admin_handler.write().unwrap() = Some((clean, handler));
+        *self.admin_handler.write().held() = Some((clean, handler));
     }
 
     pub fn mount_hmr(&self, handler: RouteHandler) {
-        *self.hmr_handler.write().unwrap() = Some(handler);
+        *self.hmr_handler.write().held() = Some(handler);
     }
 
     pub fn mount_live(&self, handler: RouteHandler) {
-        *self.live_handler.write().unwrap() = Some(handler);
+        *self.live_handler.write().held() = Some(handler);
     }
 
     pub fn mount_events(&self, handler: RouteHandler) {
-        *self.events_handler.write().unwrap() = Some(handler);
+        *self.events_handler.write().held() = Some(handler);
     }
 
     pub fn set_not_found(&self, handler: RouteHandler) {
-        *self.not_found_handler.write().unwrap() = Some(handler);
+        *self.not_found_handler.write().held() = Some(handler);
     }
 
     /// Asked for each request that isn't for a file, unless a middleware has set `user_id`: guards, live channels and the
     /// app's own code all see the same user.
     pub fn set_identity(&self, f: IdentityFn) {
-        *self.identity.write().unwrap() = Some(f);
+        *self.identity.write().held() = Some(f);
     }
 
     /// Asked first, for every request but that for the app's health: Studio, the Admin Console and files come after it.
@@ -199,15 +267,27 @@ impl App {
         self.gate = Some(f);
     }
 
+    /// The account that the developer of this computer chose in Studio's Account Impersonation.
+    pub(crate) fn acting_as(&self, req: &Request) -> Option<String> {
+        if self.production || !is_dev_request_allowed_as(req, &self.studio_hosts) {
+            return None;
+        }
+        crate::dev::people::acting_as(self.studio_key.as_ref()?, req)
+    }
+
+    /// Who is asking, as `set_identity` says.
+    pub(crate) fn user_of(&self, req: &Request) -> Option<String> {
+        copy(&self.identity).and_then(|f| f(req))
+    }
+
     fn identify(&self, req: &mut Request) {
         if req.user_id.is_none() {
-            let f = self.identity.read().unwrap().clone();
-            req.user_id = f.and_then(|f| f(req));
+            req.user_id = self.user_of(req);
         }
     }
 
     pub fn set_profiler_hook(&self, hook: ProfilerHook) {
-        *self.profiler_hook.write().unwrap() = Some(hook);
+        *self.profiler_hook.write().held() = Some(hook);
     }
 
     pub fn get(&mut self, pattern: impl Into<String>, handler: impl Fn(&mut Request) -> Response + Send + Sync + 'static) {
@@ -225,10 +305,17 @@ impl App {
     pub fn handle(&self, req: &mut Request) -> Response {
         let started = Instant::now();
         let path = req.path.clone();
-        crate::db::watch_queries();
+        // (in production nobody reads them, so nothing is kept)
+        let watched = self.profiler_hook.read().held().is_some();
+        if watched {
+            crate::db::watch_queries();
+        }
+        NOTES.with(|n| *n.borrow_mut() = watched.then(Notes::default));
         req.is_https = req.is_https_effective(&self.trusted_proxies);
         req.contexts = self.contexts.clone();
         req.visitor_ip = req.client_ip(&self.trusted_proxies).to_string();
+        req.acting_as = self.acting_as(req);
+        req.reads_errors = !self.production && may_read_errors(req, &self.studio_hosts);
 
         if let Some(gate) = self.gate.as_ref().filter(|_| path != "/_lyn/health") {
             if let Err(res) = gate(req) {
@@ -241,16 +328,11 @@ impl App {
             if self.production {
                 return self.finalize(req, Response::json_raw(404, r#"{"error":"Not Found"}"#), started, false);
             }
-            if !is_dev_request_allowed(req) {
-                return self.finalize(
-                    req,
-                    Response::json_raw(403, r#"{"error":"Lyn Studio is restricted to localhost in development mode"}"#),
-                    started,
-                    false,
-                );
+            if !is_dev_request_allowed_as(req, &self.studio_hosts) {
+                let said = format!("Lyn Studio is restricted to localhost in development mode{}", passed_on_by(req));
+                return self.finalize(req, Response::json(403, &Json::from_pairs([("error", Json::from(said))])), started, false);
             }
-            let h = self.studio_handler.read().unwrap().clone();
-            let res = match h {
+            let res = match copy(&self.studio_handler) {
                 Some(handler) => handler(req),
                 None => Response::json_raw(404, r#"{"error":"Studio not mounted"}"#),
             };
@@ -269,8 +351,7 @@ impl App {
                     false,
                 );
             }
-            let h = self.hmr_handler.read().unwrap().clone();
-            let res = match h {
+            let res = match copy(&self.hmr_handler) {
                 Some(handler) => handler(req),
                 None => Response::json_raw(404, r#"{"error":"HMR disabled"}"#),
             };
@@ -278,7 +359,7 @@ impl App {
         }
 
         // Admin Console (strips CORS, enforces own Host/auth/CSRF security)
-        if let Some((prefix, handler)) = self.admin_handler.read().unwrap().clone() {
+        if let Some((prefix, handler)) = copy(&self.admin_handler) {
             if path == prefix || path.starts_with(&format!("{}/", prefix)) {
                 let mut res = handler(req);
                 res.remove_header("Access-Control-Allow-Origin");
@@ -343,7 +424,7 @@ impl App {
         // Live realtime endpoint
         if req.path == "/_lyn/live" {
             self.identify(req);
-            if let Some(h) = self.live_handler.read().unwrap().clone() {
+            if let Some(h) = copy(&self.live_handler) {
                 return h(req);
             }
             return Response::json_raw(404, r#"{"error":"Live hub not enabled"}"#);
@@ -352,7 +433,7 @@ impl App {
         // Broadcast SSE endpoint
         if req.path == "/_lyn/events" {
             self.identify(req);
-            if let Some(h) = self.events_handler.read().unwrap().clone() {
+            if let Some(h) = copy(&self.events_handler) {
                 return h(req);
             }
             return Response::json_raw(404, r#"{"error":"Broadcast hub not enabled"}"#);
@@ -383,8 +464,10 @@ impl App {
 
         // Parameterized router match
         if let Some((route, params)) = self.router.match_route(&req.method, &req.path) {
+            note(|n| (n.route, n.params) = (Some((route.kind.clone(), route.pattern.clone(), route.name.clone())), params.clone()));
             req.params = params;
             req.parse_body_fields();
+            note(|n| n.form = form_of(req));
             let handler = route.handler.clone();
             crate::http::rpc::drop_pending_cookies();
             let mut res = handler(req);
@@ -393,9 +476,11 @@ impl App {
         }
 
         // Custom NotFound page/handler or default 404
-        if let Some(nf) = self.not_found_handler.read().unwrap().clone() {
+        if let Some(nf) = copy(&self.not_found_handler) {
             let mut r = nf(req);
-            r.status = 404;
+            if r.status < 500 {
+                r.status = 404; // (not the page of an error in it)
+            }
             return r;
         }
         Response::text(404, "Not Found")
@@ -406,9 +491,13 @@ impl App {
             sh.apply(&mut res, req.is_https);
         }
         let queries = crate::db::take_queries();
-        if record_profile {
-            if let Some(hook) = self.profiler_hook.read().unwrap().clone() {
+        let notes = NOTES.with(|n| n.borrow_mut().take());
+        if let (true, Some(notes)) = (record_profile, notes) {
+            if let Some(hook) = copy(&self.profiler_hook) {
+                const MOST: usize = 256 * 1024;
                 let id = self.req_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let function = if req.path == self.rpc_path { called(req) } else { String::new() };
+                let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
                 hook(RequestProfile {
                     id,
                     method: req.method.clone(),
@@ -416,16 +505,38 @@ impl App {
                     status: res.status,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                     remote_ip: req.visitor().to_string(),
-                    at: crate::http::middleware::now_unix(),
+                    at: timestamp as u64,
                     query: req.query_string.clone(),
-                    function: if req.path == self.rpc_path { called(req) } else { String::new() },
+                    route: notes.route.or_else(|| (!function.is_empty()).then(|| ("rpc".into(), self.rpc_path.clone(), function.clone()))),
+                    function,
                     user: req.user_id.clone().unwrap_or_default(),
+                    impersonating: notes.impersonating,
                     queries,
+                    timestamp,
+                    params: notes.params,
+                    headers: req.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    body: req.body[..req.body.len().min(MOST)].to_vec(),
+                    body_size: req.body.len(),
+                    form: notes.form,
+                    response_headers: res.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    response_body: res.body[..res.body.len().min(MOST)].to_vec(),
+                    response_size: res.body.len(),
+                    contexts: notes.contexts.into_iter().collect(),
+                    error: notes.error,
                 });
             }
         }
         res
     }
+}
+
+/// The fields of a form, and its files by their names and sizes.
+fn form_of(req: &Request) -> Json {
+    let mut out = Json::from_pairs(req.form.iter().map(|(k, v)| (k.as_str(), Json::from(v.as_str()))));
+    for f in &req.files {
+        out.insert(f.field_name.as_str(), Json::from(format!("{} ({} bytes)", f.original_name, f.bytes.len())));
+    }
+    out
 }
 
 /// The function that a call to the RPC address is for, or how many.
@@ -479,5 +590,122 @@ fn mime_for_ext(ext: &str) -> &'static str {
         "xml" => "application/xml; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: &str, path: &str) -> Request {
+        let mut r = Request::new(method, path);
+        r.set_header("Host", "localhost:8080");
+        r
+    }
+
+    fn ask(app: &App, method: &str, path: &str) -> Response {
+        app.handle(&mut request(method, path))
+    }
+
+    #[test]
+    fn what_isnt_mounted() {
+        let mut app = App::default();
+        for (path, said) in [("/_lyn/studio", "Studio not mounted"), ("/_lyn/hmr", "HMR disabled"), ("/_lyn/live", "Live hub not enabled"), ("/_lyn/events", "Broadcast hub not enabled"), ("/_lyn/admin", "Not Found"), ("/_lyn/x.js", "Not Found"), ("/", "Not Found")] {
+            let r = ask(&app, "GET", path);
+            assert!(r.status == 404 && r.body_string().contains(said), "{path}: {} {}", r.status, r.body_string());
+        }
+        app.set_not_found(Arc::new(|r| Response::text(200, format!("no {}", r.path))));
+        let r = ask(&app, "GET", "/x");
+        assert_eq!((r.status, r.body_string()), (404, "no /x".into()));
+        app.set_production(true);
+        assert_eq!((ask(&app, "GET", "/_lyn/studio").status, ask(&app, "GET", "/_lyn/hmr").status), (404, 404));
+        assert_eq!(ask(&app, "GET", "/_lyn/health").body_string(), r#"{"ok":true,"status":"healthy"}"#);
+    }
+
+    /// No lock is held while a handler runs: it may take long, and what is mounted can change meanwhile.
+    #[test]
+    fn handlers_run_without_a_lock() {
+        let app = App::new();
+        let a = app.clone();
+        let h: RouteHandler = Arc::new(move |_| {
+            let free = [a.studio_handler.try_write().is_ok(), a.admin_handler.try_write().is_ok(), a.hmr_handler.try_write().is_ok(), a.live_handler.try_write().is_ok(), a.events_handler.try_write().is_ok(), a.not_found_handler.try_write().is_ok()];
+            Response::text(200, format!("{}", free.iter().all(|f| *f)))
+        });
+        app.mount_studio(h.clone());
+        app.mount_admin("back/", h.clone());
+        app.mount_hmr(h.clone());
+        app.mount_live(h.clone());
+        app.mount_events(h.clone());
+        app.set_not_found(h);
+        for path in ["/_lyn/studio", "/_lyn/studio/api/x", "/_lyn/hmr", "/back", "/back/api", "/_lyn/live", "/_lyn/events", "/backwards"] {
+            assert_eq!(ask(&app, "GET", path).body_string(), "true", "{path}");
+        }
+    }
+
+    #[test]
+    fn answers_of_the_app_itself() {
+        let mut app = App::new();
+        app.get("/a", |_| Response::text(200, "a"));
+        app.post("/a", |r| Response::text(200, r.body.len().to_string()));
+        let from = |app: &App, method: &str, origin: &str, body: &str| {
+            let mut r = request(method, "/a");
+            r.set_header("Origin", origin);
+            r.body = body.into();
+            let res = app.handle(&mut r);
+            (res.status, res.header("Access-Control-Allow-Origin").unwrap_or("").to_string(), res.body_string())
+        };
+        let (shop, own) = ("https://shop.example", "http://localhost:8080");
+        assert_eq!((from(&app, "OPTIONS", shop, "").0, from(&app, "GET", shop, "")), (404, (200, String::new(), "a".into())));
+        assert_eq!((from(&app, "POST", shop, "").0, from(&app, "POST", own, "1234").2), (403, "4".into()));
+        app.max_upload_bytes = 3;
+        assert_eq!((from(&app, "POST", own, "1234").0, from(&app, "POST", own, "123").2), (413, "3".into()));
+        app.with_cors(Cors { allowed_origins: vec![shop.into()], ..Default::default() });
+        assert_eq!(from(&app, "OPTIONS", shop, ""), (204, shop.into(), String::new()));
+        assert_eq!((from(&app, "OPTIONS", "https://other.example", ""), from(&app, "GET", shop, "").1), ((204, String::new(), String::new()), shop.into()));
+
+        let header = |app: &App, name: &str| ask(app, "GET", "/a").header(name).map(str::to_string);
+        assert_eq!((header(&app, "X-Content-Type-Options").as_deref(), header(&app, "X-Frame-Options").as_deref()), (Some("nosniff"), Some("SAMEORIGIN")));
+        app.with_security_headers(SecurityHeaders::default().with_override("X-Frame-Options", "DENY"));
+        assert_eq!(header(&app, "X-Frame-Options").as_deref(), Some("DENY"));
+        app.without_security_headers();
+        assert_eq!((header(&app, "X-Content-Type-Options"), header(&app, "X-Frame-Options")), (None, None));
+    }
+
+    #[test]
+    fn contexts_and_scripts() {
+        let mut app = App::new();
+        app.provide_context("theme", true, Arc::new(|_| Json::from("dark")));
+        app.provide_context("secret", false, Arc::new(|r| Json::from(r.path.as_str())));
+        let all = app.contexts.clone().unwrap();
+        assert_eq!(format!("{all:?}"), r#"{"secret", "theme"}"#);
+        assert!(all.get("theme").is_some_and(|c| c.0) && all.get("secret").is_some_and(|c| !c.0 && c.1(&request("GET", "/x")).as_str() == Some("/x")) && all.get("x").is_none());
+
+        for name in ["lyn.js", "nav.js", "hmr.js"] {
+            let path = format!("/_lyn/{name}");
+            let r = ask(&app, "GET", &path);
+            assert!(r.status == 200 && r.header("Content-Type").is_some_and(|t| t.starts_with("application/javascript")) && !r.body.is_empty(), "{name}");
+            let mut again = request("GET", &path);
+            again.set_header("If-None-Match", r.header("ETag").unwrap());
+            let r = app.handle(&mut again);
+            assert!(r.status == 304 && r.body.is_empty() && r.header("Cache-Control").is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn files_and_their_types() {
+        let dir = crate::temp::Temp::new("lyn_public");
+        let mut app = App::new();
+        app.set_public_dir(&*dir);
+        for (name, kind) in [
+            ("a.css", "text/css; charset=utf-8"), ("a.js", "application/javascript; charset=utf-8"), ("a.MJS", "application/javascript; charset=utf-8"), ("a.json", "application/json; charset=utf-8"), ("a.svg", "image/svg+xml"),
+            ("a.png", "image/png"), ("a.jpg", "image/jpeg"), ("a.jpeg", "image/jpeg"), ("a.gif", "image/gif"), ("a.webp", "image/webp"), ("a.ico", "image/x-icon"), ("a.woff2", "font/woff2"), ("a.woff", "font/woff"),
+            ("a.txt", "text/plain; charset=utf-8"), ("a.xml", "application/xml; charset=utf-8"), ("a.html", "text/html; charset=utf-8"), ("a.htm", "text/html; charset=utf-8"), ("a.exe", "application/octet-stream"), ("none", "application/octet-stream"),
+        ] {
+            fs::write(dir.join(name), name).unwrap();
+            let r = ask(&app, "GET", &format!("/{name}"));
+            assert_eq!((r.status, r.header("Content-Type"), r.body_string()), (200, Some(kind), name.into()));
+        }
+        fs::write(dir.join("é b.txt"), "x").unwrap();
+        assert_eq!((ask(&app, "HEAD", "/%C3%A9%20b.txt").status, ask(&app, "POST", "/a.txt").status, ask(&app, "GET", "/").status), (200, 404, 404));
     }
 }

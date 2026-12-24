@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::http::security::percent_decode;
 use crate::net::{self, Stream};
+use crate::sync::Held;
 
 /// What a command answers.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,7 +120,7 @@ impl RedisClient {
     /// Any command, with any answer. One that fails isn't sent again, as it may have been done.
     pub fn call(&self, args: &[&str]) -> Result<RedisReply, String> {
         let kept = {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = self.idle.lock().held();
             idle.retain(|(since, _)| since.elapsed() < KEEP);
             idle.pop()
         };
@@ -129,7 +130,7 @@ impl RedisClient {
         };
         let reply = ask(&mut line, args);
         if !matches!(reply, Err(Failed::Line(_))) {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = self.idle.lock().held();
             if idle.len() < MOST_IDLE {
                 idle.push((Instant::now(), line));
             }
@@ -165,6 +166,21 @@ impl RedisClient {
 
     pub fn forget(&self, key: &str) -> Result<(), String> {
         self.call(&["DEL", key]).map(|_| ())
+    }
+
+    /// The keys that start with `prefix`, some at a time, for as long as `each` answers true.
+    pub(super) fn scan(&self, prefix: &str, each: &mut dyn FnMut(Vec<String>) -> Result<bool, String>) -> Result<(), String> {
+        let pattern: String = prefix.chars().flat_map(|c| matches!(c, '*' | '?' | '[' | ']' | '\\').then_some('\\').into_iter().chain([c])).chain(['*']).collect();
+        let mut at = "0".to_string();
+        loop {
+            let RedisReply::List(mut reply) = self.call(&["SCAN", &at, "MATCH", &pattern, "COUNT", "500"])? else { return Err("Redis: SCAN gave no list".into()) };
+            let (Some(RedisReply::List(keys)), Some(RedisReply::Text(next))) = (reply.pop(), reply.pop()) else { return Err("Redis: SCAN gave no list".into()) };
+            let keys = keys.into_iter().filter_map(|k| if let RedisReply::Text(k) = k { Some(k) } else { None }).filter(|k| k.starts_with(prefix)).collect();
+            if !each(keys)? || next == "0" {
+                return Ok(());
+            }
+            at = next;
+        }
     }
 
     pub fn publish(&self, channel: &str, payload: &str) -> Result<(), String> {
@@ -268,6 +284,47 @@ fn read_reply(from: &mut impl BufRead, depth: usize) -> Result<RedisReply, Faile
             Ok(RedisReply::List(list))
         }
         _ => Err(broken()),
+    }
+}
+
+/// A server for tests that talks as Redis does, and answers what a function says.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    pub fn text(t: &str) -> String {
+        format!("${}\r\n{}\r\n", t.len(), t)
+    }
+
+    /// Its address.
+    pub fn server(answer: impl Fn(&[&str]) -> String + Send + Sync + 'static) -> String {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let answer = std::sync::Arc::new(answer);
+        std::thread::spawn(move || {
+            for line in server.incoming().flatten() {
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let (mut to, mut from) = (line.try_clone().unwrap(), BufReader::new(line));
+                    let number = |from: &mut BufReader<_>| {
+                        let mut l = String::new();
+                        from.read_line(&mut l).ok().filter(|n| *n > 1).map(|_| l[1..].trim().parse::<usize>().unwrap())
+                    };
+                    while let Some(n) = number(&mut from) {
+                        let args: Vec<String> = (0..n).map(|_| {
+                            let mut b = vec![0; number(&mut from).unwrap() + 2];
+                            from.read_exact(&mut b).unwrap();
+                            String::from_utf8(b[..b.len() - 2].to_vec()).unwrap()
+                        }).collect();
+                        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if to.write_all(answer(&args).as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        address
     }
 }
 

@@ -1,0 +1,32 @@
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+pub struct CardRow {
+    pub id: i64,
+    pub title: String,
+    pub n: i64,
+}
+
+#[admin(title = "All cards", kind = "table", group = "Cards", columns = "title, n")]
+#[field("status", label = "Status", options = "open: Open, done: Done", help = "Which ones", placeholder = "any")]
+#[route("GET", "/api/cards")]
+#[auth]
+pub fn cards(status: Option<String>) -> Vec<CardRow> {
+    let _ = status;
+    vec![CardRow { id: 1, title: "One".into(), n: 5 }, CardRow { id: 2, title: "Two".into(), n: 7 }]
+}
+
+#[admin(title = "Import cards", kind = "import", group = "Cards", columns = "title, n")]
+pub fn import_cards(text: String) -> usize { text.lines().count() }
+
+#[admin(title = "Numbers", kind = "stats", group = "Reports", icon = "chart", group_order = 3)]
+pub fn card_numbers() -> BTreeMap<String, i64> { BTreeMap::from([("cards".to_string(), 2)]) }
+
+#[service("billing")]
+pub fn charge(amount: i64) -> i64 { amount }
+
+#[route("POST", "/api/start")]
+pub fn start() -> Result<(), String> { crate::bootstrap::work() }
+
+#[route("POST", "/api/tell")]
+pub fn tell() -> Result<(), String> { crate::bootstrap::tell() }

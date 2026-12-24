@@ -3,7 +3,7 @@
 use super::ast::{Block, Span};
 use super::parse::{is_ident_byte, skip_balanced, skip_literal, skip_trivia, Parser, SyntaxError};
 use super::ty::{split_commas, strip_ref};
-use crate::compiler::directives::{parse_leading_block, FunctionDirectives};
+use crate::compiler::directives::{directive_in, is_lyn_attribute, is_lyn_guard, marked_lines, read_leading_block, FunctionDirectives};
 
 #[derive(Debug, Clone)]
 pub struct Param {
@@ -49,9 +49,9 @@ pub struct FileItems {
     /// Attributes that are Lyn's, not Rust's
     pub lyn_attrs: Vec<Span>,
     pub errors: Vec<SyntaxError>,
+    /// Guards and the like that aren't written right
+    pub misread: Vec<SyntaxError>,
 }
-
-const LYN_ATTRS: &[&str] = &["route", "auth", "permission", "admin", "rate_limit", "ratelimit", "middleware", "service"];
 
 impl Func {
     /// `<Name />`
@@ -67,13 +67,6 @@ impl Func {
 /// `lyn::core::Node` as `Node`
 pub fn strip_path(t: &str) -> &str {
     if t.contains('<') { t } else { t.rsplit("::").next().unwrap_or(t).trim() }
-}
-
-/// Whether an attribute asks for a rate limit that counts by something.
-fn by_other_than_address(attr: &str) -> bool {
-    let Some(args) = attr.trim().strip_prefix("#[").map(|a| a.trim_start().trim_start_matches("lyn::")).and_then(|a| a.strip_prefix("rate_limit").or_else(|| a.strip_prefix("ratelimit"))) else { return false };
-    let args = args.trim().trim_start_matches('(').trim_end_matches(']').trim_end().trim_end_matches(')');
-    split_commas(args).iter().any(|a| a.split_once('=').is_some_and(|(n, v)| n.trim() == "by" && v.trim().trim_matches('"') != "ip"))
 }
 
 fn has_word(s: &str, w: &str) -> bool {
@@ -97,8 +90,8 @@ pub fn scan(path: &str, source: &str) -> FileItems {
     loop {
         // What is before an item: attributes and comments, of which some are directives
         while i < b.len() && b[i].is_ascii_whitespace() {
-            if b[i] == b'\n' && source[i + 1..].trim_start_matches([' ', '\t']).starts_with('\n') && !lead_attrs {
-                lead.clear(); // (a comment with an empty line after it isn't the item's)
+            if b[i] == b'\n' && source[i + 1..].trim_start_matches([' ', '\t', '\r']).starts_with('\n') && !lead_attrs {
+                f.of_nobody(source, &std::mem::take(&mut lead)); // (a comment with an empty line after it isn't the item's)
             }
             i += 1;
         }
@@ -112,14 +105,19 @@ pub fn scan(path: &str, source: &str) -> FileItems {
             continue;
         }
         if source[i..].starts_with("/*") {
+            let e = i + source[i + 2..].find("*/").map_or(b.len() - i, |n| n + 4);
+            lead.push(&source[i..e]);
             i = skip_trivia(b, i);
             continue;
         }
         if source[i..].starts_with("#[") || source[i..].starts_with("#![") {
             let open = i + source[i..].find('[').unwrap();
             let e = skip_balanced(b, open);
-            let name = word(skip_trivia(b, open + 1));
-            if LYN_ATTRS.contains(&name) {
+            let mut at = skip_trivia(b, open + 1);
+            if word(at) == "lyn" && source[skip_trivia(b, at + 3)..].starts_with("::") {
+                at = skip_trivia(b, skip_trivia(b, at + 3) + 2);
+            }
+            if is_lyn_attribute(word(at)) {
                 f.lyn_attrs.push(Span { start: i, end: e });
             }
             lead.push(&source[i..e]);
@@ -149,9 +147,17 @@ pub fn scan(path: &str, source: &str) -> FileItems {
         }
         let leading = std::mem::take(&mut lead);
         lead_attrs = false;
+        if kw != "fn" {
+            f.of_nobody(source, &leading);
+        }
         i = skip_trivia(b, i + kw.len());
         match kw {
             "fn" => {
+                let (directives, wrong) = read_leading_block(&leading);
+                for (n, message) in wrong {
+                    let at = offset(source, leading[n]);
+                    f.misread.push(SyntaxError { at, message });
+                }
                 let name = word(i).to_string();
                 i = skip_trivia(b, i + name.len());
                 let generic = b.get(i) == Some(&b'<');
@@ -182,8 +188,8 @@ pub fn scan(path: &str, source: &str) -> FileItems {
                     ret,
                     at,
                     body: Span { start: e, end: e },
-                    directives: parse_leading_block(&leading),
-                    rate_by: leading.iter().any(|a| by_other_than_address(a)),
+                    rate_by: directives.rate_limit.as_ref().and_then(|r| r.by.as_ref()).is_some_and(|by| by != "ip"),
+                    directives,
                     code: None,
                 };
                 if b.get(e) == Some(&b'{') {
@@ -200,8 +206,10 @@ pub fn scan(path: &str, source: &str) -> FileItems {
                             }
                         }
                         next_id = p.last_id();
+                        f.inside(source, std::mem::take(&mut p.inside));
                     } else {
                         func.body = Span { start: e, end: skip_balanced(b, e) };
+                        f.inside(source, guards_in(source, func.body));
                     }
                 }
                 i = func.body.end.max(e + 1);
@@ -263,15 +271,78 @@ pub fn scan(path: &str, source: &str) -> FileItems {
                         i = end_of(b, e, false);
                     }
                 }
+                if item.kind == "other" {
+                    f.inside(source, guards_in(source, Span { start: at, end: i.min(b.len()) })); // (a trait or a module)
+                }
                 f.items.push(item);
             }
             "use" => i = end_of(b, i, false),
-            "impl" => i = end_of(b, i, true),
+            "impl" => {
+                i = end_of(b, i, true);
+                f.inside(source, guards_in(source, Span { start: at, end: i.min(b.len()) }));
+            }
             "macro_rules" => i = end_of(b, i, true),
             _ => i = end_of(b, i.max(at + 1), true),
         }
     }
+    f.of_nobody(source, &lead);
     f
+}
+
+/// Where guards are inside of plain Rust: of a function's body, a module, the methods of a type.
+fn guards_in(source: &str, span: Span) -> Vec<usize> {
+    let b = source.as_bytes();
+    let (mut i, mut out) = (span.start, Vec::new());
+    while i < span.end {
+        let t = skip_trivia(b, i).min(span.end);
+        out.extend(marked_lines(source, i, t));
+        if t >= span.end {
+            break;
+        }
+        i = if source[t..].starts_with("#[") {
+            let e = skip_balanced(b, t + 1).min(span.end);
+            if is_lyn_guard(&source[t..e]) {
+                out.push(t);
+            }
+            e
+        } else {
+            // (a name may end in the letter that a string can begin with)
+            match skip_literal(b, t).filter(|_| t == 0 || !is_ident_byte(b[t - 1])) {
+                Some(e) => e,
+                None => t + source[t..].chars().next().map_or(1, char::len_utf8),
+            }
+        };
+    }
+    out
+}
+
+/// Where a part of `source` is in it.
+fn offset(source: &str, part: &str) -> usize {
+    part.as_ptr() as usize - source.as_ptr() as usize
+}
+
+impl FileItems {
+    /// Guards that stand inside of something, where nobody reads them.
+    fn inside(&mut self, source: &str, mut places: Vec<usize>) {
+        places.sort_unstable();
+        places.dedup(); // (the parser may read a part twice)
+        for at in places {
+            let line = source[at..].lines().next().unwrap_or("").trim();
+            self.misread.push(SyntaxError { at, message: format!("{line} guards nothing in here: it belongs directly above a function of the file") });
+        }
+    }
+
+    /// What stands before something that isn't a function, or before nothing: a guard among it would guard nothing.
+    fn of_nobody(&mut self, source: &str, lines: &[&str]) {
+        for l in lines {
+            let message = match directive_in(l) {
+                Ok(None) => continue,
+                Ok(Some(_)) => format!("{} belongs directly above a function, and there is none", l.lines().next().unwrap_or("").trim()),
+                Err(e) => e,
+            };
+            self.misread.push(SyntaxError { at: offset(source, l), message });
+        }
+    }
 }
 
 /// The end of the item that goes on at `i`: after its `;`, or after its `{ ... }` when `block` ends it.
@@ -297,7 +368,7 @@ fn end_of(b: &[u8], mut i: usize, block: bool) -> usize {
     b.len()
 }
 
-fn strip_comments(s: &str) -> String {
+pub(crate) fn strip_comments(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::new();
     let mut i = 0;
@@ -368,5 +439,52 @@ pub fn load<'a>(x: &'a str) -> Result<i64, String> { Ok(1) }
         assert_eq!(page.directives.permissions.len(), 1);
         assert_eq!((f.funcs[1].name.as_str(), f.funcs[1].ret.as_str()), ("load", "Result<i64, String>"));
         assert_eq!(f.lyn_attrs.len(), 1);
+    }
+
+    /// Where a guard stands counts too: one that isn't above a function guards nothing, and is said with its place.
+    #[test]
+    fn guards_that_belong_to_nothing() {
+        let wrong = |source: &str| {
+            let f = scan("a.lynrs", source);
+            f.misread.iter().map(|e| (source[..e.at].matches('\n').count() + 1, e.message.split(':').next().unwrap().to_string())).collect::<Vec<_>>()
+        };
+        let open = "pub fn Page() -> Node { return (<p>hi</p>); }\n";
+        for (source, line) in [
+            (format!("\n//lyn:auth admin\n\n{open}"), 2),
+            (format!("\r\n//lyn:auth admin\r\n\r\n{open}"), 2),
+            (format!("{open}//lyn:auth admin\n"), 2),
+            (format!("{open}#[auth]\nstruct Row {{ id: i64 }}\n"), 2),
+            (format!("#[auth]\nuse std::fmt;\n{open}"), 1),
+            (format!("#![auth]\n{open}"), 1),
+            (format!("#[allow(dead_code)]\n// lyn:auth\n{open}"), 2),
+            (format!("// one\n#[auth(\n    role = \"admin\"\n)]\n{open}"), 2),
+            (format!("/* lyn:auth */\n{open}"), 1),
+        ] {
+            let found = wrong(&source);
+            assert!(found.len() == 1 && found[0].0 == line, "{source}: {found:?}");
+        }
+        assert!(wrong(&format!("//! A page\n\n// of tasks\n\n#[auth]\n\n{open}/// @permission a\n#[lyn::auth]\n{open}")).is_empty());
+        assert_eq!(scan("a.lynrs", &format!("#[lyn::auth]\n{open}")).lyn_attrs.len(), 1, "Rust doesn't get to see it");
+        // Inside a function, a module or a type nobody reads it
+        for (source, line) in [
+            ("pub fn Page() -> Node {\n    // of tasks\n    //lyn:auth admin\n    let a = 1;\n    return (<p>{a}</p>);\n}\n", 3),
+            ("pub fn Page() -> Node {\n    let a = || {\n        //lyn:auth admin\n    };\n    return (<p>hi</p>);\n}\n", 3),
+            ("pub fn Page() -> Node {\n    #[auth(\"admin\")]\n    let a = 1;\n    return (<p>{a}</p>);\n}\n", 2),
+            ("pub fn remove(id: i64) -> i64 {\n    //lyn:auth admin\n    id\n}\n", 2),
+            ("pub fn remove(id: i64) -> i64 {\n    let s = \"é\"; let c = '\"';\n    #[permission(\"x\")]\n    id\n}\n", 3),
+            ("mod inner {\n    #[lyn::auth]\n    pub fn a() {}\n}\n", 2),
+            ("struct S;\nimpl S {\n    //lyn:auth\n    pub fn a() {}\n}\n", 3),
+        ] {
+            let found = wrong(source);
+            assert!(found.len() == 1 && found[0].0 == line, "{source}: {found:?}");
+        }
+        for source in [
+            "pub fn Page() -> Node {\n    #[allow(unused)]\n    let a = r#\"\n//lyn:auth\n#[auth]\n\"#;\n    // lyn has #[auth]\n    return (<pre>{a}\n//lyn:auth\n</pre>);\n}\n",
+            "pub fn guide() -> &'static str {\n    // what //lyn:auth says\n    \"\n//lyn:auth\n#[auth]\n\"\n}\n",
+            "pub fn first<'a>(x: &'a str) -> &'a str { /* '\" */ let c = 'a'; x }\n",
+            "mod inner {\n    #[derive(Clone)]\n    pub struct A;\n}\n",
+        ] {
+            assert!(wrong(source).is_empty(), "{source}: {:?}", wrong(source));
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! - `RpcError` for user-facing messages; internal errors masked in production (H-02)
 //! - Transparent `#[service("name")]` forwarding via `Mesh`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -15,6 +15,8 @@ use crate::http::middleware::{verify_same_origin, RateLimiter};
 use crate::http::request::Request;
 use crate::http::response::{CookieOptions, Response};
 use crate::json::Json;
+use crate::native::place;
+use crate::sync::{copy, Held};
 
 thread_local! {
     /// What the code of a request adds to its answer. `true`: whether it is `Secure` is settled already
@@ -59,6 +61,18 @@ pub(crate) fn attach_pending_cookies(resp: &mut Response, secure: bool) {
     });
 }
 
+thread_local! {
+    /// Whether what went wrong in the function that this thread calls is in the log
+    static LOGGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Says in the log what went wrong, which visitors aren't told: `what` before the message, which is what Studio shows.
+pub(crate) fn log_error(what: &str, message: &str) {
+    eprintln!("[lyn] {}{}", what, message);
+    crate::http::app::note_error(message);
+    LOGGED.with(|l| l.set(true));
+}
+
 pub const MAX_RPC_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_RPC_BATCH: usize = 100;
 
@@ -89,10 +103,14 @@ impl RpcError {
         }
     }
 
+    /// Something went wrong that isn't for the visitor. The log says it, with the line of the app that this was called on.
+    #[track_caller]
     pub fn internal(message: impl Into<String>) -> Self {
+        let message = message.into();
+        place::note(&message, std::panic::Location::caller());
         Self {
             status: 500,
-            message: message.into(),
+            message,
             data: None,
             user_facing: false,
         }
@@ -130,12 +148,14 @@ impl std::error::Error for RpcError {}
 /// What a database or a file says is for the log, not for the visitor: `db.query(...)?` in a function that returns
 /// `Result<_, RpcError>`. Say what the visitor may read with `RpcError::bad_request("...")`.
 impl From<String> for RpcError {
+    #[track_caller]
     fn from(message: String) -> Self {
         Self::internal(message)
     }
 }
 
 impl From<std::io::Error> for RpcError {
+    #[track_caller]
     fn from(e: std::io::Error) -> Self {
         Self::internal(e.to_string())
     }
@@ -279,7 +299,7 @@ impl ServerRegistry {
     }
 
     pub fn register(&self, spec: RpcSpec) {
-        self.specs.write().unwrap().insert(spec.name.clone(), spec);
+        self.specs.write().held().insert(spec.name.clone(), spec);
     }
 
     pub fn register_fn(
@@ -291,24 +311,24 @@ impl ServerRegistry {
     }
 
     pub fn set_guard(&self, guard: RpcGuardFn) {
-        *self.guard.write().unwrap() = Some(guard);
+        *self.guard.write().held() = Some(guard);
     }
 
     pub fn set_service_forwarder(&self, self_service: Option<String>, forwarder: ServiceForwardFn) {
-        *self.self_service.write().unwrap() = self_service;
-        *self.forwarder.write().unwrap() = Some(forwarder);
+        *self.self_service.write().held() = self_service;
+        *self.forwarder.write().held() = Some(forwarder);
     }
 
     pub fn has_service_forwarder(&self) -> bool {
-        self.forwarder.read().unwrap().is_some()
+        self.forwarder.read().held().is_some()
     }
 
     pub fn list_names(&self) -> Vec<String> {
-        self.specs.read().unwrap().keys().cloned().collect()
+        self.specs.read().held().keys().cloned().collect()
     }
 
     pub fn list_specs(&self) -> Vec<RpcSpec> {
-        self.specs.read().unwrap().values().cloned().collect()
+        self.specs.read().held().values().cloned().collect()
     }
 
     pub fn handle(&self, req: &Request) -> Response {
@@ -363,7 +383,7 @@ impl ServerRegistry {
             }
             let mut results = Vec::with_capacity(calls.len());
             for call in calls {
-                match self.dispatch_single(req, call) {
+                match self.dispatch_and_log(req, call) {
                     Ok(val) => {
                         let mut item = Json::object();
                         item.insert("ok", Json::Bool(true));
@@ -371,7 +391,7 @@ impl ServerRegistry {
                         results.push(item);
                     }
                     Err(e) => {
-                        results.push(self.error_json(&e));
+                        results.push(self.error_json(req, &e));
                     }
                 }
             }
@@ -384,7 +404,7 @@ impl ServerRegistry {
         }
 
         // Single call: `{ "fn": "...", "args": [...] }`
-        match self.dispatch_single(req, &payload) {
+        match self.dispatch_and_log(req, &payload) {
             Ok(result) => {
                 let mut out = Json::object();
                 out.insert("ok", Json::Bool(true));
@@ -395,7 +415,7 @@ impl ServerRegistry {
             }
             Err(e) => {
                 PENDING_RPC_COOKIES.with(|c| c.borrow_mut().clear());
-                Response::json(e.status, &self.error_json(&e))
+                Response::json(e.status, &self.error_json(req, &e))
             }
         }
     }
@@ -407,6 +427,16 @@ impl ServerRegistry {
         self.dispatch_single(req, &call)
     }
 
+    /// What goes wrong inside is in the log once, whoever is told.
+    fn dispatch_and_log(&self, req: &Request, call: &Json) -> Result<Json, RpcError> {
+        LOGGED.with(|l| l.set(false));
+        self.dispatch_single(req, call).inspect_err(|e| {
+            if !e.user_facing && !LOGGED.with(Cell::get) {
+                log_error(&format!("{}() failed: ", call.get("fn").and_then(Json::as_str).unwrap_or("a server function")), &e.message);
+            }
+        })
+    }
+
     fn dispatch_single(&self, req: &Request, call: &Json) -> Result<Json, RpcError> {
         let Some(fn_name) = call.get("fn").and_then(Json::as_str) else {
             return Err(RpcError::bad_request("Missing 'fn' string in RPC call"));
@@ -415,7 +445,7 @@ impl ServerRegistry {
         let spec = self
             .specs
             .read()
-            .unwrap()
+            .held()
             .get(fn_name)
             .cloned()
             .ok_or_else(|| RpcError::not_found(format!("Unknown server function '{}'", fn_name)))?;
@@ -426,7 +456,7 @@ impl ServerRegistry {
         // Rate limit check keyed on trusted client IP (H-12, H-14)
         if let Some((max, decay)) = spec.rate_limit {
             let ip = if self.trusted_proxies.is_empty() { req.visitor() } else { req.client_ip(&self.trusted_proxies) };
-            let rl_key = format!("rpc:{}:{}", spec.name, ip);
+            let rl_key = format!("rpc:{}:{}", spec.name, crate::http::security::counted_as(ip));
             let res = self.limiter.check(&rl_key, max, decay);
             if !res.allowed {
                 return Err(RpcError::new(
@@ -438,7 +468,7 @@ impl ServerRegistry {
 
         // Fail-closed auth & permission guard checks (H-13)
         let needs_guard = spec.require_auth || spec.ability.is_some() || spec.permission.is_some();
-        let guard_opt = self.guard.read().unwrap().clone();
+        let guard_opt = self.guard.read().held().clone();
         if let Some(guard) = guard_opt {
             guard(req, &spec)?;
         } else if needs_guard {
@@ -450,9 +480,9 @@ impl ServerRegistry {
 
         // Transparent microservice forwarding if `#[service("...")]` targets another service
         if let Some(target_svc) = &spec.service {
-            let self_svc = self.self_service.read().unwrap().clone();
+            let self_svc = self.self_service.read().held().clone();
             if self_svc.as_deref() != Some(target_svc.as_str()) {
-                if let Some(fwd) = self.forwarder.read().unwrap().clone() {
+                if let Some(fwd) = copy(&self.forwarder) {
                     return fwd(target_svc, &spec.name, &args, req);
                 }
             }
@@ -461,12 +491,14 @@ impl ServerRegistry {
         (spec.handler)(req, &args)
     }
 
-    fn error_json(&self, err: &RpcError) -> Json {
+    fn error_json(&self, req: &Request, err: &RpcError) -> Json {
         let mut obj = Json::object();
         obj.insert("ok", Json::Bool(false));
         obj.insert("status", Json::Int(err.status as i64));
-        let msg = if err.user_facing || self.is_debug() {
+        let msg = if err.user_facing {
             err.message.clone()
+        } else if self.is_debug() && req.may_read_errors() {
+            crate::dev::mask::message(&err.message)
         } else {
             "Internal Server Error".to_string()
         };
@@ -611,5 +643,150 @@ mod tests {
         // Auth-guarded function fails closed without guard (H-13) -> 403
         req.body = br#"{"fn":"secret_op","args":[]}"#.to_vec();
         assert_eq!(reg.handle(&req).status, 403);
+    }
+
+    /// A call as the browser sends it.
+    fn call(body: &str) -> Request {
+        let mut r = Request::new("POST", "/_lyn/rpc");
+        for (k, v) in [("Content-Type", "application/json"), ("Host", "127.0.0.1:8080"), ("X-Lyn-Rpc", "1")] {
+            r.set_header(k, v);
+        }
+        r.body = body.as_bytes().to_vec();
+        r
+    }
+
+    /// By place or by name: a function gets what it asks for, or isn't called.
+    #[test]
+    fn arguments_by_place_and_by_name() {
+        let reg = ServerRegistry::default();
+        fn all(a: &[Json]) -> Result<Json, RpcError> {
+            Ok(Json::Array(a.to_vec()))
+        }
+        reg.register(RpcSpec::new("order", |_, a| all(a)).with_args(vec![
+            ArgSpec::required("id", ArgType::Int),
+            ArgSpec::optional("note", ArgType::String),
+            ArgSpec::optional("price", ArgType::Float),
+            ArgSpec::optional("paid", ArgType::Bool),
+            ArgSpec::optional("tags", ArgType::Array),
+            ArgSpec::optional("more", ArgType::Object),
+            ArgSpec::optional("any", ArgType::Any),
+        ]));
+        reg.register(RpcSpec::new("note", |_, a| all(a)).with_args(vec![ArgSpec::optional("text", ArgType::String)]));
+        reg.register_fn("free", |_, a| all(a));
+        for (f, args, status, says) in [
+            ("order", "[1]", 200, "[1,null,null,null,null,null,null]"),
+            ("order", r#"[1,"é",2,true,[3],{"a":4},null]"#, 200, r#"[1,"é",2,true,[3],{"a":4},null]"#),
+            ("order", r#"{"price":0.5,"id":7,"any":"x"}"#, 200, r#"[7,null,0.5,null,null,null,"x"]"#),
+            ("note", "null", 200, "[null]"),
+            ("free", "[1,2,3]", 200, "[1,2,3]"),
+            ("free", "null", 200, "[]"),
+            ("order", "[]", 400, "'order' missing required argument 'id'"),
+            ("order", "null", 400, "'order' missing required arguments"),
+            ("order", r#"{"note":"x"}"#, 400, "'order' missing required argument 'id'"),
+            ("order", r#"{"id":1,"admin":true}"#, 400, "'order' received unknown argument 'admin'"),
+            ("order", r#"{"id":"1"}"#, 400, "'order' argument 'id' expected Int"),
+            ("order", "[1.5]", 400, "'order' argument 'id' expected Int"),
+            ("order", "[1,2]", 400, "'order' argument 'note' expected String"),
+            ("order", r#"[1,"",true]"#, 400, "'order' argument 'price' expected Float"),
+            ("order", r#"[1,"",1,0]"#, 400, "'order' argument 'paid' expected Bool"),
+            ("order", r#"[1,"",1,true,{}]"#, 400, "'order' argument 'tags' expected Array"),
+            ("order", r#"[1,"",1,true,[],[]]"#, 400, "'order' argument 'more' expected Object"),
+            ("order", r#"[1,"",1,true,[],{},0,8]"#, 400, "'order' expected at most 7 arguments, got 8"),
+            ("order", "7", 400, "RPC 'args' must be a JSON array or object"),
+            ("free", "{}", 400, "RPC 'args' must be a JSON array"),
+            ("nothing", "[]", 404, "Unknown server function 'nothing'"),
+        ] {
+            let r = reg.handle(&call(&format!(r#"{{"fn":"{f}","args":{args}}}"#)));
+            let j = Json::parse(&r.body_string()).unwrap();
+            let said = if r.status == 200 { j["result"].to_json_string() } else { j["error"].as_str().unwrap().to_string() };
+            assert_eq!((r.status, said.as_str()), (status, says), "{f} {args}");
+        }
+        assert_eq!(reg.list_names(), ["free", "note", "order"]);
+        assert_eq!(reg.list_specs().iter().map(|s| s.args.as_ref().map_or(0, Vec::len)).collect::<Vec<_>>(), [0, 1, 7]);
+    }
+
+    /// What isn't a call is refused before a function is looked for, and of many calls each has an answer of its own.
+    #[test]
+    fn what_isnt_a_call() {
+        let mut reg = ServerRegistry::new();
+        reg.max_body_bytes = 5000;
+        reg.register_fn("cookies", |_, _| {
+            set_rpc_cookie("seen", "1", None);
+            clear_rpc_cookie("old");
+            Ok(Json::Bool(true))
+        });
+        reg.register_fn("breaks", |_, _| {
+            set_rpc_cookie("half", "1", None);
+            Err("the password is hunter2".to_string().into())
+        });
+        let (ok, mut breaks) = (r#"{"fn":"cookies"}"#, call(r#"{"fn":"breaks"}"#));
+        let mut get = call(ok);
+        get.method = "GET".into();
+        let r = reg.handle(&get);
+        assert_eq!((r.status, r.header("Allow")), (405, Some("POST")));
+        for (name, value, status) in [("Content-Type", "text/plain", 415), ("X-Lyn-Rpc", "0", 403), ("Origin", "https://evil.example", 403), ("Origin", "null", 403), ("Sec-Fetch-Site", "cross-site", 403), ("Origin", "http://127.0.0.1:8080", 200)] {
+            let mut r = call(ok);
+            r.set_header(name, value);
+            assert_eq!(reg.handle(&r).status, status, "{name}: {value}");
+        }
+        let said = |r: &Response| Json::parse(&r.body_string()).unwrap()["error"].as_str().unwrap_or("").to_string();
+        for (body, status, says) in [("{", 400, "Invalid JSON: "), ("[]", 400, "Missing 'fn' string"), (r#"{"fn":7}"#, 400, "Missing 'fn' string"), (r#"{"batch":{}}"#, 400, "batch must be a JSON array"), (" ".repeat(5001).as_str(), 413, "RPC payload too large")] {
+            let r = reg.handle(&call(body));
+            assert!(r.status == status && said(&r).starts_with(says), "{body:.40}: {} {}", r.status, said(&r));
+        }
+        let many = |n: usize| reg.handle(&call(&format!(r#"{{"batch":[{}]}}"#, vec![ok; n].join(",")))).status;
+        assert_eq!((many(0), many(100), many(101)), (200, 200, 413));
+
+        let j = Json::parse(&reg.handle(&call(r#"{"batch":[{"fn":"cookies"},{"fn":"breaks"},{"fn":"gone"},7]}"#)).body_string()).unwrap();
+        let of = |i: usize| (j["results"][i]["ok"].as_bool(), j["results"][i]["status"].as_i64(), j["results"][i]["error"].as_str());
+        assert_eq!((of(0), of(1)), ((Some(true), None, None), (Some(false), Some(500), Some("Internal Server Error"))));
+        assert_eq!((of(2).1, of(3).1, j["ok"].as_bool()), (Some(404), Some(400), Some(true)));
+
+        // A call that failed leaves no cookie, and what went wrong is for who develops the app
+        let r = reg.handle(&breaks);
+        assert_eq!((r.status, said(&r).as_str(), r.header("Set-Cookie")), (500, "Internal Server Error", None));
+        let r = reg.handle(&call(ok));
+        let cookies: Vec<&str> = r.headers.iter().filter(|h| h.0 == "Set-Cookie").map(|h| h.1.as_str()).collect();
+        assert_eq!(cookies, ["seen=1; Path=/; HttpOnly; SameSite=Lax", "old=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"]);
+        reg.debug = true;
+        assert_eq!(said(&reg.handle(&breaks)), "Internal Server Error", "to somebody elsewhere");
+        breaks.reads_errors = true;
+        assert_eq!(said(&reg.handle(&breaks)), "the password is hunter2");
+        reg.production = true;
+        assert_eq!(said(&reg.handle(&breaks)), "Internal Server Error");
+        assert!(reg.handle(&call(ok)).header("Set-Cookie").unwrap().contains("; Secure"));
+    }
+
+    #[test]
+    fn guards_limits_and_services() {
+        let reg = ServerRegistry::new();
+        reg.register(RpcSpec::new("refund", |_, _| Ok(Json::from("done"))).require_permission("orders.refund"));
+        reg.register(RpcSpec::new("ping", |_, _| Ok(Json::from("pong"))).with_rate_limit(2, 60));
+        reg.register(RpcSpec::new("bill", |_, _| Ok(Json::from("here"))).in_service("billing"));
+        let ask = |f: &str, who: Option<&str>, from: &str| {
+            let mut r = call(&format!(r#"{{"fn":"{f}"}}"#));
+            (r.user_id, r.remote_addr) = (who.map(str::to_string), from.to_string());
+            let r = reg.handle(&r);
+            (r.status, Json::parse(&r.body_string()).unwrap()["result"].as_str().unwrap_or("").to_string())
+        };
+        assert_eq!(ask("refund", Some("ann"), "").0, 403, "nobody says who may");
+        reg.set_guard(Arc::new(|req, spec| match (spec.permission.as_deref(), req.user_id.as_deref()) {
+            (None, _) | (Some("orders.refund"), Some("ann")) => Ok(()),
+            (_, None) => Err(RpcError::unauthorized("Sign in first")),
+            _ => Err(RpcError::forbidden("Not for you")),
+        }));
+        assert_eq!((ask("refund", None, "").0, ask("refund", Some("bob"), "").0, ask("refund", Some("ann"), "")), (401, 403, (200, "done".into())));
+        assert_eq!([(); 3].map(|_| ask("ping", None, "192.0.2.1").0), [200, 200, 429]);
+        assert_eq!(ask("ping", None, "192.0.2.2").0, 200, "every visitor has a count of their own");
+        assert_eq!(ask("ping", None, "::ffff:192.0.2.1").0, 429, "the same address, written as a system with IPv6 does");
+        assert_eq!(["2001:db8:1:2::1", "2001:db8:1:2:ffff::7", "2001:db8:1:2:3:4:5:6", "2001:db8:1:3::1"].map(|a| ask("ping", None, a).0), [200, 200, 429, 200], "one IPv6 visitor has a network of addresses");
+        // A function of another service is called there, once somebody says how
+        assert!(ask("bill", None, "").1 == "here" && !reg.has_service_forwarder());
+        for (this, answer) in [("web", "bill at billing"), ("billing", "here")] {
+            reg.set_service_forwarder(Some(this.into()), Arc::new(|to, f, _, _| Ok(Json::from(format!("{f} at {to}")))));
+            assert_eq!(ask("bill", None, "").1, answer);
+        }
+        assert_eq!(reg.invoke_direct(&Request::new("GET", "/"), "ping", &[]).unwrap().as_str(), Some("pong"));
+        assert_eq!(RpcError::from(std::io::Error::other("no disk")).to_string(), "RpcError(500): no disk");
     }
 }

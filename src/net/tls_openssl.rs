@@ -7,6 +7,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{Bad, Host, Session, Wire, GOODBYE, ROOTS};
+use crate::sync::Held;
 
 type Ptr = *mut c_void;
 
@@ -159,8 +160,8 @@ impl Drop for Context {
 /// (reading the system's authorities takes a while, so it is done once, and again after `trust()`)
 fn context(api: &'static Api) -> Result<Arc<Context>, String> {
     static LAST: Mutex<Option<(u64, Arc<Context>)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let roots = ROOTS.read().unwrap();
+    let mut last = LAST.lock().held();
+    let roots = ROOTS.read().held();
     if let Some((n, c)) = last.as_ref() {
         if *n == roots.0 {
             return Ok(c.clone());

@@ -82,6 +82,9 @@ pub fn Settings() -> Node {
 
 For a `<select multiple>`, put `selected={...}` on each option instead.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts. The state doesn't know it until an event reports it, and the next time that markup is drawn again it shows the state: give the field a
+handler that stores what it holds. A `<select>` shows the state from the start.
+
 ### Trusted HTML
 
 `html={...}` puts HTML in an element as it is. Only use it for HTML you made or sanitized yourself. The element can't have children as well
@@ -264,7 +267,8 @@ What a page does have:
 A condition hides; it doesn't protect. Check permissions again in the server functions that handlers call.
 
 A server value that only a branch on state shows, as in `{if open { day(created) } else { String::new() }}`, is computed when the page is rendered, whether
-the branch is open or not.
+the branch is open or not. When that fails, as `{if open { <b>{names[0].clone()}</b> }}` does with an empty list, the page is made without it, and the log names the line. The browser's code stops with an error
+if it comes to need the value, so ask first: `names.first()`.
 
 ## Events
 
@@ -375,7 +379,7 @@ pub fn Subscribe() -> Node {
 | returns another error: `Box<dyn std::error::Error>`, `std::io::Error`, `ParseIntError`, `ParseFloatError`; or `?` gave it a database's error | `Internal Server Error`; the error itself is in the server's output |
 | panics | The same |
 
-In development the last two show the real message.
+In development the last two show you the real message and its place, as `no such table: teas (ui/pages/index.lynrs:12)`. A visitor on another computer gets `Internal Server Error` then too.
 
 In a handler, `match save(x) { Ok(v) => ..., Err(e) => ... }` and `if let Err(e) = save(x)` look at the result; `e` is the text. Without them, `total =
 save(x)` gets the value itself, also when the function returns a `Result`: after an error the handler stops, and the browser's console says why. Use `match` for every
@@ -501,11 +505,11 @@ pub fn Toolbar() -> Node {
 | `LYNRS001` | Markup or Rust that can't be read: a tag that isn't closed |
 | `LYNRS002` | `html={...}` and children in one element |
 | `LYNRS003` | `state()`, `context()`, `live()` or `call()` in the wrong place, or written in another way |
-| `LYNRS004` | `permission={...}`: it takes a key in quotes |
+| `LYNRS004` | `permission={...}`: it takes a key in quotes. `permision="..."` and the like, which would hide nothing |
 | `LYNRS005` | `srcdoc` |
-| `LYNRS006` | `onclick`, or a handler that isn't a closure |
+| `LYNRS006` | `onclick`, a misspelt event such as `onClik`, or a handler that isn't a closure |
 | `LYNRS010` | One name or one URL twice, or a file in `ui/pages` with several components and no `#[route]` |
-| `LYNRS011` | A guard that would not run: [Auth](auth-and-middleware.md#protecting-functions-endpoints-and-pages) |
+| `LYNRS011` | A guard that would not run, or that isn't written right: [Auth](auth-and-middleware.md#protecting-functions-endpoints-and-pages) |
 | `LYNRS012` | The browser can't run this: [Rust in the Browser](browser-stdlib.md) |
 | `LYNRS013` | A component that doesn't exist, has the wrong attributes, or stands where the browser renders |
 | `LYNRS014` | Something that depends on state and can't be followed, or a condition the server can't decide |

@@ -103,3 +103,11 @@ pub fn MJson() -> Node {
         </main>
     );
 }
+
+// Browser code that asks what the visitor may do
+
+#[route("GET", "/m/asks")]
+pub fn MAsks() -> Node {
+    let mut said = state("");
+    return (<main><button id="inc" onClick={|| said = if is_allowed("notes.read") { "yes" } else { "no" }}>ask</button><p id="label">{said}</p></main>);
+}

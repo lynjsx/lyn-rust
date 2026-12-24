@@ -1,0 +1,319 @@
+# What Studio and the Admin Console answer in every Lyn port: the `shapes` blocks of docs/studio-api.md in lynjsx/lyn-php,
+# copied as they are. tests/contract/mod.rs reads them.
+#
+# name: T        a field            name?: T   one that may be missing      <name>: T   fields of any name
+# A|B            one of both        [T]        a list                       "text"      that text
+
+overview = {
+  root: string, navigation: "spa"|"mpa", phpVersion?: string,
+  filesCount: number, componentsCount: number, interactiveComponentsCount: number, staticComponentsCount: number,
+  pagesCount: number, endpointsCount: number, serverFunctionsCount: number,
+  dbConnected: bool, dbDriver: string|null, tablesCount: number,
+  recentRequests: number, recentErrors: number,
+  lastCompile: null|{durationMs: number, compiledFiles: number, totalFiles: number, time: string, timestamp: number},
+  refreshMs: number,
+  env: [{key: string, value: string, masked: bool}],
+  framework: {
+    name: string, id: string, lang: string, version: string, fileExt: string, runtime: string, runtimeVersion: string,
+    componentsRepo: string, keywords: [string]
+  },
+  features: [string],
+  text: {<key>: string}
+}
+routes = {
+  pages: [{method: "GET", path: string, component: string, layouts: [string], attributes: [string]}],
+  endpoints: [{
+    method: string, path: string, function: string, attributes: [string],
+    params: [{name: string, type: string|null, optional: bool, nullable?: bool, variadic?: bool, byRef?: bool}]
+  }],
+  serverFunctions: [{
+    function: string, path: string, line: number, callers: [string], signature: string, attributes: [string],
+    params: [{name: string, type: string, optional: bool}]
+  }]
+}
+graph = {
+  components: [{
+    id: string, name: string, file: string, line: number, kind: "page"|"layout"|"component", route: string|null,
+    layouts: [string],
+    props: [{name: string, type: string, required: bool, default: string|null}],
+    renders: [{component: string|null, tag: string, props: [string], line: number}],
+    contexts: [{id: string, key: string, kind: "client"|"server", access: "read"|"write", variable?: string}]
+  }],
+  contexts: [{id: string, key: string, kind: "client"|"server", default: string|null, readers: [string], writers: [string]}],
+  problems: [{file: string, line: number, message: string}]
+}
+services = {
+  self: string,
+  services: [{
+    name: string, url: string, urls: [string], replicas: number, prefixes: [string], timeoutSeconds: number,
+    retries: number, signed: bool
+  }]
+}
+middlewares = {
+  global: [string],
+  builtin: [{name: string, usage: string, description: string}],
+  routes: [{
+    kind: "page"|"endpoint"|"rpc", method: string, target: string, symbol: string, middlewares: [string], protected: bool
+  }]
+}
+impersonation = {
+  currentUser: null|{<field>: any}, isImpersonating: bool, impersonatorId: number|string|null,
+  accounts: [{id: number|string, <field>: any}]
+}
+impersonation/start = {
+  ok: true, currentUser: null|{<field>: any}, isImpersonating: bool, impersonatorId: number|string|null
+}
+impersonation/stop = {
+  ok: true, currentUser: null|{<field>: any}, isImpersonating: bool, impersonatorId: number|string|null
+}
+env/reveal = {key: string, value: string}
+db/tables = {
+  connected: bool, driver?: string,
+  tables: [{
+    name: string, rows: number|null, error?: string,
+    columns: [{name: string, type: string, nullable: bool, default: string|null, pk: bool}]
+  }]
+}
+db/rows = {
+  items: [{<column>: any}], total: number, page: number, perPage: number, lastPage: number, hasMore: bool,
+  columns: [{name: string, type: string, nullable: bool, default: string|null, pk: bool}]
+}
+db/query = {type: "select", rows: [{<column>: any}], count: number, durationMs: number}
+         | {type: "statement", affected: number, durationMs: number}
+migrations = {
+  connected: bool, directory?: string, runnable?: bool,
+  migrations: [{migration: string, status: "ran"|"pending", batch: number|null, ran_at: string|null}]
+}
+migrations/run = {
+  ok: true, applied: [string],
+  migrations: [{migration: string, status: "ran"|"pending", batch: number|null, ran_at: string|null}]
+}
+migrations/rollback = {
+  ok: true, rolledBack: [string],
+  migrations: [{migration: string, status: "ran"|"pending", batch: number|null, ran_at: string|null}]
+}
+queue = {
+  connected: bool, initialized: bool,
+  stats: null|{pending: number, delayed: number, reserved: number, failed: number, queues: {<queue>: number}},
+  jobs: [{
+    id: number|string, queue: string, name: string, payload: any, attempts: number, maxAttempts: number,
+    priority: number, availableAt: number, reservedAt: number|null, reservedBy: string|null, uniqueKey: string|null,
+    lastError: string|null, createdAt: number
+  }],
+  failed: [{
+    id: number|string, queue: string, name: string, payload: string, attempts: number, exception_class: string,
+    error_message: string, trace: string|null, failed_at: number
+  }],
+  progress: [{
+    jobId: number|string, queue: string, name: string, status: string, progress: number, message: string,
+    result: any, error: string|null, updatedAt: number
+  }]
+}
+queue/work = {
+  ok: true, processed: number,
+  stats: {pending: number, delayed: number, reserved: number, failed: number, queues: {<queue>: number}}
+}
+queue/retry = {
+  ok: true, retried: number, jobId?: number|string,
+  stats: {pending: number, delayed: number, reserved: number, failed: number, queues: {<queue>: number}}
+}
+queue/forget = {
+  ok: true, removed: number,
+  stats: {pending: number, delayed: number, reserved: number, failed: number, queues: {<queue>: number}}
+}
+cache = {
+  store: string, listed: bool, entries: [{key: string, bytes: number, expiresAt: number|null}], now: number,
+  error: string|null
+}
+cache/forget = {ok: bool}
+cache/flush = {ok: bool}
+profiler = {
+  entries: [{
+    id: string, time: string, timestamp: number, method: string, uri: string, path: string, ip: string, status: number,
+    durationMs: number, memoryMb: number,
+    route: null|{kind: "page"|"endpoint"|"rpc", pattern?: string, handler: string, params: {<name>: any}},
+    params: {query: {<name>: any}, route: {<name>: any}, body: any, rpc: any},
+    headers: {<name>: string},
+    context: {user: null|{<field>: any}, isImpersonating: bool, values: {<key>: any}},
+    response: {status: number, size: number, headers: {<name>: string}, preview: any},
+    queryCount: number, totalSqlMs: number,
+    queries: [{connection: string, sql: string, bindings: any, durationMs: number, rows: number, time: number}],
+    error: string|null
+  }]
+}
+profiler/clear = {ok: true}
+ui/catalog = {
+  catalog: [{name: string, version: string, category: string, description: string, tags: [string], installed: bool}],
+  componentsDir: string, componentsNamespace: string, tables: [string], files: [string]
+}
+ui/remote = {
+  repo: string, branch: string, commit: string|null, source: string, empty: bool, cached: bool,
+  categories: [string], tags: [string],
+  items: [{
+    name: string, version: string, description: string, category: string, author: string, website: string|null,
+    contributedAt: string, tags: [string], file: string, demo: string|null, docs: string|null, faq: string|null,
+    image: string|null, imageUrl: string|null, kind: string, installed: bool
+  }],
+  componentsDir: string, componentsNamespace: string
+}
+ui/remote/preview = {
+  file: string, kind: "lyn"|"markdown"|"bundle", source: string, bundle: null|{<field>: any}, repo: string,
+  branch: string, commit: string, url: string, sha256: string
+}
+ui/remote/install = {ok: true, path: string, namespace: string, commit: string, sha256: string}
+ui/add = {ok: true, path: string, namespace: string}
+ui/crud = {ok: true, path: string, component: string, table: string, route: string|null, mode: string}
+ui/export = {
+  ok: true,
+  bundle: {
+    schema: "lyn-ui/v1", name: string, version: string, description: string, author: string, license: string,
+    tags: [string], components: [string], source: string, requires?: [string]
+  }
+}
+ui/install = {ok: true, path: string, namespace: string}
+diagnostics = {
+  files: number, checked?: [{file: string, errors: number, warnings: number}],
+  problems: [{message: string, file: string, line: number, column: number, severity?: "error"|"warning"}]
+}
+
+live = {
+  transport: string, scope: "process"|"shared", history: "all"|"latest", payloads: bool, error: string|null,
+  channels: [{name: string, pattern: bool, subscribers: number|null}],
+  events: null|[{
+    id: number|string, channel: string, event: string|null, payload: string|null, createdAt: number|null
+  }]
+}
+live/send = {ok: true, registered: bool}
+schedules = {
+  scope: "process"|"shared",
+  tasks: [{
+    id: number|string, name: string, description: string|null, expression: string, timezone: string|null,
+    problem: string|null, nextRun: number|null, running: bool|null,
+    lastRun: null|{startedAt: number, status: "ran"|"failed", durationMs: number|null, error: string|null}
+  }]
+}
+schedules/run = {
+  ok: bool, status: "ran"|"failed"|"skipped"|"running", durationMs: number|null, error: string|null
+}
+mail = {
+  scope: "process"|"shared",
+  messages: [{
+    id: number|string, sentAt: number, to: [string], recipients: number, subject: string, transport: string,
+    status: "sent"|"logged"|"failed", error: string|null
+  }]
+}
+mail/message = {
+  id: number|string, sentAt: number, from: string|null, replyTo: string|null, to: [string], cc: [string],
+  bcc: [string], recipients: number, subject: string, transport: string, status: "sent"|"logged"|"failed",
+  error: string|null, text: string|null, html: string|null, cut: bool,
+  headers: [{name: string, value: string}],
+  attachments: [{name: string, type: string|null, bytes: number|null}]
+}
+mail/clear = {ok: true}
+workflows = {
+  scope: "process"|"shared",
+  runs: [{
+    id: number|string, name: string, status: "running"|"sleeping"|"waiting"|"completed"|"failed",
+    step: string|null, wakeAt: number|null, attempts: number|null, error: string|null, createdAt: number|null,
+    updatedAt: number|null
+  }]
+}
+workflows/run = {
+  id: number|string, name: string, status: "running"|"sleeping"|"waiting"|"completed"|"failed",
+  step: string|null, wakeAt: number|null, attempts: number|null, error: string|null, createdAt: number|null,
+  updatedAt: number|null, input: string|null, ordered: bool, cut: bool,
+  steps: [{
+    name: string, kind: "step"|"sleep"|"event", status: "running"|"waiting"|"completed"|"failed",
+    attempts: number|null, durationMs: number|null, result: string|null, error: string|null
+  }]
+}
+traces = {
+  scope: "process"|"shared",
+  traces: [{
+    id: string, name: string, startedAt: number, durationMs: number, spans: number, errors: number, partial: bool
+  }]
+}
+traces/trace = {
+  id: string, name: string, startedAt: number, durationMs: number, partial: bool, cut: bool,
+  spans: [{
+    id: string, parentId: string|null, depth: number, name: string, kind: string, offsetMs: number,
+    durationMs: number, status: "ok"|"error", error: string|null, attributes: {<name>: any}
+  }]
+}
+traces/clear = {ok: true}
+db/connections = {default: string|null, connections: [{name: string, driver: string|null}]}
+
+schema = {
+  ok: true, title: string, prefix: string, rpcPath: string, studioUrl: string|null, phpVersion?: string,
+  mode: "guarded"|"dev-loopback", loggedIn: bool, loginAvailable: bool,
+  user: null|{id: number|string|null, name: string|null, email: string|null, role: string|null},
+  framework: {
+    name: string, id: string, lang: string, version: string, fileExt: string, runtime: string, runtimeVersion: string,
+    componentsRepo: string, keywords: [string]
+  },
+  features: [string],
+  text: {<key>: string},
+  rbacSummary: {permissions: number, roles: number, groups: number},
+  counts: {
+    total: number, groups: number, endpoints: number, rpcs: number, adminRpcs: number, byType: {<type>: number}
+  },
+  groups: [{
+    name: string, slug: string, icon: string, order: number, description: string, count: number, types: {<type>: number}
+  }],
+  items: [{
+    id: string, kind: "endpoint"|"rpc"|"admin_rpc", group: string, groupSlug: string, groupOrder: number|null,
+    type: "table"|"stats"|"chart"|"log"|"detail"|"form"|"import"|"action"|"custom",
+    title: string, description: string, icon: string, order: number, ability: string|null,
+    method: string, path: string|null, fn: string, placeholders: [string], hasUpload: bool, columns: [string],
+    attributes: [string], source: string, confirm: string|null, danger: bool, autoLoad: bool, submitLabel: string,
+    discovery: "attribute"|"registered"|"convention"|"all",
+    params: [{
+      name: string, label: string, phpType?: string, valueType: string, input: string,
+      source: "query"|"path"|"body"|"file"|"arg", required: bool, nullable: bool, default: any,
+      placeholder: string, help: string, options: [{value: string, label: string}],
+      min: number|string|null, max: number|string|null, step: number|string|null, rows: number
+    }]
+  }]
+}
+
+rbac = {
+  ok: true, dbAvailable: bool,
+  permissions: [{
+    key: string, label: string, category: string, description: string, isCustom: bool,
+    sources: [{kind: string, tag?: string, component?: string, file?: string, line?: number}]
+  }],
+  roles: [{
+    id: number|string, slug: string, name: string, description: string, isSystem: bool, permissions: [string],
+    permissionCount: number, groupIds: [number|string], groupCount: number
+  }],
+  groups: [{
+    id: number|string, slug: string, name: string, description: string, roleIds: [number|string],
+    roles: [{id: number|string, slug: string, name: string, permissionCount: number}],
+    memberIds: [number|string], memberCount: number, effectivePermissions: [string]
+  }],
+  users: [{id: number|string, name: string, email: string, role: string}]
+}
+rbac/permissions = {ok: true, permission: {<field>: any}} | {ok: true, deleted: bool}
+rbac/roles = {
+  ok: true,
+  role: {
+    id: number|string, slug: string, name: string, description: string, isSystem: bool, permissions: [string],
+    permissionCount: number, groupIds: [number|string], groupCount: number
+  }
+} | {ok: true, deleted: bool}
+rbac/groups = {
+  ok: true,
+  group: {
+    id: number|string, slug: string, name: string, description: string, roleIds: [number|string],
+    roles: [{id: number|string, slug: string, name: string, permissionCount: number}],
+    memberIds: [number|string], memberCount: number, effectivePermissions: [string]
+  }
+} | {ok: true, deleted: bool}
+rbac/inspect = {
+  ok: true,
+  user: {id: number|string, name?: string|null, email?: string|null, role?: string|null},
+  groups: [{id: number|string, slug: string, name: string}],
+  roles: [{id: number|string, slug: string, name: string, sources: [string], permissions: [string]}],
+  permissions: [string],
+  check?: {key: string, allowed: bool}
+}

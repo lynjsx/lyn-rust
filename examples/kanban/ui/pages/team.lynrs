@@ -76,7 +76,7 @@ pub fn Team(req: &Request) -> Node {
                     <div>
                         <h2>Email Digest (Lyn Mailer)</h2>
                         <p class="small muted">
-                            Mails a workload digest with <code>lyn::mail::Mailer</code> ({team.sent_digests_count} sent, to data/mail.log)
+                            Mails a workload digest with <code>lyn::mail::Mailer</code> ({team.sent_digests_count} sent, to .lyn-cache/mail.log)
                         </p>
                     </div>
                 </div>
