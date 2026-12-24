@@ -551,6 +551,7 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("return (<p>{save(&n.to_string())}</p>);", 4, "LYNRS012 save() runs on the server"),
         ("return (<button onClick={|| n = std::process::id()}>{n}</button>);", 4, "LYNRS012 the browser can't run std::process::id()"),
         ("return (<button onClick={|| n = missing(1)}>{n}</button>);", 4, "LYNRS012 the browser doesn't know missing()"),
+        ("let mut l: Vec<String> = state(vec![\"x\".to_string()]);\nreturn (<button onClick={|| l[\"k\"] = \"z\".to_string()}>{n}{l.len()}</button>);", 5, "LYNRS012 a list has numbers for its places"),
         ("return (<button onClick={|| m = 1}>{n}</button>);", 4, "LYNRS012 `m` isn't a state"),
         ("return (<button onClick={|| { match save(\"a\") { Ok(_) => n = 1, Err(_) => n = 2 } }}>{n}</button>);", 4, "LYNRS012 this is no Result"),
         ("return (<button onClick={|| { if let Ok(_) = save(\"a\") { n = 1; } }}>{n}</button>);", 4, "LYNRS012 this is no Result"),

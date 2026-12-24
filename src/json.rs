@@ -99,8 +99,14 @@ impl Json {
         Json::Object(obj.entries)
     }
 
+    /// Sets a member of an object; `Null` becomes one. A value of another kind has no members: it stays, and the log says so.
     pub fn insert(&mut self, key: impl Into<String>, val: Json) {
-        if let Json::Object(entries) = self {
+        if self.is_null() {
+            *self = Json::object();
+        }
+        if !matches!(self, Json::Object(_)) {
+            eprintln!("[lyn] Json: this isn't an object, so \"{}\" isn't set", key.into());
+        } else if let Json::Object(entries) = self {
             let k = key.into();
             if let Some(entry) = entries.iter_mut().find(|(ek, _)| ek == &k) {
                 entry.1 = val;
@@ -110,9 +116,14 @@ impl Json {
         }
     }
 
+    /// Adds an item to a list; `Null` becomes one. A value of another kind stays, and the log says so.
     pub fn push(&mut self, val: Json) {
-        if let Json::Array(items) = self {
-            items.push(val);
+        if self.is_null() {
+            *self = Json::Array(Vec::new());
+        }
+        match self {
+            Json::Array(items) => items.push(val),
+            _ => eprintln!("[lyn] Json: this isn't a list, so nothing is added"),
         }
     }
 
@@ -674,6 +685,17 @@ mod tests {
                 (r, _) => panic!("{wrong:?}: {r:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_key_or_an_item_never_replaces_a_value_of_another_kind() {
+        let (mut member, mut item) = (Json::Null, Json::Null);
+        member.insert("a", Json::from(1));
+        item.push(Json::from(1));
+        assert_eq!((member.to_json_string(), item.to_json_string()), ("{\"a\":1}".to_string(), "[1]".to_string()));
+        member.push(Json::from(2));
+        item.insert("k", Json::from(2));
+        assert_eq!((member.to_json_string(), item.to_json_string()), ("{\"a\":1}".to_string(), "[1]".to_string()));
     }
 
     #[test]
