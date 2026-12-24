@@ -232,7 +232,7 @@ fn hot_serve_keeps_the_app_while_a_change_doesnt_build() {
     let said = Said::default();
     let mut out = said.clone();
     let d = dir.clone();
-    let serve = std::thread::spawn(move || run::serve(&d, &ServeOptions { host: "127.0.0.1".into(), port: Some(port.to_string()), hot: true, split: None }, &mut out));
+    let serve = std::thread::spawn(move || run::serve(&d, &ServeOptions { host: "127.0.0.1".into(), port: Some(port.to_string()), hot: true, split: None }, &mut out).inspect_err(|e| drop(writeln!(out, "{e}"))));
     let until = Instant::now() + Duration::from_secs(300);
     while !answers(port) {
         assert!(Instant::now() < until && !serve.is_finished(), "the app doesn't answer:\n{}", said.text());

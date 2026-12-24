@@ -369,10 +369,19 @@ mod app {
 
     const DOT_ENV: &str = "APP_NAME=Shop\nMAIL_PASSWORD=a-long-secret-value\nAPP_KEY=abcdefabcdefabcdefabcdefabcdefab\n";
 
+    /// The app's `.env`, there as a whole at any time: other tests' programs read it while this one starts.
+    fn dot_env() {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = &program(APP).0;
+        std::fs::write(dir.join(".env.new"), DOT_ENV).unwrap();
+        std::fs::rename(dir.join(".env.new"), dir.join(".env")).unwrap();
+    }
+
     /// The app, with a database of its own.
     fn start(name: &str, env: &[(&str, &str)]) -> Server {
         let (dir, _) = program(APP);
-        std::fs::write(dir.join(".env"), DOT_ENV).unwrap();
+        dot_env();
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(dir.join(format!("database/{name}.sqlite{end}")));
         }
@@ -1120,7 +1129,7 @@ mod app {
         // (in the folder of the app that is built already: its framework doesn't have to be again)
         let (dir, _) = program(APP);
         let _ = std::fs::remove_dir_all(dir.join(".lyn-cache/studio-demos"));
-        std::fs::write(dir.join(".env"), DOT_ENV).unwrap();
+        dot_env();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut s = Dev::new(Arc::new(lyn::App::new()), Profiler::new(), dir, Default::default());
         let mut show = |demo: &str| {
@@ -1255,13 +1264,14 @@ mod app {
     #[test]
     fn a_program_writes_one_page() {
         let (dir, exe) = program(APP);
+        dot_env();
         std::fs::create_dir_all(dir.join("database")).unwrap();
         let ask = |path: &str, more: &[(&str, &str)]| {
             let done = std::process::Command::new(exe).current_dir(dir).env("DB_PATH", dir.join("database/render.sqlite")).envs(more.iter().copied()).args(["--render", path]).output().unwrap();
             (done.status.success(), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
         };
-        let (fine, html, _) = ask("/", &[]);
-        assert!(fine && html.contains("<h1>Orders</h1>"), "{html}");
+        let (fine, html, why) = ask("/", &[]);
+        assert!(fine && html.contains("<h1>Orders</h1>"), "{html}{why}");
         let (fine, html, why) = ask("/nowhere", &[]);
         assert!(!fine && html.is_empty() && why.contains("the page answers with the status 404"), "{why}");
         let (fine, _, why) = ask("/", &[("LYN_ENV", "production"), ("APP_KEY", "short")]);

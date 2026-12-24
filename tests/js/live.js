@@ -32,7 +32,7 @@ const [base] = process.argv.slice(2);
     }
   };
   const poll = () => window.__lyn.live.refresh();
-  await until('the page has started', () => window.__lyn && window.__lyn.live);
+  await until('the page has started', () => window.__lyn && window.__lyn.live && window.__lyn.navigate && window.document.readyState === 'complete');
   assert.deepEqual([$('n').textContent, $('all').textContent], ['1', '1']);
 
   $('to-slow').dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
