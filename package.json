@@ -6,7 +6,7 @@
     "watch": "node runtime/build.mjs --watch"
   },
   "devDependencies": {
-    "jsdom": "29.1.1",
+    "jsdom": "31.3.0",
     "terser": "5.51.4"
   }
 }
