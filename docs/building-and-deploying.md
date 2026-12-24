@@ -6,7 +6,7 @@ neither Rust nor `lynrs`.
 ```bash
 lynrs build
 # [lynrs] building . (optimized: this takes a while)
-# Built /home/ann/shop/dist/app. Run it in the project's folder: it reads .env and serves public/
+# Built /home/ann/shop/dist/app. Run it in the project's folder: it reads .env and serves public/. It runs as in production unless LYN_ENV or APP_ENV says something else
 ```
 
 The first time it takes half a minute or so, and afterwards only as long as what changed. A small app is a file of about 3 MB. `lynrs build --out
@@ -63,8 +63,8 @@ APP_ENV=production APP_KEY=… ./app --port 8080
 | `--host`, or `APP_HOST` | `127.0.0.1` |
 | `--port`, or `APP_PORT` | `8080` |
 
-`APP_ENV` can also be in `.env`. Without `APP_ENV=production` (or `LYN_ENV=production`) the program runs in development mode, with Studio and an open
-admin console for requests from the same computer, so never leave it out on a server. As a systemd service:
+The program runs in production mode, and doesn't start without an `APP_KEY`, unless `APP_ENV` or `LYN_ENV` says something else, in the environment or in `.env`. The `.env` of a new app says `APP_ENV=development`: with that
+the program has Studio and an open admin console for requests from the same computer, so don't copy it to a server. As a systemd service:
 
 ```ini
 [Service]

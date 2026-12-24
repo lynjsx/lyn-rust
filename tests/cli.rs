@@ -97,7 +97,7 @@ fn what_check_says() {
     // What can't be checked is no "OK"
     fs::write(dir.join("ui/pages/cup.lynrs"), b"pub fn A() {} // \xff").unwrap();
     let empty = dir.join("empty");
-    fs::create_dir_all(&empty).unwrap();
+    fs::create_dir_all(empty.join("ui")).unwrap();
     for (target, why) in [("nowhere", "there is no nowhere"), ("empty", "there are no .lynrs or .lrs files"), ("ui/pages/cup.lynrs", "UTF-8")] {
         let (fine, said) = lynrs(&dir, &["check", target]);
         assert!(!fine && said.contains(why) && !said.contains("OK"), "{target}: {said}");
@@ -145,7 +145,7 @@ fn what_commands_write() {
     let dir = project("write");
     let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
     let (fine, said) = lynrs(&dir, &["make", "billing/invoice", "--island"]);
-    assert!(fine && said.contains("ui/billing/invoice.lynrs") && read("ui/billing/invoice.lynrs").contains("pub fn Invoice()") && read("ui/billing/invoice.lynrs").contains("state(0)"), "{said}");
+    assert!(fine && said.contains("ui/components/billing/invoice.lynrs") && read("ui/components/billing/invoice.lynrs").contains("pub fn Invoice()") && read("ui/components/billing/invoice.lynrs").contains("state(0)"), "{said}");
     assert!(lynrs(&dir, &["make", "Price"]).0 && !read("ui/components/Price.lynrs").contains("state"));
     fs::write(dir.join("ui/components/Price.lynrs"), "pub fn Price() -> Node { return (<b>mine</b>); }\n").unwrap();
     let (fine, said) = lynrs(&dir, &["make", "Price"]);

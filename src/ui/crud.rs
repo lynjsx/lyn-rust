@@ -20,6 +20,8 @@ pub struct Crud {
     pub component: String,
     pub route: String,
     pub table: String,
+    /// There is a migration that `lynrs migrate` has yet to run
+    pub pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -380,7 +382,7 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         }
     }
     if new {
-        let path = old.unwrap_or_else(|| folder.join(format!("{}{}", crate::http::middleware::now_unix(), end)));
+        let path = old.unwrap_or_else(|| folder.join(format!("{}{}", crate::db::migration_files::next(&folder), end)));
         write.push((path, migration(&table, &fields)));
     }
     let source = code(&name, &one, &table, &Columns { key, fields, secret }, options);
@@ -395,7 +397,37 @@ pub fn generate(dir: &Path, resource: &str, fields: &[String], options: &CrudOpt
         fs::write(&path, text).map_err(|e| format!("{}: {}", path.display(), e))?;
         made.push(path.to_string_lossy().into_owned());
     }
-    Ok(Crud { files: made, page: page.to_string_lossy().into_owned(), component: format!("{}Page", type_name(&one)), route: format!("/{}", name), table })
+    Ok(Crud { files: made, page: page.to_string_lossy().into_owned(), component: format!("{}Page", type_name(&one)), route: format!("/{}", name), table, pending: new || planned })
+}
+
+/// What to do after `lynrs make:crud`, who may open the page, and what lets somebody in.
+pub(crate) fn next_steps(dir: &Path, made: &Crud, options: &CrudOptions) -> String {
+    let lyn = LynConfig::load(dir);
+    let at = format!("http://127.0.0.1:{}", lyn.port.unwrap_or(8080));
+    let lynrs = crate::cli::command_line::lynrs();
+    let mut said = format!("\nNext:\n{}  {lynrs} serve\nThen open {at}{}\n", if made.pending { format!("  {lynrs} migrate\n") } else { String::new() }, made.route);
+    if options.public {
+        return said + "Everybody can open it and change the rows: before others can reach the app, write it again without --public.\n";
+    }
+    let keys = snake(&made.table);
+    said += &format!("Only accounts with the permissions {keys}.view, {keys}.save and {keys}.delete can open it and change the rows.\n");
+    let boot = lyn.bootstrap.as_ref().and_then(|b| fs::read_to_string(dir.join(b)).ok()).unwrap_or_default();
+    if !boot.contains(".open_auth(") && !boot.contains(".user(") {
+        return said + "This app has no sign-in (docs/auth-and-middleware.md): while you develop, you may open it on this computer; in production only who is signed in to the Admin Console may. With --public everybody can.\n";
+    }
+    let pages = crate::compiler::CompiledProject::scan_and_compile(dir).pages;
+    let there = |path: &str| pages.iter().any(|p| p.route_path == path);
+    said += &match (there("/register"), there("/login")) {
+        (true, _) => format!("Make an account at {at}/register\n"),
+        (_, true) => format!("Sign in at {at}/login\n"),
+        _ => "The app has no sign-in page (/login): docs/auth-and-middleware.md has one.\n".into(),
+    };
+    if boot.contains("\"admin\"") && boot.contains(".open_auth(") {
+        said += &format!(
+            "The role \"admin\" has every permission. To give it to an account, run this in Studio ({at}/_lyn/studio, Database, with \"Allow write queries\"):\n  INSERT INTO lyn_user_roles (user_id, role_id) SELECT users.id, lyn_roles.id FROM users, lyn_roles WHERE users.email = 'you@example.com' AND lyn_roles.slug = 'admin'\n"
+        );
+    }
+    said + &format!("A role with these permissions, and who has it, is set in the Admin Console ({at}/_lyn/admin, Access Control). With --public everybody can open the page.\n")
 }
 
 fn camel(s: &str) -> String {
@@ -403,7 +435,7 @@ fn camel(s: &str) -> String {
 }
 
 /// Refuses a page that the project doesn't compile with: another one has its address, or its functions' names.
-fn fits(dir: &Path, lyn: &LynConfig, page: &Path, source: &str) -> Result<(), String> {
+pub(crate) fn fits(dir: &Path, lyn: &LynConfig, page: &Path, source: &str) -> Result<(), String> {
     use crate::native::{codegen::translate, run};
     let rel = page.strip_prefix(dir).unwrap_or(page).to_string_lossy().replace('\\', "/");
     let mut all = run::sources(dir, lyn);
@@ -422,6 +454,11 @@ fn type_name(one: &str) -> String {
     let name = camel(one);
     let used = ["Node", "Vec", "String", "Option", "Some", "None", "Ok", "Err", "Result", "RpcError", "Box", "Json", "Request", "Response", "Clone", "Default", "From", "Into", "State", "Self", "Setup"];
     if used.contains(&name.as_str()) { format!("{}Row", name) } else { name }
+}
+
+/// The migration of a new table, with fields such as `price:float`.
+pub(crate) fn table_sql(table: &str, fields: &[String]) -> Result<String, String> {
+    Ok(migration(table, &fields.iter().map(|f| Field::read(f)).collect::<Result<Vec<_>, _>>()?))
 }
 
 fn migration(table: &str, fields: &[Field]) -> String {
@@ -592,7 +629,15 @@ fn code(name: &str, one: &str, table: &str, columns: &Columns, options: &CrudOpt
         ("", "", String::new(), String::new(), "")
     };
 
-    let auth = if options.auth { "\n#[auth]" } else { "" };
+    let auth = if options.auth && !options.public { "\n#[auth]" } else { "" };
+    let need = |what: &str, says: &str| if options.public { String::new() } else { format!("#[permission(\"{table}.{what}\", label = \"{says} {title}\", group = \"{title}\")]") };
+    let [can_save, can_delete, can_view] = [("save", "Add and change"), ("delete", "Delete"), ("view", "View")].map(|(what, says)| {
+        let guards = format!("{}{auth}", need(what, says));
+        if guards.is_empty() { guards } else { guards + "\n" }
+    });
+    // (what is in the page only for who may use it)
+    let shown = |what: &str| if options.public { String::new() } else { format!(" permission=\"{table}.{what}\"") };
+    let (if_save, if_delete) = (shown("save"), shown("delete"));
     // Many rows: the page has a part of them, and goes through them with two buttons
     let (most, window, from, steps) = if options.virtual_list {
         (10_000, ".skip(from).take(50)", "    let mut from: usize = state(0);\n", r#"
@@ -620,8 +665,7 @@ pub fn list_{table}() -> Result<Vec<{ty}>, RpcError> {{
 }}
 
 /// {about}
-#[permission("{table}.save", label = "Add and change {title}", group = "{title}")]{auth}
-pub fn save_{one}({id_params}, {params}) -> Result<Vec<{ty}>, RpcError> {{
+{can_save}pub fn save_{one}({id_params}, {params}) -> Result<Vec<{ty}>, RpcError> {{
 {checks}    if id.is_empty() {{
 {insert}    }} else if db().execute("UPDATE {from_table} SET {sets} WHERE {id} = ?", &[{values}, id.into()])?.0 == 0 {{
         return Err(RpcError::new(404, "It isn't there any more, or can't be changed"));
@@ -629,8 +673,7 @@ pub fn save_{one}({id_params}, {params}) -> Result<Vec<{ty}>, RpcError> {{
     list_{table}()
 }}
 
-#[permission("{table}.delete", label = "Delete {title}", group = "{title}")]{auth}
-pub fn delete_{one}(id: &str) -> Result<Vec<{ty}>, RpcError> {{
+{can_delete}pub fn delete_{one}(id: &str) -> Result<Vec<{ty}>, RpcError> {{
     if db().execute("DELETE FROM {from_table} WHERE {id} = ?", &[id.into()])?.0 == 0 {{
         return Err(RpcError::new(404, "It isn't there any more, or can't be deleted"));
     }}
@@ -638,8 +681,8 @@ pub fn delete_{one}(id: &str) -> Result<Vec<{ty}>, RpcError> {{
 }}
 
 #[route("GET", "/{name}")]
-#[permission("{table}.view", label = "View {title}", group = "{title}")]{auth}
-pub fn {ty}Page() -> Result<Node, RpcError> {{
+{can_view}pub fn {ty}Page() -> Result<Node, RpcError> {{
+    Page::title("{title}");
     let rows = list_{table}()?;
     return Ok(<{ty}Editor first={{&rows}} />);
 }}
@@ -662,7 +705,7 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
     return (
         <section class="page-stack">
             <h1>{title}</h1>
-            <form permission="{table}.save" onSubmit={{|e| {{ e.prevent_default(); save(); }}}}>
+            <form{if_save} onSubmit={{|e| {{ e.prevent_default(); save(); }}}}>
 {id_input}{inputs}                <button>{{if editing.is_empty() {{ "Add" }} else {{ "Save" }}}}</button>
                 {{if !editing.is_empty() {{ <button type="button" onClick={{clear}}>Cancel</button> }}}}
             </form>
@@ -673,8 +716,8 @@ pub fn {ty}Editor(first: &[{ty}]) -> Node {{
                     {{rows.iter(){window}.map(|row| (
                         <tr key={{row.id}}>
 {id_cell}{cells}                            <td>
-                                <button permission="{table}.save" onClick={{|| {{ editing = row.id.clone(); error = String::new();{edit} }}}}>Edit</button>
-                                <button permission="{table}.delete" onClick={{|| remove(&row.id)}}>Delete</button>
+                                <button{if_save} onClick={{|| {{ editing = row.id.clone(); error = String::new();{edit} }}}}>Edit</button>
+                                <button{if_delete} onClick={{|| remove(&row.id)}}>Delete</button>
                             </td>
                         </tr>
                     ))}}

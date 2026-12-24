@@ -346,6 +346,8 @@ pub struct CrudOptions {
     pub force: bool,
     /// Adds `#[auth]` to the page and its functions, which have a `#[permission]` each
     pub auth: bool,
+    /// Without `#[permission]` and `#[auth]`: everybody can open the page and change the rows
+    pub public: bool,
     /// For many rows: up to 10,000 of them, of which the page has 50 at a time
     pub virtual_list: bool,
 }
