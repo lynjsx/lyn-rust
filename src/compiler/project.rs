@@ -266,6 +266,19 @@ pub fn infer_route_from_file(rel: &str, pages_prefix: &str) -> String {
     }
 }
 
+/// `my-shop` as "My Shop".
+pub(crate) fn app_title(folder: &str) -> String {
+    let words: Vec<String> = folder
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+        })
+        .collect();
+    if words.is_empty() { "Lyn App".into() } else { words.join(" ") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

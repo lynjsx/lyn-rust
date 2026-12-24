@@ -8,4 +8,5 @@ pub mod source_file;
 
 pub use diagnostics::{Diagnostic, DiagnosticSeverity, SourceLoc};
 pub use directives::{AdminDirective, AdminPanelType, AuthDirective, FunctionDirectives, PermissionDirective, RateLimitDirective, RouteDirective};
+pub(crate) use project::app_title;
 pub use project::{CompiledProject, DiscoveredPermission, EndpointEntry, LynConfig, PageEntry, ServerFn};

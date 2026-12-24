@@ -1,3 +1,4 @@
+pub(crate) mod migration_files;
 pub mod query;
 pub mod sqlite;
 

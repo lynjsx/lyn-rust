@@ -47,7 +47,7 @@ fn a_new_app_has_the_standard_layout() {
     let dir = folder("new");
     let mut keys = std::collections::BTreeSet::new();
     for (name, preset, more) in [
-        ("my-shop", None, &["database/migrations/.gitkeep"][..]),
+        ("my-shop", None, &["ui/pages/login.lynrs", "ui/pages/register.lynrs", "ui/pages/dashboard.lynrs", "ui/components/sign_out.lynrs", "database/migrations/001_create_users.sql"][..]),
         ("my_small shop", Some("--minimal"), &["database/migrations/.gitkeep"]),
         ("api", Some("--api"), &["ui/api/items.lynrs", "database/migrations/001_create_items.sql"]),
     ] {
@@ -111,7 +111,7 @@ fn a_new_app_of_the_other_extension() {
         let text = std::fs::read_to_string(app.join("lyn.json")).unwrap();
         std::fs::write(app.join("lyn.json"), text.replace(&format!("\"{}\"", if ext == "lrs" { "lynrs" } else { "lrs" }), &format!("\"{ext}\""))).unwrap();
     };
-    for (args, file) in [(&["make", "Hero"][..], "ui/components/Hero.lrs"), (&["make", "shop/Basket"], "ui/shop/Basket.lrs"), (&["ui:add", "DataTable"], "ui/components/DataTable.lrs"), (&["make:crud", "gadget"], "ui/pages/gadget.lrs")] {
+    for (args, file) in [(&["make", "Hero"][..], "ui/components/Hero.lrs"), (&["make", "shop/Basket"], "ui/components/shop/Basket.lrs"), (&["ui:add", "DataTable"], "ui/components/DataTable.lrs"), (&["make:crud", "gadget"], "ui/pages/gadget.lrs")] {
         set("lrs");
         let (code, says, _) = lynrs(&app, args);
         assert!(code == 0 && says.contains(file) && app.join(file).is_file(), "{args:?}: {says}");
@@ -124,9 +124,9 @@ fn a_new_app_of_the_other_extension() {
         assert!(!app.join(file.replace(".lrs", ".lynrs")).exists(), "{args:?}");
     }
     // A bundle of a file, installed where files are called something else
-    let (code, says, _) = lynrs(&app, &["ui:export", "ui/shop/Basket.lrs", "basket.lyn-ui.json"]);
+    let (code, says, _) = lynrs(&app, &["ui:export", "ui/components/shop/Basket.lrs", "basket.lyn-ui.json"]);
     assert_eq!(code, 0, "{says}");
-    std::fs::remove_file(app.join("ui/shop/Basket.lrs")).unwrap();
+    std::fs::remove_file(app.join("ui/components/shop/Basket.lrs")).unwrap();
     let (code, says, _) = lynrs(&app, &["ui:install", "basket.lyn-ui.json"]);
     assert!(code == 0 && says.contains("ui/components/Basket.lynrs"), "{says}");
     let (code, says, _) = lynrs(&app, &["check"]);
@@ -135,10 +135,12 @@ fn a_new_app_of_the_other_extension() {
     let (code, says, _) = lynrs(&dir, &["new", "small", "--minimal", "--force"]);
     assert!(code == 0 && says.contains("+ ui/pages/index.lrs") && !app.join("ui/pages/index.lynrs").exists(), "{says}");
     // Not one of the two: nothing is written
-    for (wrong, args) in [("rs", &["--ext=rs"][..]), (".lrs", &["--ext=.lrs"]), ("", &["--ext="]), ("", &["--ext"]), ("../x", &["--ext", "../x"]), ("LRS", &["--ext=LRS"])] {
+    for (wrong, args) in [("rs", &["--ext=rs"][..]), (".lrs", &["--ext=.lrs"]), ("", &["--ext="]), ("../x", &["--ext", "../x"]), ("LRS", &["--ext=LRS"])] {
         let (code, says, _) = lynrs(&dir, &[&["new", "wrong"], args].concat());
         assert!(code == 1 && says.contains(&format!("Unknown extension '{wrong}': Lyn's source files end in .lynrs or .lrs")) && !dir.join("wrong").exists(), "{args:?}: {says}");
     }
+    let (code, says, _) = lynrs(&dir, &["new", "wrong", "--ext"]);
+    assert!(code == 1 && says.contains("--ext needs a value") && !dir.join("wrong").exists(), "{says}");
 }
 
 /// Where a new app can go, and where it can't: then nothing is written.
@@ -154,7 +156,8 @@ fn where_a_new_app_goes() {
         assert!(code == 1 && says.contains("[lynrs]") && says.contains("file"), "{at}: {says}");
     }
     assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "mine");
-    std::fs::create_dir_all(dir.join("full/.git")).unwrap();
+    std::fs::create_dir_all(dir.join("full")).unwrap();
+    std::fs::write(dir.join("full/README.md"), "mine").unwrap();
     let (code, says, _) = lynrs(&dir, &["new", "full"]);
     assert!(code == 1 && says.contains("not empty") && count("full") == 1, "{says}");
     assert_eq!((lynrs(&dir, &["new", "full", "--force", "--minimal"]).0, count("full") > 5), (0, true));
@@ -248,7 +251,7 @@ fn an_app_that_cant_be_run_or_built() {
         assert!(code == 1 && says.contains("there are no .lynrs or .lrs files"), "{args:?}: {says}");
     }
     let (code, says) = said(&["build", "nowhere"]);
-    assert!(code == 1 && says.contains("there is no folder"), "{says}");
+    assert!(code == 1 && says.contains("there is no nowhere"), "{says}");
     // In production never with a secret that others could know
     for env in ["APP_ENV=production\n", "APP_ENV=production\nAPP_KEY=short\n", "LYN_ENV=production\nAPP_SECRET=changeme\n"] {
         std::fs::write(dir.join(".env"), env).unwrap();
@@ -320,11 +323,11 @@ fn windows_line_endings() {
 fn generators_use_the_folders_of_lyn_json() {
     let dir = folder("folders");
     std::fs::write(dir.join("lyn.json"), r#"{"components": "ui/parts", "migrations": "db/changes"}"#).unwrap();
-    for (args, starts) in [(&["make", "Hero"][..], "ui/parts/Hero.lynrs"), (&["ui:add", "Modal"], "ui/parts/Modal.lynrs"), (&["make", "billing/Bill"], "ui/billing/Bill.lynrs"), (&["make:migration", "things"], "db/changes/")] {
+    for (args, starts) in [(&["make", "Hero"][..], "ui/parts/Hero.lynrs"), (&["ui:add", "Modal"], "ui/parts/Modal.lynrs"), (&["make", "billing/Bill"], "ui/parts/billing/Bill.lynrs"), (&["make:migration", "things"], "db/changes/")] {
         let (code, says, _) = lynrs(&dir, args);
         assert!(code == 0 && says.contains(starts), "{args:?}: {says}");
     }
-    assert!(dir.join("ui/parts/Hero.lynrs").is_file() && dir.join("ui/parts/Modal.lynrs").is_file() && dir.join("ui/billing/Bill.lynrs").is_file());
+    assert!(dir.join("ui/parts/Hero.lynrs").is_file() && dir.join("ui/parts/Modal.lynrs").is_file() && dir.join("ui/parts/billing/Bill.lynrs").is_file());
     assert_eq!(std::fs::read_dir(dir.join("db/changes")).unwrap().count(), 1);
     for outside in ["../elsewhere", "/tmp/lyn-elsewhere"] {
         std::fs::write(dir.join("lyn.json"), format!(r#"{{"components": "{outside}", "migrations": "{outside}"}}"#)).unwrap();

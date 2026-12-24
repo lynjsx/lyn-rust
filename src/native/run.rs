@@ -513,7 +513,10 @@ impl Builder {
         for c in m.get("children").and_then(Json::as_array).unwrap_or(&[]) {
             if let (Some(l), Some(t)) = (c.get("level").and_then(Json::as_str), c.get("message").and_then(Json::as_str)) {
                 if matches!(l, "help" | "note") && !t.starts_with("the following other types") && t.len() < 400 {
-                    out.push_str(&format!("\n  {}: {}", l, t));
+                    // (`a local variable with a similar name exists`: which one)
+                    let better = c.get("spans").and_then(Json::as_array).filter(|s| s.len() == 1).and_then(|s| s[0].get("suggested_replacement")?.as_str());
+                    let better = better.map(str::trim).filter(|b| !b.is_empty() && b.len() < 80 && !b.contains('\n') && !t.contains(&format!("`{}`", b)));
+                    out.push_str(&format!("\n  {}: {}{}", l, t, better.map_or(String::new(), |b| format!(": {}", b))));
                 }
             }
         }
@@ -863,7 +866,7 @@ pub fn build(dir: &Path, to: &Path, out: &mut dyn Write) -> Result<u8, String> {
     let target = to.join(format!("app{}", std::env::consts::EXE_SUFFIX));
     let _ = fs::remove_file(&target);
     fs::copy(&exe, &target).map_err(|e| format!("{}: {}", target.display(), e))?;
-    let _ = writeln!(out, "Built {}. Run it in the project's folder: it reads .env and serves {}/", target.display(), config.public);
+    let _ = writeln!(out, "Built {}. Run it in the project's folder: it reads .env and serves {}/. It runs as in production unless LYN_ENV or APP_ENV says something else", target.display(), config.public);
     Ok(0)
 }
 

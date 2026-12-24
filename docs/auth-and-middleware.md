@@ -2,6 +2,8 @@
 
 Three things work together: your setup file says **who is asking**, attributes on functions say **who may**, and roles say **who has which permission**.
 
+An app of `lynrs new` has the first of them, with `/register`, `/login` and `/dashboard` (not with `--minimal` or `--api`). This is what it takes in an app of your own:
+
 ```rust
 // app/boot.rs
 use std::sync::OnceLock;
@@ -120,7 +122,7 @@ They run before the function, wherever a request can reach it:
 
 | On | Without the right | Without signing in |
 | --- | --- | --- |
-| A page | 403, a page that says `Forbidden` | 401, `Please sign in`, or the redirect |
+| A page | 403, a page that says `Forbidden` | The redirect, or else the app's page `/login`. Without either: 401, `Please sign in` |
 | An endpoint | 403, `{"error":"Forbidden"}` | 401, `{"error":"Please sign in"}` |
 | A server function | An error in the handler: `Forbidden` | `Please sign in` |
 | A component | `#[permission]` only: it renders nothing, and its data isn't in the page | The same |

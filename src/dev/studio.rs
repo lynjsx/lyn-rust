@@ -884,7 +884,7 @@ impl Studio {
         }
         // `notes:string:nullable` is how lyn-php writes `notes:string?`
         let fields: Vec<String> = body.text("fields")?.split([',', ' ', '\n']).filter(|f| !f.is_empty()).map(|f| f.strip_suffix(":nullable").map_or(f.to_string(), |f| format!("{}?", f))).collect();
-        let options = CrudOptions { force: body.flag("force")?, auth: body.flag("auth")?, virtual_list: body.flag("virtual")? };
+        let options = CrudOptions { force: body.flag("force")?, auth: body.flag("auth")?, virtual_list: body.flag("virtual")?, public: false };
         // (it reads the table's columns: that the database can't be reached is nobody's mistake)
         if let Some(db) = self.db()? {
             db.list_tables()?;

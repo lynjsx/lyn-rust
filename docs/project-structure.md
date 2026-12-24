@@ -135,18 +135,31 @@ Projects made before this layout keep working unchanged:
 
 ## What `lynrs new` writes
 
-Every preset (`--minimal`, `--api`, and the default) writes the same base: `lyn.json` with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.rs`, `public/style.css`, `ui/pages/` (`layout`, `index`,
+Every preset (`--minimal`, `--api`, `--saas`, and the default) writes the same base: `lyn.json` with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.rs`, `public/style.css`, `ui/pages/` (`layout`, `index`,
 `not_found`), `ui/components/counter.lynrs` and `database/migrations/` (an empty folder gets a `.gitkeep`). The presets differ in what is in them:
 
 | Preset | `ui/pages/index.lynrs` | `app/boot.rs` | Other |
 | --- | --- | --- | --- |
-| default | A field, a server function and the counter | Opens the database, runs the migrations | |
+| default | A field, a server function and the counter | Opens the database, runs the migrations, has accounts and the role `admin` | `/register`, `/login`, `/dashboard` for who is signed in, and a migration for the table `users` |
+| `--saas` | The counter and links | The same | Besides, `/projects` and `/settings`: each account has its own, and a migration for the table `projects` |
 | `--minimal` | The counter | No database. `lynrs make:crud` adds it | |
 | `--api` | Links to the endpoints | Opens the database, runs the migrations | `ui/api/items.lynrs` (`GET` and `POST /api/items`, `/api/health`), and a migration for the table `items` |
 
 With `--ext=lrs`, the source files end in `.lrs` instead: [File extensions](#file-extensions). The app's name comes from its folder: `lynrs new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
 ## Upgrading an existing project
+
+### After v0.5.0
+
+- **A program of `lynrs build` runs as in production** when neither `LYN_ENV` nor `APP_ENV` is set, there or in `.env`, and so needs an `APP_KEY`. It ran in development mode, with Studio open to programs on the same machine. `APP_ENV=development` brings that back for a trial.
+- `lynrs` and built programs refuse options and commands that they don't have. Before, they were ignored: look at your scripts.
+- A page with a guard sends who isn't signed in to `/login` when the app has that page. It answered 401 before. Server functions and endpoints still do, and a `redirect` of the guard's own counts first.
+- `lynrs make cards/Offer` writes in `ui/components/cards/`, unless there is a folder `ui/cards`. It was always `ui/cards/`.
+- New migrations are named by the time in UTC, `2026_12_24_231527_create_teas.sql`. Those with the older names stay valid and run before them.
+- A page without a title in an app without a name has the folder's name. It was `Lyn`.
+- `lynrs check`, `serve`, `migrate` and the generators say that there is no app where there is none, instead of making files there.
+
+### Older versions
 
 The layout, the old names and the database of v0.4.1 go on working. What an app may notice is under [Stricter than v0.4.1](#stricter-than-v041). To use the standard layout:
 
