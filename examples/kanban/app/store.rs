@@ -44,8 +44,8 @@ pub struct Store {
 
 impl Store {
     pub fn open(db: Connection, dir: &Path, live: LiveHub, queue: Queue, session: Session) -> Result<Self, String> {
-        let storage = LocalDisk::new(dir.join("data/storage"), None)?;
-        let eng = Self { db, storage, live, queue, mailer: Mailer::log_to(dir.join("data/mail.log")), digests: Arc::new(Mutex::new(Vec::new())), session };
+        let storage = LocalDisk::new(dir.join("storage"), None)?;
+        let eng = Self { db, storage, live, queue, mailer: Mailer::log_to(dir.join(".lyn-cache/mail.log")), digests: Arc::new(Mutex::new(Vec::new())), session };
         eng.seed();
         eng.register_queue_handlers();
         Ok(eng)
@@ -1836,7 +1836,7 @@ impl Store {
         Ok(Json::from_pairs([("status", Json::from(status)), ("rolled_over", Json::Int(rolled_over))]))
     }
 
-    /// Mails everyone's workload. Here mail is written to `data/mail.log`.
+    /// Mails everyone's workload. Here mail is written to `.lyn-cache/mail.log`.
     fn mail_digest(&self, to: &str) -> Result<i64, String> {
         let mut text = String::from("Team Utilization Summary:\n");
         let team = self.load_team_workload();

@@ -29,7 +29,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(db: Connection, dir: &Path, live: LiveHub, queue: Queue, session: Session) -> Result<Self, String> {
-        let storage = LocalDisk::new(dir.join("data/storage"), None)?;
+        let storage = LocalDisk::new(dir.join("storage"), None)?;
         let eng = Self { db, storage, live, queue, session };
         eng.seed();
         eng.register_queue_handlers();
