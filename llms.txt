@@ -1,6 +1,6 @@
-# Lyn Rust (.lynrs · v0.4.1)
+# Lyn Rust (.lynrs · v0.4.2)
 
-> Version: v0.4.1 (preview) · Repository: https://github.com/lynjsx/lyn-rust
+> Version: v0.4.2 (preview) · Repository: https://github.com/lynjsx/lyn-rust
 > Full-stack web framework for Rust 1.85+, without crates. A `.lynrs` file is Rust with markup. A function that starts with a capital and returns `Node` is a component; others are plain Rust on the server. The server renders HTML; event handlers, derived values and changing markup are translated to JavaScript. A handler that calls a function of a `.lynrs` file calls it on the server (`POST /_lyn/rpc`), without `await`. The app is compiled to one native program.
 
 ## Commands
