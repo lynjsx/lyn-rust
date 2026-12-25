@@ -525,7 +525,7 @@ fn browser_code_does_what_the_rust_does() {
 }
 
 fn problems(src: &str) -> Vec<String> {
-    let base = "pub struct Row { pub id: i64, pub name: String, pub vip: bool }\npub fn rows() -> Vec<Row> { vec![] }\npub fn save(x: &str) -> String { x.into() }\npub fn Badge(n: i64) -> Node { return (<b>{n}</b>); }\n";
+    let base = "pub struct Row { pub id: i64, pub name: String, pub vip: bool }\npub fn rows() -> Vec<Row> { vec![] }\npub enum Kind { Small, Big }\npub fn save(x: &str) -> String { x.into() }\npub fn Badge(n: i64) -> Node { return (<b>{n}</b>); }\n";
     let app = translate(vec![("ui/base.lynrs".into(), base.into()), ("ui/pages/a.lynrs".into(), src.into())], "ui/pages");
     app.problems.iter().map(|p| format!("{}:{} {} {}", p.file, p.line, p.code, p.message)).collect()
 }
@@ -564,6 +564,10 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
         ("let (a, b, c) = call(\"/api\", true);\nreturn (<p>{n}</p>);", 4, "LYNRS003 write call(get("),
         ("let (a, b) = call(get(\"/api\"));\nreturn (<p>{n}{b}</p>);", 4, "LYNRS003 call() gives (data, status"),
         ("let (a, _, _, _, run, ..) = call(get(\"/api\"));\nreturn (<p>{n}{run(1)}</p>);", 5, "LYNRS012 `run` starts a request"),
+        // Casts that rustc takes and the browser can't follow, and one that only rustc would refuse
+        ("let k = if n > 1 { Kind::Big } else { Kind::Small };\nreturn (<p>{k as i32}</p>);", 5, "LYNRS012 the browser can't run `as i32` on an enum"),
+        ("return (<input onInput={|e| n = e.target.value as i64} value={n} />);", 4, "LYNRS012 `as i64` doesn't read a text: parse_int(...) does"),
+        ("return (<p>{n as f32}</p>);", 4, "LYNRS012 the browser has no f32"),
         // Markup
         ("return (<p>{n}</b>);", 4, "LYNRS001 expected </p>, found </b>"),
         ("return (<a onclick={|| n += 1}>{n}</a>);", 4, "LYNRS006"),
@@ -601,6 +605,7 @@ fn what_cant_be_followed_is_an_error_at_its_line() {
 #[test]
 fn what_works_today_compiles() {
     for src in [
+        "#[route(\"GET\", \"/\")]\npub fn A() -> Node {\n    let mut top = state(0);\n    let mut far = state(0.0);\n    return (<div onScroll={|e| { top = e.target.scrollTop as i64; far = e.target.scrollLeft as f64 / 2.0; }}>{top} {far}</div>);\n}",
         "#[route(\"GET\", \"/\")]\npub fn A(req: &Request) -> Node {\n    let mut total = 0;\n    for r in rows() { if r.vip { total += r.id; } else if r.id > 9 { break; } }\n    if total > 3 { return (<p>{total}</p>); }\n    let s: String = rows().into_iter().map(|r| r.name).collect::<Vec<_>>().join(\"/\");\n    return (<p class=\"x\">{s}{req.path}</p>);\n}",
         "pub fn label(n: i64) -> Node { return (<b>{n}</b>); }\n#[route(\"GET\", \"/\")]\npub fn A() -> Node { return (<p>{label(3)}<Badge n={4} /></p>); }",
         "pub fn load() -> Result<Vec<Row>, String> { Ok(rows()) }\n#[route(\"GET\", \"/\")]\npub fn A() -> Result<Node, String> { let l = load()?; Ok(<p>{l.len()}</p>) }",

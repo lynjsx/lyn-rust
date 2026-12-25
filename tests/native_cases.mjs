@@ -56,3 +56,6 @@ export const SECRET = 'S3CRET';
 export const leaks = ['mixed', 'mixed_back', 'either', 'nested', 'matched', 'cond', 'assign', 'early', 'early_mixed', 'flag', 'flag2', 'not',
   'assigned', 'flagelse', 'flagreset', 'flagsteps', 'flagand', 'hide', 'flagearly', 'tern', 'eqtrue', 'truene', 'mode', 'count', 'option',
   'optlet', 'optnone', 'unread', 'text', 'field', 'iflet', 'handler', 'title', 'state', 'permission'];
+
+/** The pages of casts.lynrs, with how many values each has: after a click they show what the server sends for the next one. */
+export const same = { whole: 16, float: 14, char: 5, more: 5 };

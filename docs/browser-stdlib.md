@@ -136,6 +136,8 @@ Nothing checks these names, so a misspelled one fails in the browser. Fields can
 
 - **Numbers** are the browser's: exact up to 2^53. An `i32` or `u8` doesn't overflow at the end of its type, except where you cast (`n as u8`). There is no
   `f32`.
+- **Casts** give what Rust gives: `300 as u8` is 44, `-1.5 as u8` is 0, and `n as usize` of a negative number is far beyond any list, as a number that isn't exact (it is past
+  2^53). An enum has no `as i32` in the browser: write a `match`.
 - **Ownership and borrowing** aren't checked in handlers, and `*` and `&` change nothing. Two states can hold the same list without `clone`; changing one
   leaves the other as it is.
 - **Types** of what a handler does are checked only where Lyn knows them: ``  `n` is a whole number, and this is a string: parse_int(...) reads one ``.

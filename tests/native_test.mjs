@@ -1,5 +1,5 @@
 // node tests/native_test.mjs http://127.0.0.1:<port>   The pages of tests/native_app, clicked through (see tests/native.rs)
-import { cases, leaks, SECRET } from './native_cases.mjs';
+import { cases, leaks, same, SECRET } from './native_cases.mjs';
 import { Page } from './native_dom.mjs';
 
 const base = process.argv[2];
@@ -36,6 +36,24 @@ for (const c of cases) {
     } catch (e) {
       check(false, c.path, 'after', act, e);
     }
+  }
+}
+
+for (const [name, count] of Object.entries(same)) {
+  let page;
+  for (let i = 0; i < count; i++) {
+    const next = await load(`/same/${name}/${i}`);
+    page ??= next;
+    for (const [, id, sent] of next.html.matchAll(/<p id="(\w+)">(.*?)<\/p>/g)) {
+      const want = sent.replace(/<!--.*?-->/g, '');
+      try {
+        const got = page.text(id);
+        check(got === want, `/same/${name}/${i}, ${id}\n  browser ${got}\n  server  ${want}`);
+      } catch (e) {
+        check(false, `/same/${name}/${i}, ${id}`, e);
+      }
+    }
+    if (i + 1 < count) await page.act('next');
   }
 }
 
