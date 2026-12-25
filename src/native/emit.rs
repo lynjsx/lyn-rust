@@ -3440,25 +3440,33 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn cast(&mut self, x: &'a Expr, to: &str, at: usize) -> String {
+    fn cast(&mut self, mut x: &'a Expr, to: &str, at: usize) -> String {
+        let wanted = self.known.types.parse(to);
+        // `n as u64 as i64`: only the last one's bits count, and a number beyond 2^53 on the way would lose some
+        while let (Kind::Cast(y, t), Ty::Int(_, bits)) = (&x.bare().kind, &wanted) {
+            match self.known.types.parse(t) {
+                Ty::Int(_, b) if b >= *bits && matches!(self.sc.ty(y), Ty::Int(..)) => x = y,
+                _ => break,
+            }
+        }
         let from = self.sc.ty(x);
         let js = self.js(x);
-        match (&from, to) {
-            (Ty::Int(..) | Ty::Float | Ty::Unknown, "f64") => js,
-            (_, "f32") => self.err(at, "LYNRS012", "the browser has no f32: use f64"),
-            (Ty::Bool, _) if to.starts_with(['i', 'u']) => format!("({} ? 1 : 0)", js),
-            (Ty::Char, _) if to.starts_with(['i', 'u']) => format!("{}.codePointAt(0)", js),
-            (_, _) if to.starts_with(['i', 'u']) && self.known.types.parse(to) != Ty::Unknown => {
-                let Ty::Int(unsigned, bits) = self.known.types.parse(to) else { unreachable!() };
-                if let (Ty::Int(u, b), false) = (&from, unsigned) {
-                    if *b < bits || (*b == bits && !u) || bits == 64 {
-                        return js;
-                    }
-                }
-                let whole = if matches!(from, Ty::Int(..)) { "" } else { ", 1" };
-                format!("{}({}, {}, {}{})", self.helper("rs_cast"), js, bits, unsigned, whole)
-            }
-            _ => self.err(at, "LYNRS012", format!("the browser can't run `as {}`", to)),
+        if to.trim() == "f32" {
+            return self.err(at, "LYNRS012", "the browser has no f32: use f64");
+        }
+        match (&from, &wanted) {
+            (Ty::Int(..) | Ty::Float | Ty::Unknown | Ty::Event, Ty::Float) => js,
+            (Ty::Bool, Ty::Int(..)) => format!("({} ? 1 : 0)", js),
+            (Ty::Char, Ty::Int(_, 32..)) => format!("{}.codePointAt(0)", js),
+            (Ty::Char, Ty::Int(unsigned, bits)) => format!("{}({}.codePointAt(0), {}, {})", self.helper("rs_cast"), js, bits, unsigned),
+            // (every value of the one is one of the other)
+            (Ty::Int(u, b), Ty::Int(unsigned, bits)) if (u == unsigned && b <= bits) || (*u && b < bits) => js,
+            (Ty::Int(..), Ty::Int(unsigned, bits)) => format!("{}({}, {}, {})", self.helper("rs_cast"), js, bits, unsigned),
+            (Ty::Float | Ty::Unknown | Ty::Event, Ty::Int(unsigned, bits)) => format!("{}({}, {}, {}, 1)", self.helper("rs_cast"), js, bits, unsigned),
+            (Ty::Enum(_), Ty::Int(..)) => self.err(at, "LYNRS012", format!("the browser can't run `as {}` on an enum: write a `match` that gives the number of each", to)),
+            (Ty::Str, Ty::Int(..) | Ty::Float) => self.err(at, "LYNRS012", format!("`as {}` doesn't read a text: {}(...) does", to, if wanted == Ty::Float { "parse_float" } else { "parse_int" })),
+            (Ty::Int(..), Ty::Char) => format!("String.fromCodePoint({})", js),
+            _ => self.err(at, "LYNRS012", format!("the browser can't run `as {}` here", to)),
         }
     }
 
@@ -3825,7 +3833,8 @@ impl<'a> Emitter<'a> {
             (Ty::Map(_), "values", 0) => format!("Object.values({})", o),
             (Ty::Map(_), "iter" | "into_iter", 0) => format!("Object.entries({})", o),
             (Ty::Json, "as_str", 0) => h(self, "rs_as", &["\"string\""]),
-            (Ty::Json, "as_i64" | "as_f64", 0) => h(self, "rs_as", &["\"number\""]),
+            (Ty::Json, "as_i64", 0) => h(self, "rs_as", &["\"whole\""]),
+            (Ty::Json, "as_f64", 0) => h(self, "rs_as", &["\"number\""]),
             (Ty::Json, "as_bool", 0) => h(self, "rs_as", &["\"boolean\""]),
             (Ty::Json, "is_null", 0) => format!("({} == null)", o),
             (Ty::Json, "as_array", 0) => h(self, "rs_as", &["\"array\""]),

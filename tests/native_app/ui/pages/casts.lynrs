@@ -1,0 +1,72 @@
+// What `as` gives, for one value after another: tests/native_test.mjs compares what the browser shows after `next` with
+// what the server sends for that value.
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Size { Small, Big }
+
+#[route("GET", "/same/whole/{at}")]
+pub fn Whole(at: usize) -> Node {
+    let mut at = state(at);
+    let list: [i64; 16] = [0, 3, -1, 5000, -5000, 127, 128, 255, 256, -129, 65536, 2147483648, -2147483649, 4294967295, 9007199254740991, -9007199254740991];
+    let n = list[at];
+    let few = ["a", "b", "c", "d"];
+    return (
+        <main>
+            <button id="next" onClick={|| at += 1}>+</button>
+            <p id="small">{n as u8} {n as i8} {n as u16} {n as i16} {n as u32} {n as i32}</p>
+            <p id="wide">{n as i64} {n as isize} {(n as u64) as i64} {(n as usize) as i32} {(n as u32) as i64} {(n as i32) as i64} {(n as i32) as u16} {(n as u8) as i8}</p>
+            <p id="up">{if n >= 0 { n as usize } else { 0 }} {if n >= 0 { n as u64 } else { 1 }} {(n as i8) as f64 / 2.0} {(n.abs() as u64) % 7} {n.abs() as usize / 2}</p>
+            <p id="at">{few.get(n as usize).map(|x| x.to_string()).unwrap_or("none".to_string())} {((n as usize) < few.len()) as u8} {(n as u64 > 9) as u8}</p>
+            <p id="bool">{(n > 0) as i32} {(n > 0) as usize + 1} {(n > 0) as u8}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/same/float/{at}")]
+pub fn Floats(at: usize) -> Node {
+    let mut at = state(at);
+    let list: [f64; 14] = [0.0, 3.99, -3.99, -0.5, 255.5, 256.0, -128.9, -129.0, 65535.9, 2147483647.5, -3000000000.0, 5000000000.0, 1e30, -1e30];
+    let x = list[at];
+    let bad = x / 0.0;
+    return (
+        <main>
+            <button id="next" onClick={|| at += 1}>+</button>
+            <p id="small">{x as u8} {x as i8} {x as u16} {x as i16} {x as u32} {x as i32}</p>
+            <p id="wide">{if x.abs() < 1e15 { x as i64 } else { 0 }} {if x < 1e15 { x as usize } else { 0 }} {if x.abs() < 1e15 { (x as i64) as u8 } else { 0 }} {(x as i32) as u32}</p>
+            <p id="bad">{bad as i32} {bad as u8} {-bad as i16} {bad as u32}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/same/char/{at}")]
+pub fn Chars(at: usize) -> Node {
+    let mut at = state(at);
+    let list = ['a', '\u{e9}', '\u{20ac}', '\u{1fad6}', '0'];
+    let c = list[at];
+    let size = if at % 2 == 0 { Size::Small } else { Size::Big };
+    return (
+        <main>
+            <button id="next" onClick={|| at += 1}>+</button>
+            <p id="char">{c as u32} {c as u8} {c as i8} {c as u16} {c as i64} {c as usize - '0' as usize} {(65 + at as u8) as char}</p>
+            <p id="size">{(size == Size::Big) as i32}</p>
+        </main>
+    );
+}
+
+#[route("GET", "/same/more/{at}")]
+pub fn More(at: usize) -> Node {
+    let mut at = state(at);
+    let n = at as i64 - 2;
+    let x = n as f64 * 0.75;
+    let words = ["b", "a", "\u{e9}", "", "a"];
+    return (
+        <main>
+            <button id="next" onClick={|| at += 1}>+</button>
+            <p id="literals">{0xffu8 as i64 + n} {1_000 + n} {1e3 + x} {n * -3} {b'a' as i64 + n}</p>
+            <p id="divide">{n / 2} {n % 2} {n.rem_euclid(3)} {-n / 2} {(-n).pow(3)} {7 / (n + 10)}</p>
+            <p id="round">{x.round()} {x.trunc()} {x.floor()} {-x} {x.abs()} {x.max(0.5)} {(x * 2.0).round() as i8}</p>
+            <p id="order">{(words[at] < "b") as i32} {(Some(n) == None) as i32} {(words[at] == "") as i32} {words.iter().filter(|w| **w == words[at]).count() as i32 - 3}</p>
+            <p id="list">{words.iter().take(at).map(|w| w.len() as i32 - 1).sum::<i32>()} {words.iter().map(|w| w.len()).max().unwrap_or(0) as i64 * n}</p>
+        </main>
+    );
+}

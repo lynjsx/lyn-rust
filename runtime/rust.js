@@ -563,11 +563,15 @@
         // From an f64: cut off, and held at the type's ends
         const max = unsigned ? 2 ** bits - 1 : 2 ** (bits - 1) - 1;
         const min = unsigned ? 0 : -(2 ** (bits - 1));
-        return Number.isNaN(v) ? 0 : Math.min(max, Math.max(min, Math.trunc(v))) + 0;
+        const n = Math.trunc(typeof v === 'string' && Array.from(v).length === 1 ? v.codePointAt(0) : Number(v));
+        return Number.isNaN(n) ? 0 : Math.min(max, Math.max(min, n)) + 0;
       }
-      const size = 2 ** bits;
-      const r = ((v % size) + size) % size;
-      return unsigned || r < size / 2 ? r : r - size;
+      const top = 2 ** (unsigned ? bits : bits - 1);
+      if (v < top && v >= (unsigned ? 0 : -top)) return v;
+      // The number's last bits, counted exactly: a sum with 2 ** 64 has no room for them
+      let n = BigInt(v);
+      if (n === 1n << 64n) n--; // (u64::MAX, which a number of the browser can't be)
+      return Number(unsigned ? BigInt.asUintN(bits, n) : BigInt.asIntN(bits, n));
     },
     rs_round(v) {
       // Halves away from zero
@@ -594,6 +598,7 @@
       return Object.fromEntries(Object.entries(map).filter(([x]) => x !== String(k)));
     },
     rs_as(v, type) {
+      if (type === 'whole') return Number.isInteger(v) ? v : null;
       return (type === 'array' ? Array.isArray(v) : typeof v === type) ? v : null;
     },
     rs_len(v) {

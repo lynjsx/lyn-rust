@@ -172,6 +172,10 @@ The layout, the old names and the database of v0.4.1 go on working. What an app 
 6. Make pages that `make:crud` wrote for a table with passwords, tokens or roles again (`--force`, or compare the two): columns are left out by more names now, and those that say who may do what (`role`, `is_admin`, `permissions`) too. Do it as well for a table that has whole numbers past 2^53 or will have them, such as ids of another service: an older page rounds them in the browser, and Delete then removes the row beside the one you meant.
    In a page of v0.4.1, whoever may edit a user can give out rights. It also made empty texts and zeros of NULLs.
 
+### v0.6.1
+
+**Fixed: whole numbers cast to 64 bits in the browser.** `n as usize`, `as u64` and `as isize` of a whole number lost its last digits there: 3 became 0, and 5000 became 4096. The page was right as the server sent it, and wrong after the first change. If you wrote around it, by a cast to `u32` or `f64` first, that still works. `'€' as u8` and `as_i64()` of a `Json` with a fraction are now Rust's too, and `as i32` of an enum or `as i64` of a text in browser code is an error of `lynrs check`.
+
 ### Stricter than v0.4.1
 
 Run `lynrs check` after the update. It finds the first three.
