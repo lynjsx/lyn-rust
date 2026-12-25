@@ -1,6 +1,6 @@
 # Limits
 
-What version 0.6.0 doesn't do, or does differently than you may expect.
+What version 0.6.1 doesn't do, or does differently than you may expect.
 
 ## Markup and state
 
