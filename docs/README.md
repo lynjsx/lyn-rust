@@ -53,3 +53,4 @@ preview.
 | [Testing](testing.md) | Tests beside the code, `AppTester` |
 | [Building and Deploying](building-and-deploying.md) | One program, what to copy, production mode |
 | [Limits](limits.md) | What this version doesn't do |
+| [Benchmark](laravel-benchmark.md) | Requests per second, CPU and memory, beside Laravel for Rust |
