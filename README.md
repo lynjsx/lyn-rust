@@ -149,7 +149,7 @@ lynrs build                        # one optimized program: dist/app
   [Auth, Permissions and Middleware](docs/auth-and-middleware.md), [Admin Console](docs/admin.md), [Security](docs/security.md)
 - Live and background: [Live Updates](docs/live.md), [Jobs and Schedules](docs/queue-and-schedule.md), [Microservices](docs/microservices.md)
 - Working with it: [Hot Reloading](docs/hot-reloading.md), [Lyn Studio](docs/studio.md), [Editors](docs/editors.md), [Testing](docs/testing.md),
-  [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md)
+  [Building and Deploying](docs/building-and-deploying.md), [Limits](docs/limits.md), [Benchmark](docs/laravel-benchmark.md)
 
 For AI assistants there is [llms.txt](llms.txt).
 
